@@ -1,0 +1,101 @@
+{
+  "keyHex": "00112233445566778899aabbccddeeffffeeddccbbaa99887766554433221100",
+  "cases": [
+    {
+      "name": "legacy minimum",
+      "scope": {
+        "ownerId": "fixture-owner",
+        "connectionId": "fixture-connection",
+        "mailboxId": "fixture-mailbox"
+      },
+      "uidValidity": "1",
+      "uid": 1,
+      "reference": "usohvdIR3IemkqRqS_hTy2Nrd_ge9Gemuf_w1jcTAC8NM5r-"
+    },
+    {
+      "name": "legacy asymmetric values",
+      "scope": {
+        "ownerId": "fixture-owner",
+        "connectionId": "fixture-connection",
+        "mailboxId": "fixture-mailbox"
+      },
+      "uidValidity": "305419896",
+      "uid": 2596069104,
+      "reference": "4Ou02sQSzdTMbmgM7pwvKzKorNLxoi9hHCysplhNKiDfEehY"
+    },
+    {
+      "name": "bound maximum",
+      "scope": {
+        "ownerId": "fixture-owner",
+        "connectionId": "fixture-connection",
+        "mailboxId": "fixture-mailbox",
+        "folderBinding": "fixture-INBOX-binding"
+      },
+      "uidValidity": "4294967295",
+      "uid": 4294967295,
+      "reference": "SPY42lbvy0t1cnrrZ95bIQpT1KuA51Q5VIaZrkGoXNu5tY0u"
+    },
+    {
+      "name": "bound Unicode identities",
+      "scope": {
+        "ownerId": "fixture-étoile",
+        "connectionId": "fixture-接続",
+        "mailboxId": "fixture-ö",
+        "folderBinding": "fixture-INBOX-☃"
+      },
+      "uidValidity": "2271560481",
+      "uid": 2695938256,
+      "reference": "Rz8zsK_xJdNev6o9ltjgVOsZogdpap_55nek9riClunpVEaA"
+    },
+    {
+      "name": "empty binding at the bare reference API",
+      "scope": {
+        "ownerId": "fixture-owner",
+        "connectionId": "fixture-connection",
+        "mailboxId": "fixture-mailbox",
+        "folderBinding": ""
+      },
+      "uidValidity": "87",
+      "uid": 19,
+      "reference": "KpLUQM38eJsR7YpaiXqROV55mWoDQ7oQps0NoK4DPA_aR_HI"
+    },
+    {
+      "name": "dedicated INBOX maximum",
+      "scope": {
+        "ownerId": "fixture-owner",
+        "connectionId": "fixture-connection",
+        "mailboxId": "fixture-mailbox"
+      },
+      "uidValidity": "4294967295",
+      "uid": 4294967295,
+      "reference": "xkSQKRPYkjWDITRclGhSU7ZEG8TJxkqHBsyDWFbZO-NjSmCT"
+    },
+    {
+      "name": "dedicated INBOX Unicode identities",
+      "scope": {
+        "ownerId": "fixture-étoile",
+        "connectionId": "fixture-接続",
+        "mailboxId": "fixture-ö"
+      },
+      "uidValidity": "2271560481",
+      "uid": 2695938256,
+      "reference": "6-QezZMonSIgwn2iqfdwDQPR3YPAb5q4bztgv5Q4f877ujhm"
+    }
+  ],
+  "cursorRevision": "fixture-list-revision",
+  "cursor": "m33AsPBKH0ne-lYuuJq-LW5U4W7T1hNQxVuNgpqt_njJL3dy",
+  "authenticatedControls": {
+    "valid": {
+      "nonceHex": "fbff01020304050607080901",
+      "reference": "-_8BAgMEBQYHCAkBXwLJ_QT-7NB8sIxUmsvZtiugJp5J1niA"
+    },
+    "zeroUid": {
+      "nonceHex": "fbff01020304050607080902",
+      "reference": "-_8BAgMEBQYHCAkC_eVqwkbMTtKZ6ND2emTCdkF_VlIJtMWf"
+    },
+    "zeroEpoch": {
+      "nonceHex": "fbff01020304050607080903",
+      "reference": "-_8BAgMEBQYHCAkDmu56tiONyN0zbJ1PMGSXaP33QCFAlpzs"
+    }
+  }
+}

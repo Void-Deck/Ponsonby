@@ -1,0 +1,362 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Authorize one request using the existing Mailcow holder and operator stores.
+//! The caller verifies the signed access token and supplies one enrollment.
+
+mod appointments;
+mod drafts;
+mod folders;
+mod listing;
+mod message;
+mod read_state;
+mod search;
+mod tasks;
+
+use crate::session_ledger::FolderChoice;
+pub(crate) use drafts::DraftSource;
+pub(crate) use search::{CalendarAuthority, CalendarSource, StoredSearch};
+pub(crate) use tasks::{TaskIdentity, is_task_mutation, is_task_tool};
+
+use crate::{
+    grant_snapshot::{DraftGrant, GrantStore, InboxSnapshot},
+    inbox_grants::{InboxGrants, SearchField},
+    inbox_reference::InboxScope,
+    session_ledger::{
+        CalendarChoice, HolderChoices, InboxConsent, SearchChoice, SessionLedger,
+        calendar_consent::{CalendarConsent, HolderBinding},
+        hash_fields,
+    },
+    session_reader::{InboxProvider, SessionGrant, SessionIdentity, SessionReader, SessionStore},
+};
+
+/// All inputs must belong to the same trusted configuration. The keys are
+/// the derived INBOX reference and mail consent keys, not the master key.
+pub struct StoredInbox<'a> {
+    pub grants: &'a GrantStore,
+    pub sessions: &'a SessionLedger,
+    pub scope: InboxScope<'a>,
+    pub reference_key: &'a [u8; 32],
+    pub mail_key: &'a [u8; 32],
+}
+
+/// Verified bundled token claims. Times are whole Unix seconds. Use the
+/// later of issuance and not-before for the inclusive start.
+pub struct VerifiedAccess<'a> {
+    pub access_id: &'a str,
+    pub starts: i64,
+    pub expires: i64,
+}
+
+/// A comparison point for this request. It cannot authorize a read by itself.
+pub struct StoredSession<'a> {
+    request: Request<'a>,
+    session_id: String,
+    request_revision: String,
+    authorization_revision: String,
+    operator_revision: String,
+    folders: Vec<FolderChoice>,
+}
+
+struct Decision<'a> {
+    grant: SessionGrant<'a>,
+    authorization_revision: &'a str,
+    operator_revision: &'a str,
+    search_epoch: Option<&'a str>,
+    folders: Vec<FolderChoice>,
+    calendar: Option<CalendarChoice<'a>>,
+    consent_calendar: Option<CalendarChoice<'a>>,
+    drafts: Option<DraftGrant<'a>>,
+    session_grant: &'a str,
+    session_expires_at: i64,
+    has_exchanged_consent: bool,
+    is_mail_blocked: bool,
+}
+
+struct Request<'a> {
+    inbox: StoredInbox<'a>,
+    access: VerifiedAccess<'a>,
+    current_time: &'a dyn Fn() -> Option<i64>,
+}
+
+impl<'a> StoredInbox<'a> {
+    /// Return the current Unix second only while provisioning still matches
+    /// and the request is live. This check runs under storage locks. Never
+    /// use the network or re-enter either store from it.
+    pub fn bind(
+        self,
+        access: VerifiedAccess<'a>,
+        current_time: &'a dyn Fn() -> Option<i64>,
+    ) -> Option<StoredSession<'a>> {
+        if !self.scope.has_identifiers() {
+            return None;
+        }
+        let request = Request {
+            inbox: self,
+            access,
+            current_time,
+        };
+        let (session_id, request_revision, authorization_revision, operator_revision, folders) =
+            request.inspect(|decision| {
+                Some((
+                    decision.grant.identity.session_id.to_owned(),
+                    decision.grant.revision.to_owned(),
+                    decision.authorization_revision.to_owned(),
+                    decision.operator_revision.to_owned(),
+                    decision.folders,
+                ))
+            })?;
+        Some(StoredSession {
+            request,
+            session_id,
+            request_revision,
+            authorization_revision,
+            operator_revision,
+            folders,
+        })
+    }
+}
+
+impl Request<'_> {
+    fn now(&self) -> Option<i64> {
+        let now = (self.current_time)()?;
+        (now > 0 && self.access.starts <= now && now < self.access.expires).then_some(now)
+    }
+
+    fn identity<'a>(&'a self, session_id: &'a str) -> SessionIdentity<'a> {
+        SessionIdentity {
+            session_id,
+            inbox: InboxScope { ..self.inbox.scope },
+        }
+    }
+
+    /// Keep the order used by the release callback. A writer
+    /// to either store must wait for the final in-memory enqueue.
+    fn inspect<T>(&self, apply: impl FnOnce(Decision<'_>) -> Option<T>) -> Option<T> {
+        self.inbox
+            .grants
+            .with_current_record(|snapshot, drafts| {
+                self.now()?;
+                self.inbox
+                    .sessions
+                    .with_mail_consent(
+                        self.access.access_id,
+                        snapshot.revision,
+                        self.inbox.mail_key,
+                        snapshot.permissions.can_change_read_state(),
+                        // Zero makes the ledger refuse the handoff, including when
+                        // the token expires while waiting for the second lock.
+                        || self.now().unwrap_or_default(),
+                        |session, consent, choices| {
+                            let session_id = &session.id;
+                            let (authorization_revision, permissions) =
+                                self.decision(&snapshot, session_id, &consent, &choices)?;
+                            // The operation remains tied to this bearer. Search handles
+                            // can instead survive a refresh in the same authorized session.
+                            let request_revision = hash_fields(&[
+                                "ponsonby/stored-inbox-request/v2",
+                                self.access.access_id,
+                                &authorization_revision,
+                            ])
+                            .ok()?;
+                            let search_epoch = match consent {
+                                InboxConsent::Reviewed { epoch } => {
+                                    permissions.can_search().then_some(epoch)
+                                }
+                                InboxConsent::Baseline | InboxConsent::Blocked { .. } => None,
+                            };
+                            apply(Decision {
+                                authorization_revision: &authorization_revision,
+                                folders: choices.folders,
+                                search_epoch,
+                                calendar: choices.calendar,
+                                consent_calendar: choices.calendar,
+                                drafts: match consent {
+                                    InboxConsent::Blocked { .. } => None,
+                                    InboxConsent::Baseline | InboxConsent::Reviewed { .. } => {
+                                        drafts
+                                    }
+                                },
+                                session_grant: &session.grant_hash,
+                                session_expires_at: session.session_expires_at,
+                                has_exchanged_consent: choices.is_exchanged,
+                                is_mail_blocked: matches!(consent, InboxConsent::Blocked { .. }),
+                                operator_revision: snapshot.revision,
+                                grant: SessionGrant {
+                                    identity: self.identity(session_id),
+                                    revision: &request_revision,
+                                    permissions,
+                                    reference_key: self.inbox.reference_key,
+                                },
+                            })
+                        },
+                    )
+                    .ok()?
+                    .flatten()
+            })
+            .ok()?
+    }
+
+    fn decision(
+        &self,
+        snapshot: &InboxSnapshot<'_>,
+        session_id: &str,
+        consent: &InboxConsent<'_>,
+        choices: &HolderChoices<'_>,
+    ) -> Option<(String, InboxGrants)> {
+        // Preserve a change of epoch even if the new decision would
+        // independently permit the same read.
+        let (kind, epoch, allowed) = match consent {
+            InboxConsent::Baseline => ("baseline", "", true),
+            InboxConsent::Blocked { epoch } => ("blocked", *epoch, false),
+            InboxConsent::Reviewed { epoch } => ("reviewed", *epoch, true),
+        };
+        let body = allowed && snapshot.permissions.can_open_body();
+        let listing = allowed.then(|| snapshot.permissions.masks().0);
+        let ceiling = if self.inbox.scope.has_search_identity() {
+            snapshot.permissions.masks().1
+        } else {
+            0
+        };
+        let search = match (consent, choices.search) {
+            (InboxConsent::Reviewed { .. }, SearchChoice::Full) => ceiling,
+            (InboxConsent::Reviewed { .. }, SearchChoice::Fields) => {
+                ceiling & !(SearchField::Body as u64)
+            }
+            (_, SearchChoice::Off) | (InboxConsent::Baseline | InboxConsent::Blocked { .. }, _) => {
+                0
+            }
+        };
+        let read_state = matches!(consent, InboxConsent::Reviewed { .. })
+            && choices.read_state
+            && snapshot.permissions.can_change_read_state();
+        let permissions =
+            InboxGrants::decode(body, listing, Some(search), Some(read_state)).ok()?;
+        let appointments = choices
+            .calendar
+            .filter(|choice| choice.availability || choice.details);
+        let authorization_revision = hash_fields(&[
+            "ponsonby/session-authorization/v1",
+            session_id,
+            snapshot.revision,
+            kind,
+            epoch,
+            &search.to_string(),
+            if read_state { "mark" } else { "no-mark" },
+            appointments.map_or("", |c| c.enrollment),
+            appointments.map_or("", |c| c.collection),
+            if appointments.is_some_and(|c| c.availability) {
+                "availability"
+            } else {
+                "no-availability"
+            },
+            if appointments.is_some_and(|c| c.details) {
+                "details"
+            } else {
+                "no-details"
+            },
+            if appointments.is_some_and(|c| c.delete) {
+                "delete"
+            } else if appointments.is_some_and(|c| c.write) {
+                "write"
+            } else {
+                "read"
+            },
+            if appointments.is_some_and(|c| c.location) {
+                "location"
+            } else {
+                "no-location"
+            },
+        ])
+        .ok()?;
+        let authorization_revision = if appointments.is_some_and(|choice| !choice.combined) {
+            hash_fields(&[&authorization_revision, "event-only"]).ok()?
+        } else {
+            authorization_revision
+        };
+        Some((authorization_revision, permissions))
+    }
+}
+
+impl StoredSession<'_> {
+    pub(crate) fn existing_calendar_target(&self) -> Option<(String, String)> {
+        self.with_decision(|decision| {
+            let choice = decision?.calendar.filter(|choice| !choice.combined)?;
+            Some((choice.enrollment.to_owned(), choice.collection.to_owned()))
+        })
+    }
+
+    pub(crate) fn calendar_consent(&self, binding: HolderBinding) -> Option<CalendarConsent> {
+        self.with_decision(|decision| {
+            let decision = decision?;
+            let scope = &decision.grant.identity.inbox;
+            let is_exact_holder = binding.holder == scope.owner_id
+                && binding.connection == scope.connection_id
+                && binding.mailbox == scope.mailbox_id;
+            if !decision.has_exchanged_consent
+                || !is_exact_holder
+                || binding.policy_revision != decision.operator_revision
+            {
+                return None;
+            }
+            CalendarConsent::from_exchanged(
+                binding,
+                self.request.now()?,
+                &self.session_id,
+                decision.session_expires_at,
+                decision.is_mail_blocked,
+                decision.consent_calendar,
+            )
+        })
+    }
+
+    /// Supply the enrolled provider. Drop this binding after the request.
+    pub fn reader<'s, P: InboxProvider>(&'s self, provider: &'s P) -> SessionReader<'s, Self, P> {
+        SessionReader {
+            identity: self.request.identity(&self.session_id),
+            store: self,
+            provider,
+        }
+    }
+}
+
+impl StoredSession<'_> {
+    fn with_decision<T>(&self, check: impl FnOnce(Option<Decision<'_>>) -> T) -> T {
+        // Both store callbacks are one-shot. Only take the caller's
+        // callback after all fallible work, while both locks are held.
+        let mut pending = Some(check);
+        let result = self.request.inspect(|decision| {
+            let grant = &decision.grant;
+            let current = grant.identity.session_id == self.session_id
+                && grant.revision == self.request_revision;
+            pending
+                .take()
+                .map(|check| check(current.then_some(decision)))
+        });
+        match pending {
+            Some(deny) => deny(None),
+            None => result.expect("a completed handoff always returns its result"),
+        }
+    }
+}
+
+impl SessionStore for StoredSession<'_> {
+    fn with_current<T>(
+        &self,
+        session_id: &str,
+        check: impl FnOnce(Option<SessionGrant<'_>>) -> T,
+    ) -> T {
+        if session_id != self.session_id {
+            return check(None);
+        }
+        // The single-message reader only needs permission to open a body.
+        self.with_decision(|decision| {
+            check(decision.and_then(|decision| {
+                let mut grant = decision.grant;
+                grant.permissions =
+                    InboxGrants::decode(grant.permissions.can_open_body(), None, None, None)
+                        .ok()?;
+                Some(grant)
+            }))
+        })
+    }
+}

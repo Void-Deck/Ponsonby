@@ -1,0 +1,90 @@
+[
+  {
+    "name": "fixed UTF-8 text preserves escaping",
+    "access": "available",
+    "reference": "fictional-escaped",
+    "encoded": "Q2Fmw6kgIm9rIlwNCg==",
+    "request": {
+      "jsonrpc": "2.0",
+      "id": "fixture\"\\\n雪",
+      "method": "tools/call",
+      "params": { "name": "get_message", "arguments": { "reference": "fictional-escaped" } }
+    },
+    "expected": {
+      "jsonrpc": "2.0",
+      "id": "fixture\"\\\n雪",
+      "result": { "content": [{ "type": "text", "text": "Café \"ok\"\\\r\n" }] }
+    }
+  },
+  {
+    "name": "zero is a request ID",
+    "access": "available",
+    "reference": "fictional-zero",
+    "encoded": "U3ludGhldGljLg==",
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 0,
+      "method": "tools/call",
+      "params": { "name": "get_message", "arguments": { "reference": "fictional-zero" } }
+    },
+    "expected": {
+      "jsonrpc": "2.0",
+      "id": 0,
+      "result": { "content": [{ "type": "text", "text": "Synthetic." }] }
+    }
+  },
+  {
+    "name": "missing grant withholds text",
+    "access": "absent",
+    "reference": "fictional-missing",
+    "encoded": "U3ludGhldGljLg==",
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 9007199254740991,
+      "method": "tools/call",
+      "params": { "name": "get_message", "arguments": { "reference": "fictional-missing" } }
+    },
+    "expected": {
+      "jsonrpc": "2.0",
+      "id": 9007199254740991,
+      "result": { "isError": true, "content": [{ "type": "text", "text": "Message unavailable." }] }
+    }
+  },
+  {
+    "name": "withdrawal at release withholds text",
+    "access": "withdrawn",
+    "reference": "fictional-withdrawn",
+    "encoded": "U3ludGhldGljLg==",
+    "request": {
+      "jsonrpc": "2.0",
+      "id": -9007199254740991,
+      "method": "tools/call",
+      "params": { "name": "get_message", "arguments": { "reference": "fictional-withdrawn" } }
+    },
+    "expected": {
+      "jsonrpc": "2.0",
+      "id": -9007199254740991,
+      "result": { "isError": true, "content": [{ "type": "text", "text": "Message unavailable." }] }
+    }
+  },
+  {
+    "name": "mailbox argument conveys no authority",
+    "access": "invalid-arguments",
+    "reference": "fictional-extra",
+    "encoded": "U3ludGhldGljLg==",
+    "request": {
+      "jsonrpc": "2.0",
+      "id": "extra",
+      "method": "tools/call",
+      "params": {
+        "name": "get_message",
+        "arguments": { "reference": "fictional-extra", "mailboxId": "fictional-mailbox" }
+      }
+    },
+    "expected": {
+      "jsonrpc": "2.0",
+      "id": "extra",
+      "error": { "code": -32602, "message": "Invalid mail arguments." }
+    }
+  }
+]

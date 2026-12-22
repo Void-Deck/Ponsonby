@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Append to compose.direct.yaml for an existing combined calendar installation.
+services:
+  owner:
+    volumes:
+      - &task-state
+        type: volume
+        source: task-state
+        target: /var/lib/ponsonby/task-state
+        read_only: true
+        volume:
+          nocopy: true
+      - &task-anchor
+        <<: *task-state
+        source: task-anchor
+        target: /var/lib/ponsonby/task-anchor
+  ponsonby:
+    volumes:
+      - <<: *task-state
+        read_only: false
+      - <<: *task-anchor
+        read_only: false
+
+volumes:
+  task-state:
+    external: true
+    name: ${COMPOSE_PROJECT_NAME:?Set the installed project name}_task-state
+  task-anchor:
+    external: true
+    name: ${COMPOSE_PROJECT_NAME:?Set the installed project name}_task-anchor

@@ -1,0 +1,217 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Direct HTTPS on existing, initialized storage. Always supply the installed project name.
+
+x-application: &application
+  platform: linux/amd64
+  image: ghcr.io/void-deck/ponsonby@${PONSONBY_IMAGE_DIGEST:?Set the verified image digest}
+  pull_policy: never
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  labels:
+    traefik.enable: "false"
+
+x-volume: &volume
+  type: volume
+  volume:
+    nocopy: true
+
+services:
+  owner:
+    <<: *application
+    profiles: [owner]
+    user: "62070:62070"
+    network_mode: none
+    logging:
+      driver: none
+    entrypoint: ["/opt/ponsonby/ponsonby-stage", "owner-installed", "/var/lib/ponsonby"]
+    command: ["doctor-local"]
+    volumes:
+      - &config
+        <<: *volume
+        source: config
+        target: /var/lib/ponsonby/config
+        read_only: true
+      - &key
+        <<: *config
+        source: key
+        target: /var/lib/ponsonby/key
+      - &reader
+        <<: *config
+        source: reader
+        target: /var/lib/ponsonby/reader
+      - &grants
+        <<: *config
+        source: grants
+        target: /var/lib/ponsonby/grants
+      - &anchor
+        <<: *config
+        source: anchor
+        target: /var/lib/ponsonby/anchor
+      - &sessions
+        <<: *config
+        source: sessions
+        target: /var/lib/ponsonby/sessions
+
+  ponsonby:
+    <<: *application
+    restart: unless-stopped
+    user: "62070:62070"
+    network_mode: none
+    stop_grace_period: 35s
+    command:
+      - serve-installed
+      - /var/lib/ponsonby
+      - /etc/ssl/certs/ca-certificates.crt
+      - /run/ponsonby-ingress/mcp.sock
+      - /run/ponsonby-sign-in/oauth.sock
+      - /run/ponsonby-mail-link
+    volumes:
+      - *config
+      - *key
+      - *reader
+      - *grants
+      - *anchor
+      - <<: *sessions
+        read_only: false
+      - &mcp-socket
+        <<: *volume
+        source: mcp-socket
+        target: /run/ponsonby-ingress
+      - &sign-in-socket
+        <<: *volume
+        source: sign-in-socket
+        target: /run/ponsonby-sign-in
+      - &mail-link-sockets
+        <<: *volume
+        source: mail-link-sockets
+        target: /run/ponsonby-mail-link
+        read_only: true
+    depends_on:
+      mail-link:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          /opt/ponsonby/probe-http mcp --socket /run/ponsonby-ingress/mcp.sock &&
+          /opt/ponsonby/probe-http sign-in --socket /run/ponsonby-sign-in/oauth.sock
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  mail-link:
+    <<: *application
+    restart: unless-stopped
+    user: "62073:62073"
+    command: [mail-link, /run/ponsonby-mail-link]
+    environment:
+      PONSONBY_MAILCOW_IMAPS_HOST: ${PONSONBY_MAILCOW_IMAPS_HOST:?Set the private IMAPS destination}
+      PONSONBY_MAILCOW_IMAPS_PORT: ${PONSONBY_MAILCOW_IMAPS_PORT:-993}
+      PONSONBY_MAILCOW_HTTPS_HOST: ${PONSONBY_MAILCOW_HTTPS_HOST:?Set the private HTTPS destination}
+      PONSONBY_MAILCOW_HTTPS_PORT: ${PONSONBY_MAILCOW_HTTPS_PORT:-443}
+    volumes:
+      - <<: *mail-link-sockets
+        read_only: false
+    networks: [mailcow]
+    healthcheck:
+      test: ["CMD-SHELL", "test -S /run/ponsonby-mail-link/imaps.sock && test -S /run/ponsonby-mail-link/https.sock"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  mcp:
+    <<: *application
+    restart: unless-stopped
+    user: "62074:62071"
+    entrypoint: ["/opt/ponsonby/socket-proxy"]
+    command: ["/run/ponsonby-ingress/mcp.sock"]
+    volumes:
+      - <<: *mcp-socket
+        read_only: true
+    networks:
+      mcp-clients:
+        aliases: ["${COMPOSE_PROJECT_NAME:?Set the installed project name}-mcp"]
+    depends_on:
+      ponsonby:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/opt/ponsonby/probe-http", "mcp", "--proxy"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  sign-in:
+    <<: *application
+    restart: unless-stopped
+    user: "62072:62072"
+    entrypoint: ["/opt/ponsonby/socket-proxy"]
+    command: ["/run/ponsonby-sign-in/oauth.sock"]
+    volumes:
+      - <<: *sign-in-socket
+        read_only: true
+    networks: [traefik]
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=${PONSONBY_TRAEFIK_NETWORK:?Set the existing Traefik network}
+      - >-
+        traefik.http.routers.${COMPOSE_PROJECT_NAME}-sign-in.rule=Host(`${PONSONBY_SIGN_IN_HOST:?Set the dedicated sign-in DNS name}`) &&
+        (Path(`/.well-known/oauth-authorization-server`) ||
+        (Method(`GET`) && Path(`/.well-known/oauth-protected-resource`)) || Path(`/authorize`) ||
+        Path(`/callback`) || Path(`/token`) || Path(`/revoke`))
+      - traefik.http.routers.${COMPOSE_PROJECT_NAME}-sign-in.entrypoints=${PONSONBY_TRAEFIK_ENTRYPOINT:-websecure}
+      - traefik.http.routers.${COMPOSE_PROJECT_NAME}-sign-in.tls=true
+      - traefik.http.routers.${COMPOSE_PROJECT_NAME}-sign-in.tls.certresolver=${PONSONBY_TRAEFIK_CERT_RESOLVER:-}
+      - traefik.http.routers.${COMPOSE_PROJECT_NAME}-sign-in.observability.accesslogs=false
+      - traefik.http.routers.${COMPOSE_PROJECT_NAME}-sign-in.observability.tracing=false
+      - traefik.http.routers.${COMPOSE_PROJECT_NAME}-sign-in.service=${COMPOSE_PROJECT_NAME}-sign-in
+      - traefik.http.services.${COMPOSE_PROJECT_NAME}-sign-in.loadbalancer.server.port=8080
+    depends_on:
+      ponsonby:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/opt/ponsonby/probe-http", "sign-in", "--proxy"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  config:
+    external: true
+    name: ${COMPOSE_PROJECT_NAME:?Set the installed project name}_config
+  key:
+    external: true
+    name: ${COMPOSE_PROJECT_NAME:?Set the installed project name}_key
+  reader:
+    external: true
+    name: ${COMPOSE_PROJECT_NAME:?Set the installed project name}_reader
+  grants:
+    external: true
+    name: ${COMPOSE_PROJECT_NAME:?Set the installed project name}_grants
+  anchor:
+    external: true
+    name: ${COMPOSE_PROJECT_NAME:?Set the installed project name}_anchor
+  sessions:
+    external: true
+    name: ${COMPOSE_PROJECT_NAME:?Set the installed project name}_sessions
+  mcp-socket:
+    external: true
+    name: ${COMPOSE_PROJECT_NAME:?Set the installed project name}_mcp-socket
+  sign-in-socket:
+    external: true
+    name: ${COMPOSE_PROJECT_NAME:?Set the installed project name}_sign-in-socket
+  mail-link-sockets:
+    external: true
+    name: ${COMPOSE_PROJECT_NAME:?Set the installed project name}_mail-link-sockets
+
+networks:
+  traefik:
+    external: true
+    name: ${PONSONBY_TRAEFIK_NETWORK:?Set the existing Traefik network}
+  mailcow:
+    external: true
+    name: ${PONSONBY_MAILCOW_NETWORK:?Set a client network verified to have no implicit SMTP relay authority}
+  mcp-clients:
+    external: true
+    name: ${PONSONBY_MCP_NETWORK:?Set the existing private network for the MCP frontend}

@@ -1,0 +1,21 @@
+{
+  "v1": [
+    "CREATE TABLE enrollment (\n    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),\n    binding TEXT NOT NULL CHECK (length(binding) = 64)\n  ) STRICT",
+    "CREATE TABLE browser_authorization (\n    state_hash TEXT PRIMARY KEY CHECK (length(state_hash) = 64),\n    browser_hash TEXT NOT NULL CHECK (length(browser_hash) = 64),\n    request BLOB,\n    expires_at INTEGER NOT NULL CHECK (expires_at > 0)\n  ) STRICT",
+    "CREATE TABLE session (\n    session_id TEXT PRIMARY KEY CHECK (length(session_id) = 43),\n    grant_hash TEXT NOT NULL CHECK (length(grant_hash) = 64),\n    scope TEXT NOT NULL CHECK (length(scope) BETWEEN 1 AND 128),\n    expires_at INTEGER NOT NULL CHECK (expires_at > 0)\n  ) STRICT",
+    "CREATE TABLE authorization_code (\n    code_hash TEXT PRIMARY KEY CHECK (length(code_hash) = 64),\n    grant_hash TEXT NOT NULL CHECK (length(grant_hash) = 64),\n    exchange_hash TEXT NOT NULL CHECK (length(exchange_hash) = 64),\n    scope TEXT NOT NULL CHECK (length(scope) BETWEEN 1 AND 128),\n    expires_at INTEGER NOT NULL CHECK (expires_at > 0),\n    session_id TEXT REFERENCES session (session_id) ON DELETE CASCADE\n  ) STRICT",
+    "CREATE TABLE access_token (\n    jti_hash TEXT PRIMARY KEY CHECK (length(jti_hash) = 64),\n    session_id TEXT NOT NULL REFERENCES session (session_id) ON DELETE CASCADE,\n    expires_at INTEGER NOT NULL CHECK (expires_at > 0)\n  ) STRICT",
+    "CREATE TABLE refresh_token (\n    token_hash TEXT PRIMARY KEY CHECK (length(token_hash) = 64),\n    session_id TEXT NOT NULL REFERENCES session (session_id) ON DELETE CASCADE,\n    used INTEGER NOT NULL DEFAULT 0 CHECK (used IN (0, 1))\n  ) STRICT",
+    "CREATE INDEX code_by_session ON authorization_code (session_id)",
+    "CREATE INDEX access_by_session ON access_token (session_id)",
+    "CREATE INDEX refresh_by_session ON refresh_token (session_id)",
+    "CREATE UNIQUE INDEX unused_refresh_by_session ON refresh_token (session_id) WHERE used = 0"
+  ],
+  "v2_adds": [
+    "CREATE TABLE task_authorization (\n    code_hash TEXT PRIMARY KEY REFERENCES authorization_code (code_hash) ON DELETE CASCADE,\n    grant_hash TEXT NOT NULL CHECK (length(grant_hash) = 64)\n  ) STRICT",
+    "CREATE TABLE task_session (\n    session_id TEXT PRIMARY KEY REFERENCES session (session_id) ON DELETE CASCADE,\n    grant_hash TEXT NOT NULL CHECK (length(grant_hash) = 64)\n  ) STRICT"
+  ],
+  "v3_adds": [
+    "CREATE TABLE mail_consent (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), record BLOB NOT NULL) STRICT"
+  ]
+}

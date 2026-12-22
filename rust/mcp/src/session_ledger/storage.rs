@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::{
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
+
+use rusqlite::{Connection, Error, ErrorCode, Transaction, TransactionBehavior};
+
+use super::{LedgerUnavailable, hash_fields};
+use crate::{
+    private_storage::{Database, DatabaseFile, LOCK_WAIT, Unavailable},
+    request_budget,
+};
+
+pub(super) fn require_active_request() -> Result<(), LedgerUnavailable> {
+    request_budget::is_active()
+        .then_some(())
+        .ok_or(LedgerUnavailable)
+}
+
+fn commit_while_active(transaction: Transaction<'_>) -> Result<(), LedgerUnavailable> {
+    const RETRY: Duration = Duration::from_millis(5);
+    let busy_ms: i64 = transaction.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+    let busy_ms = u64::try_from(busy_ms).map_err(|_| LedgerUnavailable)?;
+    let wait = LOCK_WAIT.min(Duration::from_millis(busy_ms));
+    let deadline = Instant::now() + wait;
+    transaction.busy_timeout(Duration::ZERO)?;
+    loop {
+        require_active_request()?;
+        // A busy COMMIT leaves the transaction active. Use a nonblocking
+        // attempt so each retry can check the connection first. Dropping this
+        // transaction with an error rolls back the staged credential change.
+        match transaction.execute_batch("COMMIT") {
+            Err(Error::SqliteFailure(error, _))
+                if error.code == ErrorCode::DatabaseBusy && Instant::now() < deadline =>
+            {
+                thread::sleep(RETRY.min(deadline.saturating_duration_since(Instant::now())));
+            }
+            result => return Ok(result?),
+        }
+    }
+}
+
+impl From<Unavailable> for LedgerUnavailable {
+    fn from(_: Unavailable) -> Self {
+        Self
+    }
+}
+
+pub(super) struct LedgerFile {
+    database: DatabaseFile,
+    installed: Option<crate::grant_snapshot::installed::Current>,
+}
+
+impl super::SessionLedger {
+    pub(crate) fn pin_installation(&mut self, current: crate::grant_snapshot::installed::Current) {
+        self.file.installed = Some(current);
+    }
+
+    pub(crate) fn verify_installation(&self) -> Result<(), LedgerUnavailable> {
+        self.file.verify_installation()
+    }
+}
+
+impl LedgerFile {
+    pub(super) fn open(
+        directory: &Path,
+        owner_uid: u32,
+        holder: &str,
+    ) -> Result<Self, LedgerUnavailable> {
+        let ledger = Self {
+            database: DatabaseFile::open(directory, owner_uid, Database::SignIn)?,
+            installed: None,
+        };
+        ledger.read(holder, |transaction| {
+            let check: String =
+                transaction.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+            if check != "ok"
+                || transaction
+                    .prepare("PRAGMA foreign_key_check")?
+                    .exists([])?
+            {
+                return Err(LedgerUnavailable);
+            }
+            Ok(())
+        })?;
+        Ok(ledger)
+    }
+
+    fn verify_installation(&self) -> Result<(), LedgerUnavailable> {
+        if let Some(current) = &self.installed {
+            current.verify().ok_or(LedgerUnavailable)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_connection(&self, db: &Connection) -> Result<(), LedgerUnavailable> {
+        self.verify_installation()?;
+        Ok(self.database.verify_connection(db)?)
+    }
+
+    pub(super) fn read<T>(
+        &self,
+        holder: &str,
+        inspect: impl FnOnce(&Transaction<'_>) -> Result<T, LedgerUnavailable>,
+    ) -> Result<T, LedgerUnavailable> {
+        let mut db = self.database.connect()?;
+        let transaction = db.transaction()?;
+        self.check_ledger(&transaction, holder)?;
+        inspect(&transaction)
+    }
+
+    pub(super) fn write<T>(
+        &self,
+        holder: &str,
+        change: impl FnOnce(&Transaction<'_>) -> Result<T, LedgerUnavailable>,
+    ) -> Result<T, LedgerUnavailable> {
+        self.write_checked(holder, || false, change)
+    }
+
+    pub(super) fn write_request<T>(
+        &self,
+        holder: &str,
+        change: impl FnOnce(&Transaction<'_>) -> Result<T, LedgerUnavailable>,
+    ) -> Result<T, LedgerUnavailable> {
+        self.write_checked(holder, || true, change)
+    }
+
+    pub(super) fn write_checked<T>(
+        &self,
+        holder: &str,
+        needs_live_request: impl Fn() -> bool,
+        change: impl FnOnce(&Transaction<'_>) -> Result<T, LedgerUnavailable>,
+    ) -> Result<T, LedgerUnavailable> {
+        // Keep a read lock on the checked rollback database until the writer
+        // holds its reservation. This prevents recovery and journal-mode changes.
+        let mut reader = self.database.connect()?;
+        let read = reader.transaction()?;
+        self.check_ledger(&read, holder)?;
+
+        let mut writer = self.database.connect_sign_in_writer()?;
+        let transaction = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.verify_connection(&transaction)?;
+        read.rollback()?;
+        drop(reader);
+        transaction.busy_timeout(LOCK_WAIT)?;
+        if needs_live_request() {
+            require_active_request()?;
+        }
+        let result = change(&transaction)?;
+        self.verify_installation()?;
+        self.database.verify_sign_in_write(&transaction)?;
+        if needs_live_request() {
+            // A competing reader may delay COMMIT after the credential change
+            // is staged. Refuse the commit if that wait outlives the caller.
+            // Anchored calendar operations explicitly disable the busy wait to
+            // avoid waiting for a reader that needs the claim held by this writer.
+            commit_while_active(transaction)?;
+        } else {
+            transaction.commit()?;
+        }
+        Ok(result)
+    }
+
+    fn check_ledger(
+        &self,
+        transaction: &Transaction<'_>,
+        holder: &str,
+    ) -> Result<(), LedgerUnavailable> {
+        check_schema(transaction)?;
+        let binding: String = transaction.query_row(
+            "SELECT binding FROM enrollment WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        if binding != holder {
+            return Err(LedgerUnavailable);
+        }
+        self.verify_connection(transaction)
+    }
+}
+
+// The baseline compares the complete set of non-null declarations. Pin
+// their sorted digest for each supported schema, independent of row order.
+fn check_schema(transaction: &Transaction<'_>) -> Result<(), LedgerUnavailable> {
+    let mode: String = transaction.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    let application: i64 = transaction.query_row("PRAGMA application_id", [], |row| row.get(0))?;
+    if mode != "delete" || application != 0x5041_5331 {
+        return Err(LedgerUnavailable);
+    }
+    let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let expected = match version {
+        1 => "6fb0319c9d15129995a2671973f3df1f7faba4edfc440372e7d768a5e545ea47",
+        2 => "41683e78848264422ce14e532e5a9ff7bba15f7ff0e547eef573123e33c8b813",
+        3 => "47af9ffbf4900337d6beb93aa7ec914ac274f939bc15e0c817524a7132ca33c7",
+        _ => return Err(LedgerUnavailable),
+    };
+    let mut schema =
+        transaction.prepare("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL LIMIT 14")?;
+    let mut rows = schema.query([])?;
+    let mut declarations = Vec::new();
+    while let Some(row) = rows.next()? {
+        let sql = row.get_ref(0)?.as_str().map_err(|_| LedgerUnavailable)?;
+        if sql.len() > 1024 || declarations.len() == 13 {
+            return Err(LedgerUnavailable);
+        }
+        declarations.push(sql.to_owned());
+    }
+    declarations.sort_unstable();
+    let fields: Vec<_> = declarations.iter().map(String::as_str).collect();
+    if hash_fields(&fields)? != expected {
+        return Err(LedgerUnavailable);
+    }
+    Ok(())
+}

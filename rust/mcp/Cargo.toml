@@ -1,0 +1,46 @@
+[package]
+name = "ponsonby-mcp"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = { version = "=0.23.1", default-features = false, features = ["alloc"] }
+chrono = { version = "=0.4.46", default-features = false, features = ["alloc"] }
+cssparser = { version = "=0.38.0", default-features = false }
+encoding_rs = { version = "=0.8.44", default-features = false, features = ["alloc"] }
+form_urlencoded = { version = "=1.2.3", default-features = false, features = ["alloc"] }
+html5ever = { version = "=0.40.1", default-features = false }
+http-body-util = { version = "=0.1.5", default-features = false }
+httparse = { version = "=1.10.1", default-features = false, features = ["std"] }
+hyper = { version = "=1.13.1", default-features = false, features = ["client", "http1", "server"] }
+hyper-util = { version = "=0.1.22", default-features = false, features = ["tokio"] }
+ical-rs = { version = "=0.7.3", default-features = false, features = ["parser"] }
+icu_casemap = { version = "=2.2.0", default-features = false, features = ["compiled_data"] }
+imap-codec = { version = "=2.0.0-alpha.10", default-features = false }
+imap-next = { version = "=0.3.4", default-features = false }
+jiff = { version = "=1.1.1", default-features = false, features = ["tzdb-bundle-always"] }
+libc = { version = "=0.2.191", default-features = false }
+mailparse = { version = "=0.19.0", default-features = false }
+mime = { version = "=0.3.18", default-features = false }
+percent-encoding = { version = "=2.3.2", default-features = false, features = ["alloc"] }
+quoted_printable = { version = "=0.5.2", default-features = false }
+ring = { version = "=0.17.14", default-features = false }
+roxmltree = { version = "=0.21.3", default-features = false }
+rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-webpki = { version = "=0.103.17", default-features = false, features = ["ring"] }
+scraper = { version = "=0.29.0", default-features = false }
+serde = { version = "=1.0.230", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
+subtle = { version = "=2.6.1", default-features = false }
+tokio = { version = "=1.54.2", default-features = false, features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+tracing = { version = "=0.1.45", default-features = false, features = ["std"] }
+unicode-normalization = { version = "=0.1.25", default-features = false }
+unicode-properties = { version = "=0.1.4", default-features = false, features = ["general-category"] }
+url = { version = "=2.5.9", default-features = false }

@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Offline diagnostics on a stopped installation. Keep the accepted commands
+//! separate from the mutable operator profile, even when storage is writable.
+
+use std::{ffi::OsString, path::PathBuf};
+
+use ponsonby_mcp::{
+    grant_snapshot::InboxSnapshot,
+    http::{InstalledRoute, inspect_installed},
+};
+use serde::Serialize;
+
+use super::{StatusCommand, owner_uid, write_reply};
+
+pub(crate) const REFUSED: &str = "Installed owner command refused.";
+pub(super) const UPGRADE_VERIFIED: &[u8] = br#"{"status":"verified","consent":"unchanged"}"#;
+
+enum Check {
+    Status(StatusCommand),
+    Verify,
+    Upgrade,
+    Doctor,
+    Route,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Diagnosis<'a> {
+    list_enabled: bool,
+    plain_text_body: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    route: Option<(&'a str, &'a str, bool)>,
+}
+
+impl Check {
+    fn parse(args: &[&str]) -> Option<Self> {
+        match args {
+            ["verify"] => Some(Self::Verify),
+            ["verify-upgrade"] => Some(Self::Upgrade),
+            ["doctor-local"] => Some(Self::Doctor),
+            ["doctor-local", "--route-identity"] => Some(Self::Route),
+            _ => StatusCommand::parse(args).map(Self::Status),
+        }
+    }
+
+    fn encode(
+        self,
+        snapshot: InboxSnapshot<'_>,
+        route: InstalledRoute<'_>,
+    ) -> serde_json::Result<Vec<u8>> {
+        let body = snapshot.permissions.can_open_body();
+        match self {
+            Self::Status(command) => command.encode(snapshot),
+            Self::Verify => serde_json::to_vec(&serde_json::json!({
+                "status": "verified", "plainTextBody": body
+            })),
+            Self::Upgrade => Ok(UPGRADE_VERIFIED.to_vec()),
+            Self::Doctor | Self::Route => serde_json::to_vec(&Diagnosis {
+                list_enabled: snapshot.permissions.can_list(),
+                plain_text_body: body,
+                route: matches!(self, Self::Route).then_some((
+                    route.resource,
+                    route.issuer,
+                    route.stable_callback,
+                )),
+            }),
+        }
+    }
+}
+
+pub(crate) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), &'static str> {
+    let root = PathBuf::from(args.next().ok_or(REFUSED)?);
+    let args: Vec<_> = args.take(3).collect();
+    let words = args
+        .iter()
+        .map(|arg| arg.to_str())
+        .collect::<Option<Vec<_>>>()
+        .ok_or(REFUSED)?;
+    let check = Check::parse(&words).ok_or(REFUSED)?;
+    let uid = owner_uid().map_err(|_| REFUSED)?;
+    let output = inspect_installed(&root, uid, |snapshot, route| check.encode(snapshot, route))
+        .ok_or(REFUSED)?
+        .map_err(|_| REFUSED)?;
+    write_reply(output).map_err(|_| REFUSED)
+}

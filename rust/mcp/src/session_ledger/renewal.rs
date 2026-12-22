@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Consume a refresh credential and persist its successor in one transaction.
+
+use std::cell::Cell;
+
+use super::{
+    LedgerUnavailable, SessionLedger, hash_fields, opaque_id, sha256_hex,
+    storage::require_active_request,
+};
+use rusqlite::{OptionalExtension, Transaction, params};
+
+pub(crate) const OFFLINE: &str = "ponsonby.inbox.interactive offline_access";
+
+pub(crate) struct Rotation<'a> {
+    pub client: &'a str,
+    pub resource: &'a str,
+    pub revision: &'a str,
+    pub credential: &'a str,
+    pub requested_scope: Option<&'a str>,
+    pub access_id: &'a str,
+    pub nonce: &'a str,
+}
+
+struct Family {
+    id: String,
+    grant: String,
+    scope: String,
+    expires: i64,
+    spent: bool,
+}
+
+impl SessionLedger {
+    /// Only return a bearer after the credential change durably commits.
+    /// A recognized replay must commit its withdrawal even on denial.
+    pub(crate) fn rotate<T>(
+        &self,
+        request: Rotation<'_>,
+        clock: fn() -> Option<i64>,
+        issue: impl FnOnce(i64, i64, String) -> Option<T>,
+    ) -> Result<Option<T>, LedgerUnavailable> {
+        let token = sha256_hex(request.credential.as_bytes())?;
+        let [access, _] = self.access_keys(request.access_id, request.revision)?;
+        let accepted_replay = Cell::new(false);
+        let change = |db: &Transaction<'_>| {
+            let now = clock().filter(|t| *t > 0).ok_or(LedgerUnavailable)?;
+            let family = db
+                .query_row(
+                    "SELECT session_id, grant_hash, scope, expires_at, used
+             FROM refresh_token JOIN session USING(session_id) WHERE token_hash = ?",
+                    [&token],
+                    |row| {
+                        Ok(Family {
+                            id: row.get(0)?,
+                            grant: row.get(1)?,
+                            scope: row.get(2)?,
+                            expires: row.get(3)?,
+                            spent: row.get(4)?,
+                        })
+                    },
+                )
+                .optional()?;
+            let Some(family) = family else {
+                return Ok(None);
+            };
+            if family.expires <= now
+                || family.scope != OFFLINE
+                || family.id.len() != 43
+                || !opaque_id(&family.id)
+            {
+                return Ok(None);
+            }
+            let Some(next) = request.successor(&self.holder, &family.grant)? else {
+                return Ok(None);
+            };
+            if family.spent {
+                require_active_request()?;
+                db.execute("DELETE FROM session WHERE session_id = ?", [&family.id])?;
+                accepted_replay.set(true);
+                return Ok(None);
+            }
+            if request
+                .requested_scope
+                .is_some_and(|scope| scope != family.scope)
+            {
+                return Ok(None);
+            }
+            check_capacity(db, now, &family.id)?;
+            let expiry = now
+                .checked_add(600)
+                .ok_or(LedgerUnavailable)?
+                .min(family.expires);
+            let hash = sha256_hex(next.as_bytes())?;
+            let response = issue(now, expiry, next).ok_or(LedgerUnavailable)?;
+            require_active_request()?;
+            if db.execute(
+                "UPDATE refresh_token SET used = 1 WHERE token_hash = ? AND used = 0",
+                [token],
+            )? != 1
+            {
+                return Err(LedgerUnavailable);
+            }
+            db.execute(
+                "INSERT INTO access_token (jti_hash,session_id,expires_at) VALUES (?,?,?)",
+                params![access, family.id, expiry],
+            )?;
+            db.execute(
+                "INSERT INTO refresh_token (token_hash,session_id) VALUES (?,?)",
+                [hash, family.id],
+            )?;
+            Ok(Some(response))
+        };
+        self.file
+            .write_checked(&self.holder, || !accepted_replay.get(), change)
+    }
+}
+
+impl Rotation<'_> {
+    // Use an opaque nonce for inbox-only and explicitly declined
+    // destinations. A folder-bound credential carries a second binding so
+    // inbox access can survive a move without changing the grant on the family.
+    fn successor(&self, holder: &str, stored: &str) -> Result<Option<String>, LedgerUnavailable> {
+        let fields = [holder, "grant", self.client, self.resource, self.revision];
+        let inbox = hash_fields(&fields)?;
+        if let Some((previous, suffix)) = self.credential.split_once('.') {
+            let binding = |nonce: &str| hash_fields(&["ponsonby/draft-refresh/v1", nonce, &inbox]);
+            if binding(previous)? != suffix {
+                return Ok(None);
+            }
+            return Ok(Some(format!("{}.{}", self.nonce, binding(self.nonce)?)));
+        }
+        let declined = serde_json::to_vec(&(
+            holder,
+            "grant",
+            self.client,
+            self.resource,
+            self.revision,
+            "draft-folder",
+            Option::<&str>::None,
+        ))
+        .map_err(|_| LedgerUnavailable)?;
+        Ok((stored == inbox || stored == sha256_hex(&declined)?).then(|| self.nonce.to_owned()))
+    }
+}
+
+pub(super) fn check_capacity(
+    db: &Transaction<'_>,
+    now: i64,
+    id: &str,
+) -> Result<(), LedgerUnavailable> {
+    // Keep spent credentials until the family expires so replay stays detectable.
+    db.execute("DELETE FROM access_token WHERE expires_at <= ?", [now])?;
+    db.execute("DELETE FROM session WHERE expires_at <= ?", [now])?;
+    let full: bool = db.query_row(
+        "SELECT (SELECT count(*) FROM access_token) >= 16384
+         OR (SELECT count(*) FROM refresh_token) >= 32768
+         OR (SELECT count(*) FROM refresh_token WHERE session_id = ?) >= 8192",
+        [id],
+        |row| row.get(0),
+    )?;
+    if full {
+        return Err(LedgerUnavailable);
+    }
+    Ok(())
+}
