@@ -1,0 +1,278 @@
+[
+  {
+    "name": "tools list with unexpected envelope field",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"tools/list\",\"example.invalid/envelope\":true}",
+    "status": 400,
+    "code": -32700
+  },
+  {
+    "name": "tools list with result member",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"tools/list\",\"result\":{}}",
+    "status": 400,
+    "code": -32700
+  },
+  {
+    "name": "tools list with error member",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"tools/list\",\"error\":{\"code\":-32000,\"message\":\"Fictional RPC error\"}}",
+    "status": 400,
+    "code": -32700
+  },
+  {
+    "name": "initialized with unexpected envelope field",
+    "request": "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"example.invalid/envelope\":true}",
+    "status": 400,
+    "code": -32700
+  },
+  {
+    "name": "initialized with result member",
+    "request": "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"result\":{}}",
+    "status": 400,
+    "code": -32700
+  },
+  {
+    "name": "initialized with error member",
+    "request": "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"error\":{\"code\":-32000,\"message\":\"Fictional RPC error\"}}",
+    "status": 400,
+    "code": -32700
+  },
+  {
+    "name": "initialize with unexpected envelope field",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\"}},\"example.invalid/envelope\":true}",
+    "status": 400,
+    "code": -32700
+  },
+  {
+    "name": "initialized with null params",
+    "request": "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":null}",
+    "status": 400,
+    "code": -32700
+  },
+  {
+    "name": "initialized with array params",
+    "request": "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":[]}",
+    "status": 400,
+    "code": -32700
+  },
+  {
+    "name": "tools list with null metadata",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"tools/list\",\"params\":{\"_meta\":null}}",
+    "status": 400,
+    "code": -32700
+  },
+  {
+    "name": "tools list with array metadata",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"tools/list\",\"params\":{\"_meta\":[]}}",
+    "status": 400,
+    "code": -32700
+  },
+  {
+    "name": "tools list with boolean progress token",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"tools/list\",\"params\":{\"_meta\":{\"progressToken\":true}}}",
+    "status": 400,
+    "code": -32700
+  },
+  {
+    "name": "tools list with fractional progress token",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"tools/list\",\"params\":{\"_meta\":{\"progressToken\":1.5}}}",
+    "status": 400,
+    "code": -32700
+  },
+  {
+    "name": "tools list with unsafe integer progress token",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"tools/list\",\"params\":{\"_meta\":{\"progressToken\":9007199254740992}}}",
+    "status": 400,
+    "code": -32700
+  },
+  {
+    "name": "tools list with related task missing identifier",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/related-task\":{}}}}",
+    "status": 400,
+    "code": -32700
+  },
+  {
+    "name": "tools list with related task numeric identifier",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/related-task\":{\"taskId\":1}}}}",
+    "status": 400,
+    "code": -32700
+  },
+  {
+    "name": "initialized with invalid progress token",
+    "request": "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{\"_meta\":{\"progressToken\":false}}}",
+    "status": 400,
+    "code": -32700
+  },
+  {
+    "name": "initialize with nonobject metadata",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\"},\"_meta\":\"fictional\"}}",
+    "status": 400,
+    "code": -32700
+  },
+  {
+    "name": "initialize with nonobject experimental",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"experimental\":true},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\"}}}",
+    "status": 200,
+    "code": -32603
+  },
+  {
+    "name": "initialize with primitive experimental entry",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"experimental\":{\"fictional\":1}},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\"}}}",
+    "status": 200,
+    "code": -32603
+  },
+  {
+    "name": "initialize with array roots",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"roots\":[]},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\"}}}",
+    "status": 200,
+    "code": -32603
+  },
+  {
+    "name": "initialize with nonboolean roots listChanged",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"roots\":{\"listChanged\":\"yes\"}},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\"}}}",
+    "status": 200,
+    "code": -32603
+  },
+  {
+    "name": "initialize with array sampling",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"sampling\":[]},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\"}}}",
+    "status": 200,
+    "code": -32603
+  },
+  {
+    "name": "initialize with boolean sampling context",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"sampling\":{\"context\":true}},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\"}}}",
+    "status": 200,
+    "code": -32603
+  },
+  {
+    "name": "initialize with null sampling tools",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"sampling\":{\"tools\":null}},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\"}}}",
+    "status": 200,
+    "code": -32603
+  },
+  {
+    "name": "initialize with string elicitation",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"elicitation\":\"fictional\"},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\"}}}",
+    "status": 200,
+    "code": -32603
+  },
+  {
+    "name": "initialize with array elicitation form",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"elicitation\":{\"form\":[]}},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\"}}}",
+    "status": 200,
+    "code": -32603
+  },
+  {
+    "name": "initialize with string elicitation form applyDefaults",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"elicitation\":{\"form\":{\"applyDefaults\":\"no\"}}},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\"}}}",
+    "status": 200,
+    "code": -32603
+  },
+  {
+    "name": "initialize with null elicitation url",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"elicitation\":{\"url\":null}},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\"}}}",
+    "status": 200,
+    "code": -32603
+  },
+  {
+    "name": "initialize with array tasks",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tasks\":[]},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\"}}}",
+    "status": 200,
+    "code": -32603
+  },
+  {
+    "name": "initialize with null tasks list",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tasks\":{\"list\":null}},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\"}}}",
+    "status": 200,
+    "code": -32603
+  },
+  {
+    "name": "initialize with boolean tasks cancel",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tasks\":{\"cancel\":true}},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\"}}}",
+    "status": 200,
+    "code": -32603
+  },
+  {
+    "name": "initialize with array task requests",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tasks\":{\"requests\":[]}},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\"}}}",
+    "status": 200,
+    "code": -32603
+  },
+  {
+    "name": "initialize with array task sampling branch",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tasks\":{\"requests\":{\"sampling\":[]}}},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\"}}}",
+    "status": 200,
+    "code": -32603
+  },
+  {
+    "name": "initialize with boolean task sampling createMessage",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tasks\":{\"requests\":{\"sampling\":{\"createMessage\":true}}}},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\"}}}",
+    "status": 200,
+    "code": -32603
+  },
+  {
+    "name": "initialize with boolean task elicitation create",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tasks\":{\"requests\":{\"elicitation\":{\"create\":true}}}},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\"}}}",
+    "status": 200,
+    "code": -32603
+  },
+  {
+    "name": "initialize with boolean client title",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\",\"title\":true}}}",
+    "status": 200,
+    "code": -32603
+  },
+  {
+    "name": "initialize with number client description",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\",\"description\":1}}}",
+    "status": 200,
+    "code": -32603
+  },
+  {
+    "name": "initialize with boolean client websiteUrl",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\",\"websiteUrl\":true}}}",
+    "status": 200,
+    "code": -32603
+  },
+  {
+    "name": "initialize with nonarray client icons",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\",\"icons\":{}}}}",
+    "status": 200,
+    "code": -32603
+  },
+  {
+    "name": "initialize with nonobject client icon",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\",\"icons\":[1]}}}",
+    "status": 200,
+    "code": -32603
+  },
+  {
+    "name": "initialize with missing client icon src",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\",\"icons\":[{}]}}}",
+    "status": 200,
+    "code": -32603
+  },
+  {
+    "name": "initialize with numeric client icon src",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\",\"icons\":[{\"src\":1}]}}}",
+    "status": 200,
+    "code": -32603
+  },
+  {
+    "name": "initialize with boolean client icon mimeType",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\",\"icons\":[{\"src\":\"https://example.invalid/icon.png\",\"mimeType\":true}]}}}",
+    "status": 200,
+    "code": -32603
+  },
+  {
+    "name": "initialize with numeric client icon size",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\",\"icons\":[{\"src\":\"https://example.invalid/icon.png\",\"sizes\":[\"16x16\",1]}]}}}",
+    "status": 200,
+    "code": -32603
+  },
+  {
+    "name": "initialize with unknown client icon theme",
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\",\"icons\":[{\"src\":\"https://example.invalid/icon.png\",\"theme\":\"auto\"}]}}}",
+    "status": 200,
+    "code": -32603
+  }
+]

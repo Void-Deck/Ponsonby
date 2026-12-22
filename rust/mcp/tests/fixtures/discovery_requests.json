@@ -1,0 +1,315 @@
+[
+  {
+    "name": "latest initialize",
+    "protocol": null,
+    "bodyGrant": false,
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"initialize-é\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"Fictional client\",\"version\":\"1.0\"}}}",
+    "status": 200,
+    "reply": {
+      "jsonrpc": "2.0",
+      "id": "initialize-é",
+      "result": {
+        "protocolVersion": "2025-11-25",
+        "capabilities": {
+          "tools": {
+            "listChanged": true
+          }
+        },
+        "serverInfo": {
+          "name": "ponsonby",
+          "version": "0.0.0"
+        }
+      }
+    }
+  },
+  {
+    "name": "June initialize",
+    "protocol": null,
+    "bodyGrant": false,
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"initialize-é\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"Fictional client\",\"version\":\"1.0\"}}}",
+    "status": 200,
+    "reply": {
+      "jsonrpc": "2.0",
+      "id": "initialize-é",
+      "result": {
+        "protocolVersion": "2025-06-18",
+        "capabilities": {
+          "tools": {
+            "listChanged": true
+          }
+        },
+        "serverInfo": {
+          "name": "ponsonby",
+          "version": "0.0.0"
+        }
+      }
+    }
+  },
+  {
+    "name": "March initialize",
+    "protocol": null,
+    "bodyGrant": false,
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"initialize-é\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"Fictional client\",\"version\":\"1.0\"}}}",
+    "status": 200,
+    "reply": {
+      "jsonrpc": "2.0",
+      "id": "initialize-é",
+      "result": {
+        "protocolVersion": "2025-03-26",
+        "capabilities": {
+          "tools": {
+            "listChanged": true
+          }
+        },
+        "serverInfo": {
+          "name": "ponsonby",
+          "version": "0.0.0"
+        }
+      }
+    }
+  },
+  {
+    "name": "future initialize negotiates latest",
+    "protocol": null,
+    "bodyGrant": false,
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"initialize-é\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2099-01-01\",\"capabilities\":{},\"clientInfo\":{\"name\":\"Fictional client\",\"version\":\"1.0\"}}}",
+    "status": 200,
+    "reply": {
+      "jsonrpc": "2.0",
+      "id": "initialize-é",
+      "result": {
+        "protocolVersion": "2025-11-25",
+        "capabilities": {
+          "tools": {
+            "listChanged": true
+          }
+        },
+        "serverInfo": {
+          "name": "ponsonby",
+          "version": "0.0.0"
+        }
+      }
+    }
+  },
+  {
+    "name": "initialized notification",
+    "protocol": "2025-11-25",
+    "bodyGrant": true,
+    "request": "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+    "status": 202,
+    "reply": null
+  },
+  {
+    "name": "implicit March compatibility and exponent ID",
+    "protocol": null,
+    "bodyGrant": true,
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":7e2,\"method\":\"tools/list\"}",
+    "status": 200,
+    "reply": {
+      "jsonrpc": "2.0",
+      "id": 700,
+      "result": {
+        "tools": [
+          {
+            "name": "get_message",
+            "description": "Open one message from an approved folder using its reference. Readable HTML is returned as text. Opening preserves read state.",
+            "inputSchema": {
+              "$schema": "http://json-schema.org/draft-07/schema#",
+              "type": "object",
+              "properties": {
+                "reference": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "reference"
+              ],
+              "additionalProperties": false
+            },
+            "annotations": {
+              "readOnlyHint": true,
+              "destructiveHint": false,
+              "openWorldHint": false
+            },
+            "execution": {
+              "taskSupport": "forbidden"
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "June list with object params and integral decimal ID",
+    "protocol": "2025-06-18",
+    "bodyGrant": true,
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":4.0,\"method\":\"tools/list\",\"params\":{}}",
+    "status": 200,
+    "reply": {
+      "jsonrpc": "2.0",
+      "id": 4,
+      "result": {
+        "tools": [
+          {
+            "name": "get_message",
+            "description": "Open one message from an approved folder using its reference. Readable HTML is returned as text. Opening preserves read state.",
+            "inputSchema": {
+              "$schema": "http://json-schema.org/draft-07/schema#",
+              "type": "object",
+              "properties": {
+                "reference": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "reference"
+              ],
+              "additionalProperties": false
+            },
+            "annotations": {
+              "readOnlyHint": true,
+              "destructiveHint": false,
+              "openWorldHint": false
+            },
+            "execution": {
+              "taskSupport": "forbidden"
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "March list with maximum safe integer ID",
+    "protocol": "2025-03-26",
+    "bodyGrant": true,
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":9007199254740991,\"method\":\"tools/list\"}",
+    "status": 200,
+    "reply": {
+      "jsonrpc": "2.0",
+      "id": 9007199254740991,
+      "result": {
+        "tools": [
+          {
+            "name": "get_message",
+            "description": "Open one message from an approved folder using its reference. Readable HTML is returned as text. Opening preserves read state.",
+            "inputSchema": {
+              "$schema": "http://json-schema.org/draft-07/schema#",
+              "type": "object",
+              "properties": {
+                "reference": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "reference"
+              ],
+              "additionalProperties": false
+            },
+            "annotations": {
+              "readOnlyHint": true,
+              "destructiveHint": false,
+              "openWorldHint": false
+            },
+            "execution": {
+              "taskSupport": "forbidden"
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "latest list without body permission",
+    "protocol": "2025-11-25",
+    "bodyGrant": false,
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"empty-é\",\"method\":\"tools/list\"}",
+    "status": 200,
+    "reply": {
+      "jsonrpc": "2.0",
+      "id": "empty-é",
+      "result": {
+        "tools": []
+      }
+    }
+  },
+  {
+    "name": "initialize permits valid capabilities, client metadata and parameter extensions",
+    "protocol": null,
+    "bodyGrant": true,
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"experimental\":{\"example.invalid/sample\":{\"sample\":[1]}},\"roots\":{\"listChanged\":true,\"example.invalid/roots\":{\"sample\":[1]}},\"sampling\":{\"context\":{},\"tools\":{}},\"elicitation\":{\"form\":{\"applyDefaults\":false},\"url\":{}},\"tasks\":{\"list\":{},\"cancel\":{},\"requests\":{\"sampling\":{\"createMessage\":{}},\"elicitation\":{\"create\":{}}}},\"example.invalid/capability\":{\"sample\":[1]}},\"clientInfo\":{\"name\":\"Fictional\",\"version\":\"1\",\"title\":\"Fictional Client\",\"description\":\"A test client\",\"websiteUrl\":\"https://example.invalid/\",\"icons\":[{\"src\":\"https://example.invalid/icon.png\",\"mimeType\":\"image/png\",\"sizes\":[\"16x16\"],\"theme\":\"dark\",\"example.invalid/icon\":{\"sample\":[1]}}],\"example.invalid/client\":{\"sample\":[1]}},\"_meta\":{\"progressToken\":-2,\"io.modelcontextprotocol/related-task\":{\"taskId\":\"fictional\",\"example.invalid/context\":{\"sample\":[1]}},\"example.invalid/meta\":{\"sample\":[1]}},\"example.invalid/params\":{\"sample\":[1]}}}",
+    "status": 200,
+    "reply": {
+      "jsonrpc": "2.0",
+      "id": "extensions",
+      "result": {
+        "protocolVersion": "2025-11-25",
+        "capabilities": {
+          "tools": {
+            "listChanged": true
+          }
+        },
+        "serverInfo": {
+          "name": "ponsonby",
+          "version": "0.0.0"
+        }
+      }
+    }
+  },
+  {
+    "name": "tools list permits parameter and metadata extensions",
+    "protocol": "2025-11-25",
+    "bodyGrant": true,
+    "request": "{\"jsonrpc\":\"2.0\",\"id\":\"extensions\",\"method\":\"tools/list\",\"params\":{\"_meta\":{\"progressToken\":-2,\"io.modelcontextprotocol/related-task\":{\"taskId\":\"fictional\",\"example.invalid/context\":{\"sample\":[1]}},\"example.invalid/meta\":{\"sample\":[1]}},\"example.invalid/params\":{\"sample\":[1]}}}",
+    "status": 200,
+    "reply": {
+      "jsonrpc": "2.0",
+      "id": "extensions",
+      "result": {
+        "tools": [
+          {
+            "name": "get_message",
+            "description": "Open one message from an approved folder using its reference. Readable HTML is returned as text. Opening preserves read state.",
+            "inputSchema": {
+              "$schema": "http://json-schema.org/draft-07/schema#",
+              "type": "object",
+              "properties": {
+                "reference": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "reference"
+              ],
+              "additionalProperties": false
+            },
+            "annotations": {
+              "readOnlyHint": true,
+              "destructiveHint": false,
+              "openWorldHint": false
+            },
+            "execution": {
+              "taskSupport": "forbidden"
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "initialized permits parameter and metadata extensions",
+    "protocol": "2025-11-25",
+    "bodyGrant": true,
+    "request": "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{\"_meta\":{\"progressToken\":-2,\"io.modelcontextprotocol/related-task\":{\"taskId\":\"fictional\",\"example.invalid/context\":{\"sample\":[1]}},\"example.invalid/meta\":{\"sample\":[1]}},\"example.invalid/params\":{\"sample\":[1]}}}",
+    "status": 202,
+    "reply": null
+  }
+]

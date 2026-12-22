@@ -1,0 +1,86 @@
+[
+  {
+    "name": "one appointment and one task at their exact revisions",
+    "inventory": [["appointment.ics","\"appointment-2\""],["task.ics","\"task-4\""]],
+    "events": [["appointment.ics","\"appointment-2\""]],
+    "tasks": [["task.ics","\"task-4\""]],
+    "verified": true
+  },
+  {
+    "name": "empty inventory with both empty component reports",
+    "inventory": [],
+    "events": [],
+    "tasks": [],
+    "verified": true
+  },
+  {
+    "name": "unclassified member",
+    "inventory": [["appointment.ics","\"appointment-2\""],["task.ics","\"task-4\""]],
+    "events": [["appointment.ics","\"appointment-2\""]],
+    "tasks": [],
+    "verified": false
+  },
+  {
+    "name": "member appears in both component reports at the same revision",
+    "inventory": [["appointment.ics","\"appointment-2\""],["task.ics","\"task-4\""]],
+    "events": [["appointment.ics","\"appointment-2\""]],
+    "tasks": [["task.ics","\"task-4\""],["appointment.ics","\"appointment-2\""]],
+    "verified": false
+  },
+  {
+    "name": "duplicate inventory member",
+    "inventory": [["appointment.ics","\"appointment-2\""],["task.ics","\"task-4\""],["task.ics","\"task-4\""]],
+    "events": [["appointment.ics","\"appointment-2\""]],
+    "tasks": [["task.ics","\"task-4\""]],
+    "verified": false
+  },
+  {
+    "name": "duplicate event report member",
+    "inventory": [["appointment.ics","\"appointment-2\""],["task.ics","\"task-4\""]],
+    "events": [["appointment.ics","\"appointment-2\""],["appointment.ics","\"appointment-2\""]],
+    "tasks": [["task.ics","\"task-4\""]],
+    "verified": false
+  },
+  {
+    "name": "duplicate task report member",
+    "inventory": [["appointment.ics","\"appointment-2\""],["task.ics","\"task-4\""]],
+    "events": [["appointment.ics","\"appointment-2\""]],
+    "tasks": [["task.ics","\"task-4\""],["task.ics","\"task-4\""]],
+    "verified": false
+  },
+  {
+    "name": "event report has a stale revision",
+    "inventory": [["appointment.ics","\"appointment-2\""],["task.ics","\"task-4\""]],
+    "events": [["appointment.ics","\"appointment-1\""]],
+    "tasks": [["task.ics","\"task-4\""]],
+    "verified": false
+  },
+  {
+    "name": "task report has a stale revision",
+    "inventory": [["appointment.ics","\"appointment-2\""],["task.ics","\"task-4\""]],
+    "events": [["appointment.ics","\"appointment-2\""]],
+    "tasks": [["task.ics","\"task-3\""]],
+    "verified": false
+  },
+  {
+    "name": "event report includes an address outside the inventory",
+    "inventory": [["appointment.ics","\"appointment-2\""],["task.ics","\"task-4\""]],
+    "events": [["appointment.ics","\"appointment-2\""],["extra.ics","\"extra-1\""]],
+    "tasks": [["task.ics","\"task-4\""]],
+    "verified": false
+  },
+  {
+    "name": "event report substitutes a direct member at the same revision and row count",
+    "inventory": [["appointment.ics","\"appointment-2\""],["task.ics","\"task-4\""]],
+    "events": [["substituted.ics","\"appointment-2\""]],
+    "tasks": [["task.ics","\"task-4\""]],
+    "verified": false
+  },
+  {
+    "name": "an identical weak ETag cannot prove a stable member revision",
+    "inventory": [["appointment.ics","\"appointment-2\""],["task.ics","W/\"task-4\""]],
+    "events": [["appointment.ics","\"appointment-2\""]],
+    "tasks": [["task.ics","W/\"task-4\""]],
+    "verified": false
+  }
+]

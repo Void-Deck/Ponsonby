@@ -1,0 +1,32 @@
+# Contributing to Ponsonby
+
+Start with the build in `README.md`. Open a pull request against `main`
+with a focused change. Explain what a mailbox holder would notice, the
+contract you relied on, how to reproduce the result and what remains untested.
+A small failing example with fictional data is useful even without a patch.
+
+Keep personal information out of issues, fixtures and logs. This includes
+addresses, message text, task names, event locations, tokens and authorization
+links. Follow `SECURITY.md` for anything that could expose someone’s data.
+
+## Before submitting
+
+Run the build and both test commands in `README.md`. From `rust/`, also run
+
+```sh
+cargo fmt --all --check
+cargo clippy --frozen --release --workspace --all-targets --all-features -- -D warnings
+```
+
+Use a regression test that someone can repeat with a local peer or controlled
+inputs. For access changes, cover denial and revocation as well as success.
+For writes, include the case where the provider might have saved the change
+before the connection failed. Avoid recording actual provider traffic.
+
+Identify the independent test author and the public contract used to write
+the tests when claiming independent coverage. A maintainer can arrange
+independent testing and review before accepting a contribution. Passing
+checks alone cannot authorize publication or deployment.
+
+Keep existing notices intact. Contributions to the Rust workspace are
+under the project’s AGPL-3.0-only license.

@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+
+**
+# Repository-root context for the installed target.
+!rust/
+rust/*
+!rust/Cargo.toml
+!rust/Cargo.lock
+!rust/rust-toolchain.toml
+!rust/mcp/
+rust/mcp/*
+!rust/mcp/Cargo.toml
+!rust/mcp/src/
+!rust/mcp/src/**
+!LICENSE
+!LICENSES/
+LICENSES/*
+!LICENSES/MIT.txt

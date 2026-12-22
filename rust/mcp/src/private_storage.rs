@@ -1,0 +1,591 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Existing, private files owned by the deployment account. Only this
+//! account may write here. The host must keep the mounts stable.
+
+mod calendar_read;
+mod initialize;
+pub(crate) use calendar_read::CalendarReadMarker;
+
+use std::{
+    ffi::CStr,
+    fs::{self, Metadata, OpenOptions},
+    io::{ErrorKind, Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_encode};
+use rusqlite::{Connection, FileControl, MAIN_DB, OpenFlags};
+
+pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(1);
+
+pub(crate) struct Unavailable;
+
+impl From<std::io::Error> for Unavailable {
+    fn from(_: std::io::Error) -> Self {
+        Self
+    }
+}
+
+impl From<rusqlite::Error> for Unavailable {
+    fn from(_: rusqlite::Error) -> Self {
+        Self
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct Identity {
+    device: u64,
+    inode: u64,
+}
+
+impl From<&Metadata> for Identity {
+    fn from(entry: &Metadata) -> Self {
+        Self {
+            device: entry.dev(),
+            inode: entry.ino(),
+        }
+    }
+}
+
+fn private_file(info: &Metadata, uid: u32) -> Result<Identity, Unavailable> {
+    if !info.is_file() || info.uid() != uid || info.mode() & 0o7777 != 0o600 || info.nlink() != 1 {
+        return Err(Unavailable);
+    }
+    Ok(info.into())
+}
+
+fn private_config(info: &Metadata, uid: u32) -> Result<Identity, Unavailable> {
+    if !info.is_file()
+        || info.uid() != uid
+        || !matches!(info.mode() & 0o7777, 0o400 | 0o600)
+        || info.nlink() != 1
+    {
+        return Err(Unavailable);
+    }
+    Ok(info.into())
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct PrivateDirectory {
+    original: PathBuf,
+    canonical: PathBuf,
+    identity: Identity,
+    uid: u32,
+}
+
+impl PrivateDirectory {
+    pub(crate) fn open(directory: &Path, uid: u32) -> Result<Self, Unavailable> {
+        // A trailing slash or "/." makes lstat follow the final link.
+        let original: PathBuf = directory.components().collect();
+        if !original.is_absolute() || original.file_name().is_none() {
+            return Err(Unavailable);
+        }
+        let info = fs::symlink_metadata(&original)?;
+        if !info.is_dir() || info.uid() != uid || info.mode() & 0o7777 != 0o700 {
+            return Err(Unavailable);
+        }
+        let canonical = original.canonicalize()?;
+        let identity = Identity::from(&info);
+        if Identity::from(&fs::symlink_metadata(&canonical)?) != identity {
+            return Err(Unavailable);
+        }
+        Ok(Self {
+            original,
+            canonical,
+            identity,
+            uid,
+        })
+    }
+
+    pub(crate) fn verify(&self) -> Result<(), Unavailable> {
+        if Self::open(&self.original, self.uid)? != *self {
+            return Err(Unavailable);
+        }
+        Ok(())
+    }
+
+    /// Include the leaf itself. Compare identities to catch mount aliases.
+    fn contains(&self, other: &Self) -> Result<bool, Unavailable> {
+        for path in other.canonical.ancestors() {
+            if Identity::from(&fs::metadata(path)?) == self.identity {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn require_separate(&self, other: &Self) -> Result<(), Unavailable> {
+        if self.contains(other)? || other.contains(self)? {
+            return Err(Unavailable);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exists(&self, name: &str) -> Result<bool, Unavailable> {
+        self.verify()?;
+        match fs::symlink_metadata(self.canonical.join(name)) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(Unavailable),
+        }
+    }
+
+    pub(crate) fn read_bounded(
+        &self,
+        name: &str,
+        limit: usize,
+    ) -> Result<Option<Vec<u8>>, Unavailable> {
+        self.verify()?;
+        let path = self.canonical.join(name);
+        let initial = match fs::symlink_metadata(&path) {
+            Ok(info) => info,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(Unavailable),
+        };
+        let expected = private_config(&initial, self.uid)?;
+        if initial.len() > limit as u64 {
+            return Err(Unavailable);
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)?;
+        let check = |info: Metadata| {
+            if info.len() != initial.len() || private_config(&info, self.uid)? != expected {
+                return Err(Unavailable);
+            }
+            Ok(())
+        };
+        check(file.metadata()?)?;
+        let mut bytes = Vec::new();
+        (&file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != initial.len() {
+            return Err(Unavailable);
+        }
+        check(file.metadata()?)?;
+        check(fs::symlink_metadata(&path)?)?;
+        self.verify()?;
+        Ok(Some(bytes))
+    }
+
+    pub(crate) fn read_record<const N: usize>(&self, name: &str) -> Result<[u8; N], Unavailable> {
+        self.verify()?;
+        let path = self.canonical.join(name);
+        let expected = private_file(&fs::symlink_metadata(&path)?, self.uid)?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)?;
+        let check = |info: Metadata| {
+            if info.len() != N as u64 || private_file(&info, self.uid)? != expected {
+                return Err(Unavailable);
+            }
+            Ok(())
+        };
+        check(file.metadata()?)?;
+        let mut bytes = [0; N];
+        file.read_exact(&mut bytes)?;
+        check(file.metadata()?)?;
+        check(fs::symlink_metadata(&path)?)?;
+        Ok(bytes)
+    }
+
+    /// The grant writer holds the anchor reservation. Publish only its
+    /// inactive slot, and make the rename durable before changing the anchor.
+    pub(crate) fn publish_grant_slot(&self, name: &str, bytes: &[u8]) -> Result<(), Unavailable> {
+        self.verify()?;
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&self.canonical)?;
+        if Identity::from(&directory.metadata()?) != self.identity {
+            return Err(Unavailable);
+        }
+        let pending = self.canonical.join(".grant-pending");
+        match fs::symlink_metadata(&pending) {
+            Ok(info) => {
+                private_file(&info, self.uid)?;
+                fs::remove_file(&pending)?;
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => (),
+            Err(_) => return Err(Unavailable),
+        }
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&pending)?;
+        let expected = private_file(&file.metadata()?, self.uid)?;
+        (&file).write_all(bytes)?;
+        file.sync_all()?;
+        if private_file(&fs::symlink_metadata(&pending)?, self.uid)? != expected {
+            return Err(Unavailable);
+        }
+        self.verify()?;
+        let destination = self.canonical.join(name);
+        match fs::symlink_metadata(&destination) {
+            Ok(info) => {
+                private_file(&info, self.uid)?;
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => (),
+            Err(_) => return Err(Unavailable),
+        }
+        fs::rename(pending, destination)?;
+        directory.sync_all()?;
+        self.verify()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Database {
+    SignIn,
+    GrantAnchor,
+    TaskClaims,
+    TaskClaimAnchor,
+    TaskClaimAttemptLock,
+    DraftLedger,
+    DraftSelection,
+}
+
+#[derive(Clone, Copy)]
+enum RollbackJournal {
+    Idle,
+    GrantWrite,
+    SignInWrite,
+    TaskClaimWrite,
+    DraftSelectionWrite,
+}
+
+impl Database {
+    fn name(self) -> &'static str {
+        match self {
+            Self::SignIn => "sign-in.sqlite",
+            Self::GrantAnchor => "grant-anchor.sqlite",
+            Self::TaskClaims => "task-note-claims.sqlite",
+            Self::TaskClaimAnchor => "task-note-claims-anchor.sqlite",
+            Self::TaskClaimAttemptLock => "task-note-claims-lock.sqlite",
+            Self::DraftLedger => "outbox-ledger.sqlite",
+            Self::DraftSelection => "selection.sqlite",
+        }
+    }
+
+    fn inspect(
+        self,
+        directory: &PrivateDirectory,
+        journal: RollbackJournal,
+    ) -> Result<Identity, Unavailable> {
+        let name = self.name();
+        let info = fs::symlink_metadata(directory.canonical.join(name))?;
+        if info.len() == 0 {
+            return Err(Unavailable);
+        }
+        for suffix in ["-journal", "-wal", "-shm"] {
+            let path = directory.canonical.join(format!("{name}{suffix}"));
+            match fs::symlink_metadata(path) {
+                Err(e) if e.kind() == ErrorKind::NotFound => (),
+                Ok(entry) if suffix == "-journal" => {
+                    // A zero-byte journal is the anchor's committed TRUNCATE state.
+                    let allowed = match (self, journal) {
+                        (Self::SignIn, RollbackJournal::SignInWrite) => true,
+                        (
+                            Self::TaskClaims | Self::TaskClaimAnchor,
+                            RollbackJournal::TaskClaimWrite,
+                        ) => true,
+                        (Self::GrantAnchor, RollbackJournal::GrantWrite) => {
+                            entry.dev() == info.dev()
+                        }
+                        (Self::GrantAnchor, _) => entry.len() == 0 && entry.dev() == info.dev(),
+                        (Self::DraftSelection, RollbackJournal::DraftSelectionWrite) => {
+                            entry.dev() == info.dev()
+                        }
+                        (Self::DraftSelection, _) => entry.len() == 0 && entry.dev() == info.dev(),
+                        (Self::DraftLedger, _) => entry.dev() == info.dev(),
+                        _ => false,
+                    };
+                    if !allowed {
+                        return Err(Unavailable);
+                    }
+                    private_file(&entry, directory.uid)?;
+                }
+                _ => return Err(Unavailable),
+            }
+        }
+        private_file(&info, directory.uid)
+    }
+}
+
+pub(crate) struct DatabaseFile {
+    directory: PrivateDirectory,
+    database: Database,
+    identity: Identity,
+}
+
+impl DatabaseFile {
+    pub(crate) fn open(
+        path: &Path,
+        owner_uid: u32,
+        database: Database,
+    ) -> Result<Self, Unavailable> {
+        Self::open_with_journal(path, owner_uid, database, RollbackJournal::Idle)
+    }
+
+    pub(crate) fn open_grant_recovery(path: &Path, owner_uid: u32) -> Result<Self, Unavailable> {
+        Self::open_with_journal(
+            path,
+            owner_uid,
+            Database::GrantAnchor,
+            RollbackJournal::GrantWrite,
+        )
+    }
+
+    fn open_with_journal(
+        path: &Path,
+        owner_uid: u32,
+        database: Database,
+        journal: RollbackJournal,
+    ) -> Result<Self, Unavailable> {
+        let directory = PrivateDirectory::open(path, owner_uid)?;
+        let identity = database.inspect(&directory, journal)?;
+        Ok(Self {
+            directory,
+            database,
+            identity,
+        })
+    }
+
+    pub(crate) fn require_separate(&self, state: &PrivateDirectory) -> Result<(), Unavailable> {
+        self.directory.require_separate(state)
+    }
+
+    pub(crate) fn require_separate_claim_anchor(&self, anchor: &Self) -> Result<(), Unavailable> {
+        self.require_separate(&anchor.directory)
+    }
+
+    fn verify_identity(&self, journal: RollbackJournal) -> Result<(), Unavailable> {
+        self.directory.verify()?;
+        if self.database.inspect(&self.directory, journal)? != self.identity {
+            return Err(Unavailable);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_connection(&self, db: &Connection) -> Result<(), Unavailable> {
+        self.verify_open_file(db, MAIN_DB, RollbackJournal::Idle)
+    }
+
+    /// The caller holds the sign-in writer reservation and has verified the
+    /// absence of a journal before making changes.
+    pub(crate) fn verify_sign_in_write(&self, db: &Connection) -> Result<(), Unavailable> {
+        self.verify_open_file(db, MAIN_DB, RollbackJournal::SignInWrite)
+    }
+
+    fn verify_open_file(
+        &self,
+        db: &Connection,
+        schema: &CStr,
+        journal: RollbackJournal,
+    ) -> Result<(), Unavailable> {
+        self.verify_identity(journal)?;
+        // Check SQLite's open file as well as the directory entry.
+        let mut moved = -1;
+        db.file_control(Some(schema), FileControl::HasMoved(&mut moved))?;
+        if moved != 0 {
+            return Err(Unavailable);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn connect(&self) -> Result<Connection, Unavailable> {
+        let db = self.open_connection(OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.busy_timeout(LOCK_WAIT)?;
+        // The bundled Unix VFS needs a writable descriptor to take the
+        // exclusive lock it requests before opening a WAL in this mode.
+        db.execute_batch(
+            "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA locking_mode=EXCLUSIVE;",
+        )?;
+        Ok(db)
+    }
+
+    pub(crate) fn connect_grant_writer(&self, recovery: bool) -> Result<Connection, Unavailable> {
+        if !matches!(self.database, Database::GrantAnchor) {
+            return Err(Unavailable);
+        }
+        let journal = if recovery {
+            RollbackJournal::GrantWrite
+        } else {
+            RollbackJournal::Idle
+        };
+        let db = self.open_connection_with_journal(OpenFlags::SQLITE_OPEN_READ_WRITE, journal)?;
+        if db.is_readonly(MAIN_DB)? {
+            return Err(Unavailable);
+        }
+        db.busy_timeout(Duration::from_secs(5))?;
+        db.execute_batch(
+            "PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;
+             PRAGMA fullfsync=ON; PRAGMA cache_spill=OFF;",
+        )?;
+        Ok(db)
+    }
+
+    pub(crate) fn verify_grant_write(&self, db: &Connection) -> Result<(), Unavailable> {
+        self.verify_open_file(db, MAIN_DB, RollbackJournal::GrantWrite)
+    }
+
+    /// Open only while a read-only transaction pins the checked DELETE mode.
+    pub(crate) fn connect_sign_in_writer(&self) -> Result<Connection, Unavailable> {
+        if !matches!(self.database, Database::SignIn) {
+            return Err(Unavailable);
+        }
+        let db = self.open_connection(OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        if db.is_readonly(MAIN_DB)? {
+            return Err(Unavailable);
+        }
+        // Do not wait for a writer whose commit the caller's read lock could block.
+        db.busy_timeout(Duration::ZERO)?;
+        // EXTRA includes FULL and syncs the directory after journal deletion.
+        db.execute_batch(
+            "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA synchronous=EXTRA;
+             PRAGMA fullfsync=ON; PRAGMA secure_delete=ON; PRAGMA cache_spill=OFF;",
+        )?;
+        let foreign_keys: bool = db.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+        if !foreign_keys {
+            return Err(Unavailable);
+        }
+        Ok(db)
+    }
+
+    pub(crate) fn connect_draft_ledger(&self) -> Result<Connection, Unavailable> {
+        if !matches!(self.database, Database::DraftLedger) {
+            return Err(Unavailable);
+        }
+        // Read/write opening allows SQLite to recover an interrupted journal.
+        // The file must already exist and be bound to the enrolled inode.
+        let db = self.open_connection(OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        if db.is_readonly(MAIN_DB)? {
+            return Err(Unavailable);
+        }
+        db.busy_timeout(Duration::from_millis(250))?;
+        db.execute_batch(
+            "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;
+             PRAGMA fullfsync=ON; PRAGMA cache_spill=OFF;",
+        )?;
+        let mode: String = db.query_row("PRAGMA journal_mode=TRUNCATE", [], |row| row.get(0))?;
+        if mode != "truncate" {
+            return Err(Unavailable);
+        }
+        Ok(db)
+    }
+
+    pub(crate) fn connect_draft_selection_writer(&self) -> Result<Connection, Unavailable> {
+        if !matches!(self.database, Database::DraftSelection) {
+            return Err(Unavailable);
+        }
+        let db = self.open_connection(OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        db.busy_timeout(LOCK_WAIT)?;
+        db.execute_batch(
+            "PRAGMA trusted_schema=OFF; PRAGMA synchronous=EXTRA; PRAGMA fullfsync=ON;
+             PRAGMA cache_spill=OFF;",
+        )?;
+        Ok(db)
+    }
+
+    pub(crate) fn verify_draft_selection_write(&self, db: &Connection) -> Result<(), Unavailable> {
+        self.verify_open_file(db, MAIN_DB, RollbackJournal::DraftSelectionWrite)
+    }
+
+    pub(crate) fn inode(&self) -> u64 {
+        self.identity.inode
+    }
+
+    pub(crate) fn connect_task_attempt_writer(&self) -> Result<Connection, Unavailable> {
+        if !matches!(self.database, Database::TaskClaimAttemptLock) {
+            return Err(Unavailable);
+        }
+        let db = self.open_connection(OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        if db.is_readonly(MAIN_DB)? {
+            return Err(Unavailable);
+        }
+        // Ponsonby refuses overlapping attempts without waiting. Keep the
+        // default NORMAL locking mode so current read-only checks still run.
+        db.busy_timeout(Duration::ZERO)?;
+        db.execute_batch("PRAGMA trusted_schema=OFF;")?;
+        Ok(db)
+    }
+
+    fn open_connection(&self, access: OpenFlags) -> Result<Connection, Unavailable> {
+        self.open_connection_with_journal(access, RollbackJournal::Idle)
+    }
+
+    fn open_connection_with_journal(
+        &self,
+        access: OpenFlags,
+        journal: RollbackJournal,
+    ) -> Result<Connection, Unavailable> {
+        self.verify_identity(journal)?;
+        let db = Connection::open_with_flags(
+            self.directory.canonical.join(self.database.name()),
+            access
+                | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        self.verify_open_file(&db, MAIN_DB, journal)?;
+        Ok(db)
+    }
+
+    pub(crate) fn connect_task_claims(
+        &self,
+        anchor: &Self,
+        write: bool,
+    ) -> Result<Connection, Unavailable> {
+        let access = if write {
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+        };
+        let db = self.open_connection(access | OpenFlags::SQLITE_OPEN_URI)?;
+        db.busy_timeout(if write { Duration::ZERO } else { LOCK_WAIT })?;
+        db.execute_batch("PRAGMA trusted_schema=OFF;")?;
+        if !write {
+            db.execute_batch("PRAGMA query_only=ON; PRAGMA locking_mode=EXCLUSIVE;")?;
+        }
+        anchor.verify_identity(RollbackJournal::Idle)?;
+        // ATTACH inherits NOFOLLOW. Explicit URI mode forbids database creation;
+        // encode pathname bytes so they cannot add URI options or a fragment.
+        const URI_PATH: &AsciiSet = &NON_ALPHANUMERIC.remove(b'/');
+        let path = anchor.directory.canonical.join(anchor.database.name());
+        let encoded = percent_encode(path.as_os_str().as_encoded_bytes(), URI_PATH);
+        let mode = if write { "rw" } else { "ro" };
+        let uri = format!("file:{encoded}?mode={mode}");
+        db.execute("ATTACH DATABASE ?1 AS anchor", [uri])?;
+        if db.is_readonly(MAIN_DB)? == write || db.is_readonly("anchor")? == write {
+            return Err(Unavailable);
+        }
+        self.verify_task_claims(&db, anchor, false)?;
+        if write {
+            db.execute_batch(
+                "PRAGMA main.synchronous=EXTRA; PRAGMA anchor.synchronous=EXTRA;
+                 PRAGMA fullfsync=ON; PRAGMA cache_spill=OFF;",
+            )?;
+        }
+        Ok(db)
+    }
+
+    pub(crate) fn verify_task_claims(
+        &self,
+        db: &Connection,
+        anchor: &Self,
+        has_written: bool,
+    ) -> Result<(), Unavailable> {
+        let journal = if has_written {
+            RollbackJournal::TaskClaimWrite
+        } else {
+            RollbackJournal::Idle
+        };
+        self.verify_open_file(db, MAIN_DB, journal)?;
+        anchor.verify_open_file(db, c"anchor", journal)
+    }
+}

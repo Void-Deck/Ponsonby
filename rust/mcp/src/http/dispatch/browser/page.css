@@ -1,0 +1,32 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+body { margin: 0; padding: 0 .875rem; background: #f5f6f2; color: #1c3029; font: 1rem/1.5 system-ui, sans-serif; }
+main { margin: clamp(1rem, 5vw, 5rem) auto; padding: clamp(1rem, 5vw, 2.5rem); max-width: 33rem; background: white; border: 1px solid #d3dbd6; border-radius: 1rem; overflow-wrap: anywhere; }
+header { font-weight: 700; color: #22624c; }
+h1 { font-size: 1.8rem; line-height: 1.2; margin-bottom: .5rem; }
+h2 { font-size: 1.15rem; }
+dl { padding: 1rem; background: #f5f6f2; border-radius: .6rem; }
+dt { font-size: .875rem; color: #395849; }
+dd { margin: 0; }
+dd + dt { margin-top: .6rem; }
+ul { padding-left: 1.25rem; }
+li + li { margin-top: .5rem; }
+form { display: flex; flex-wrap: wrap; gap: .75rem; margin-top: 1.5rem; }
+form > p, form > h2, .flag-choice, .mail-choice { flex-basis: 100%; margin: 0; }
+.flag-choice label { display: flex; align-items: flex-start; gap: .625rem; padding: .625rem 0; cursor: pointer; font-weight: 600; }
+.flag-choice input { flex: none; width: 1.125rem; height: 1.125rem; margin: .1875rem 0 0; accent-color: #165740; }
+button { background: white; color: #165740; border: 1px solid #165740; border-radius: .5rem; font: inherit; font-weight: 600; padding: .75rem 1rem; cursor: pointer; flex: 1 1 auto; }
+button[value=allow] { background: #165740; color: white; }
+button:hover { text-decoration: underline; }
+button:focus-visible, .flag-choice input:focus-visible, select:focus-visible { outline: .2rem solid #1b65ba; outline-offset: .2rem; }
+.mail-choice { min-inline-size: 0; box-sizing: border-box; }
+fieldset.mail-choice { border: 1px solid #d3dbd6; border-radius: .5rem; padding: .75rem; }
+.mail-choice label, .mail-choice legend { font-weight: 600; }
+.mail-choice select { display: block; width: 100%; padding: .5rem; border-radius: .5rem; color: inherit; background: white; font: inherit; }
+.calendar-choice select { box-sizing: border-box; max-inline-size: 100%; min-block-size: 2.75rem; text-overflow: ellipsis; }
+.calendar-choice .flag-choice label, .mail-access > .flag-choice label { box-sizing: border-box; min-block-size: 2.75rem; }
+.calendar-choice p, .mail-access p { margin-block: .5rem .875rem; }
+.mail-access h2 { margin-block: 1rem .25rem; }
+.calendar-choice button + button { display: block; margin-block-start: .875rem; }
+.calendar-choice details { margin-block: .875rem; }
+.calendar-choice summary { padding-block: .75rem; cursor: pointer; font-weight: 600; }
+.calendar-choice summary:focus-visible { outline: .2rem solid #1b65ba; outline-offset: .2rem; }

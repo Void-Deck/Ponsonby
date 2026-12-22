@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Bind the private direct reader to an activated enrollment.
+//! No settings export, credential rewrite or initial authorization is involved.
+
+use std::{
+    os::unix::fs::{FileTypeExt, MetadataExt},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use ring::digest::{SHA256, digest};
+use rustls::{
+    RootCertStore,
+    pki_types::{CertificateDer, pem::PemObject},
+};
+use tokio::{net::UnixStream, task, time::timeout};
+
+use super::calendar::setup::Setup;
+use super::{Endpoint, Imaps, Listeners, Outbox, Settings, SigningKey, dispatch::Registration};
+use crate::{
+    grant_snapshot::{GrantStore, InboxSnapshot, installed},
+    imap,
+    mailcow_https::Origin,
+};
+
+fn trust(pem: &[u8]) -> Option<RootCertStore> {
+    let mut roots = RootCertStore::empty();
+    for certificate in CertificateDer::pem_slice_iter(pem) {
+        roots.add(certificate.ok()?).ok()?;
+    }
+    (!roots.is_empty()).then_some(roots)
+}
+
+fn reader(root: &Path, uid: u32, roots: RootCertStore) -> Option<(Settings, installed::Files)> {
+    let (id, files) = installed::load(root, uid).ok()?;
+    let binding = id.bindings()?;
+    let [client, mailcow, password] = files.credentials()?;
+    let browser = Registration::installed(
+        id.redirect_uri,
+        id.mailcow_origin,
+        id.mailcow_client_id,
+        mailcow.to_owned(),
+        roots.clone(),
+    );
+    let settings = Settings {
+        uid,
+        binding: binding.grant().to_owned(),
+        session_binding: binding.session().to_owned(),
+        mailbox: id.mailbox.clone(),
+        grant_dir: root.join("grants"),
+        anchor_dir: root.join("anchor"),
+        session_dir: root.join("sessions"),
+        grant_key: files.grant_key,
+        mail_key: binding.mail_key(&files.grant_key).ok()?,
+        reference_key: binding.reference_key(&files.grant_key).ok()?,
+        owner_id: id.owner_id,
+        connection_id: id.connection_id,
+        mailbox_id: id.mailbox_id,
+        issuer: id.issuer,
+        subject: id.subject,
+        resource: id.resource,
+        client_id: id.client_id,
+        public_key_pem: str::from_utf8(&files.public_key).ok()?.to_owned(),
+        signing_key_pem: Some(SigningKey::parse(str::from_utf8(&files.private_key).ok()?)?),
+        secret_sha256: digest(&SHA256, client.as_bytes())
+            .as_ref()
+            .try_into()
+            .ok()?,
+        imap: Imaps {
+            server_name: id.imap_server_name,
+            port: id.imap_port,
+            roots,
+            username: id.mailbox,
+            password: password.to_owned(),
+        },
+        browser: Some(browser),
+        // The draft policy and private mail exclusions share this binding.
+        // Resolve the current selection and grants at use, never at startup.
+        outbox: Some(Outbox {
+            config_dir: root.join("config"),
+            imap_host: id.imap_host,
+            imap_port: id.imap_port,
+        }),
+        calendar: None,
+    };
+    settings.validate_direct()?;
+    Some((settings, files))
+}
+
+/// A checked direct enrollment with no listening sockets. The caller can
+/// now reserve the two private relay ports before exposing either HTTP route.
+pub struct InstalledReader {
+    endpoint: Endpoint,
+    root: std::path::PathBuf,
+}
+
+fn check_calendar(root: &Path, settings: &Settings, prepared: Option<&Setup>) -> Option<()> {
+    let current = Setup::installed(root, settings).ok()?;
+    (current.is_some() == prepared.is_some() && prepared.is_none_or(Setup::installation_current))
+        .then_some(())
+}
+
+impl InstalledReader {
+    pub fn prepare(root: &Path, uid: u32, pem: &[u8], now: fn() -> Option<i64>) -> Option<Self> {
+        let (settings, files) = reader(root, uid, trust(pem)?)?;
+        let calendar = Setup::installed(root, &settings).ok()?;
+        let mut endpoint = Endpoint::open(settings, now)?;
+        endpoint.calendar_picker = calendar.is_some();
+        endpoint.calendar_setup = calendar;
+        endpoint
+            .sessions
+            .pin_installation(installed::Current::pin(root, uid, &files)?);
+        Some(Self {
+            endpoint,
+            root: root.to_path_buf(),
+        })
+    }
+
+    pub async fn bind(self, mcp: &Path, issuer: &Path) -> Option<Listeners> {
+        // Both relay reservation and probes for abandoned sockets can yield.
+        // Reject a changed installation before probing, then again under lock.
+        let current = |endpoint: &Endpoint| {
+            check_calendar(
+                &self.root,
+                &endpoint.config,
+                endpoint.calendar_setup.as_ref(),
+            )?;
+            endpoint.sessions.verify_installation().ok()
+        };
+        current(&self.endpoint)?;
+        Listeners::bind_private(self.endpoint, mcp, issuer, current).await
+    }
+}
+
+/// Only the public route identity requested by the operator's route check.
+/// Neither the callback URL nor the private provider origin belongs in it.
+pub struct InstalledRoute<'a> {
+    pub resource: &'a str,
+    pub issuer: &'a str,
+    pub stable_callback: bool,
+}
+
+fn open_grants(settings: &Settings) -> Option<GrantStore> {
+    GrantStore::open(
+        &settings.grant_dir,
+        &settings.anchor_dir,
+        settings.uid,
+        &settings.grant_key,
+        &settings.binding,
+    )
+    .ok()
+}
+
+/// Inspect a stopped copy using the reader's direct-install admission. Build
+/// the report from one authenticated grant snapshot. The caller must leave
+/// all output until after the lock is released and the installation rechecked.
+pub fn inspect_installed<T>(
+    root: &Path,
+    uid: u32,
+    report: impl FnOnce(InboxSnapshot<'_>, InstalledRoute<'_>) -> T,
+) -> Option<T> {
+    let (settings, files) = reader(root, uid, RootCertStore::empty())?;
+    let current = installed::Current::pin(root, uid, &files)?;
+    let calendar = Setup::installed(root, &settings).ok()?;
+    let route = InstalledRoute {
+        resource: &settings.resource,
+        issuer: &settings.issuer,
+        stable_callback: settings.browser.as_ref()?.uses_stable_callback(),
+    };
+    let grants = open_grants(&settings)?;
+    let result = grants
+        .with_current(|snapshot| report(snapshot, route))
+        .ok()?;
+    check_calendar(root, &settings, calendar.as_ref())?;
+    current.verify()?;
+    Some(result)
+}
+
+/// Withdraw current sessions and pending sign-ins for a direct installation.
+/// No providers, listeners or optional calendar state are needed for recovery.
+pub fn revoke_installed(root: &Path, uid: u32) -> Option<()> {
+    let (settings, files) = reader(root, uid, RootCertStore::empty())?;
+    let current = installed::Current::pin(root, uid, &files)?;
+    let grants = open_grants(&settings)?;
+    let sessions = grants
+        .open_sign_in(
+            &settings.session_dir,
+            uid,
+            &settings.session_binding,
+            &settings.mailbox,
+        )
+        .ok()?;
+    grants
+        .revoke_sessions(&sessions, &settings.mail_key, &current)
+        .ok()
+}
+
+/// Check the stored enrollment offline, or prove the saved IMAP login.
+pub async fn verify_upgrade(root: &Path, uid: u32, relay: Option<(&Path, &[u8])>) -> Option<()> {
+    let Some((directory, pem)) = relay else {
+        let (settings, _) = reader(root, uid, RootCertStore::empty())?;
+        Setup::installed(root, &settings).ok()?;
+        return Some(());
+    };
+    verify_mailcow(root, uid, directory, pem, MailcowCheck::ImapLogin).await
+}
+
+/// The upgrade requires both proofs in one process. The individual checks
+/// are available for diagnosing a single relay on a disposable installation.
+pub enum MailcowCheck {
+    HttpsTrust,
+    ImapLogin,
+    HttpsThenImap,
+}
+
+struct RelaySocket {
+    path: PathBuf,
+    identity: (u64, u64),
+}
+
+impl RelaySocket {
+    fn identity(path: &Path) -> Option<(u64, u64)> {
+        let entry = std::fs::symlink_metadata(path).ok()?;
+        (entry.file_type().is_socket() && entry.nlink() == 1).then_some((entry.dev(), entry.ino()))
+    }
+
+    fn pin(path: PathBuf) -> Option<Self> {
+        let identity = Self::identity(&path)?;
+        Some(Self { path, identity })
+    }
+
+    fn verify(&self) -> Option<()> {
+        (Self::identity(&self.path)? == self.identity).then_some(())
+    }
+
+    async fn connect(&self) -> Option<UnixStream> {
+        self.verify()?;
+        let stream = UnixStream::connect(&self.path).await.ok()?;
+        self.verify()?;
+        Some(stream)
+    }
+}
+
+/// Authenticate HTTPS without an HTTP request. During a paired check the
+/// same enrollment, relay identities and trust store must span both proofs.
+pub async fn verify_mailcow(
+    root: &Path,
+    uid: u32,
+    directory: &Path,
+    pem: &[u8],
+    check: MailcowCheck,
+) -> Option<()> {
+    let (settings, files) = reader(root, uid, trust(pem)?)?;
+    let enrollment = installed::Current::pin(root, uid, &files)?;
+    let calendar = Setup::installed(root, &settings).ok()?;
+    let https = || RelaySocket::pin(directory.join("https.sock"));
+    let imap = || RelaySocket::pin(directory.join("imaps.sock"));
+    let (https, imap) = match check {
+        MailcowCheck::HttpsTrust => (Some(https()?), None),
+        MailcowCheck::ImapLogin => (None, Some(imap()?)),
+        MailcowCheck::HttpsThenImap => (Some(https()?), Some(imap()?)),
+    };
+    let recheck = || {
+        let (current, _) = reader(root, uid, RootCertStore::empty())?;
+        check_calendar(root, &current, calendar.as_ref())?;
+        enrollment.verify()?;
+        for socket in https.iter().chain(&imap) {
+            socket.verify()?;
+        }
+        Some(())
+    };
+
+    let budget = Duration::from_secs(10);
+    if let Some(socket) = &https {
+        let browser = settings.browser.as_ref()?;
+        let origin = Origin::parse(&browser.origin)?;
+        timeout(budget, async {
+            origin
+                .authenticate(socket.connect().await?, &browser.roots)
+                .await
+        })
+        .await
+        .ok()??;
+        recheck()?;
+    }
+    if let Some(socket) = &imap {
+        let deadline = Instant::now() + budget;
+        let login = async {
+            let socket = socket.connect().await?.into_std().ok()?;
+            socket.set_nonblocking(false).ok()?;
+            let account = settings.imap;
+            task::spawn_blocking(move || {
+                imap::verify_login(
+                    socket,
+                    &account.server_name,
+                    &account.roots,
+                    &account.username,
+                    &account.password,
+                    deadline,
+                )
+            })
+            .await
+            .ok()?
+            .ok()
+        };
+        timeout(budget, login).await.ok()??;
+        recheck()?;
+    }
+    Some(())
+}

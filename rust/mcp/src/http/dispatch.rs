@@ -1,0 +1,420 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+mod browser;
+mod token;
+pub(super) use browser::Registration;
+
+use http_body_util::Full;
+use hyper::{
+    HeaderMap, Method, Request, Response, StatusCode as Status,
+    body::Incoming,
+    header::{self, HeaderName, HeaderValue},
+};
+use serde_json::json;
+use tokio::sync::mpsc::Sender;
+
+use super::{
+    Endpoint, Site,
+    transport::{Reply, collect},
+};
+use crate::{
+    authorization::{INTERACTIVE, IssuerRequest, RevocationReply},
+    discovery::{DiscoveryReply, discover},
+    request_budget,
+    stored_session::{StoredSearch, is_task_mutation, is_task_tool},
+    universal_search::handle_search,
+};
+
+pub(super) enum Failure {
+    Invalid,
+    InvalidClient,
+    InvalidTarget,
+    InvalidGrant,
+    InvalidScope,
+    UnsupportedGrant,
+    Unauthorized,
+    Forbidden,
+    NotFound,
+    Method,
+    NotAcceptable,
+    Unsupported,
+    TooLarge,
+    Unavailable,
+}
+
+fn reply_open(send: &Sender<Reply>) -> bool {
+    !send.is_closed() && request_budget::is_active()
+}
+
+fn json_bytes(bytes: Vec<u8>) -> Reply {
+    let mut reply = Response::new(Full::from(bytes));
+    reply.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    reply
+}
+
+fn single(headers: &HeaderMap, field: HeaderName) -> Result<Option<&str>, Failure> {
+    let mut values = headers.get_all(field).iter();
+    let first = values.next();
+    if values.next().is_some() {
+        return Err(Failure::Invalid);
+    }
+    first
+        .map(|value| value.to_str().map_err(|_| Failure::Invalid))
+        .transpose()
+}
+
+fn accepts_mcp(headers: &HeaderMap) -> bool {
+    let mut json = false;
+    let mut stream = false;
+    for field in headers.get_all(header::ACCEPT) {
+        let Ok(value) = field.to_str() else {
+            return false;
+        };
+        for item in value.split(',') {
+            let Ok(media) = item.trim().parse::<mime::Mime>() else {
+                return false;
+            };
+            if media
+                .get_param("q")
+                .is_some_and(|q| !matches!(q.as_str().parse::<f32>(), Ok(v) if v > 0.0 && v <= 1.0))
+            {
+                continue;
+            }
+            match media.essence_str() {
+                "application/json" => json = true,
+                "text/event-stream" => stream = true,
+                _ => {}
+            }
+        }
+    }
+    json && stream
+}
+
+fn validate_media(headers: &HeaderMap) -> Result<Option<&str>, Failure> {
+    if !accepts_mcp(headers) {
+        return Err(Failure::NotAcceptable);
+    }
+    let media = single(headers, header::CONTENT_TYPE)?
+        .and_then(|value| value.parse::<mime::Mime>().ok())
+        .ok_or(Failure::Unsupported)?;
+    if media.essence_str() != "application/json"
+        || media
+            .get_param(mime::CHARSET)
+            .is_some_and(|charset| charset != mime::UTF_8)
+    {
+        return Err(Failure::Unsupported);
+    }
+    single(headers, HeaderName::from_static("mcp-protocol-version"))
+}
+
+impl Endpoint {
+    pub(super) fn failure(&self, problem: Failure) -> Reply {
+        use Failure::*;
+        let (status, code) = match problem {
+            Invalid => (Status::BAD_REQUEST, "invalid_request"),
+            InvalidClient => (Status::UNAUTHORIZED, "invalid_client"),
+            InvalidTarget => (Status::BAD_REQUEST, "invalid_target"),
+            InvalidGrant => (Status::BAD_REQUEST, "invalid_grant"),
+            InvalidScope => (Status::BAD_REQUEST, "invalid_scope"),
+            UnsupportedGrant => (Status::BAD_REQUEST, "unsupported_grant_type"),
+            Unauthorized => (Status::UNAUTHORIZED, "unauthorized"),
+            Forbidden => (Status::FORBIDDEN, "forbidden"),
+            NotFound => (Status::NOT_FOUND, "not_found"),
+            Method => (Status::METHOD_NOT_ALLOWED, "method_not_allowed"),
+            NotAcceptable => (Status::NOT_ACCEPTABLE, "invalid_request"),
+            Unsupported => (Status::UNSUPPORTED_MEDIA_TYPE, "invalid_request"),
+            TooLarge => (Status::PAYLOAD_TOO_LARGE, "invalid_request"),
+            Unavailable => (Status::SERVICE_UNAVAILABLE, "temporarily_unavailable"),
+        };
+        let mut reply = json_bytes(json!({"error":code}).to_string().into_bytes());
+        *reply.status_mut() = status;
+        match problem {
+            Unauthorized => reply
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, self.challenge.clone()),
+            InvalidClient => reply.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static("Basic realm=\"Ponsonby\""),
+            ),
+            Method => reply
+                .headers_mut()
+                .insert(header::ALLOW, HeaderValue::from_static("POST")),
+            _ => None,
+        };
+        reply
+    }
+
+    pub(super) fn dispatch(
+        &self,
+        site: Site,
+        request: Request<Incoming>,
+        send: &Sender<Reply>,
+    ) -> Result<(), Failure> {
+        self.sessions
+            .verify_installation()
+            .map_err(|_| Failure::Unavailable)?;
+        let (parts, body) = request.into_parts();
+        let uri = parts.uri;
+        if uri.authority().is_some() {
+            return Err(Failure::NotFound);
+        }
+        let reply = match (site, uri.path(), &parts.method) {
+            (
+                Site::Issuer,
+                "/authorize" | "/callback" | "/.well-known/oauth-authorization-server",
+                _,
+            ) => {
+                let registration = self.config.browser.as_ref().ok_or(Failure::NotFound)?;
+                return self.browser_request(
+                    registration,
+                    &parts.method,
+                    &uri,
+                    &parts.headers,
+                    body,
+                    send,
+                );
+            }
+            (Site::Issuer, path @ ("/revoke" | "/token"), &Method::POST) => {
+                let key = if path == "/token" {
+                    Some(
+                        self.config
+                            .signing_key_pem
+                            .as_ref()
+                            .ok_or(Failure::NotFound)?,
+                    )
+                } else {
+                    None
+                };
+                if uri.query().is_some() {
+                    return Err(Failure::Invalid);
+                }
+                return self.issuer_request(&parts.headers, body, key, send);
+            }
+            _ if uri.query().is_some() => return Err(Failure::NotFound),
+            (Site::Resource, "/healthz", &Method::GET) => {
+                json_bytes(br#"{"status":"ok"}"#.to_vec())
+            }
+            (
+                Site::Resource,
+                "/.well-known/oauth-protected-resource"
+                | "/.well-known/oauth-protected-resource/mcp",
+                &Method::GET,
+            ) => json_bytes(
+                json!({"resource":self.config.resource,
+                    "authorization_servers":[self.config.issuer],
+                    "scopes_supported":[INTERACTIVE],"bearer_methods_supported":["header"]})
+                .to_string()
+                .into_bytes(),
+            ),
+            (Site::Resource, "/mcp", method) => {
+                if parts.headers.contains_key(header::ORIGIN) {
+                    return Err(Failure::Forbidden);
+                }
+                if method != Method::POST {
+                    return Err(Failure::Method);
+                }
+                return self.mcp(&parts.headers, body, send);
+            }
+            _ => return Err(Failure::NotFound),
+        };
+        send.try_send(reply).map_err(|_| Failure::Unavailable)
+    }
+
+    fn issuer_request(
+        &self,
+        headers: &HeaderMap,
+        body: Incoming,
+        signing: Option<&crate::authorization::SigningKey>,
+        send: &Sender<Reply>,
+    ) -> Result<(), Failure> {
+        let client = single(headers, header::AUTHORIZATION)
+            .ok()
+            .flatten()
+            .ok_or(Failure::InvalidClient)?;
+        let issuer = self.issuer();
+        let key = &self.config.secret_sha256;
+        if !issuer.client_matches(&[client], key) {
+            return Err(Failure::InvalidClient);
+        }
+        if headers.contains_key(header::CONTENT_ENCODING) {
+            return Err(Failure::Invalid);
+        }
+        let content_type = single(headers, header::CONTENT_TYPE)?.ok_or(Failure::Invalid)?;
+        let bytes = collect(body).map_err(|_| Failure::Invalid)?.into_bytes();
+        let request = IssuerRequest {
+            authorization: &[client],
+            content_type,
+            body: &bytes,
+        };
+        if let Some(signing) = signing {
+            if !reply_open(send) {
+                return Err(Failure::Unavailable);
+            }
+            return self.issue(request, signing, send);
+        }
+        // Queue local writers before they each take a checked rollback read lock.
+        let _writer = self
+            .issuer_writer
+            .lock()
+            .map_err(|_| Failure::Unavailable)?;
+        // Finish an accepted revocation even when only the receiver has closed.
+        let now = (self.now)().ok_or(Failure::Unavailable)?;
+        match issuer.revoke(request, key, &self.grants, &self.sessions, now) {
+            RevocationReply::Ok => send
+                .try_send(Response::new(Full::default()))
+                .map_err(|_| Failure::Unavailable),
+            RevocationReply::InvalidRequest => Err(Failure::Invalid),
+            RevocationReply::InvalidClient => Err(Failure::InvalidClient),
+            RevocationReply::Unavailable => Err(Failure::Unavailable),
+        }
+    }
+
+    fn mcp(
+        &self,
+        headers: &HeaderMap,
+        body: Incoming,
+        send: &Sender<Reply>,
+    ) -> Result<(), Failure> {
+        let token = single(headers, header::AUTHORIZATION)
+            .ok()
+            .flatten()
+            .ok_or(Failure::Unauthorized)?;
+        let now = || {
+            if !request_budget::may_check_authority() {
+                None
+            } else {
+                (self.now)()
+            }
+        };
+        let access = self
+            .issuer()
+            .verify(&[token], now().ok_or(Failure::Unauthorized)?)
+            .ok_or(Failure::Unauthorized)?;
+        let session = access
+            .bind(self.inbox(), &now)
+            .ok_or(Failure::Unauthorized)?;
+        if headers.contains_key(header::CONTENT_ENCODING) {
+            return Err(Failure::Invalid);
+        }
+        let version = validate_media(headers)?;
+        let body = collect(body)?;
+        let provider = self.provider();
+        let drafts = self.drafts();
+        let target = session.existing_calendar_target();
+        let calendar = match &target {
+            Some((enrollment, collection)) => self
+                .calendar_setup
+                .as_ref()
+                .and_then(|setup| setup.existing_source(&self.config, enrollment, collection)),
+            None => self.calendar(),
+        };
+        let search = StoredSearch {
+            session: &session,
+            imap: &provider,
+            calendar,
+            drafts: drafts.as_ref(),
+        };
+        // The low-level tool handler accepts transport extensions. The
+        // direct HTTP profile checks the closed envelope before dispatch.
+        let route: serde_json::Value =
+            serde_json::from_slice(&body.0).map_err(|_| Failure::Invalid)?;
+        if route["method"] == "tools/call" {
+            if !crate::protocol::valid_envelope(&route) {
+                return Err(Failure::Invalid);
+            }
+            let enqueue = |bytes| {
+                if request_budget::is_active() {
+                    let _ = send.try_send(json_bytes(bytes));
+                }
+            };
+            match route["params"]["name"].as_str() {
+                Some(
+                    name @ ("check_calendar_availability"
+                    | "list_calendar_events"
+                    | "search_calendar_events"
+                    | "get_calendar_event"),
+                ) => tokio::runtime::Handle::current()
+                    .block_on(search.read_calendar(name, version, &route, enqueue))
+                    .ok_or(Failure::Invalid),
+                Some(name) if is_task_mutation(name) => tokio::runtime::Handle::current()
+                    .block_on(request_budget::track_mutation(
+                        search.change_task(name, version, &route, enqueue),
+                    ))
+                    .ok_or(Failure::Invalid),
+                Some(name) if is_task_tool(name) => search
+                    .read_tasks(name, version, &route, enqueue)
+                    .ok_or(Failure::Invalid),
+                Some(name @ ("save_calendar_event" | "delete_calendar_event")) => {
+                    tokio::runtime::Handle::current()
+                        .block_on(request_budget::track_mutation(
+                            search.change_calendar(name, version, &route, enqueue),
+                        ))
+                        .ok_or(Failure::Invalid)
+                }
+                Some("search") => {
+                    let now_ms = now()
+                        .and_then(|s| s.checked_mul(1000))
+                        .ok_or(Failure::Unauthorized)?;
+                    // Dispatch already runs on a bounded blocking worker.
+                    tokio::runtime::Handle::current()
+                        .block_on(handle_search(
+                            body,
+                            version,
+                            &search,
+                            &self.config.reference_key,
+                            now_ms,
+                            enqueue,
+                        ))
+                        .map_err(|_| Failure::Invalid)
+                }
+                Some("get_draft" | "save_draft") => session
+                    .draft_tool(drafts.as_ref(), &provider, version, &route, enqueue)
+                    .ok_or(Failure::Invalid),
+                Some("set_read_state") => session
+                    .set_read_state(&provider, version, &route, enqueue)
+                    .ok_or(Failure::Invalid),
+                Some("list_messages") => crate::list_messages::handle_list_messages(
+                    body,
+                    version,
+                    &search.listing(
+                        route["params"]["arguments"]["folder"]
+                            .as_str()
+                            .unwrap_or("INBOX"),
+                    ),
+                    &self.config.reference_key,
+                    enqueue,
+                )
+                .map_err(|_| Failure::Invalid),
+                Some("search_messages") => crate::search_messages::handle_folder_search_messages(
+                    body,
+                    version,
+                    &search,
+                    &self.config.reference_key,
+                    enqueue,
+                )
+                .map_err(|_| Failure::Invalid),
+                _ => crate::get_message::handle_get_message(body, version, &search, enqueue)
+                    .map_err(|_| Failure::Invalid),
+            }
+        } else {
+            discover(body, version, &search, |result| {
+                let reply = match result {
+                    DiscoveryReply::Json(bytes) => json_bytes(bytes),
+                    DiscoveryReply::Accepted => {
+                        let mut reply = Response::new(Full::default());
+                        *reply.status_mut() = Status::ACCEPTED;
+                        reply
+                    }
+                    DiscoveryReply::Unauthorized => self.failure(Failure::Unauthorized),
+                };
+                if reply_open(send) {
+                    let _ = send.try_send(reply);
+                }
+            })
+            .map_err(|_| Failure::Invalid)
+        }
+    }
+}

@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Build the private direct upgrade launcher from a verified Rust image digest."""
+
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import runpy
+import sys
+
+
+ROOT = Path(__file__).resolve().parents[1]
+RUST = ROOT / "rust/packaging"
+DEPLOY = ROOT / "deploy"
+MARKER = "# -- Ponsonby module: "
+END = "PONSONBY_DIRECT_PY"
+HEADER = """#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+set +x
+umask 077
+export TMPDIR=/tmp
+exec python3 -I -B -c '
+import os, sys, types
+if sys.version_info < (3, 9):
+    sys.exit("Ponsonby requires Python 3.9 or later.")
+with os.fdopen(3, "r", encoding="utf-8") as source:
+    modules = source.read().split("# -- Ponsonby module: ")
+for section in modules[1:]:
+    name, body = section.split("\\n", 1)
+    module = sys.modules[name] = types.ModuleType(name)
+    exec(compile(body, name + ".py", "exec"), module.__dict__)
+' "$@" 3<<'PONSONBY_DIRECT_PY'
+"""
+
+
+def bundle(digest):
+    layout = runpy.run_path(str(RUST / "direct_layout.py"))
+    layout["check_pin"](digest)
+    templates = {}
+    fingerprint = hashlib.sha256(b"ponsonby-direct-layout-v1\0")
+    for name in ("compose.direct.yaml", "compose.direct-calendar.yaml"):
+        contents = (RUST / name).read_bytes()
+        fingerprint.update(name.encode("ascii") + b"\0" + len(contents).to_bytes(8, "big") + contents)
+        templates[name] = contents
+
+    # Use the release's own protected file, address override, Docker identity
+    # and public HTTPS checks. No second implementation of the challenge parser.
+    shared = "import sys\nCOMPOSE_LIMIT = 1024 * 1024\n"
+    for filename in ("install-project.py", "upgrade-install.py", "doctor-route.py", "doctor-install.py"):
+        shared += (DEPLOY / filename).read_text(encoding="utf-8") + "\n"
+    modules = {"deployment": shared}
+    for name in ("direct_layout", "direct_install", "installed_probes", "direct_host"):
+        modules[name] = (RUST / (name + ".py")).read_text(encoding="utf-8")
+    modules["launcher"] = (
+        f"import direct_host, sys\nsys.exit(direct_host.main({digest!r}, "
+        f"{fingerprint.hexdigest()!r}, {templates!r}))\n"
+    )
+    mit_notice = ROOT / "LICENSES/MIT.txt"
+    notice = "".join("# " + line + "\n" for line in mit_notice.read_text().splitlines())
+    script = HEADER.replace("set +x", notice + "set +x")
+    for name, body in modules.items():
+        compile(body, name + ".py", "exec")
+        if MARKER in body or END in body.splitlines():
+            raise ValueError("Unexpected launcher delimiter.")
+        script += MARKER + name + "\n" + body.rstrip() + "\n"
+    return (script + END + "\n").encode("utf-8")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--image-digest", required=True)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    try:
+        script = bundle(args.image_digest)
+        with args.output.open("xb") as output:
+            output.write(script)
+            output.flush()
+            os.fchmod(output.fileno(), 0o755)
+            os.fsync(output.fileno())
+        print(hashlib.sha256(script).hexdigest())
+    except (OSError, ValueError, SyntaxError) as error:
+        sys.exit(f"Cannot build the direct upgrade launcher. {error}")
+
+
+if __name__ == "__main__":
+    main()
