@@ -1,4 +1,4 @@
-"""Exercise the release publisher against local Git and registry command doubles."""
+"""Exercise the release publisher against local Git, GitHub and registry doubles."""
 
 import hashlib
 import json
@@ -15,11 +15,15 @@ OTHER_SOURCE = "2" * 40
 CONFIG = "sha256:" + "3" * 64
 OTHER_CONFIG = "sha256:" + "4" * 64
 MAIN_REF = "refs/heads/main"
-RELEASE_REF = "refs/tags/v1.2.3"
+VERSION = "v1.2.3"
+RELEASE_REF = f"refs/tags/{VERSION}"
+REPOSITORY = "Void-Deck/Ponsonby"
+REPOSITORY_ID = 1507871327
+RELEASE_API = f"repos/{REPOSITORY}/releases/tags/{VERSION}"
 ORIGIN = "https://github.com/Void-Deck/Ponsonby.git"
 REGISTRY = "ghcr.io"
 PACKAGE = f"docker://{REGISTRY}/void-deck/ponsonby-server"
-TAG = f"{PACKAGE}:v1.2.3"
+TAG = f"{PACKAGE}:{VERSION}"
 ACTOR = "fixture-actor"
 TOKEN = "fixture-token-publisher-614961"
 
@@ -67,6 +71,31 @@ def git_double(args, scenario):
         if not requested or ref in requested:
             print(f"{source}\t{ref}")
     record("git")
+    return 0
+
+
+def github_double(args, scenario):
+    permitted_calls = (
+        ["api", RELEASE_API],
+        ["api", "--method", "GET", RELEASE_API],
+        ["api", RELEASE_API, "--method", "GET"],
+        ["api", "-X", "GET", RELEASE_API],
+        ["api", RELEASE_API, "-X", "GET"],
+    )
+    if args not in permitted_calls or os.environ.get("GH_TOKEN") != TOKEN:
+        record("unexpected")
+        return tool_failure("Unexpected GitHub release read")
+    prior_operations = Path(os.environ["PUBLISHER_TEST_TRACE"]).read_text().splitlines()
+    record("github-release")
+    release_withdrawn = scenario == "withdrawn-release" and "github-release" in prior_operations
+    if scenario == "missing-release" or release_withdrawn:
+        return tool_failure("gh: Not Found (HTTP 404)")
+    release = {
+        "tag_name": "v1.2.4" if scenario == "wrong-release-tag" else VERSION,
+        "draft": scenario == "draft-release",
+        "published_at": None if scenario == "unpublished-release" else "2026-11-21T12:00:00Z",
+    }
+    print(json.dumps(release))
     return 0
 
 
@@ -133,17 +162,23 @@ def skopeo_double(args, scenario):
 
 
 def command_double(tool, args):
-    if any(TOKEN in arg for arg in args) or "GH_TOKEN" in os.environ:
+    token_in_argv = any(TOKEN in arg for arg in args)
+    token_in_wrong_environment = tool != "gh" and "GH_TOKEN" in os.environ
+    if token_in_argv or token_in_wrong_environment:
         record("credential-exposure")
         return tool_failure("Fixture credentials reached a child outside login stdin")
     scenario = os.environ["PUBLISHER_TEST_SCENARIO"]
     if tool == "git":
         return git_double(args, scenario)
+    if tool == "gh":
+        return github_double(args, scenario)
     return skopeo_double(args, scenario)
 
 
 class PublishImageContract(unittest.TestCase):
-    def run_publisher(self, scenario, *, tested_config=CONFIG, **overrides):
+    def run_publisher(
+        self, scenario, *, tested_config=CONFIG, event_action="completed", run_overrides=None, **overrides
+    ):
         with tempfile.TemporaryDirectory(prefix="ponsonby-publish-test-") as temporary:
             root = Path(temporary)
             stage = root / "stage"
@@ -155,7 +190,21 @@ class PublishImageContract(unittest.TestCase):
             trace = root / "trace"
             trace.touch()
 
-            for tool in ("git", "skopeo"):
+            event = root / "event.json"
+            completion = {
+                "event": "release",
+                "conclusion": "success",
+                "path": ".github/workflows/image.yml",
+                "head_repository": {"id": REPOSITORY_ID},
+                "head_sha": SOURCE,
+                "display_title": VERSION,
+                **(run_overrides or {}),
+            }
+            event.write_text(
+                json.dumps({"action": event_action, "workflow_run": completion}), encoding="utf-8"
+            )
+
+            for tool in ("git", "gh", "skopeo"):
                 double = tools / tool
                 double.write_text(
                     f"#!{sys.executable}\n"
@@ -171,11 +220,12 @@ class PublishImageContract(unittest.TestCase):
                 "PATH": str(tools),
                 "HOME": str(root),
                 "TMPDIR": str(root),
-                "GITHUB_REPOSITORY": "Void-Deck/Ponsonby",
-                "GITHUB_REPOSITORY_ID": "1507871327",
-                "GITHUB_EVENT_NAME": "release",
+                "GITHUB_REPOSITORY": REPOSITORY,
+                "GITHUB_REPOSITORY_ID": str(REPOSITORY_ID),
+                "GITHUB_EVENT_NAME": "workflow_run",
+                "GITHUB_EVENT_PATH": str(event),
                 "GITHUB_SHA": SOURCE,
-                "GITHUB_REF": RELEASE_REF,
+                "GITHUB_REF": MAIN_REF,
                 "GITHUB_ACTOR": ACTOR,
                 "GH_TOKEN": TOKEN,
                 "PUBLISHER_TEST_SCENARIO": scenario,
@@ -201,11 +251,15 @@ class PublishImageContract(unittest.TestCase):
         self.assertIn(MANIFEST_DIGEST.encode(), result.stdout)
         self.assertCountEqual(
             [operation for operation in operations if operation != "git"],
-            ["login", "inspect-tag", "copy", "inspect-tag", "inspect-digest"],
+            ["github-release", "login", "inspect-tag", "github-release", "copy", "inspect-tag", "inspect-digest"],
         )
+        login_index = operations.index("login")
+        self.assertIn("git", operations[:login_index])
+        self.assertIn("github-release", operations[:login_index])
         copy_index = operations.index("copy")
-        self.assertIn("git", operations[:copy_index])
-        self.assertIn("inspect-tag", operations[:copy_index])
+        preflight_index = operations.index("inspect-tag")
+        self.assertLess(preflight_index, copy_index)
+        self.assertIn("github-release", operations[preflight_index + 1 : copy_index])
         self.assertIn("inspect-tag", operations[copy_index + 1 :])
         self.assertIn("inspect-digest", operations[copy_index + 1 :])
 
@@ -219,36 +273,69 @@ class PublishImageContract(unittest.TestCase):
         result, operations = self.run_publisher("existing")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(MANIFEST_DIGEST.encode(), result.stdout)
+        self.assertIn("github-release", operations[: operations.index("login")])
+        self.assertEqual(operations.count("github-release"), 1)
         self.assertIn("inspect-tag", operations)
         self.assertNotIn("copy", operations)
 
-    def test_rejects_invalid_release_identity_before_copy(self):
+    def assert_refused_before_registry_login(self, result, operations):
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("login", operations)
+        self.assertNotIn("copy", operations)
+
+    def test_rejects_invalid_workflow_identity_before_login(self):
         invalid_identities = (
             {"GITHUB_SHA": "invalid-source"},
-            {"GITHUB_REF": "refs/heads/main"},
-            {"GITHUB_REF": "refs/tags/v1.2.3/other"},
+            {"GITHUB_REF": RELEASE_REF},
+            {"GITHUB_REF": "refs/heads/other"},
+            {"GITHUB_EVENT_NAME": "release"},
             {"GITHUB_EVENT_NAME": "pull_request"},
             {"GITHUB_REPOSITORY": "Fictional/Ponsonby"},
             {"GITHUB_REPOSITORY_ID": "1507871328"},
         )
         for identity in invalid_identities:
             with self.subTest(identity=identity):
-                result, operations = self.run_publisher("new", **identity)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertNotIn("copy", operations)
+                self.assert_refused_before_registry_login(*self.run_publisher("new", **identity))
 
-    def test_rejects_unmatched_source_refs_before_copy(self):
+    def test_rejects_ineligible_run_completion_before_login(self):
+        ineligible_runs = (
+            {"event": "pull_request"},
+            {"conclusion": "failure"},
+            {"head_repository": {"id": REPOSITORY_ID + 1}},
+            {"head_sha": OTHER_SOURCE},
+            {"path": ".github/workflows/other.yml"},
+            {"display_title": "Build v1.2.3"},
+            {"display_title": "v1.2.3/other"},
+        )
+        for run_overrides in ineligible_runs:
+            with self.subTest(run_overrides=run_overrides):
+                self.assert_refused_before_registry_login(*self.run_publisher("new", run_overrides=run_overrides))
+        self.assert_refused_before_registry_login(*self.run_publisher("new", event_action="requested"))
+
+    def test_requires_matching_published_release_before_login(self):
+        for scenario in ("missing-release", "draft-release", "wrong-release-tag", "unpublished-release"):
+            with self.subTest(scenario=scenario):
+                result, operations = self.run_publisher(scenario)
+                self.assertIn("github-release", operations)
+                self.assert_refused_before_registry_login(result, operations)
+
+    def test_refuses_upload_if_release_is_withdrawn_after_tag_preflight(self):
+        result, operations = self.run_publisher("withdrawn-release")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(
+            [operation for operation in operations if operation != "git"],
+            ["github-release", "login", "inspect-tag", "github-release"],
+        )
+
+    def test_rejects_unmatched_source_refs_before_login(self):
         for scenario in ("stale-main", "wrong-tag-ref"):
             with self.subTest(scenario=scenario):
                 result, operations = self.run_publisher(scenario)
                 self.assertIn("git", operations)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertNotIn("copy", operations)
+                self.assert_refused_before_registry_login(result, operations)
 
-    def test_rejects_unmatched_tested_config_before_copy(self):
-        result, operations = self.run_publisher("new", tested_config=OTHER_CONFIG)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertNotIn("copy", operations)
+    def test_rejects_unmatched_tested_config_before_login(self):
+        self.assert_refused_before_registry_login(*self.run_publisher("new", tested_config=OTHER_CONFIG))
 
     def test_refuses_denied_or_conflicting_registry_state(self):
         for scenario, operation in (

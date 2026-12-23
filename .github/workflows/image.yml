@@ -1,4 +1,6 @@
 name: Docker image
+# A release hands the version name, never a build artifact, to the main workflow.
+run-name: ${{ github.event_name == 'release' && github.ref_name || format('Check Docker image for {0}', github.ref_name) }}
 
 on:
   pull_request:
@@ -12,6 +14,7 @@ on:
       - tests/check_image.sh
       - tests/check_publish_image.py
       - .github/workflows/image.yml
+      - .github/workflows/publish-image.yml
   push:
     branches: [main]
     paths:
@@ -23,6 +26,7 @@ on:
       - tests/check_image.sh
       - tests/check_publish_image.py
       - .github/workflows/image.yml
+      - .github/workflows/publish-image.yml
   release:
     types: [published]
 
@@ -49,37 +53,14 @@ jobs:
         if: always()
         run: rm -rf -- "$RUNNER_TEMP/ponsonby"
 
-  publish:
-    name: Publish the tested version to GHCR
-    if: github.event_name == 'release' && github.event.action == 'published' && github.repository_id == '1507871327' && startsWith(github.ref, 'refs/tags/v')
-    concurrency:
-      group: ponsonby-image-${{ github.ref }}
-      cancel-in-progress: false
+  release:
+    name: Identify the published version
+    if: github.event_name == 'release' && github.event.action == 'published'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    permissions:
-      contents: read
-      packages: write
+    timeout-minutes: 2
+    permissions: {}
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-        with:
-          ref: refs/heads/main
-          persist-credentials: false
-      - name: Require a version tag at the current main commit
+      - name: Require a version tag
         run: |
           test "$GITHUB_REPOSITORY" = Void-Deck/Ponsonby
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           [[ $GITHUB_REF =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]
-      - name: Test the publisher and build a fresh verified image
-        run: |
-          python3 -I -B tests/check_publish_image.py
-          bash Scripts/build-image --stage "$RUNNER_TEMP/ponsonby"
-      - name: Publish and verify both manifest readbacks
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          python3 -I -B Scripts/publish-image "$RUNNER_TEMP/ponsonby/image" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Remove the staged files
-        if: always()
-        run: rm -rf -- "$RUNNER_TEMP/ponsonby"

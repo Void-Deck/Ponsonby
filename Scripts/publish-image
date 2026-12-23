@@ -14,7 +14,7 @@ import tempfile
 
 REPOSITORY = "Void-Deck/Ponsonby"
 PACKAGE = "ghcr.io/void-deck/ponsonby-server"
-VERSION_REF = re.compile(r"refs/tags/(v[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[0-9]+)?)")
+VERSION = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[0-9]+)?")
 
 
 def require(condition, message):
@@ -52,15 +52,37 @@ def registry(step, *args, password=None, missing_ok=False):
     raise SystemExit(f"GHCR {step} failed. Check registry state before trying again.")
 
 
-def publish(stage):
-    ref = os.environ["GITHUB_REF"]
-    source = os.environ["GITHUB_SHA"]
-    version = VERSION_REF.fullmatch(ref)
+def release_version(source):
     require(os.environ["GITHUB_REPOSITORY"] == REPOSITORY
             and os.environ["GITHUB_REPOSITORY_ID"] == "1507871327"
-            and os.environ["GITHUB_EVENT_NAME"] == "release"
-            and re.fullmatch("[0-9a-f]{40}", source)
-            and version and len(version[1]) <= 128, "Invalid release identity.")
+            and os.environ["GITHUB_EVENT_NAME"] == "workflow_run"
+            and os.environ["GITHUB_REF"] == "refs/heads/main"
+            and re.fullmatch("[0-9a-f]{40}", source), "Invalid publisher identity.")
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+    run = event["workflow_run"]
+    version = run["display_title"]
+    require(event["action"] == "completed" and run["conclusion"] == "success"
+            and run["event"] == "release" and run["path"] == ".github/workflows/image.yml"
+            and run["head_repository"]["id"] == 1507871327 and run["head_sha"] == source
+            and len(version) <= 128 and VERSION.fullmatch(version), "Invalid release run.")
+    return version
+
+
+def check_release(source, version, token):
+    check_source(source, f"refs/tags/{version}")
+    result = subprocess.run(
+        ["gh", "api", f"repos/{REPOSITORY}/releases/tags/{version}"],
+        env={**os.environ, "GH_TOKEN": token},
+        capture_output=True, timeout=30, check=True,
+    )
+    release = json.loads(result.stdout)
+    require(release["tag_name"] == version and release["draft"] is False
+            and release["published_at"], "The GitHub release is no longer published.")
+
+
+def publish(stage):
+    source = os.environ["GITHUB_SHA"]
+    version = release_version(source)
     token = os.environ.pop("GH_TOKEN")
     require(token, "Missing registry credential.")
     image_id = (stage.parent / "image-id").read_text(encoding="ascii").strip()
@@ -70,10 +92,10 @@ def publish(stage):
             and manifest["schemaVersion"] == 2 and manifest["config"]["digest"] == image_id,
             "Staged image differs from the tested image.")
     digest = "sha256:" + hashlib.sha256(raw).hexdigest()
-    tag = f"docker://{PACKAGE}:{version[1]}"
+    tag = f"docker://{PACKAGE}:{version}"
     by_digest = f"docker://{PACKAGE}@{digest}"
 
-    check_source(source, ref)
+    check_release(source, version, token)
     with tempfile.TemporaryDirectory(prefix="ponsonby-registry-") as workspace:
         authfile = str(Path(workspace) / "auth.json")
         registry("login", "login", "--authfile", authfile, "--username",
@@ -82,14 +104,14 @@ def publish(stage):
         inspect = ["inspect", "--raw", "--authfile", authfile]
         current = registry("tag lookup", *inspect, tag, missing_ok=True)
         if current is None:
-            check_source(source, ref)
+            check_release(source, version, token)
             registry("upload", "copy", "--preserve-digests", "--dest-authfile",
                      authfile, f"dir:{stage}", tag)
             current = registry("tag readback", *inspect, tag)
         require(current == raw, "The version tag does not match the tested manifest.")
         require(registry("digest readback", *inspect, by_digest) == raw,
                 "The digest does not match the tested manifest.")
-    print(f"Verified {PACKAGE}:{version[1]} at {source}")
+    print(f"Verified {PACKAGE}:{version} at {source}")
     print(f"{PACKAGE}@{digest}")
 
 

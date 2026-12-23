@@ -43,12 +43,18 @@ offline command doubles. No image moves between jobs.
 To release an approved commit, a maintainer publishes a GitHub Release in
 the upstream repository. Use a tag such as `v1.2.3` or `v1.2.3-rc.1` at
 the current tip of `main`. A tag push alone does not publish an image.
-The release job starts from `main`, checks the event commit, rebuilds and
-tests the image, and stages its platform manifest on the same runner.
-Only this job receives permission to write packages.
+The release event runs a read-only job. Its run title carries the tag.
+The [publishing workflow](../../.github/workflows/publish-image.yml) runs
+from the default branch after that job succeeds. It accepts only a release
+run for this repository at the current `main` commit. It checks out that
+commit independently, rebuilds and tests the image, then stages its
+platform manifest on the same runner. Only the publishing job has
+permission to write packages. The registry token is passed only to the
+publication step.
 
-The [publisher](../../Scripts/publish-image) rechecks the live tag and
-`main` and publishes to `ghcr.io/void-deck/ponsonby-server` under the
+The [publisher](../../Scripts/publish-image) verifies the published
+GitHub Release, its tag and `main` before login and again before a new
+upload. It publishes to `ghcr.io/void-deck/ponsonby-server` under the
 exact version tag. It does not move `latest`. It compares the remote
 manifest bytes by tag and by digest with the tested export. A matching
 tag can be verified again. A different manifest or an uncertain registry
@@ -56,8 +62,16 @@ response stops the job. Check the remote version and digest before
 retrying. Rebuilding the same source can produce different image bytes.
 Only this workflow should write those tags.
 
+### First release
+
+Confirm that the new package name belongs to this project and that the
+repository can create packages. If the package already exists, check this
+repository's read and write access. A new GHCR package starts private by
+default. A denied lookup or unrecognized registry response stops publication.
+Resolve access with the package owner before retrying. Do not repurpose the
+older package used for upgrades.
+
 Check the job summary for the verified digest. Record it in the release
-notes with a link to the source commit. Confirm the package visibility
-and a pull by digest before announcing availability. The first public
-release needs a separate visibility decision. Do not change the visibility
-of the older package used for upgrades.
+notes with a link to the source commit. Before announcing availability,
+obtain separate approval for public visibility on the new package and
+verify an anonymous pull by digest.

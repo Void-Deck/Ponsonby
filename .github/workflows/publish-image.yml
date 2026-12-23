@@ -1,0 +1,53 @@
+name: Publish Docker image
+
+# GitHub loads this workflow from the default branch, independently of the
+# triggering release. Never load code, caches or artifacts from that run.
+on:
+  workflow_run:
+    workflows: [Docker image]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  publish:
+    name: Publish the tested version to GHCR
+    if: >-
+      github.repository_id == '1507871327' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.workflow_run.event == 'release' &&
+      github.event.workflow_run.path == '.github/workflows/image.yml' &&
+      github.event.workflow_run.head_repository.id == 1507871327 &&
+      github.event.workflow_run.head_sha == github.sha &&
+      github.event.workflow_run.conclusion == 'success'
+    concurrency:
+      group: ponsonby-image-${{ github.event.workflow_run.display_title }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check the trusted checkout
+        run: |
+          test "$GITHUB_REPOSITORY" = Void-Deck/Ponsonby
+          test "$GITHUB_REF" = refs/heads/main
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Test the publisher and build a fresh verified image
+        run: |
+          python3 -I -B tests/check_publish_image.py
+          bash Scripts/build-image --stage "$RUNNER_TEMP/ponsonby"
+      - name: Publish and verify both manifest readbacks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 -I -B Scripts/publish-image "$RUNNER_TEMP/ponsonby/image" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Remove the staged files
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/ponsonby"
