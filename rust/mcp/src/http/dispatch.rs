@@ -262,7 +262,14 @@ impl Endpoint {
             .map_err(|_| Failure::Unavailable)?;
         // Finish an accepted revocation even when only the receiver has closed.
         let now = (self.now)().ok_or(Failure::Unavailable)?;
-        match issuer.revoke(request, key, &self.grants, &self.sessions, now) {
+        match issuer.revoke_bound(
+            request,
+            key,
+            &self.grants,
+            &self.sessions,
+            now,
+            Some(&self.config.mail_key),
+        ) {
             RevocationReply::Ok => send
                 .try_send(Response::new(Full::default()))
                 .map_err(|_| Failure::Unavailable),
@@ -289,19 +296,47 @@ impl Endpoint {
                 (self.now)()
             }
         };
-        let access = self
-            .issuer()
-            .verify(&[token], now().ok_or(Failure::Unauthorized)?)
-            .ok_or(Failure::Unauthorized)?;
-        let session = access
-            .bind(self.inbox(), &now)
-            .ok_or(Failure::Unauthorized)?;
+        let mut inbox = self.inbox();
+        let mut provider = self.provider();
+        let account;
+        let instant = now().ok_or(Failure::Unauthorized)?;
+        let access = if self.sessions.is_server() {
+            let (subject, access) = self
+                .issuer()
+                .verify_account(&[token], instant)
+                .ok_or(Failure::Unauthorized)?;
+            account = self
+                .grants
+                .with_current(|snapshot| {
+                    self.sessions.account_for_access(
+                        &access.id,
+                        snapshot.revision,
+                        &self.config.mail_key,
+                        || now().unwrap_or(0),
+                    )
+                })
+                .map_err(|_| Failure::Unavailable)?
+                .map_err(|_| Failure::Unavailable)?
+                .filter(|a| a.subject == subject)
+                .ok_or(Failure::Unauthorized)?;
+            // Use a single authenticated record for both the IMAP login and
+            // the associated data on every opaque message and cursor.
+            inbox.scope.owner_id = &account.subject;
+            inbox.scope.mailbox_id = &account.subject;
+            provider.username = &account.mailbox;
+            provider.password = &account.password;
+            access
+        } else {
+            self.issuer()
+                .verify(&[token], instant)
+                .ok_or(Failure::Unauthorized)?
+        };
+        let session = access.bind(inbox, &now).ok_or(Failure::Unauthorized)?;
         if headers.contains_key(header::CONTENT_ENCODING) {
             return Err(Failure::Invalid);
         }
         let version = validate_media(headers)?;
         let body = collect(body)?;
-        let provider = self.provider();
         let drafts = self.drafts();
         let target = session.existing_calendar_target();
         let calendar = match &target {

@@ -43,10 +43,9 @@ Keep that terminal open until setup finishes.</p>
 def registration(host, client, token, message=""):
     notice = f'<p role="alert">{escape(message)}</p>' if message else ""
     issuer, mcp = escape(host.issuer), escape(host.mcp)
-    return page("Connect one mailbox", f"""
-{notice}<p>The mailbox holder signs in through Mailcow and approves access
-separately. The provider of a connected assistant can receive any content
-its tools return.</p>
+    return page("Connect a Mailcow server", f"""
+{notice}<p>Each person signs in through Mailcow, then chooses what their
+assistant may read from their inbox.</p>
 <form method="post" action="/install" autocomplete="off">
 <input type="hidden" name="token" value="{token}">
 <fieldset><legend>1. Register Ponsonby in Mailcow</legend>
@@ -57,13 +56,9 @@ autocapitalize="none" spellcheck="false"><small>Use the DNS name on its HTTPS an
 <label>Mailcow OAuth client ID<input name="client_id" required spellcheck="false"></label>
 <label>Mailcow OAuth client secret<input name="client_secret" type="password" required autocomplete="off"></label>
 </fieldset>
-<fieldset><legend>2. Choose the mailbox</legend>
-<label>Mailbox login<input name="mailbox" type="email" placeholder="assistant@example.org"
-required autocapitalize="none" spellcheck="false"><small>This mailbox also signs in to approve access.</small></label>
-<label>IMAP app password<input name="password" type="password" required autocomplete="off">
-<small>Generate an app password with IMAP access for this mailbox.
-Keep the regular login password in Mailcow.</small></label>
-<p>Choose the maximum inbox access. Leave both off to connect without reading mail.</p>
+<fieldset><legend>2. Set inbox permission limits</legend>
+<p>Choose which permissions people may grant when they connect. Both start off.
+The assistant’s provider can receive data returned by its tools.</p>
 <label><input type="checkbox" name="listing">List messages
 <small>Includes message references, sender, subject, received time and read state.</small></label>
 <label><input type="checkbox" name="body">Read message text
@@ -79,8 +74,8 @@ Ponsonby to your assistant after setup.</p>
 <small>Use the default for ChatGPT or enter your client’s exact HTTPS callback.</small></label>
 <label><input type="checkbox" name="saved" required>I saved the client ID and secret.</label>
 </fieldset>
-<p>Ponsonby will check Mailcow’s TLS certificates and IMAP login before
-saving credentials on this server. Startup may take a few minutes.</p>
+<p>Ponsonby will check Mailcow’s HTTPS and IMAPS certificates before
+saving this registration. Startup may take a few minutes.</p>
 <button value="allow">Verify and start Ponsonby</button></form>""")
 
 
@@ -89,6 +84,7 @@ def success(host):
 <p>The four services are healthy. Add this MCP server in your assistant
 with OAuth and the client ID and secret you saved.</p>
 <dl><dt>MCP server URL</dt><dd><code>https://{escape(host.mcp)}/mcp</code></dd></dl>
-<p>Sign in as the mailbox holder and review <strong>Allow access</strong>.
+<p>Sign in through Mailcow and review <strong>Allow access</strong>.
+If asked for inbox access, enter your dedicated IMAP app password on this sign-in site.
 This first sign-in tests the public routes and Mailcow OAuth registration.</p>
 <p>Setup has closed. You can close this tab and the SSH tunnel.</p>""")

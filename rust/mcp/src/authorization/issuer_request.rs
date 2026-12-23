@@ -72,7 +72,7 @@ impl<'a> IssuerRequest<'a> {
     }
 }
 
-pub(super) fn form_fields<'a>(
+pub(crate) fn form_fields<'a>(
     content_type: &str,
     body: &'a [u8],
 ) -> Option<BTreeMap<Cow<'a, str>, Cow<'a, str>>> {

@@ -106,7 +106,7 @@ impl BrowserProof<'_> {
         self.seal_fields(holder, "consent", fields)
     }
 
-    fn seal_fields(
+    pub(super) fn seal_fields(
         &self,
         holder: &str,
         phase: &str,

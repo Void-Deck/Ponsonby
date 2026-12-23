@@ -17,10 +17,40 @@ use std::fmt::Write;
 use url::Url;
 
 use super::GrantMutationError;
+use crate::session_ledger::SERVER_HOLDER;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "u8")]
+enum InstallationSchema {
+    #[default]
+    Mailbox,
+    Server,
+}
+
+impl TryFrom<u8> for InstallationSchema {
+    type Error = &'static str;
+
+    fn try_from(version: u8) -> Result<Self, Self::Error> {
+        match version {
+            2 => Ok(Self::Server),
+            _ => Err("Unsupported installation schema."),
+        }
+    }
+}
+
+// The legacy schema requires these fields and the server schema omits them.
+// In either schema a field explicitly set to null is malformed.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    input: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(input).map(Some)
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InstallationIdentity {
+    #[serde(default)]
+    schema: InstallationSchema,
     pub(crate) owner_id: String,
     pub(crate) connection_id: String,
     pub(crate) mailbox_id: String,
@@ -31,9 +61,11 @@ pub struct InstallationIdentity {
     pub(crate) imap_host: String,
     pub(crate) imap_port: u16,
     pub(crate) imap_server_name: String,
-    pub(crate) mailbox: String,
+    #[serde(default, deserialize_with = "present")]
+    mailbox: Option<String>,
     pub(crate) mailcow_origin: String,
-    mailcow_owner: String,
+    #[serde(default, deserialize_with = "present")]
+    mailcow_owner: Option<String>,
     pub(crate) mailcow_client_id: String,
     pub(crate) redirect_uri: String,
     signing_key_fingerprint: String,
@@ -47,10 +79,20 @@ impl InstallationIdentity {
         &self.mailbox_id
     }
     pub fn mailbox(&self) -> &str {
-        &self.mailbox
+        match self.schema {
+            InstallationSchema::Mailbox => self.mailbox.as_deref().unwrap_or_default(),
+            InstallationSchema::Server => SERVER_HOLDER,
+        }
     }
     pub fn mailcow_owner(&self) -> &str {
-        &self.mailcow_owner
+        match self.schema {
+            InstallationSchema::Mailbox => self.mailcow_owner.as_deref().unwrap_or_default(),
+            InstallationSchema::Server => SERVER_HOLDER,
+        }
+    }
+
+    pub fn is_server_wide(&self) -> bool {
+        self.schema == InstallationSchema::Server
     }
 
     pub fn bindings(&self) -> Option<StoreBindings> {
@@ -60,8 +102,22 @@ impl InstallationIdentity {
     }
 
     fn store_binding(&self) -> Option<String> {
+        let domain = match self.schema {
+            InstallationSchema::Mailbox => {
+                if self.mailbox() == SERVER_HOLDER || self.mailcow_owner() == SERVER_HOLDER {
+                    return None;
+                }
+                "ponsonby/inbox-grant/v1"
+            }
+            InstallationSchema::Server => {
+                if self.mailbox.is_some() || self.mailcow_owner.is_some() {
+                    return None;
+                }
+                "ponsonby/inbox-grant/v2"
+            }
+        };
         if [
-            &self.owner_id,
+            self.owner_id.as_str(),
             &self.connection_id,
             &self.mailbox_id,
             &self.issuer,
@@ -70,9 +126,9 @@ impl InstallationIdentity {
             &self.client_id,
             &self.imap_host,
             &self.imap_server_name,
-            &self.mailbox,
+            self.mailbox(),
             &self.mailcow_origin,
-            &self.mailcow_owner,
+            self.mailcow_owner(),
             &self.mailcow_client_id,
             &self.redirect_uri,
         ]
@@ -98,7 +154,7 @@ impl InstallationIdentity {
             return None;
         }
         hash(&json!([
-            "ponsonby/inbox-grant/v1",
+            domain,
             self.owner_id,
             self.connection_id,
             self.mailbox_id,
@@ -110,10 +166,10 @@ impl InstallationIdentity {
             self.imap_host,
             self.imap_port,
             self.imap_server_name,
-            self.mailbox,
+            self.mailbox(),
             "mailcow",
             self.mailcow_origin,
-            self.mailcow_owner,
+            self.mailcow_owner(),
             self.mailcow_client_id,
             self.redirect_uri,
         ]))

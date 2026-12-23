@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use rusqlite::{Transaction, params};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use super::{
+    Account, AccountApproval, AccountDecision, AccountKeys, AccountReview, AccountReviewCheck,
+    Permissions, valid_mailbox, valid_password,
+};
+use crate::{
+    authorization::AuthorizationRequest,
+    session_ledger::{
+        LedgerUnavailable,
+        connection::{Connection, Offer, nonce},
+        pending::{self, BrowserProof},
+        sha256_hex,
+    },
+};
+
+const PHASE: &str = "account-consent";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewOffer {
+    request: Offer,
+    mailbox: String,
+    subject: Option<String>,
+    expires: i64,
+}
+
+impl Connection<'_> {
+    pub(crate) fn begin_account_review(
+        &self,
+        login: &BrowserProof<'_>,
+        request: &AuthorizationRequest<'_>,
+        expires: i64,
+        mailbox: &str,
+    ) -> Result<Option<AccountReview>, LedgerUnavailable> {
+        let keys = self.account_keys()?;
+        if !valid_mailbox(mailbox) {
+            return Err(LedgerUnavailable);
+        }
+        let offer = Offer::new(request, self.revision);
+        if !self.matches(&offer) {
+            return Ok(None);
+        }
+
+        let cookie = nonce()?;
+        let state = self.state(login.state)?;
+        let original = sha256_hex(login.token.as_bytes())?;
+        let holder = &self.ledger.holder;
+        self.ledger.file.write_request(holder, |db| {
+            let now = self.clock()?;
+            pending::purge_expired(db, now)?;
+            if !self.is_login_current(db, &state, &original, expires, now)? {
+                return Ok(None);
+            }
+            keys.verify_installation(db)?;
+            let subject = Account::by_mailbox(db, &keys, mailbox)?.map(|account| account.subject);
+            let has_credential = subject.is_some();
+            let proof = BrowserProof {
+                state: login.state,
+                token: &cookie,
+            };
+            let csrf = proof.csrf()?;
+            let sealed = proof.seal_fields(
+                holder,
+                PHASE,
+                vec![json!(ReviewOffer {
+                    request: offer,
+                    mailbox: mailbox.to_owned(),
+                    subject,
+                    expires,
+                })],
+            )?;
+            let now = self.clock()?;
+            if expires <= now {
+                return Ok(None);
+            }
+            let changed = db.execute(
+                "UPDATE browser_authorization SET browser_hash=?, request=?
+                 WHERE state_hash=? AND browser_hash=? AND request IS NULL AND expires_at=?",
+                params![self.cookie(&cookie)?, sealed, state, original, expires],
+            )?;
+            Ok((changed == 1).then_some(AccountReview {
+                cookie,
+                csrf,
+                remaining: expires - now,
+                has_credential,
+            }))
+        })
+    }
+
+    pub(crate) fn inspect_account_review(
+        &self,
+        proof: &BrowserProof<'_>,
+    ) -> Result<Option<AccountReviewCheck>, LedgerUnavailable> {
+        let keys = self.account_keys()?;
+        self.ledger.file.read(&self.ledger.holder, |db| {
+            let now = self.clock()?;
+            let state = self.state(proof.state)?;
+            let Some((offer, review_hash, expiry)) = self.account_review(db, proof, &state, now)?
+            else {
+                return Ok(None);
+            };
+            if offer.request.revision != self.revision {
+                return Ok(None);
+            }
+            keys.verify_installation(db)?;
+            let account = Account::by_mailbox(db, &keys, &offer.mailbox)?;
+            if !offer.matches_account(account.as_ref()) || expiry <= self.clock()? {
+                return Ok(None);
+            }
+            self.ledger.file.verify_connection(db)?;
+            Ok(Some(AccountReviewCheck {
+                mailbox: offer.mailbox,
+                password: account.map(|account| account.credential.password),
+                review_hash,
+            }))
+        })
+    }
+
+    pub(crate) fn decide_account(
+        &self,
+        proof: &BrowserProof<'_>,
+        decision: Option<(&AccountReviewCheck, AccountApproval<'_>)>,
+    ) -> Result<Option<AccountDecision>, LedgerUnavailable> {
+        let keys = self.account_keys()?;
+        let approving = decision.is_some();
+        self.ledger.file.write_checked(
+            &self.ledger.holder,
+            || approving,
+            |db| {
+                let now = self.clock()?;
+                pending::purge_expired(db, now)?;
+                let state = self.state(proof.state)?;
+                let Some((offer, review_hash, expiry)) =
+                    self.account_review(db, proof, &state, now)?
+                else {
+                    return Ok(None);
+                };
+                if db.execute(
+                    "DELETE FROM browser_authorization WHERE state_hash=?",
+                    [state],
+                )? != 1
+                {
+                    return Err(LedgerUnavailable);
+                }
+                let Some((checked, approval)) = decision else {
+                    return Ok(Some(AccountDecision {
+                        code: None,
+                        state: offer.request.downstream,
+                    }));
+                };
+
+                let valid_review =
+                    checked.review_hash == review_hash && offer.request.revision == self.revision;
+                let allowed = (approval.list || approval.body)
+                    && (!approval.body || self.grants.can_open_body())
+                    && (!approval.list || self.grants.can_list());
+                if !valid_review || !allowed {
+                    return Ok(None);
+                }
+                keys.verify_installation(db)?;
+                let prior = Account::by_mailbox(db, &keys, &offer.mailbox)?;
+                let now = self.clock()?;
+                if !offer.matches_account(prior.as_ref()) || expiry <= now {
+                    return Ok(None);
+                }
+                let subject = match approval.password {
+                    Some(password) if valid_password(password) => {
+                        Account::install(db, &keys, offer.mailbox, password, prior)?
+                    }
+                    Some(_) => return Ok(None),
+                    None => {
+                        let Some(prior) = prior else {
+                            return Ok(None);
+                        };
+                        prior.subject
+                    }
+                };
+                let permissions = Permissions {
+                    list: approval.list,
+                    body: approval.body,
+                };
+                let code =
+                    self.issue_account_code(db, &keys, now, &offer.request, subject, permissions)?;
+                Ok(Some(AccountDecision {
+                    code: Some(code),
+                    state: offer.request.downstream,
+                }))
+            },
+        )
+    }
+
+    pub(super) fn account_keys(&self) -> Result<AccountKeys, LedgerUnavailable> {
+        if !self.ledger.is_server() {
+            return Err(LedgerUnavailable);
+        }
+        AccountKeys::derive(&self.ledger.holder, self.mail_key)
+    }
+
+    fn account_review(
+        &self,
+        db: &Transaction<'_>,
+        proof: &BrowserProof<'_>,
+        state: &str,
+        now: i64,
+    ) -> Result<Option<(ReviewOffer, String, i64)>, LedgerUnavailable> {
+        let Some(mut record) = self.review_record(db, proof, state, now)? else {
+            return Ok(None);
+        };
+        let review_hash = sha256_hex(&record.sealed)?;
+        let clear = proof.open(&self.ledger.holder, PHASE, &mut record.sealed)?;
+        let [offer]: [ReviewOffer; 1] =
+            serde_json::from_slice(clear).map_err(|_| LedgerUnavailable)?;
+        if offer.expires != record.expires_at {
+            return Err(LedgerUnavailable);
+        }
+        if !self.matches(&offer.request) || !valid_mailbox(&offer.mailbox) {
+            return Ok(None);
+        }
+        Ok(Some((offer, review_hash, record.expires_at)))
+    }
+}
+
+impl ReviewOffer {
+    fn matches_account(&self, account: Option<&Account>) -> bool {
+        self.subject.as_deref() == account.map(|account| account.subject.as_str())
+    }
+}

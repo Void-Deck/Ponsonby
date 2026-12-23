@@ -14,8 +14,13 @@ Ponsonby enforces permissions. The test programs use local servers. Keep real
 mailbox credentials out of the tests.
 
 This is a **source preview**. You can also [download the Docker image](#docker-image).
-For a new direct HTTPS installation, follow the [first-time setup guide](deploy/first_install/README.md).
-The preview connects one Mailcow mailbox for read-only inbox access.
+For a new direct HTTPS installation, build the image from this checkout
+and follow the [first-time setup guide](deploy/first_install/README.md).
+The earlier `v0.1.0-rc.1` image predates this setup flow.
+One server can connect multiple Mailcow accounts. Each person signs in through Mailcow
+and chooses whether their app can list messages, open message text, or both.
+On first connection, enter a dedicated IMAP app password on Ponsonby’s consent page.
+Keep it out of the assistant chat. This setup only offers read-only inbox access.
 It requires Linux AMD64, Docker Compose, Traefik and a private network to Mailcow.
 Existing installations should keep their current upgrade procedure.
 

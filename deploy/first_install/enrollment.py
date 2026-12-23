@@ -5,7 +5,6 @@ from dataclasses import dataclass, field
 import hashlib
 import io
 import json
-import re
 import secrets
 import subprocess
 import tarfile
@@ -19,9 +18,7 @@ FIELDS = ["from", "subject", "receivedAt", "read"]
 
 
 @dataclass(frozen=True, repr=False)
-class Mailbox:
-    address: str
-    password: str
+class MailcowRegistration:
     client_id: str
     client_secret: str
     listing: bool
@@ -29,13 +26,12 @@ class Mailbox:
     redirect: str = CALLBACK
 
     def validate(self):
-        for value in (self.address, self.client_id, self.client_secret, self.password, self.redirect):
+        for value in (self.client_id, self.client_secret, self.redirect):
             if (not value.strip() or len(value.encode()) > 1024 or
                     any(not c.isprintable() for c in value)):
                 raise ValueError("Use single-line values for all registration fields.")
-        if (not re.fullmatch(r"[^@*\s]+@[^@*\s]+", self.address)
-                or ":" in self.client_id or self.address != self.address.lower()):
-            raise ValueError("Check the Mailcow client ID and use the lowercase mailbox login.")
+        if ":" in self.client_id:
+            raise ValueError("Check the Mailcow OAuth client ID.")
         try:
             url = urlsplit(self.redirect)
             if url.hostname == "chatgpt.com" and self.redirect != CALLBACK:
@@ -83,9 +79,9 @@ class Registration:
     body: bool
 
     @classmethod
-    def generate(cls, host: Host, mailbox: Mailbox, client: Client | None = None):
+    def generate(cls, host: Host, mailcow: MailcowRegistration, client: Client | None = None):
         host.validate()
-        mailbox.validate()
+        mailcow.validate()
         client = client or Client()
         private = _openssl("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072")
         public = _openssl("pkey", "-pubout", data=private)
@@ -95,14 +91,14 @@ class Registration:
         oauth = {
             "issuer": f"https://{host.issuer}", "resource": f"https://{host.mcp}/mcp",
             "clientId": client.identifier, "subject": secrets.token_urlsafe(32),
-            "redirectUri": mailbox.redirect, "mailcowOrigin": f"https://{host.mailcow}",
-            "mailcowOwner": mailbox.address, "mailcowClientId": mailbox.client_id,
+            "redirectUri": mailcow.redirect, "mailcowOrigin": f"https://{host.mailcow}",
+            "mailcowClientId": mailcow.client_id,
         }
         imap = {"host": "127.0.0.1", "port": 1993, "servername": host.mailcow}
         config = {
-            **ids, "stateDir": f"{ROOT}/grants", "anchorDir": f"{ROOT}/anchor",
+            "schema": 2, **ids, "stateDir": f"{ROOT}/grants", "anchorDir": f"{ROOT}/anchor",
             "keyFile": f"{ROOT}/key/grant.key",
-            "imap": {**imap, "user": mailbox.address, "passwordFile": f"{ROOT}/reader/imap-password"},
+            "imap": imap,
             "oauth": {
                 **oauth, "mode": "mailcow", "stateDir": f"{ROOT}/sessions",
                 "mailcowConnect": {"host": "127.0.0.1", "port": 1443},
@@ -117,23 +113,23 @@ class Registration:
             "uid": 62070, "grantDir": config["stateDir"], "anchorDir": config["anchorDir"],
             "sessionDir": config["oauth"]["stateDir"], "grantKey": list(key),
             "enrollment": {
-                **ids, **oauth, "mailbox": mailbox.address,
+                "schema": 2, **ids, **oauth,
                 "imapHost": imap["host"], "imapPort": imap["port"], "imapServerName": host.mailcow,
                 "signingKeyFingerprint": hashlib.sha256(der).hexdigest(),
             },
         }
-        selection = {"listEnabled": mailbox.listing, "plainTextBody": mailbox.body,
-                     "listFields": FIELDS if mailbox.listing else []}
+        selection = {"listEnabled": mailcow.listing, "plainTextBody": mailcow.body,
+                     "listFields": FIELDS if mailcow.listing else []}
         payload = _archive({
             "config.json": json.dumps(config).encode(), "owner.json": json.dumps(owner).encode(),
             "grant.key": key, "issuer.pem": public, "issuer-private.pem": private,
-            "client-secret": client.secret.encode(), "mailcow-client-secret": mailbox.client_secret.encode(),
-            "imap-password": mailbox.password.encode(), "access.json": json.dumps(selection).encode(),
+            "client-secret": client.secret.encode(), "mailcow-client-secret": mailcow.client_secret.encode(),
+            "access.json": json.dumps(selection).encode(),
         })
-        return cls(client, payload, mailbox.listing, mailbox.body)
+        return cls(client, payload, mailcow.listing, mailcow.body)
 
     def check(self, stack: Stack):
-        # Prove TLS to the selected Mailcow name, then authenticate IMAP in disposable storage.
+        # Prove TLS on both routes in disposable storage before saving the registration.
         receipt = stack.run_private(_STAGE + _BOOTSTRAP + _PROVIDERS, self.payload, temporary=True)
         if receipt != b'{"status":"providers-verified"}\n':
             raise SetupError("Mailcow verification was incomplete.")
@@ -166,7 +162,7 @@ done
 tar -xmf - -C /work
 cat /work/config.json > config/config.json
 cat /work/grant.key > key/grant.key
-for file in issuer.pem issuer-private.pem client-secret mailcow-client-secret imap-password; do
+for file in issuer.pem issuer-private.pem client-secret mailcow-client-secret; do
     cat "/work/$file" > "reader/$file"
 done
 stage=/opt/ponsonby/ponsonby-stage
@@ -180,5 +176,5 @@ sed "s/^{/{\"expectedRevision\":\"$revision\",/" /work/access.json > /work/chang
 """
 _READBACK = '"$stage" owner-installed "$PWD" doctor-local'
 _PROVIDERS = """
-"$stage" verify-upgrade "$PWD" --providers /run/ponsonby-mail-link /etc/ssl/certs/ca-certificates.crt
+"$stage" verify-server-install "$PWD" /run/ponsonby-mail-link /etc/ssl/certs/ca-certificates.crt
 """

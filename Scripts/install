@@ -27,6 +27,7 @@ def options():
     parser.add_argument("--mail-network", required=True, help="existing restricted Mailcow client bridge")
     parser.add_argument("--imaps", default="dovecot-mailcow", help="IMAPS service alias on the client bridge")
     parser.add_argument("--https", default="nginx-mailcow", help="HTTPS service alias on the client bridge")
+    parser.add_argument("--image", required=True, help="full local image ID or immutable public server package digest")
     parser.add_argument("--entrypoint", default="websecure", help="Traefik HTTPS entry point")
     parser.add_argument("--resolver", default="", help="optional Traefik certificate resolver")
     return Host(mailcow="", **vars(parser.parse_args()))

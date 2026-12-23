@@ -196,6 +196,7 @@ async fn serve(launch: Launch) -> Result<(), &'static str> {
 
 enum Service {
     Upgrade(Vec<OsString>),
+    VerifyServerInstall(Vec<OsString>),
     Reader(Launch),
     Provider(PathBuf),
 }
@@ -212,6 +213,7 @@ fn targets() -> Option<MailcowLink> {
 async fn run_service(service: Service) -> Result<(), &'static str> {
     match service {
         Service::Upgrade(args) => owner::verify_upgrade(args).await,
+        Service::VerifyServerInstall(args) => owner::verify_server_install(args).await,
         Service::Reader(launch) => serve(launch).await,
         Service::Provider(path) => {
             let uid = settings::current_uid().ok_or("Mailcow link identity is unavailable.")?;
@@ -233,6 +235,7 @@ fn run() -> Result<(), &'static str> {
         Some("owner-installed") => owner::INSTALLED_REFUSED,
         Some("revoke-installed") => owner::REVOCATION_REFUSED,
         Some("verify-upgrade") => owner::UPGRADE_REFUSED,
+        Some("verify-server-install") => owner::SERVER_INSTALL_REFUSED,
         Some("verify-installed") => owner::ENROLLMENT_REFUSED,
         _ => "The private command failed.",
     };
@@ -241,6 +244,9 @@ fn run() -> Result<(), &'static str> {
         Some(mode) if mode == "verify-installed" => return owner::verify_installed(args),
         Some(mode) if mode == "revoke-installed" => return owner::revoke_installed(args),
         Some(mode) if mode == "verify-upgrade" => Some(Service::Upgrade(args.collect())),
+        Some(mode) if mode == "verify-server-install" => {
+            Some(Service::VerifyServerInstall(args.collect()))
+        }
         Some(mode) if mode == "serve-installed" => Launch::installed(args).map(Service::Reader),
         Some(mode) if mode == "owner-installed" => return owner::installed(args),
         Some(mode) if mode == "owner" => return owner::run(args),
@@ -257,6 +263,7 @@ fn run() -> Result<(), &'static str> {
         .build()
         .map_err(|_| match &launch {
             Service::Upgrade(_) => owner::UPGRADE_REFUSED,
+            Service::VerifyServerInstall(_) => owner::SERVER_INSTALL_REFUSED,
             Service::Reader(_) | Service::Provider(_) => {
                 "The private service runtime could not start."
             }

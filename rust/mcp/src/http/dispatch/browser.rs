@@ -3,6 +3,7 @@
 //! A trusted browser registration is optional. Never build redirect or
 //! provider destinations from Host, Origin or forwarded headers.
 
+mod account;
 mod calendar;
 mod page;
 
@@ -48,7 +49,7 @@ use tokio::sync::mpsc::Sender;
 pub(in crate::http) struct Registration {
     pub(super) redirect_uri: String,
     #[serde(default, rename = "allowPrivateFolders")]
-    can_offer_private_folders: bool,
+    pub(in crate::http) can_offer_private_folders: bool,
     pub(in crate::http) origin: String,
     client_id: String,
     client_secret: String,
@@ -218,18 +219,23 @@ impl Endpoint {
             (&Method::POST, "/authorize") if uri.query().is_none() => {
                 let cookies = cookies(headers)?;
                 let bytes = collect(body)?.into_bytes();
-                let submission = ConsentPost {
+                let post = ConsentPost {
                     cookies: &cookies,
                     origins: &[one(headers, header::ORIGIN)?],
                     content_types: &[one(headers, header::CONTENT_TYPE)?],
                     body: &bytes,
+                };
+                if self.sessions.is_server() {
+                    let reply = self.account_consent(reg, post, send)?;
+                    return send.try_send(reply).map_err(|_| Unavailable);
                 }
-                .parse_with_calendar_review(&self.config.issuer, |proof, id| {
-                    self.calendar_probe(reg, send, |connection| {
-                        connection.calendar_switch_required(proof, id)
+                let submission = post
+                    .parse_with_calendar_review(&self.config.issuer, |proof, id| {
+                        self.calendar_probe(reg, send, |connection| {
+                            connection.calendar_switch_required(proof, id)
+                        })
                     })
-                })
-                .ok_or(Invalid)?;
+                    .ok_or(Invalid)?;
                 let state = submission.state();
                 let proof = BrowserProof {
                     state,
@@ -409,17 +415,53 @@ impl Endpoint {
             client_secret: &reg.client_secret,
             mailbox: &self.config.mailbox,
         };
+        let state = &callback.state;
+        let proof = BrowserProof {
+            state,
+            token: matching_cookie(state, cookies).ok_or(Invalid)?,
+        };
+        if self.sessions.is_server() {
+            let mailbox = match tokio::runtime::Handle::current()
+                .block_on(provider.active_mailbox(&code, &verifier))
+            {
+                Err(_) => return denied("temporarily_unavailable"),
+                Ok(None) => return denied("access_denied"),
+                Ok(Some(mailbox)) => mailbox,
+            };
+            let _writer = self.issuer_writer.lock().map_err(|_| Unavailable)?;
+            if !reply_open(send) {
+                return Err(Unavailable);
+            }
+            return self
+                .grants
+                .with_current_record(|snapshot, drafts| {
+                    let connection = reg.connection(self, client, &snapshot, drafts);
+                    let review = connection
+                        .begin_account_review(
+                            &proof,
+                            &callback.request,
+                            callback.expires_at,
+                            &mailbox,
+                        )
+                        .map_err(|_| Unavailable)?
+                        .ok_or(Invalid)?;
+                    page::account(
+                        &self.config,
+                        &connection.grants,
+                        state,
+                        review,
+                        &mailbox,
+                        callback.request.scope() == crate::session_ledger::OFFLINE,
+                    )
+                })
+                .map_err(|_| Unavailable)?;
+        }
         match tokio::runtime::Handle::current().block_on(provider.matches_holder(&code, &verifier))
         {
             Err(_) => return denied("temporarily_unavailable"),
             Ok(false) => return denied("access_denied"),
             Ok(true) => {}
         }
-        let state = &callback.state;
-        let proof = BrowserProof {
-            state,
-            token: matching_cookie(state, cookies).ok_or(Invalid)?,
-        };
         let calendar_current = || {
             self.calendar_probe(reg, send, |connection| {
                 connection.can_offer_calendar(&proof, callback.expires_at)

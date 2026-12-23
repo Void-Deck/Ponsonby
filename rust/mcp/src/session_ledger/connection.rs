@@ -36,7 +36,7 @@ use crate::{
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{
-    Deserialize, Deserializer,
+    Deserialize, Deserializer, Serialize,
     de::{self, Error as _, IgnoredAny, SeqAccess, Visitor},
 };
 use std::{collections::BTreeMap, fmt};
@@ -75,14 +75,30 @@ pub(crate) struct ConsentEvidence {
 }
 
 // Ponsonby appends the draft, task and mail offers after these seven slots.
-struct Offer {
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Offer {
     client: String,
     uri: String,
-    challenge: String,
+    pub(super) challenge: String,
     resource: String,
-    scope: String,
-    downstream: Option<String>,
-    revision: String,
+    pub(super) scope: String,
+    pub(super) downstream: Option<String>,
+    pub(super) revision: String,
+}
+
+impl Offer {
+    pub(super) fn new(request: &AuthorizationRequest<'_>, revision: &str) -> Self {
+        Self {
+            client: request.client_id().to_owned(),
+            uri: request.redirect_uri().to_owned(),
+            challenge: request.code_challenge().to_owned(),
+            resource: request.resource().to_owned(),
+            scope: request.scope().to_owned(),
+            downstream: request.client_state().map(str::to_owned),
+            revision: revision.to_owned(),
+        }
+    }
 }
 
 struct RecordedReview {
@@ -192,9 +208,9 @@ pub(crate) enum DecisionOutcome<T> {
     DraftFolderUnavailable,
 }
 
-struct ReviewRecord {
-    sealed: Vec<u8>,
-    expires_at: i64,
+pub(super) struct ReviewRecord {
+    pub(super) sealed: Vec<u8>,
+    pub(super) expires_at: i64,
 }
 
 enum MailLedger {
@@ -210,12 +226,12 @@ pub(crate) fn asks_for_mail(
     requests_mark_permission || choices.values().any(|choice| *choice != MailChoice::Off)
 }
 
-fn nonce() -> Result<String, LedgerUnavailable> {
+pub(super) fn nonce() -> Result<String, LedgerUnavailable> {
     fresh_id().ok_or(LedgerUnavailable)
 }
 
 impl Connection<'_> {
-    fn clock(&self) -> Result<i64, LedgerUnavailable> {
+    pub(super) fn clock(&self) -> Result<i64, LedgerUnavailable> {
         (self.now)().filter(|t| *t > 0).ok_or(LedgerUnavailable)
     }
 
@@ -365,7 +381,7 @@ impl Connection<'_> {
         Ok(hash == self.grant(revision)? || hash == self.declined(revision)?)
     }
 
-    fn grant(&self, revision: &str) -> Result<String, LedgerUnavailable> {
+    pub(super) fn grant(&self, revision: &str) -> Result<String, LedgerUnavailable> {
         let issuer = self.client.issuer;
         hash_fields(&[
             &self.ledger.holder,
@@ -400,7 +416,7 @@ impl Connection<'_> {
         sha256_hex(&bytes)
     }
 
-    fn exchange_hash(&self, challenge: &str) -> Result<String, LedgerUnavailable> {
+    pub(super) fn exchange_hash(&self, challenge: &str) -> Result<String, LedgerUnavailable> {
         hash_fields(&[
             &self.ledger.holder,
             "code-exchange",
@@ -410,11 +426,11 @@ impl Connection<'_> {
         ])
     }
 
-    fn state(&self, state: &str) -> Result<String, LedgerUnavailable> {
+    pub(super) fn state(&self, state: &str) -> Result<String, LedgerUnavailable> {
         hash_fields(&[&self.ledger.holder, "state", state])
     }
 
-    fn cookie(&self, token: &str) -> Result<String, LedgerUnavailable> {
+    pub(super) fn cookie(&self, token: &str) -> Result<String, LedgerUnavailable> {
         hash_fields(&[&self.ledger.holder, "consent-cookie", token])
     }
 
@@ -820,7 +836,7 @@ impl Connection<'_> {
         result
     }
 
-    fn is_login_current(
+    pub(super) fn is_login_current(
         &self,
         db: &Transaction<'_>,
         state: &str,
@@ -859,7 +875,7 @@ impl Connection<'_> {
         })
     }
 
-    fn review_record(
+    pub(super) fn review_record(
         &self,
         db: &Transaction<'_>,
         proof: &BrowserProof<'_>,
@@ -984,7 +1000,7 @@ impl Connection<'_> {
         apply(sign_in, &verified)
     }
 
-    fn matches(&self, review: &Offer) -> bool {
+    pub(super) fn matches(&self, review: &Offer) -> bool {
         review.client == self.client.issuer.client_id
             && review.uri == self.client.redirect_uri
             && review.resource == self.client.issuer.resource
@@ -993,13 +1009,11 @@ impl Connection<'_> {
             && valid_client_state(review.downstream.as_deref())
     }
 
-    fn issue(
+    pub(super) fn reserve_code(
         &self,
         db: &Transaction<'_>,
         now: i64,
-        review: &Offer,
-        draft_grant: Option<String>,
-    ) -> Result<String, LedgerUnavailable> {
+    ) -> Result<(), LedgerUnavailable> {
         db.execute(
             "DELETE FROM authorization_code WHERE expires_at <= ?",
             [now],
@@ -1009,6 +1023,17 @@ impl Connection<'_> {
         if count >= 256 {
             return Err(LedgerUnavailable);
         }
+        Ok(())
+    }
+
+    fn issue(
+        &self,
+        db: &Transaction<'_>,
+        now: i64,
+        review: &Offer,
+        draft_grant: Option<String>,
+    ) -> Result<String, LedgerUnavailable> {
+        self.reserve_code(db, now)?;
         let code = nonce()?;
         db.execute(
             "INSERT INTO authorization_code(code_hash, grant_hash, exchange_hash, scope, expires_at)

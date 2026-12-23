@@ -58,6 +58,18 @@ fn not_before<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<i64>,
 
 impl Issuer<'_> {
     pub(super) fn signed_access(&self, token: &str, now: i64, purpose: Purpose) -> Option<Access> {
+        let (subject, access) = self.verified_claims(token, now, purpose)?;
+        (subject == self.subject).then_some(access)
+    }
+
+    /// The caller must bind the authenticated subject to its active session
+    /// record before selecting a mailbox or withdrawing a token.
+    pub(super) fn verified_claims(
+        &self,
+        token: &str,
+        now: i64,
+        purpose: Purpose,
+    ) -> Option<(String, Access)> {
         if now <= 0
             || self.issuer.is_empty()
             || self.subject.is_empty()
@@ -95,11 +107,13 @@ impl Issuer<'_> {
 }
 
 impl Claims {
-    fn for_issuer(self, issuer: &Issuer<'_>, now: i64, purpose: Purpose) -> Option<Access> {
-        if self.iss != issuer.issuer
-            || self.sub != issuer.subject
-            || self.client_id != issuer.client_id
-        {
+    fn for_issuer(
+        self,
+        issuer: &Issuer<'_>,
+        now: i64,
+        purpose: Purpose,
+    ) -> Option<(String, Access)> {
+        if self.iss != issuer.issuer || self.sub.is_empty() || self.client_id != issuer.client_id {
             return None;
         }
         let audience = match (&self.aud, &purpose) {
@@ -127,11 +141,14 @@ impl Claims {
             return None;
         }
         let starts = self.iat.max(self.nbf.unwrap_or(self.iat));
-        Some(Access {
-            id: self.jti,
-            starts,
-            expires: self.exp,
-        })
+        Some((
+            self.sub,
+            Access {
+                id: self.jti,
+                starts,
+                expires: self.exp,
+            },
+        ))
     }
 }
 

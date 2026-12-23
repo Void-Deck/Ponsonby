@@ -628,3 +628,102 @@ pub(super) fn render(
         .header(header::CONTENT_SECURITY_POLICY,format!("default-src 'none'; frame-ancestors 'none'; base-uri 'none'; style-src 'sha256-{hash}'"))
         .body(Full::from(document)).map_err(|_|Failure::Unavailable)
 }
+
+pub(super) fn account(
+    settings: &Settings,
+    grants: &InboxGrants,
+    state: &str,
+    review: crate::session_ledger::accounts::AccountReview,
+    mailbox: &str,
+    offline: bool,
+) -> Result<Reply, Failure> {
+    let mailbox = text(mailbox);
+    let client = text(&settings.client_id);
+    let resource = text(&settings.resource);
+    let csrf = review.csrf;
+    let listing = checkbox(
+        "listing",
+        "List inbox messages",
+        grants.can_list(),
+        false,
+        None,
+    );
+    let body = checkbox(
+        "body",
+        "Open message text",
+        grants.can_open_body(),
+        false,
+        None,
+    );
+    let duration = if offline {
+        "The app can renew this connection while you’re away."
+    } else {
+        "Access ends when this connection expires."
+    };
+    let options = if listing.is_empty() && body.is_empty() {
+        "<p>The administrator has disabled inbox access. Contact them before connecting.</p>"
+            .to_owned()
+    } else {
+        let (label, required, hint) = if review.has_credential {
+            (
+                "Replace saved app password (optional)",
+                "",
+                "Leave this blank to reuse your saved password. Replacing it disconnects other sessions for this mailbox.",
+            )
+        } else {
+            (
+                "Mailcow app password",
+                " required",
+                "Create an app password for IMAP in Mailcow. Keep your regular login password private.",
+            )
+        };
+        let allowed = rights(grants, false);
+        format!(
+            r#"<fieldset class="mail-choice"><legend>Choose access to INBOX</legend>
+{listing}{body}<ul>{allowed}</ul></fieldset>
+<div class="mail-choice"><label for="password">{label}</label>
+<p id="password-help">{hint} Ponsonby verifies the app password and stores it encrypted on this server. The connected app never receives it.</p>
+<input type="password" id="password" name="password" autocomplete="off" maxlength="1024" aria-describedby="password-help"{required}></div>
+<button type="submit" name="decision" value="allow">Allow access</button>"#
+        )
+    };
+    let document = format!(
+        r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Allow access · Ponsonby</title><style>{STYLE}</style></head><body>
+<main><header>Ponsonby</header><h1>Allow access</h1>
+<p>Connect <strong><bdi>{mailbox}</bdi></strong> to the app below.</p>
+<dl><dt>Client ID</dt><dd><bdi>{client}</bdi></dd><dt>MCP server</dt><dd><bdi>{resource}</bdi></dd></dl>
+<p>{duration} The app can only read what you select. It cannot send or change messages.</p>
+<form method="post" action="/authorize">
+<input type="hidden" name="state" value="{state}">
+<input type="hidden" name="csrf" value="{csrf}">
+{options}
+<button type="submit" name="decision" value="deny" formnovalidate>Deny</button>
+</form></main></body></html>"#
+    );
+    let hash = BASE64_STANDARD.encode(digest(&SHA256, STYLE.as_bytes()));
+    Response::builder()
+        .header(header::SET_COOKIE, set_cookie(state, &review.cookie, review.remaining))
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::REFERRER_POLICY, "strict-origin")
+        .header(header::CONTENT_SECURITY_POLICY,format!("default-src 'none'; frame-ancestors 'none'; base-uri 'none'; style-src 'sha256-{hash}'"))
+        .body(Full::from(document)).map_err(|_|Failure::Unavailable)
+}
+
+pub(super) fn account_error(reason: &'static str) -> Result<Reply, Failure> {
+    let html = format!(
+        r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Inbox access · Ponsonby</title><main><h1>Inbox not connected</h1><p>{reason}</p><p>Go back to review your choices, or start sign-in again from the app.</p></main></html>"#
+    );
+    Response::builder()
+        .status(400)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+        )
+        .body(Full::from(html))
+        .map_err(|_| Failure::Unavailable)
+}

@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import socket
 import ssl
 import stat
@@ -15,11 +14,12 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from threading import Event
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
 
-from first_install.enrollment import Mailbox, Registration
+from first_install.enrollment import MailcowRegistration, Registration
 from first_install.stack import Host, SetupError
 
 
@@ -28,6 +28,9 @@ PRODUCTION_CLI = "/opt/ponsonby/ponsonby-stage"
 PRODUCTION_RELAY = "/run/ponsonby-mail-link"
 PRODUCTION_CA = "/etc/ssl/certs/ca-certificates.crt"
 STATE_DIRECTORIES = ("grants", "anchor", "config", "key", "reader", "sessions")
+LOCAL_IMAGE = "sha256:" + "a" * 64
+LIST_FIELDS = ["from", "subject", "receivedAt", "read"]
+VERIFIED = b'{"status":"providers-verified"}\n'
 
 
 def relocate_paths(text, locations):
@@ -48,6 +51,7 @@ class NativeStack:
         self.relay = root / "relay"
         self.relay.mkdir(mode=0o700)
         self.ca_file = root / "cert.pem"
+        self.enrollment_files = {}
         for name in STATE_DIRECTORIES:
             (self.data / name).mkdir(mode=0o700)
 
@@ -72,10 +76,10 @@ class NativeStack:
             raise SetupError(f"native private operation failed with exit {completed.returncode}")
         return completed.stdout
 
-    @staticmethod
-    def relocate_payload(payload, locations):
+    def relocate_payload(self, payload, locations):
         native = io.BytesIO()
         names = set()
+        enrollment_files = {}
         with tarfile.open(fileobj=io.BytesIO(payload), mode="r:") as original, \
                 tarfile.open(fileobj=native, mode="w", format=tarfile.USTAR_FORMAT) as translated:
             for member in original:
@@ -86,7 +90,8 @@ class NativeStack:
                 names.add(member.name)
                 with original.extractfile(member) as source:
                     contents = source.read()
-                if member.name in {"owner.json", "config.json"}:
+                if member.name in {"owner.json", "config.json", "access.json"}:
+                    enrollment_files[member.name] = contents
                     value = json.loads(contents)
                     if member.name == "owner.json":
                         if value["uid"] != 62070:
@@ -103,8 +108,11 @@ class NativeStack:
                 relocated.uid = os.getuid()
                 relocated.gid = os.getgid()
                 translated.addfile(relocated, io.BytesIO(contents))
-        if not {"owner.json", "config.json"} <= names:
+        if "imap-password" in names:
+            raise AssertionError("server enrollment includes a mailbox password")
+        if not {"owner.json", "config.json", "access.json"} <= names:
             raise AssertionError("enrollment archive is missing owner or configuration data")
+        self.enrollment_files = {name: json.loads(value) for name, value in enrollment_files.items()}
         return native.getvalue()
 
     def snapshot(self):
@@ -114,17 +122,24 @@ class NativeStack:
             if path.is_file()
         }
 
-    def doctor_local(self):
-        completed = subprocess.run(
-            (self.binary, "owner-installed", self.data, "doctor-local"), cwd=self.root,
-            capture_output=True, timeout=45, check=False,
+    def command(self, *arguments):
+        return subprocess.run(
+            (self.binary, *arguments), cwd=self.root, capture_output=True, timeout=30, check=False,
+            umask=0o077,
         )
+
+    def verify(self):
+        return self.command("verify-server-install", self.data, self.relay, self.ca_file)
+
+    def doctor_local(self):
+        completed = self.command("owner-installed", self.data, "doctor-local")
         if completed.returncode != 0:
             raise RuntimeError(f"native doctor-local failed with exit {completed.returncode}")
         return json.loads(completed.stdout)
 
 
-def tls_context(root, certificate, hostname):
+def tls_context(root, certificate, hostname, *, create_authority=False):
+    root.mkdir(mode=0o700)
     configuration = root / "openssl.cnf"
     configuration.write_text(f"""[ req ]
 prompt = no
@@ -142,25 +157,32 @@ extendedKeyUsage = serverAuth
 authorityKeyIdentifier = keyid, issuer
 subjectAltName = DNS:{hostname}
 """, encoding="ascii")
-    ca_key = root / "ca-key.pem"
+    ca_key = certificate.with_suffix(".key")
     server_key = root / "server-key.pem"
     request = root / "server.csr"
     server_certificate = root / "server-cert.pem"
-    for arguments in (
-        ("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256", "-days", "1",
-         "-config", configuration, "-extensions", "ca_extensions", "-keyout", ca_key, "-out", certificate),
+    commands = []
+    if create_authority:
+        commands.append(
+            ("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256", "-days", "1",
+             "-config", configuration, "-extensions", "ca_extensions", "-keyout", ca_key, "-out", certificate),
+        )
+    commands.extend((
         ("req", "-new", "-newkey", "rsa:2048", "-nodes", "-sha256", "-config", configuration,
          "-subj", f"/CN={hostname}", "-keyout", server_key, "-out", request),
-        ("x509", "-req", "-in", request, "-CA", certificate, "-CAkey", ca_key, "-set_serial", "1",
+        ("x509", "-req", "-in", request, "-CA", certificate, "-CAkey", ca_key, "-set_serial", "1" if create_authority else "2",
          "-sha256", "-days", "1", "-extfile", configuration, "-extensions", "server_extensions",
          "-out", server_certificate),
-    ):
+    ))
+    for arguments in commands:
         generated = subprocess.run(
             ("openssl", *arguments), cwd=root, capture_output=True, timeout=25, check=False, umask=0o077,
         )
         if generated.returncode:
             raise RuntimeError(f"local TLS fixture {arguments[0]} failed with exit {generated.returncode}")
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    # Session tickets can write after the handshake-only client has already closed.
+    context.num_tickets = 0
     context.load_cert_chain(server_certificate, server_key)
     return context
 
@@ -171,45 +193,46 @@ def tls_listener(path):
         listener.bind(str(path))
         try:
             listener.listen(1)
-            listener.settimeout(12)
+            listener.settimeout(0.2)
             yield listener
         finally:
             path.unlink()
 
 
-def serve_https(listener, context, optional):
-    try:
-        connection, _address = listener.accept()
-    except socket.timeout:
-        if optional:
-            return False
-        raise
+def observe_tls(listener, context, finished):
+    while not finished.is_set():
+        try:
+            connection, _address = listener.accept()
+        except socket.timeout:
+            continue
+        break
+    else:
+        return "no connection"
+
     with connection:
-        connection.settimeout(12)
-        with context.wrap_socket(connection, server_side=True):
-            return True
+        connection.settimeout(5)
+        try:
+            with context.wrap_socket(connection, server_side=True) as tls:
+                payload = tls.recv(1)
+        except (ssl.SSLError, ConnectionResetError):
+            return "connection rejected"
+    if payload:
+        raise AssertionError("provider verification sent application data")
+    return "handshake only"
 
 
-def serve_imap(listener, context, mailbox, accept_login):
-    connection, _address = listener.accept()
-    with connection:
-        connection.settimeout(12)
-        with context.wrap_socket(connection, server_side=True) as tls, tls.makefile("rwb", buffering=0) as stream:
-            stream.write(b"* OK [CAPABILITY IMAP4rev1] Fixture ready\r\n")
-            tag, command, *arguments = shlex.split(stream.readline(4096).decode("ascii"))
-            if command.upper() != "LOGIN" or arguments != [mailbox.address, mailbox.password]:
-                raise AssertionError("expected LOGIN for the fictional mailbox only")
-            reply = "OK LOGIN accepted" if accept_login else "NO LOGIN denied"
-            stream.write(f"{tag} {reply}\r\n".encode("ascii"))
-            try:
-                followup = stream.readline(4096)
-            except BrokenPipeError:
-                return
-            if followup:
-                tag, command = shlex.split(followup.decode("ascii"))
-                if command.upper() != "LOGOUT":
-                    raise AssertionError("provider check sent a command beyond LOGIN and LOGOUT")
-                stream.write(f"* BYE Fictional IMAP fixture\r\n{tag} OK LOGOUT\r\n".encode("ascii"))
+@contextmanager
+def relay_peers(relay, https, imaps):
+    finished = Event()
+    with tls_listener(relay / "https.sock") as https_socket, \
+            tls_listener(relay / "imaps.sock") as imaps_socket, \
+            ThreadPoolExecutor(max_workers=2) as peers:
+        https_peer = peers.submit(observe_tls, https_socket, https, finished)
+        imaps_peer = peers.submit(observe_tls, imaps_socket, imaps, finished)
+        try:
+            yield https_peer, imaps_peer
+        finally:
+            finished.set()
 
 
 class EnrollmentTests(unittest.TestCase):
@@ -230,12 +253,13 @@ class EnrollmentTests(unittest.TestCase):
             https="fictional-https",
             resolver="",
             entrypoint="websecure",
+            image=LOCAL_IMAGE,
         )
-        self.mailbox = Mailbox(address="owner@example.test", password="fictional-pass", client_id="upstream",
-                               client_secret="fictional-secret", listing=True, body=True)
+        self.mailcow = MailcowRegistration(client_id="upstream", client_secret="fictional-secret",
+                                           listing=True, body=True)
 
     def test_installs_read_only_permissions_and_refuses_reinitialization(self):
-        registration = Registration.generate(self.host, self.mailbox)
+        registration = Registration.generate(self.host, self.mailcow)
         registration.install(self.stack)
 
         expected_permissions = {"listEnabled": True, "plainTextBody": True}
@@ -243,29 +267,137 @@ class EnrollmentTests(unittest.TestCase):
         original = self.stack.snapshot()
         self.assertTrue(original)
         with self.assertRaises(SetupError):
-            Registration.generate(self.host, self.mailbox).install(self.stack)
+            Registration.generate(self.host, self.mailcow).install(self.stack)
         self.assertTrue(original == self.stack.snapshot(), "refused enrollment changed the installed files")
         self.assertEqual(self.stack.doctor_local(), expected_permissions)
 
-    def test_checks_tls_and_login_without_installing(self):
-        context = tls_context(self.root, self.stack.ca_file, self.host.mailcow)
-        registration = Registration.generate(self.host, self.mailbox)
-        for accept_login in (True, False):
-            with self.subTest(accept_login=accept_login), \
-                    tls_listener(self.stack.relay / "https.sock") as https, \
-                    tls_listener(self.stack.relay / "imaps.sock") as imap, \
-                    ThreadPoolExecutor(max_workers=2) as peers:
-                https_peer = peers.submit(serve_https, https, context, not accept_login)
-                imap_peer = peers.submit(serve_imap, imap, context, self.mailbox, accept_login)
-                if accept_login:
-                    registration.check(self.stack)
-                    self.assertTrue(https_peer.result())
+    def test_enrollment_stores_only_server_settings_and_independent_permission_ceilings(self):
+        for listing, body in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(listing=listing, body=body):
+                directory = self.root / f"permissions-{listing}-{body}"
+                directory.mkdir(mode=0o700)
+                stack = NativeStack(directory, STAGE_BINARY)
+                mailcow = MailcowRegistration(client_id="upstream", client_secret="fictional-secret",
+                                              listing=listing, body=body)
+                Registration.generate(self.host, mailcow).install(stack)
+
+                direct = json.loads((stack.data / "config" / "config.json").read_bytes())
+                self.assertIs(type(direct["schema"]), int)
+                self.assertEqual(direct["schema"], 2)
+                self.assertNotIn("user", direct["imap"])
+                self.assertNotIn("passwordFile", direct["imap"])
+                self.assertNotIn("mailcowOwner", direct["oauth"])
+                owner = stack.enrollment_files["owner.json"]["enrollment"]
+                self.assertIs(type(owner["schema"]), int)
+                self.assertEqual(owner["schema"], 2)
+                self.assertNotIn("mailbox", owner)
+                self.assertNotIn("mailcowOwner", owner)
+                self.assertFalse((stack.data / "reader" / "imap-password").exists())
+
+                access = stack.enrollment_files["access.json"]
+                self.assertIs(access["listEnabled"], listing)
+                self.assertEqual(access["listFields"], LIST_FIELDS if listing else [])
+                self.assertIs(access["plainTextBody"], body)
+                self.assertEqual(stack.doctor_local(), {"listEnabled": listing, "plainTextBody": body})
+
+    def test_checks_both_tls_providers_without_application_data_or_installing(self):
+        context = tls_context(self.root / "valid-tls", self.stack.ca_file, self.host.mailcow,
+                              create_authority=True)
+        registration = Registration.generate(self.host, self.mailcow)
+        with relay_peers(self.stack.relay, https=context, imaps=context) as peers:
+            registration.check(self.stack)
+        self.assertEqual([peer.result() for peer in peers], ["handshake only", "handshake only"])
+        self.assertEqual(self.stack.snapshot(), {})
+
+    def test_verify_server_install_authenticates_each_relay_and_reports_exact_success(self):
+        Registration.generate(self.host, self.mailcow).install(self.stack)
+        original = self.stack.snapshot()
+        valid = tls_context(self.root / "valid-tls", self.stack.ca_file, self.host.mailcow,
+                            create_authority=True)
+        wrong_name = tls_context(self.root / "wrong-name", self.stack.ca_file, "other.example.test")
+        untrusted = tls_context(self.root / "untrusted", self.root / "untrusted-ca.pem",
+                                self.host.mailcow, create_authority=True)
+        with relay_peers(self.stack.relay, https=valid, imaps=valid) as peers:
+            verified = self.stack.verify()
+        self.assertEqual(verified.returncode, 0)
+        self.assertEqual(verified.stdout, VERIFIED)
+        self.assertEqual([peer.result() for peer in peers], ["handshake only", "handshake only"])
+
+        for bad_context, issue in ((wrong_name, "wrong name"), (untrusted, "untrusted issuer")):
+            for bad_role in ("https", "imaps"):
+                with self.subTest(issue=issue, relay=bad_role):
+                    contexts = {"https": valid, "imaps": valid}
+                    contexts[bad_role] = bad_context
+                    with relay_peers(self.stack.relay, **contexts) as peers:
+                        refused = self.stack.verify()
+                    self.assertNotEqual(refused.returncode, 0)
+                    self.assertNotIn(VERIFIED, refused.stdout)
+                    failed_peer = peers[0] if bad_role == "https" else peers[1]
+                    self.assertNotEqual(failed_peer.result(), "no connection")
+                    for peer in peers:
+                        peer.result()
+                    self.assertEqual(self.stack.snapshot(), original)
+
+    def test_rejects_legacy_or_mixed_direct_configuration(self):
+        Registration.generate(self.host, self.mailcow).install(self.stack)
+        path = self.stack.data / "config" / "config.json"
+        valid = path.read_bytes()
+        context = tls_context(self.root / "valid-tls", self.stack.ca_file, self.host.mailcow,
+                              create_authority=True)
+        with relay_peers(self.stack.relay, https=context, imaps=context) as peers:
+            verified = self.stack.verify()
+        self.assertEqual(verified.returncode, 0)
+        self.assertEqual(verified.stdout, VERIFIED)
+        self.assertEqual([peer.result() for peer in peers], ["handshake only", "handshake only"])
+
+        for parent, field, value in (
+            (None, "schema", 1),
+            ("imap", "user", "fictional@example.test"),
+            ("imap", "passwordFile", "/fictional/imap-password"),
+            ("oauth", "mailcowOwner", "fictional@example.test"),
+        ):
+            with self.subTest(parent=parent, field=field):
+                settings = json.loads(valid)
+                target = settings if parent is None else settings[parent]
+                target[field] = value
+                path.write_text(json.dumps(settings), encoding="ascii")
+                with relay_peers(self.stack.relay, https=context, imaps=context) as peers:
+                    refused = self.stack.verify()
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertNotIn(VERIFIED, refused.stdout)
+                self.assertEqual([peer.result() for peer in peers], ["no connection", "no connection"])
+
+
+    def test_owner_initialize_refuses_mixed_server_and_legacy_enrollment(self):
+        Registration.generate(self.host, self.mailcow).install(self.stack)
+        template = self.stack.enrollment_files["owner.json"]
+
+        for field, value in (
+            (None, None),
+            ("schema", 1),
+            ("mailbox", "fictional@example.test"),
+            ("mailcowOwner", "fictional@example.test"),
+        ):
+            with self.subTest(field=field):
+                work = self.root / f"owner-{field}"
+                work.mkdir(mode=0o700)
+                stack = NativeStack(work, STAGE_BINARY)
+                owner = json.loads(relocate_paths(json.dumps(template), {PRODUCTION_DATA: str(stack.data)}))
+                owner["uid"] = os.getuid()
+                if field is not None:
+                    owner["enrollment"][field] = value
+                path = work / "owner.json"
+                with open(path, "x", opener=lambda name, flags: os.open(name, flags, 0o400)) as stream:
+                    json.dump(owner, stream)
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o400)
+
+                initialized = stack.command("owner", path, "initialize")
+                if field is None:
+                    self.assertEqual(initialized.returncode, 0)
+                    self.assertTrue(stack.snapshot())
                 else:
-                    with self.assertRaises(SetupError):
-                        registration.check(self.stack)
-                    https_peer.result()
-                imap_peer.result()
-            self.assertEqual(self.stack.snapshot(), {})
+                    self.assertNotEqual(initialized.returncode, 0)
+                    self.assertEqual(stack.snapshot(), {})
 
 
 if __name__ == "__main__":

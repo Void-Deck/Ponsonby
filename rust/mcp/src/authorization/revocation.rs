@@ -24,6 +24,18 @@ impl Issuer<'_> {
         sessions: &SessionLedger,
         now: i64,
     ) -> RevocationReply {
+        self.revoke_bound(request, secret_sha256, grants, sessions, now, None)
+    }
+
+    pub(crate) fn revoke_bound(
+        &self,
+        request: RevocationRequest<'_>,
+        secret_sha256: &[u8; 32],
+        grants: &GrantStore,
+        sessions: &SessionLedger,
+        now: i64,
+        account_key: Option<&[u8; 32]>,
+    ) -> RevocationReply {
         if !self.client_matches(request.authorization, secret_sha256) {
             return RevocationReply::InvalidClient;
         }
@@ -37,7 +49,25 @@ impl Issuer<'_> {
         if now <= 0 {
             return RevocationReply::Unavailable;
         }
-        let outcome = if is_refresh(&token) {
+        let outcome = if sessions.is_server() {
+            let Some(key) = account_key else {
+                return RevocationReply::Unavailable;
+            };
+            if is_refresh(&token) {
+                sessions.revoke_account_refresh(&token, key)
+            } else {
+                let Some((subject, access)) = self.verified_claims(&token, now, Purpose::Revoke)
+                else {
+                    return RevocationReply::Ok;
+                };
+                let Ok(outcome) = grants.with_current(|snapshot| {
+                    sessions.revoke_account_access(&access.id, snapshot.revision, &subject, key)
+                }) else {
+                    return RevocationReply::Unavailable;
+                };
+                outcome
+            }
+        } else if is_refresh(&token) {
             sessions.revoke_refresh(&token)
         } else {
             let Some(access) = self.signed_access(&token, now, Purpose::Revoke) else {

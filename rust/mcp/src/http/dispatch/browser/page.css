@@ -30,3 +30,5 @@ fieldset.mail-choice { border: 1px solid #d3dbd6; border-radius: .5rem; padding:
 .calendar-choice details { margin-block: .875rem; }
 .calendar-choice summary { padding-block: .75rem; cursor: pointer; font-weight: 600; }
 .calendar-choice summary:focus-visible { outline: .2rem solid #1b65ba; outline-offset: .2rem; }
+.mail-choice input[type=password] { box-sizing: border-box; width: 100%; min-height: 2.75rem; padding: .5rem; font: inherit; color: inherit; background: white; border: 1px solid #61766a; border-radius: .5rem; }
+.mail-choice input[type=password]:focus-visible { outline: .2rem solid #1b65ba; outline-offset: .2rem; }

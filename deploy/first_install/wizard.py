@@ -13,10 +13,10 @@ import time
 from urllib.parse import parse_qsl
 
 from . import pages
-from .enrollment import Client, Mailbox, Registration
+from .enrollment import Client, MailcowRegistration, Registration
 from .stack import SetupError, Stack
 
-_REQUIRED = {"token", "mailcow", "mailbox", "password", "client_id", "client_secret", "redirect", "saved"}
+_REQUIRED = {"token", "mailcow", "client_id", "client_secret", "redirect", "saved"}
 _OPTIONAL = {"listing", "body"}
 
 
@@ -103,17 +103,17 @@ class _Wizard(HTTPServer):
                 or any(data.get(key, "on") != "on" for key in _OPTIONAL | {"saved"})):
             return 400, self.form("Review the fields and confirm you saved the client settings.")
         host = replace(self.host, mailcow=data["mailcow"])
-        mailbox = Mailbox(data["mailbox"], data["password"], data["client_id"], data["client_secret"],
-                          "listing" in data, "body" in data, data["redirect"])
+        mailcow = MailcowRegistration(data["client_id"], data["client_secret"],
+                                      "listing" in data, "body" in data, data["redirect"])
         try:
             host.validate()
-            mailbox.validate()
+            mailcow.validate()
         except SetupError:
             return 400, self.form("Check the Mailcow server name. Use a separate DNS name without https:// or a path.")
         except ValueError as error:
             return 400, self.form(str(error))
 
-        registration = self.registration_factory(host, mailbox, self.client)
+        registration = self.registration_factory(host, mailcow, self.client)
         if self.stack is None:
             self.stack = self.stack_factory(host)
             self.stack.prepare()
@@ -124,10 +124,10 @@ class _Wizard(HTTPServer):
             if not self.checks:
                 raise SetupError("Mailcow verification failed three times.") from None
             return 422, self.form("Could not verify the setup. Check the server name, "
-                                  "client registration, IMAP app password and private network. "
-                                  "Enter the details again. No mailbox credentials were saved.")
+                                  "TLS certificates and private network. "
+                                  "Enter the registration details again.")
         if time.monotonic() >= self.deadline:
-            raise SetupError("Setup expired during verification. No mailbox credentials were saved.")
+            raise SetupError("Setup expired during verification.")
         self.closed = True
         registration.install(self.stack)
         self.stack.start()
@@ -183,7 +183,7 @@ class _Handler(BaseHTTPRequestHandler):
         if len(raw) != int(length) or re.search(rb"%(?![0-9a-fA-F]{2})", raw):
             raise ValueError
         pairs = parse_qsl(raw.decode("ascii"), keep_blank_values=True, strict_parsing=True,
-                          max_num_fields=10, errors="strict")
+                          max_num_fields=len(_REQUIRED | _OPTIONAL), errors="strict")
         if len(dict(pairs)) != len(pairs):
             raise ValueError
         return dict(pairs)

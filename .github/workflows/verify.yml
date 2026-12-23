@@ -13,15 +13,19 @@ jobs:
   install:
     name: First installation
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           persist-credentials: false
       - name: Exercise the one-time browser flow on loopback
         run: python3 -I -B tests/check_setup_browser.py
-      - name: Start the public image on isolated Docker networks
-        run: python3 -I -B tests/check_first_stack.py --docker
+      - name: Build the server from the checked-out source and install it on isolated networks
+        run: |
+          docker build --platform linux/amd64 --target installed \
+            --tag ponsonby:first-install -f rust/packaging/reader.Dockerfile .
+          image_id="$(docker image inspect --format '{{.Id}}' ponsonby:first-install)"
+          python3 -I -B tests/check_first_stack.py --docker --image "$image_id"
 
   verify:
     name: Verify Rust

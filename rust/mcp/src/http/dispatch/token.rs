@@ -59,27 +59,28 @@ impl Endpoint {
                 scope: requested_scope,
                 access_id: &access_id,
             };
-            let verified =
-                self.verify_mail_probe(registration, send, |connection, folder_key| {
-                    connection.exchange_probe(&redemption, folder_key)
+            let evidence = if self.sessions.is_server() {
+                None
+            } else {
+                let verified =
+                    self.verify_mail_probe(registration, send, |connection, folder_key| {
+                        connection.exchange_probe(&redemption, folder_key)
+                    })?;
+                let calendar = self.verify_browser_selection(|| {
+                    self.calendar_selection_probe(registration, send, |connection| {
+                        connection.calendar_exchange_target(&redemption)
+                    })
+                });
+                let draft = self.verify_draft_probe(registration, send, |connection| {
+                    connection.draft_exchange_probe(&redemption)
                 })?;
-            let calendar = self.verify_browser_selection(|| {
-                self.calendar_selection_probe(registration, send, |connection| {
-                    connection.calendar_exchange_target(&redemption)
-                })
-            });
-            let draft = self.verify_draft_probe(registration, send, |connection| {
-                connection.draft_exchange_probe(&redemption)
-            })?;
-            Some((
-                registration,
-                redemption,
-                ConsentEvidence {
+                Some(ConsentEvidence {
                     mail: verified,
                     draft,
                     calendar,
-                },
-            ))
+                })
+            };
+            Some((registration, redemption, evidence))
         } else {
             None
         };
@@ -97,11 +98,20 @@ impl Endpoint {
                         &snapshot,
                         drafts,
                     );
-                    holder
-                        .redeem(redemption, evidence, |scope, start, expiry| {
-                            key.access(&issuer, scope, &access_id, start, expiry)
-                        })
-                        .map_err(|_| Unavailable)
+                    match evidence {
+                        Some(evidence) => {
+                            holder.redeem(redemption, evidence, |scope, start, expiry| {
+                                key.access(&issuer, scope, &access_id, start, expiry)
+                            })
+                        }
+                        None => {
+                            holder.redeem_account(redemption, |subject, scope, start, expiry| {
+                                let user = crate::authorization::Issuer { subject, ..issuer };
+                                key.access(&user, scope, &access_id, start, expiry)
+                            })
+                        }
+                    }
+                    .map_err(|_| Unavailable)
                 } else {
                     let credential = field("refresh_token")
                         .filter(|v| is_refresh(v))
@@ -116,18 +126,31 @@ impl Endpoint {
                         access_id: &access_id,
                         nonce: &nonce,
                     };
-                    self.sessions
-                        .rotate(rotation, self.now, |start, expiry, next| {
-                            let access = key.access(&issuer, OFFLINE, &access_id, start, expiry)?;
-                            Some(Issuance {
-                                start,
-                                expiry,
-                                scope: OFFLINE,
-                                access,
-                                refresh: Some(next),
-                            })
+                    let sign = |subject: &str, start, expiry, next| {
+                        let user = crate::authorization::Issuer { subject, ..issuer };
+                        let access = key.access(&user, OFFLINE, &access_id, start, expiry)?;
+                        Some(Issuance {
+                            start,
+                            expiry,
+                            scope: OFFLINE,
+                            access,
+                            refresh: Some(next),
                         })
-                        .map_err(|_| Unavailable)
+                    };
+                    if self.sessions.is_server() {
+                        self.sessions.rotate_account(
+                            rotation,
+                            &self.config.mail_key,
+                            self.now,
+                            sign,
+                        )
+                    } else {
+                        self.sessions
+                            .rotate(rotation, self.now, |start, expiry, next| {
+                                sign(issuer.subject, start, expiry, next)
+                            })
+                    }
+                    .map_err(|_| Unavailable)
                 };
                 let Issuance {
                     start,
@@ -138,34 +161,41 @@ impl Endpoint {
                 } = result?.ok_or(InvalidGrant)?;
                 // A second client can revoke or replay while the writer commits.
                 // Recheck membership before handing anything to the response queue.
-                self.sessions
-                    .with_active(
+                let handoff = || {
+                    if !reply_open(send) {
+                        return Err(Unavailable);
+                    }
+                    let now = (self.now)().ok_or(Unavailable)?;
+                    if !(start..expiry).contains(&now) {
+                        return Err(InvalidGrant);
+                    }
+                    let mut response = json!({
+                        "access_token": access,
+                        "token_type": "Bearer",
+                        "expires_in": expiry - now,
+                        "scope": scope,
+                    });
+                    if let Some(token) = refresh {
+                        response["refresh_token"] = token.into();
+                    }
+                    send.try_send(json_bytes(response.to_string().into_bytes()))
+                        .map_err(|_| Unavailable)
+                };
+                let time = || (self.now)().unwrap_or(0);
+                if self.sessions.is_server() {
+                    self.sessions.with_account_access(
                         &access_id,
                         snapshot.revision,
-                        || (self.now)().unwrap_or(0),
-                        |_| {
-                            if !reply_open(send) {
-                                return Err(Unavailable);
-                            }
-                            let now = (self.now)().ok_or(Unavailable)?;
-                            if !(start..expiry).contains(&now) {
-                                return Err(InvalidGrant);
-                            }
-                            let mut response = json!({
-                                "access_token": access,
-                                "token_type": "Bearer",
-                                "expires_in": expiry - now,
-                                "scope": scope,
-                            });
-                            if let Some(token) = refresh {
-                                response["refresh_token"] = token.into();
-                            }
-                            send.try_send(json_bytes(response.to_string().into_bytes()))
-                                .map_err(|_| Unavailable)
-                        },
+                        &self.config.mail_key,
+                        time,
+                        |_| handoff(),
                     )
-                    .map_err(|_| Unavailable)?
-                    .ok_or(InvalidGrant)?
+                } else {
+                    self.sessions
+                        .with_active(&access_id, snapshot.revision, time, |_| handoff())
+                }
+                .map_err(|_| Unavailable)?
+                .ok_or(InvalidGrant)?
             })
             .map_err(|_| Unavailable)?
     }

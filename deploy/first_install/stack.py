@@ -13,8 +13,9 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 
-_DIGEST = "sha256:86c0bdd2af11a3755fb1672fb881948e34bb328a21124f23250e92e41b1cd949"
-IMAGE = f"ghcr.io/void-deck/ponsonby-server@{_DIGEST}"
+_PUBLIC_PACKAGE = "ghcr.io/void-deck/ponsonby-server@"
+_MAILBOX_ONLY_DIGEST = "sha256:86c0bdd2af11a3755fb1672fb881948e34bb328a21124f23250e92e41b1cd949"
+_IMAGE_ID = re.compile(r"sha256:[a-f0-9]{64}")
 _PLATFORM = "linux/amd64"
 _RECIPE = Path(__file__).resolve().parents[2] / "rust/packaging/compose.direct.yaml"
 _PROJECT_LABEL = "com.docker.compose.project"
@@ -61,8 +62,13 @@ class Host:
     https: str
     resolver: str
     entrypoint: str
+    image: str
 
     def validate(self, *, system_only: bool = False) -> None:
+        if not isinstance(self.image, str) or not _IMAGE_ID.fullmatch(self.image.removeprefix(_PUBLIC_PACKAGE)):
+            raise SetupError("Choose a full local image ID or a digest of the public Ponsonby server package.")
+        if self.image == _PUBLIC_PACKAGE + _MAILBOX_ONLY_DIGEST:
+            raise SetupError("The v0.1.0-rc.1 image does not support server-wide setup.")
         directory = self.directory
         if (not isinstance(directory, Path) or directory.anchor != "/" or not directory.name
                 or ".." in directory.parts or not str(directory).isprintable()):
@@ -165,7 +171,7 @@ class Stack:
             template_mcp_network += "-unused"
         settings = {
             "COMPOSE_PROJECT_NAME": host.project,
-            "PONSONBY_IMAGE_DIGEST": _DIGEST,
+            "PONSONBY_IMAGE_DIGEST": host.image.removeprefix(_PUBLIC_PACKAGE),
             "PONSONBY_SIGN_IN_HOST": host.issuer,
             "PONSONBY_TRAEFIK_NETWORK": host.proxy_network,
             "PONSONBY_TRAEFIK_ENTRYPOINT": host.entrypoint,
@@ -200,7 +206,7 @@ class Stack:
                 for volume in service.get("volumes", ()):
                     if volume.get("type") != "volume" or volume.get("source") not in _VOLUMES:
                         raise SetupError(error)
-                service["image"] = IMAGE
+                service["image"] = host.image
                 service["labels"] = {"traefik.enable": "false", _RUN_LABEL: self._run}
             del model["networks"]["mcp-clients"]
             mcp = services["mcp"]
@@ -274,16 +280,22 @@ class Stack:
         if len(network_ids) != 2:
             raise SetupError(error)
 
-    def _pull(self) -> None:
-        error = "Could not pull and verify the pinned public Ponsonby image."
-        _docker("pull", "--platform", _PLATFORM, IMAGE, timeout=300, error=error)
-        raw = _docker("image", "inspect", "--format", "{{json .}}", IMAGE, error=error)
+    def _prepare_image(self) -> None:
+        reference = self.host.image
+        public = reference.startswith(_PUBLIC_PACKAGE)
+        error = "Could not verify the selected Linux AMD64 Ponsonby image."
+        if public:
+            _docker("pull", "--platform", _PLATFORM, reference, timeout=300, error=error)
+        raw = _docker("image", "inspect", "--format", "{{json .}}", reference, error=error)
         image = _json_object(raw, error)
         image_id = image.get("Id")
         digests = image.get("RepoDigests")
-        if (not isinstance(digests, list) or IMAGE not in digests
-                or image.get("Os") != "linux" or image.get("Architecture") != "amd64"
-                or not isinstance(image_id, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", image_id)):
+        if (image.get("Os") != "linux" or image.get("Architecture") != "amd64"
+                or not isinstance(image_id, str) or not _IMAGE_ID.fullmatch(image_id)):
+            raise SetupError(error)
+        if public and (not isinstance(digests, list) or reference not in digests):
+            raise SetupError(error)
+        if not public and image_id != reference:
             raise SetupError(error)
         self._image_id = image_id
 
@@ -333,7 +345,7 @@ class Stack:
             "--name", f"{self.host.project}-first-install-{attempt}", "--label", label, "--entrypoint", "/bin/sh",
         )
         try:
-            return _docker(*base, *arguments, IMAGE, "-ec", script, payload=payload, error=error, timeout=120)
+            return _docker(*base, *arguments, self._image_id, "-ec", script, payload=payload, error=error, timeout=120)
         except (SetupError, KeyboardInterrupt):
             # Killing the client may leave its --rm container alive. Remove only this helper.
             matches = _container_ids(label)
@@ -407,7 +419,7 @@ class Stack:
                 else:
                     raise SetupError("The installation directory already exists.")
                 self._preflight()
-                self._pull()
+                self._prepare_image()
                 self._compose_bytes = self._render()
                 self._write_configuration(parent)
         except FileExistsError:
