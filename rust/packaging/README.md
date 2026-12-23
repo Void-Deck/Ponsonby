@@ -29,10 +29,13 @@ GitHub-hosted Linux. Building and testing need no registry login or live mailbox
 
 ## Limits
 
-This is a build preview. Starting the image by itself will not enroll a
-mailbox or create a new installation. The existing upgrade launcher and
-Compose layouts expect an enrolled installation and a verified digest from
-the private package. A local image ID is not a registry manifest digest.
+Use the [first-time setup guide](../../deploy/first_install/README.md) to
+prepare a new Mailcow installation with the pinned public image. The setup
+launcher renders the direct Compose layout for Traefik and one read-only
+inbox. Starting the image by itself does not enroll a mailbox.
+
+The existing upgrade launcher expects an enrolled installation and a verified
+digest from the private package. A local image ID is not a registry manifest digest.
 
 ## Versioned images
 

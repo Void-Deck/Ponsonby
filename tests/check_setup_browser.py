@@ -1,0 +1,389 @@
+"""Installer browser contract over loopback HTTP with fictional providers."""
+
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from html.parser import HTMLParser
+from http.client import HTTPConnection
+from io import StringIO
+from pathlib import Path
+import secrets
+import sys
+from tempfile import TemporaryDirectory
+from threading import Thread
+import unittest
+from urllib.parse import urlencode, urlsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
+
+from first_install.stack import Host, SetupError
+from first_install.wizard import open_wizard
+
+
+MAILCOW = "mail.example.test"
+MCP = "mcp.example.test"
+ISSUER = "auth.example.test"
+REDIRECT = "https://chatgpt.com/connector_platform_oauth_redirect"
+MAILBOX_PASSWORD = "fictional-imap-password+123"
+MAILCOW_CLIENT_SECRET = "fictional-mailcow-secret&456"
+MAILBOX_FIELDS = {
+    "mailcow": MAILCOW,
+    "mailbox": "owner@example.test",
+    "password": MAILBOX_PASSWORD,
+    "client_id": "fictional-mailcow-client",
+    "client_secret": MAILCOW_CLIENT_SECRET,
+    "redirect": REDIRECT,
+    "saved": "on",
+}
+
+
+class Page(HTMLParser):
+    def __init__(self, body):
+        super().__init__()
+        self.inputs = []
+        self.forms = []
+        self.resources = []
+        self.feed(body)
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        if tag == "input":
+            self.inputs.append(attributes)
+        if tag == "form":
+            self.forms.append(attributes)
+        for name in ("src", "srcset", "poster"):
+            if attributes.get(name):
+                self.resources.append(attributes[name])
+        for element, name in (("link", "href"), ("object", "data")):
+            if tag == element and attributes.get(name):
+                self.resources.append(attributes[name])
+
+    def fields(self, name):
+        return [field for field in self.inputs if field.get("name") == name]
+
+
+class StackProbe:
+    def __init__(self):
+        self.hosts = []
+        self.registrations = []
+        self.calls = []
+        self.failed_checks = 0
+
+    def stack(self, host):
+        self.hosts.append(host)
+        return self
+
+    def registration(self, host, mailbox, client):
+        self.registrations.append((host, mailbox, client))
+        return self
+
+    def prepare(self):
+        self.calls.append("prepare")
+
+    def check(self, stack):
+        if stack is not self:
+            raise AssertionError("Provider check received a different stack")
+        self.calls.append("check")
+        if self.failed_checks:
+            self.failed_checks -= 1
+            raise SetupError(f"Fictional provider failure containing {MAILBOX_PASSWORD}")
+
+    def install(self, stack):
+        if stack is not self:
+            raise AssertionError("Registration received a different stack")
+        self.calls.append("install")
+
+    def start(self):
+        self.calls.append("start")
+
+    def stop_link(self):
+        self.calls.append("stop_link")
+
+
+class Browser:
+    def __init__(self, address):
+        self.hostname, self.port = address
+        self.authority = f"{self.hostname}:{self.port}"
+        self.origin = f"http://{self.authority}"
+        self.cookie = None
+
+    def request(self, method, path, form=None, *, raw=None, headers=None):
+        body = raw if form is None else urlencode(form).encode("ascii")
+        request_headers = {"Host": self.authority}
+        if method == "POST":
+            request_headers["Origin"] = self.origin
+        if body is not None:
+            request_headers["Content-Type"] = "application/x-www-form-urlencoded"
+        if self.cookie is not None:
+            request_headers["Cookie"] = self.cookie
+        request_headers.update(headers or {})
+        connection = HTTPConnection(self.hostname, self.port, timeout=3)
+        try:
+            connection.putrequest(method, path, skip_host=True)
+            for name, value in request_headers.items():
+                if value is not None:
+                    connection.putheader(name, value)
+            if body is not None:
+                connection.putheader("Content-Length", str(len(body)))
+            connection.endheaders(body)
+            response = connection.getresponse()
+            cookie = response.getheader("Set-Cookie")
+            if cookie is not None:
+                self.cookie = cookie.split(";", 1)[0]
+            return response.status, response.headers, response.read().decode("utf-8")
+        finally:
+            connection.close()
+
+
+class BrowserContract(unittest.TestCase):
+    @contextmanager
+    def wizard(self, *, lifetime=4):
+        provider = StackProbe()
+        code = secrets.token_urlsafe(24)
+        stdout = StringIO()
+        stderr = StringIO()
+        worker_errors = []
+        with TemporaryDirectory() as directory, redirect_stdout(stdout), redirect_stderr(stderr):
+            host = Host(
+                directory=Path(directory), project="ponsonby", mcp=MCP, issuer=ISSUER,
+                mailcow="", proxy_network="example-proxy", mail_network="example-mail",
+                imaps="example-imaps", https="example-https", resolver="example-resolver",
+                entrypoint="example-entrypoint",
+            )
+            with open_wizard(
+                host, code, port=0, lifetime=lifetime,
+                stack_factory=provider.stack, registration_factory=provider.registration,
+            ) as server:
+                self.assertEqual(server.server_address[0], "127.0.0.1")
+
+                def serve():
+                    try:
+                        server.serve()
+                    except Exception as error:
+                        worker_errors.append(type(error).__name__)
+
+                worker = Thread(target=serve, daemon=True)
+                worker.start()
+                try:
+                    yield server, Browser(server.server_address), code, provider, worker
+                finally:
+                    worker.join(timeout=lifetime + 2)
+                    self.assertFalse(worker.is_alive(), "Wizard thread did not stop")
+                    self.assertEqual(worker_errors, [], "Wizard thread raised an exception")
+                    self.assert_secrets_omitted(stdout.getvalue() + stderr.getvalue(), code)
+
+    def assert_secrets_omitted(self, text, *secrets_to_omit):
+        for secret in (MAILBOX_PASSWORD, MAILCOW_CLIENT_SECRET, *secrets_to_omit):
+            encoded = urlencode({"v": secret}).removeprefix("v=")
+            self.assertFalse(secret in text or encoded in text, "Wizard exposed a secret")
+
+    def protected_page(self, response, code):
+        _, headers, body = response
+        cache_directives = [directive.strip().lower() for directive in
+                            headers.get("Cache-Control", "").split(",")]
+        self.assertIn("no-store", cache_directives)
+        policy = headers.get("Content-Security-Policy", "")
+        directives = [directive.split() for directive in policy.split(";")]
+        self.assertIn(["frame-ancestors", "'none'"], directives)
+        self.assert_secrets_omitted(str(headers) + body, code)
+        page = Page(body)
+        for resource in page.resources:
+            scheme, authority, *_ = urlsplit(resource)
+            self.assertFalse(authority or (scheme and scheme != "data"),
+                             "Wizard page loads an external resource")
+        return page
+
+    def install_token(self, page):
+        fields = page.fields("token")
+        self.assertEqual(len(fields), 1, "Expected one install token field")
+        self.assertEqual(fields[0].get("type"), "hidden")
+        token = fields[0].get("value", "")
+        self.assertTrue(token, "Install token is empty")
+        return token
+
+    def unlock(self, browser, code):
+        response = browser.request("POST", "/unlock", {"code": code})
+        self.assertIn(response[0], range(200, 300))
+        page = self.protected_page(response, code)
+        self.assertTrue(any(form.get("action") == "/install" and
+                            form.get("method", "get").lower() == "post"
+                            for form in page.forms))
+        self.assertIn(f"https://{MCP}", response[2])
+        self.assertIn(f"https://{ISSUER}/callback", response[2])
+        for name in ("listing", "body"):
+            fields = page.fields(name)
+            self.assertEqual(len(fields), 1, f"Expected one {name} option")
+            self.assertEqual(fields[0].get("type"), "checkbox")
+            self.assertNotIn("checked", fields[0])
+        return self.install_token(page), response[2]
+
+    def assert_rejected(self, response, code):
+        status, headers, body = response
+        self.assertLess(status, 500, "Invalid browser input raised a server error")
+        self.assert_secrets_omitted(str(headers) + body, code)
+
+    def test_only_root_offers_pairing_and_only_first_unlock_discloses_client(self):
+        with self.wizard() as (server, browser, code, provider, worker):
+            root = browser.request("GET", "/")
+            self.assertEqual(root[0], 200)
+            page = self.protected_page(root, code)
+            self.assertEqual(len(page.fields("code")), 1)
+            self.assertTrue(any(form.get("action") == "/unlock" and
+                                form.get("method", "get").lower() == "post"
+                                for form in page.forms))
+            for path in ("/unlock", "/install", "/unrecognized"):
+                unexpected_page = Page(browser.request("GET", path)[2])
+                self.assertFalse(unexpected_page.fields("code"))
+                self.assertFalse(unexpected_page.fields("token"))
+
+            token, registration_page = self.unlock(browser, code)
+            second_unlock = browser.request("POST", "/unlock", {"code": code})
+            self.assertFalse(Page(second_unlock[2]).fields("token"))
+            response = browser.request("POST", "/install", {**MAILBOX_FIELDS, "token": token})
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive(), "Successful install did not stop the wizard")
+            self.assertTrue(server.completed)
+            self.assertEqual(provider.calls, ["prepare", "check", "install", "start"])
+            self.assertEqual(len(provider.hosts), 1)
+            self.assertEqual(len(provider.registrations), 1)
+            registered_host, mailbox, client = provider.registrations[0]
+            self.assertEqual(provider.hosts[0], registered_host)
+            self.assertEqual(registered_host.mailcow, MAILCOW)
+            self.assertEqual(registered_host.mcp, MCP)
+            self.assertEqual(registered_host.issuer, ISSUER)
+            self.assertEqual(mailbox.address, MAILBOX_FIELDS["mailbox"])
+            self.assertEqual(mailbox.client_id, MAILBOX_FIELDS["client_id"])
+            self.assertEqual(mailbox.redirect, REDIRECT)
+            self.assertTrue(mailbox.password == MAILBOX_PASSWORD, "IMAP password changed")
+            self.assertTrue(mailbox.client_secret == MAILCOW_CLIENT_SECRET,
+                            "Mailcow client secret changed")
+            self.assertIs(mailbox.listing, False)
+            self.assertIs(mailbox.body, False)
+            self.assertTrue(bool(client.identifier and client.secret), "Client credentials are empty")
+            self.assertTrue(client.identifier in registration_page and
+                            client.secret in registration_page,
+                            "Downstream credentials were missing before activation")
+            self.assert_secrets_omitted(str(root[1]) + root[2], client.secret, token)
+            self.assert_secrets_omitted(str(second_unlock[1]) + second_unlock[2],
+                                        code, client.secret, token)
+            self.assert_secrets_omitted(str(response[1]) + response[2], code, token)
+
+    def test_unlock_requires_exact_host_and_same_origin(self):
+        with self.wizard(lifetime=2) as (server, browser, code, provider, _):
+            for headers in ({"Host": None}, {"Host": "other.example.test"},
+                            {"Origin": None}, {"Origin": "http://other.example.test"}):
+                with self.subTest(headers=headers):
+                    response = browser.request("POST", "/unlock", {"code": code}, headers=headers)
+                    self.assert_rejected(response, code)
+                    self.assertFalse(Page(response[2]).fields("token"))
+            self.unlock(browser, code)
+            self.assertFalse(server.completed)
+            self.assertEqual(provider.calls, [])
+
+    def test_five_rejections_stop_pairing(self):
+        with self.wizard() as (server, browser, code, provider, worker):
+            for attempt in range(5):
+                with self.subTest(attempt=attempt + 1):
+                    response = browser.request("POST", "/unlock", {"code": "incorrect"})
+                    self.assert_rejected(response, code)
+                    self.assertFalse(Page(response[2]).fields("token"))
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive(), "Five failed unlock attempts did not stop pairing")
+            self.assertFalse(server.completed)
+            self.assertEqual(provider.calls, [])
+
+    def test_unfinished_pairing_expires(self):
+        with self.wizard(lifetime=1) as (server, browser, code, provider, worker):
+            self.unlock(browser, code)
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive(), "Wizard did not exit when pairing expired")
+            self.assertFalse(server.completed)
+            self.assertEqual(provider.calls, [])
+
+    def test_install_rejects_invalid_requests_before_registration(self):
+        cases = (
+            ("missing host", {}, {"Host": None}, ""),
+            ("wrong host", {}, {"Host": "other.example.test"}, ""),
+            ("missing origin", {}, {"Origin": None}, ""),
+            ("wrong origin", {}, {"Origin": "http://other.example.test"}, ""),
+            ("unknown field", {"proxy_network": "other-network"}, {}, ""),
+            ("duplicate field", {}, {}, "&saved=on"),
+            ("oversized body", {"password": "a" * (16 * 1024 + 1)}, {}, ""),
+            ("malformed form encoding", {"password": None}, {}, "&password=fictional%GGpassword"),
+            ("wrong media type", {}, {"Content-Type": "text/plain"}, ""),
+            ("missing token", {"token": None}, {}, ""),
+            ("wrong token", {"token": "invalid-install-token"}, {}, ""),
+            ("missing saved confirmation", {"saved": None}, {}, ""),
+            ("invalid mailbox", {"mailbox": "invalid-mailbox-address"}, {}, ""),
+            ("invalid mailcow", {"mailcow": f"https://{MAILCOW}/"}, {}, ""),
+            ("wrong redirect", {"redirect": REDIRECT + "/"}, {}, ""),
+        )
+        for case, fields, headers, body_suffix in cases:
+            with self.subTest(case=case), self.wizard(lifetime=1) as (
+                server, browser, code, provider, _
+            ):
+                token, _ = self.unlock(browser, code)
+                form = {**MAILBOX_FIELDS, "token": token, **fields}
+                body = urlencode({name: value for name, value in form.items() if value is not None})
+                body += body_suffix
+                response = browser.request("POST", "/install", raw=body.encode("ascii"),
+                                           headers=headers)
+                self.assert_rejected(response, code)
+                self.assertFalse(server.completed)
+                self.assertEqual(len(provider.registrations), 0)
+                self.assertNotIn("check", provider.calls)
+                self.assertNotIn("install", provider.calls)
+                self.assertNotIn("start", provider.calls)
+
+    def test_listing_and_body_permissions_are_independent(self):
+        for listing, body in ((True, False), (False, True), (True, True)):
+            with self.subTest(listing=listing, body=body), self.wizard() as (
+                server, browser, code, provider, worker
+            ):
+                token, _ = self.unlock(browser, code)
+                form = {**MAILBOX_FIELDS, "token": token}
+                for name, granted in (("listing", listing), ("body", body)):
+                    if granted:
+                        form[name] = "on"
+                response = browser.request("POST", "/install", form)
+                worker.join(timeout=2)
+                self.assertTrue(server.completed)
+                self.assertEqual(len(provider.registrations), 1)
+                mailbox = provider.registrations[0][1]
+                self.assertIs(mailbox.listing, listing)
+                self.assertIs(mailbox.body, body)
+                self.assert_secrets_omitted(str(response[1]) + response[2], code, token)
+
+    def test_provider_failure_requires_fresh_token_before_retry(self):
+        with self.wizard() as (server, browser, code, provider, worker):
+            provider.failed_checks = 1
+            token, _ = self.unlock(browser, code)
+            original_form = {**MAILBOX_FIELDS, "token": token}
+            failure = browser.request("POST", "/install", original_form)
+            self.assertFalse(server.completed)
+            self.assertIn("check", provider.calls)
+            self.assertNotIn("install", provider.calls)
+            self.assertNotIn("start", provider.calls)
+            corrected_token = self.install_token(self.protected_page(failure, code))
+            self.assertTrue(corrected_token != token, "Provider failure reused the install token")
+
+            replay = browser.request("POST", "/install", original_form)
+            self.assert_rejected(replay, code)
+            self.assertEqual(len(provider.registrations), 1)
+            self.assertNotIn("start", provider.calls)
+            self.assertFalse(server.completed)
+
+            corrected_password = "fictional-corrected-imap-password+789"
+            corrected = {**original_form, "token": corrected_token, "password": corrected_password}
+            response = browser.request("POST", "/install", corrected)
+            worker.join(timeout=2)
+            self.assertTrue(server.completed)
+            self.assertEqual(len(provider.registrations), 2)
+            self.assertTrue(provider.registrations[-1][1].password == corrected_password,
+                            "Corrected password did not reach the provider")
+            self.assertTrue(provider.calls.index("install") < provider.calls.index("start"))
+            self.assertEqual(provider.calls.count("start"), 1)
+            self.assert_secrets_omitted(str(response[1]) + response[2],
+                                        code, corrected_token, corrected_password)
+
+
+if __name__ == "__main__":
+    unittest.main()

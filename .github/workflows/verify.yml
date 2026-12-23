@@ -10,6 +10,19 @@ permissions:
   contents: read
 
 jobs:
+  install:
+    name: First installation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - name: Exercise the one-time browser flow on loopback
+        run: python3 -I -B tests/check_setup_browser.py
+      - name: Start the public image on isolated Docker networks
+        run: python3 -I -B tests/check_first_stack.py --docker
+
   verify:
     name: Verify Rust
     runs-on: ubuntu-24.04
@@ -31,6 +44,8 @@ jobs:
         run: cargo clippy --frozen --release --workspace --all-targets --all-features -- -D warnings
       - name: Build all targets
         run: cargo build --frozen --release --workspace --all-targets --all-features
+      - name: Exercise the installed enrollment with the Rust owner commands
+        run: python3 -I -B ../tests/check_enrollment.py "$PWD/target/release/ponsonby-stage"
       - name: Test the workspace
         run: cargo test --frozen --release --workspace --all-targets --all-features
       - name: Test documentation

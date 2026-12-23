@@ -14,8 +14,10 @@ Ponsonby enforces permissions. The test programs use local servers. Keep real
 mailbox credentials out of the tests.
 
 This is a **source preview**. You can also [download the Docker image](#docker-image).
-First-time setup is still in development. Running the service requires an
-enrolled installation. The existing upgrade launcher uses the private image.
+For a new direct HTTPS installation, follow the [first-time setup guide](deploy/first_install/README.md).
+The preview connects one Mailcow mailbox for read-only inbox access.
+It requires Linux AMD64, Docker Compose, Traefik and a private network to Mailcow.
+Existing installations should keep their current upgrade procedure.
 
 ## Build and test
 
@@ -71,6 +73,7 @@ See the [contribution guide](CONTRIBUTING.md) and
 
 | Component | Source root and guide |
 | --- | --- |
+| First-time setup | [`deploy/first_install/`](deploy/first_install/README.md) |
 | Ponsonby Rust workspace | [`rust/`](rust/README.md) |
 | Project site | [`site/`](site/README.md) |
 

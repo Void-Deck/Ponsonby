@@ -1,0 +1,181 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""One operator, one installation, one short-lived loopback listener."""
+
+from dataclasses import replace
+from html import escape
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import re
+import secrets
+import time
+from urllib.parse import parse_qsl
+
+from . import pages
+from .enrollment import Client, Mailbox, Registration
+from .stack import SetupError, Stack
+
+_REQUIRED = {"token", "mailcow", "mailbox", "password", "client_id", "client_secret", "redirect", "saved"}
+_OPTIONAL = {"listing", "body"}
+
+
+class _Wizard(HTTPServer):
+    allow_reuse_address = False
+
+    def __init__(self, host, code, port, lifetime, stack_factory, registration_factory):
+        self.host = host
+        self.stack_factory = stack_factory
+        self.registration_factory = registration_factory
+        self.deadline = time.monotonic() + lifetime
+        self.code = code
+        self.attempts = 5
+        self.checks = 3
+        self.completed = self.closed = False
+        self.token = self.stack = self.client = None
+        super().__init__(("127.0.0.1", port), _Handler)
+        self.authority = f"127.0.0.1:{self.server_port}"
+
+    def serve(self):
+        # Serial admission. A second request cannot enter while a save is running.
+        try:
+            while not self.closed and time.monotonic() < self.deadline:
+                self.timeout = min(0.25, max(0, self.deadline - time.monotonic()))
+                self.handle_request()
+        finally:
+            self.server_close()
+            if self.stack is not None and not self.completed:
+                self.stack.stop_link()
+
+    def handle_error(self, request, client_address):
+        # Never use the base server's traceback or HTTP request logging.
+        self.closed = True
+
+    def form(self, message=""):
+        self.token = secrets.token_urlsafe(32)
+        return pages.registration(self.host, self.client, self.token, message)
+
+    def unlock(self, data):
+        if self.code is None or set(data) != {"code"}:
+            return 403, None
+        if not secrets.compare_digest(self.code.encode(), data["code"].encode()):
+            self.attempts -= 1
+            self.closed = self.attempts == 0
+            return 403, None
+        self.code = None
+        self.client = Client()
+        return 200, self.form()
+
+    def install(self, data):
+        if not self.token or not secrets.compare_digest(self.token.encode(), data.get("token", "").encode()):
+            return 403, None
+        self.token = None
+        if (not _REQUIRED <= data.keys() <= (_REQUIRED | _OPTIONAL)
+                or any(data.get(key, "on") != "on" for key in _OPTIONAL | {"saved"})):
+            return 400, self.form("Review the fields and confirm you saved the client settings.")
+        host = replace(self.host, mailcow=data["mailcow"])
+        mailbox = Mailbox(data["mailbox"], data["password"], data["client_id"], data["client_secret"],
+                          "listing" in data, "body" in data, data["redirect"])
+        try:
+            host.validate()
+            mailbox.validate()
+        except SetupError:
+            return 400, self.form("Check the Mailcow server name. Use a separate DNS name without https:// or a path.")
+        except ValueError as error:
+            return 400, self.form(str(error))
+
+        registration = self.registration_factory(host, mailbox, self.client)
+        if self.stack is None:
+            self.stack = self.stack_factory(host)
+            self.stack.prepare()
+        try:
+            registration.check(self.stack)
+        except SetupError:
+            self.checks -= 1
+            if not self.checks:
+                raise SetupError("Mailcow verification failed three times.") from None
+            return 422, self.form("Could not verify the setup. Check the server name, "
+                                  "client registration, IMAP app password and private network. "
+                                  "Enter the details again. No mailbox credentials were saved.")
+        if time.monotonic() >= self.deadline:
+            raise SetupError("Setup expired during verification. No mailbox credentials were saved.")
+        self.closed = True
+        registration.install(self.stack)
+        self.stack.start()
+        self.completed = True
+        return 200, pages.success(host)
+
+
+class _Handler(BaseHTTPRequestHandler):
+    timeout = 4
+    server_version = "Ponsonby"
+    sys_version = ""
+
+    def log_message(self, *args):
+        pass
+
+    def send_error(self, code, *args):
+        self.reply(code, None)
+
+    def reply(self, status, page):
+        if page is None:
+            page = pages.page("Request refused", "<p>Check the setup code or return to the latest form.</p>")
+        body = page.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; "
+                         "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        self.send_header("Referrer-Policy", "same-origin")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def allowed(self):
+        return (self.headers.get_all("Host") == [self.server.authority]
+                and time.monotonic() < self.server.deadline
+                and self.requestline.split()[1] == self.path)
+
+    def do_GET(self):
+        if not self.allowed() or self.path != "/" or self.server.code is None:
+            return self.reply(403, None)
+        self.reply(200, pages.unlock())
+
+    def fields(self):
+        length = self.headers.get("Content-Length", "")
+        if (not re.fullmatch(r"[0-9]{1,5}", length) or not 0 < int(length) <= 16384
+                or self.headers.get_all("Content-Length") != [length]
+                or "Transfer-Encoding" in self.headers
+                or self.headers.get_all("Content-Type") != ["application/x-www-form-urlencoded"]):
+            raise ValueError
+        raw = self.rfile.read(int(length))
+        if len(raw) != int(length) or re.search(rb"%(?![0-9a-fA-F]{2})", raw):
+            raise ValueError
+        pairs = parse_qsl(raw.decode("ascii"), keep_blank_values=True, strict_parsing=True,
+                          max_num_fields=10, errors="strict")
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError
+        return dict(pairs)
+
+    def do_POST(self):
+        if (not self.allowed() or self.path not in ("/unlock", "/install")
+                or self.headers.get_all("Origin") != ["http://" + self.server.authority]):
+            return self.reply(403, None)
+        try:
+            fields = self.fields()
+        except ValueError:
+            return self.reply(400, None)
+        if time.monotonic() >= self.server.deadline:
+            return self.reply(403, None)
+        try:
+            action = self.server.unlock if self.path == "/unlock" else self.server.install
+            status, page = action(fields)
+        except SetupError as error:
+            self.server.closed = True
+            status, page = 503, pages.page("Setup stopped", f"<p>{escape(str(error))}</p>"
+                                            "<p>Check the installer terminal before trying again.</p>")
+        self.reply(status, page)
+
+
+def open_wizard(host, code, *, port=8766, lifetime=900, stack_factory=Stack,
+                registration_factory=Registration.generate):
+    return _Wizard(host, code, port, lifetime, stack_factory, registration_factory)
