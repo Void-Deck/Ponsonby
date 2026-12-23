@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#faf7ed">
+<title>Ponsonby · An MCP server for Mailcow</title>
+<meta name="description" content="Connect an AI assistant to your Mailcow inbox, tasks and calendar. Explore fictional examples and see how to choose what your assistant can access.">
+<style>
+*{box-sizing:border-box}
+:root{--paper:#faf7ed;--ink:#143c33;--red:#bd3e1d;--accent:#f05b31;--muted:#486259;--rule:#cfdbcc;--pale:#eff2e7;--serif:Georgia,"Times New Roman",serif;--sans:"Avenir Next",Avenir,"Segoe UI",Arial,sans-serif;color-scheme:light;scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--paper);font:17px/1.6 var(--sans);-webkit-font-smoothing:antialiased}
+body:before{content:"";height:6px;display:block;background:repeating-linear-gradient(120deg,var(--ink) 0 16px,transparent 16px 29px,var(--accent) 29px 45px,transparent 45px 58px)}
+a{color:inherit;text-underline-offset:5px}
+a:focus-visible,summary:focus-visible{outline:3px solid #da4b21;outline-offset:5px}
+.choice:focus-visible+label{outline:3px solid #fdae87;outline-offset:2px}
+.frame{max-width:1260px;margin:auto;padding:0 5%}
+header,.brand,nav,.actions,footer,.status,.example-title,.access,.row{display:flex;align-items:center}
+header,footer,.example-title{justify-content:space-between}
+header{height:99px;border-bottom:1px solid var(--rule)}
+.brand{font:700 32px/1 var(--serif);letter-spacing:-1.4px;gap:12px;text-decoration:none}
+.logo{width:39px;height:34px;transform:rotate(-9deg);flex-shrink:0}
+nav{gap:38px;font-size:15px;font-weight:600}
+nav a{text-decoration:none}
+nav a:hover,footer a:hover{color:var(--red);text-decoration:underline}
+.hero{display:grid;grid-template-columns:1.03fr 1fr;align-items:center;padding:65px 0 82px;isolation:isolate}
+.status,.kicker,.smallcap{font:700 12px/1.4 ui-monospace,"SFMono-Regular",Consolas,monospace;text-transform:uppercase;letter-spacing:1.6px}
+.status{color:var(--red);gap:12px}
+.status:before{content:"";width:24px;border-top:2px solid}
+h1,h2,h3,p{margin:0}
+h1,h2,h3{font:normal 1em/1.06 var(--serif);text-wrap:balance}
+h1{font-size:clamp(60px,7.05vw,101px);letter-spacing:-.067em;margin:23px 0 24px;line-height:.99}
+h1 em{font-weight:normal;color:#246356}
+em{font-family:var(--serif)}
+.lede{max-width:505px;font-size:clamp(18px,1.53vw,21px);line-height:1.55;color:var(--muted);text-wrap:pretty}
+.actions{gap:28px;margin-top:34px;flex-wrap:wrap;font-weight:600;font-size:16px}
+.primary{display:inline-flex;align-items:center;gap:19px;padding:15px 24px;background:var(--ink);color:var(--paper);text-decoration:none;border-radius:8px;box-shadow:0 3px 0 #0a281e;transition:transform .18s,background .18s}
+.primary:hover{background:#205848;transform:translateY(-2px)}
+.primary span{font-size:22px;line-height:1}
+.post{width:110%;margin-left:-4%;z-index:-1;overflow:visible}
+section{scroll-margin-top:18px}
+.demo{padding:66px 0 76px;background:var(--ink);color:var(--paper)}
+.kicker{color:#fdae87;margin-bottom:18px}
+h2{font-size:clamp(40px,4.2vw,60px);letter-spacing:-.05em}
+.demo-grid{display:grid;grid-template-columns:1fr 1.15fr;align-items:start;gap:8%}
+.demo h2{margin-bottom:24px}
+.intro{color:#d3e2d8;max-width:400px;font-size:18px}
+fieldset{margin:0;padding:0;border:0;min-inline-size:0}
+legend,.choice,.skip{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+.skip:focus{clip-path:none;width:auto;height:auto;background:var(--paper);padding:12px;z-index:4}
+.options{display:flex;flex-wrap:wrap;gap:6px}
+label{cursor:pointer;padding:9px 20px;border-radius:24px;color:#d9e5dc;line-height:1.45;font-weight:600;font-size:15px;border:1px solid #63887e}
+label:hover{border-color:#fff}
+.choice:checked+label{background:#faedce;border-color:#faedce;color:var(--ink)}
+.examples{flex-basis:100%;background:#fffcf3;color:var(--ink);border-radius:12px;margin-top:14px;box-shadow:0 7px 0 #0d3027;padding:28px 32px;min-height:303px}
+.example{display:none}
+#mail:checked~.examples #mail-copy,#task:checked~.examples #task-copy,#calendar:checked~.examples #calendar-copy{display:block}
+.example-title{border-bottom:1px dashed #b4c3b4;padding-bottom:16px;gap:8px;font-size:14px;line-height:1.3;color:var(--muted)}
+.smallcap{letter-spacing:1px;font-size:11px;color:var(--red)}
+.row{align-items:baseline;gap:13px;font-size:17px;margin-top:22px;line-height:1.48}
+.row strong{flex:0 0 35px;font-size:14px}
+.row:nth-child(2){font-family:var(--serif);font-style:italic;font-size:22px;line-height:1.24}
+.row:nth-child(2) strong{font:700 14px var(--sans)}
+.access{gap:8px;font-size:14px;color:var(--muted);margin-top:24px}
+.access:before{content:"✓";display:grid;place-items:center;background:#dcece0;border-radius:50%;width:20px;line-height:20px;font-weight:bold}
+#access{padding:100px 0 90px}
+#access .status,#faq .status{margin-bottom:18px}
+.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:49px;margin-top:44px}
+.step{border-top:1px solid #afc2b7;padding:22px 0}
+.num{font:italic 24px var(--serif);color:var(--red)}
+h3{font-size:32px;letter-spacing:-1.2px;margin:18px 0 14px}
+.step p,details p{color:var(--muted);text-wrap:pretty}
+.note{background:#e8efe3;padding:23px 30px;border-radius:8px;margin-top:22px;display:flex;align-items:baseline;gap:20px}
+.note strong{flex-shrink:0}
+#faq{padding:73px 0 82px;border-top:1px solid var(--rule);display:grid;grid-template-columns:.85fr 1.25fr;gap:8%}
+details{border-bottom:1px solid #b9c7bc}
+details p{padding:0 18px 24px 0}
+summary{display:flex;align-items:center;justify-content:space-between;gap:15px;cursor:pointer;list-style:none;font-size:18px;font-weight:600;padding:19px 0;line-height:1.4}
+summary::-webkit-details-marker{display:none}
+summary:after{content:"+";font:normal 26px var(--sans);color:var(--red)}
+details[open] summary:after{content:"−"}
+footer{border-top:1px solid var(--rule);padding:32px 0 42px;gap:14px;flex-wrap:wrap;font-size:14px;color:var(--muted)}
+footer .brand{font-size:24px;color:var(--ink)}
+@media(max-width:960px){
+ .frame{padding:0 5.6%}.hero{padding:58px 0 70px;grid-template-columns:1.08fr .92fr}.post{width:115%;margin-left:-7%}
+ .actions{gap:19px;font-size:15px}.primary{padding:14px 19px}.steps{gap:24px}.demo-grid{grid-template-columns:.85fr 1.15fr;gap:5%}
+ .examples{padding:24px}.note{display:block}.note strong{display:block;margin-bottom:7px}nav{gap:22px}h1{font-size:7.6vw}
+}
+@media(max-width:740px){
+ body{font-size:16px}.frame{padding:0 6.4%}header{height:76px}.brand{font-size:26px;gap:8px}.logo{width:31px}
+ nav{font-size:14px;gap:16px}nav a:first-child{display:none}.hero,.demo-grid,.steps,#faq{display:block}
+ .hero{padding:45px 0 23px}h1{font-size:clamp(52px,12.6vw,78px);margin:18px 0 21px}.actions{margin-top:24px;gap:23px}
+ .post{width:min(100%,430px);display:block;margin:18px auto 0}.lede{font-size:18px}.status,.kicker{font-size:11px;letter-spacing:1.25px}
+ .demo,#access,#faq{padding:51px 0}.intro{margin-bottom:28px;font-size:16px}.demo h2{margin-bottom:14px}
+ .steps{margin-top:30px}.step{padding:22px 0 26px}h3{margin:8px 0 10px;font-size:29px}.note{margin:0;padding:21px}
+ label{padding:9px 16px;font-size:14px}.example-title,.access{font-size:13px}.examples{padding:22px;min-height:330px}
+ .row{font-size:16px;gap:6px}.row:nth-child(2){font-size:20px}.smallcap{font-size:10px}#faq h2{margin-bottom:19px}
+ footer{display:grid;gap:16px}.primary{gap:10px}
+}
+@media(max-width:390px){.actions{gap:14px}.primary{padding:14px}.examples{padding:19px}.row strong{flex-basis:32px}label{padding:9px 13px}}
+@media(max-width:355px){
+ nav a:nth-child(2){display:none}h1{font-size:13.7vw}.status{font-size:10px;letter-spacing:.9px}.actions{align-items:flex-start;flex-direction:column}
+ label{padding:9px 10px}.row{display:block}.row strong{display:block;margin-bottom:5px}.smallcap{white-space:nowrap}
+}
+@media(prefers-reduced-motion:reduce){:root{scroll-behavior:auto}.primary{transition:none}}
+</style>
+</head>
+<body id="top">
+<a class="skip" href="#main">Skip to content</a>
+<div class="frame">
+  <header>
+    <a class="brand" href="#top">
+      <svg class="logo" viewBox="0 0 44 36" fill="none" aria-hidden="true">
+        <rect x="2" y="4" width="40" height="28" rx="4" fill="#ee5a32"/>
+        <path d="M3 6l19 15L41 6M3 30l13-13m12 0 13 13" stroke="#faf7ed" stroke-width="2.3"/>
+      </svg>
+      Ponsonby
+    </a>
+    <nav aria-label="Page sections">
+      <a href="#demo">Examples</a>
+      <a href="#access">Permissions</a>
+      <a href="#faq">FAQ</a>
+    </nav>
+  </header>
+</div>
+<main id="main" tabindex="-1">
+  <div class="frame">
+    <section class="hero" aria-labelledby="headline">
+      <div>
+        <p class="status">Mailcow MCP · Source preview</p>
+        <h1 id="headline">Your inbox,<br><em>meet your AI.</em></h1>
+        <p class="lede">Connect your AI assistant to your own Mailcow server. Search mail, draft replies and plan your week in SOGo. You choose what your assistant can see and change.</p>
+        <div class="actions">
+          <a class="primary" href="#demo">Explore examples <span aria-hidden="true">↓</span></a>
+          <a href="https://github.com/Void-Deck/Ponsonby">View source <span aria-hidden="true">↗</span></a>
+        </div>
+      </div>
+      <svg class="post" viewBox="0 0 590 500" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Illustrated postage stamp of a flying swallow carrying a letter over a coastal lighthouse">
+<defs>
+ <pattern id="ink" width="3" height="3" patternUnits="userSpaceOnUse" patternTransform="rotate(20)"><path stroke="#0c3d37" d="M0 0V3" stroke-width=".85"/></pattern>
+ <pattern id="sea" width="50" height="9" patternUnits="userSpaceOnUse"><path d="M-1 3H39M42 3H52M7 6H43" stroke="#fff6d5" stroke-width="1"/></pattern>
+ <pattern id="halftone" width="5" height="5" patternUnits="userSpaceOnUse"><circle cx="1.5" cy="1.5" r=".65" fill="#153e37"/></pattern>
+ <clipPath id="interior"><rect x="130" y="50" width="340" height="395"/></clipPath>
+ <mask id="perforation"><rect x="108" y="28" width="384" height="439" fill="white"/><path d="M108 28H492V467H108Z" stroke="black" stroke-dasharray=".1 16.6" stroke-width="11" stroke-linecap="round" fill="none"/></mask>
+ <filter id="shadow" x="-35%" width="170%" y="-35%" height="170%"><feDropShadow dx="3" dy="10" stdDeviation="10" flood-color="#544530" flood-opacity=".20"/></filter>
+ <filter id="print"><feTurbulence type="fractalNoise" baseFrequency=".56" numOctaves="3" stitchTiles="stitch" result="grain"/><feComposite in="grain" in2="SourceGraphic" operator="in" result="texture"/><feBlend in="SourceGraphic" in2="texture" mode="multiply"/></filter>
+</defs>
+<g transform="rotate(7 300 250)">
+ <g filter="url(#shadow)"><rect x="108" y="28" width="384" height="439" fill="#fff9e8" mask="url(#perforation)"/></g>
+ <g clip-path="url(#interior)">
+  <rect x="130" y="50" width="340" height="395" fill="#b3d9c9"/>
+  <path fill="#fef4d7" d="M118 194q20-25 39-21q21-50 64-22q32-3 35 21l37 8H162l-22 14zm230 54q13-17 40-18q12-22 37-17q23-40 66-30l-2 65zm-220 12q22-20 69-9l32 9z"/>
+  <circle cx="353" cy="174" r="82" fill="#ed532e"/>
+  <path d="M130 314l70-36 37 18 48-23 59 21 32-13 27 8 96-39v99H122z" fill="#729f89"/>
+  <path d="M130 303l42-6 50 14 62-13 31 7 62-8 56 14 43-22v33H130z" fill="#336f65"/>
+  <path d="M130 320h340v100H130z" fill="#267b74"/>
+  <path d="M130 320h340v100H130z" fill="url(#sea)"/>
+  <path d="M283 322h134l-32 4 13 3-55 4 24 4-26 3 5 4-55 3 33-9-31-3 41-6z" fill="#f9e3a7"/>
+  <path d="M118 355l61-27 46 10 13 18 27 5 40 20 30 4 29 15H98z" fill="#103e38"/>
+  <path d="M300 380l36-21 38-4 19-17 26-7 30 0 18-18 23 7v90H244z" fill="#103e38"/>
+  <g stroke="#103e38" stroke-width="2" fill="#fff5d5">
+   <path d="M393 337l8-71 13-2 5 68z"/>
+   <path d="M390 333h-25v-20l13-9 12 10z"/>
+   <path d="M412 271l3 61h-7v-61" fill="url(#ink)" stroke="none"/>
+   <path d="M399 269l-4-5h23l-3 5zM399 263v-13h15v13z"/>
+   <path d="M396 250l11-8 10 8zM406 257v6m1-20v-7m-27 85v12" fill="#103e38"/>
+   <path d="M401 276h11l2 14h-16zM397 301h18l2 15h-22zM362 315l16-14 16 14z" fill="#ed532e" stroke="none"/>
+   <path d="M399 281h14m-16 27h18" stroke-width="1" opacity=".4"/>
+  </g>
+  <g stroke="#fff5d5" stroke-width="1.4" fill="none" opacity=".8"><path d="M130 365l50-27 25 6 16 14-38-11-46 28 45-19 42 12m94 15l37-19 20-4 19-16 23-7m-76 48l37-15 19-18 29-10 31 2m-47 5l23 4 29-9"/></g>
+  <rect x="130" y="50" width="340" height="350" fill="url(#halftone)" opacity=".22"/>
+  <g fill="#103e38" font-family="Georgia,serif">
+   <text x="146" y="100" font-size="43">P</text><path d="M146 106h26" stroke="#103e38" stroke-width="2"/>
+  </g>
+  <rect x="130" y="394" width="340" height="55" fill="#103e38"/>
+  <text x="300" y="429" fill="#fff2cd" font-family="Georgia,serif" font-size="23" text-anchor="middle" letter-spacing="6">PONSONBY</text>
+  <rect x="130" y="50" width="340" height="395" fill="#fff" filter="url(#print)" opacity=".25" style="mix-blend-mode:multiply"/>
+ </g>
+ <path d="M126 46H474V449H126Z" fill="none" stroke="#17433a" stroke-width="2"/>
+</g>
+<!-- Swallow and the letter -->
+<g transform="rotate(-7 279 223)" fill="#103e38" stroke-linejoin="round">
+ <path d="M304 199C261 158 199 98 60 72C116 111 142 146 161 178L146 175Q180 213 234 230L254 244L322 223Z" stroke="#fff8de" stroke-width="5"/>
+ <path d="M282 203Q204 127 106 94Q190 134 243 208M225 209L134 125L205 201M211 214L166 173L189 205Z" fill="#548878"/>
+ <path d="M287 196Q261 154 259 86Q288 129 343 186l-9 27z" stroke="#fff8de" stroke-width="4"/>
+ <path d="M355 209Q350 172 314 172Q280 166 255 204Q198 236 151 238L50 227L139 256L42 305Q120 291 194 268Q257 276 314 234L343 219Z" stroke="#fff8de" stroke-width="5"/>
+ <path d="M161 255Q228 251 295 206L328 207Q274 260 205 263Z" fill="#fff7dc"/>
+ <path d="M287 210Q304 191 341 202L354 209Q328 213 313 237Q297 227 287 210" fill="#ed542d"/>
+ <circle cx="328" cy="193" r="5" fill="#fff7dc"/><circle cx="329" cy="193" r="2.5"/>
+ <path d="M344 199l35 11-34 2Z" stroke="#103e38" stroke-width="2"/>
+ <path d="M319 213l47-4" stroke="#fff7dc" stroke-width="1.4"/>
+ <g transform="translate(360 210) rotate(21)">
+  <path fill="#fff8e0" stroke="#103e38" stroke-width="3" d="M0 0h82v53H0z"/>
+  <path d="M1 52l34-29h12l34 29M0 1l41 30L82 1" fill="none" stroke="#103e38" stroke-width="2.5"/>
+  <circle cx="41" cy="30" r="5" fill="#ed542d"/>
+ </g>
+</g>
+<g transform="rotate(-13 465 355)" fill="none" stroke="#163e37" stroke-width="2.6" opacity=".88">
+ <circle cx="497" cy="361" r="53"/><circle cx="497" cy="361" r="46"/>
+ <path d="M438 351Q419 341 394 350T350 350T305 350M438 361Q419 351 394 360T350 360T305 360M438 371Q419 361 394 370T350 370T305 370M438 381Q419 371 394 380T350 380T305 380" stroke-width="3"/>
+ <path d="M455 348h84m-84 25h84"/><g stroke="none" fill="#163e37" text-anchor="middle" font-family="monospace" font-weight="bold"><text x="497" y="367" font-size="18" letter-spacing="2">MCP</text><text x="497" y="341" font-size="12">★ ★ ★</text><text x="497" y="391" font-size="10">IMAP</text></g>
+</g>
+</svg>
+    </section>
+  </div>
+  <section class="demo" id="demo" aria-labelledby="demo-title">
+    <div class="frame demo-grid">
+      <div>
+        <p class="kicker">A day at the lighthouse</p>
+        <h2 id="demo-title">One trip, three ways to help.</h2>
+        <p class="intro">Plan a visit with Bob, a fictional assistant. Try the examples without connecting a mailbox.</p>
+      </div>
+      <fieldset class="options">
+        <legend>Choose an example</legend>
+        <input class="choice" type="radio" name="example" id="mail" checked><label for="mail">Mail</label>
+        <input class="choice" type="radio" name="example" id="task"><label for="task">Tasks</label>
+        <input class="choice" type="radio" name="example" id="calendar"><label for="calendar">Calendar</label>
+        <div class="examples" aria-live="polite">
+          <div class="example" id="mail-copy">
+            <div class="example-title"><span>Find a booking</span><span class="smallcap">01 / Mail</span></div>
+            <div class="row"><strong>You</strong><p>What did the lighthouse keeper say about Saturday?</p></div>
+            <div class="row"><strong>Bob</strong><p>The tour starts at 10 am. Meet by the south gate and bring a torch for the stairs.</p></div>
+            <p class="access">Needs mail search and message access</p>
+          </div>
+          <div class="example" id="task-copy">
+            <div class="example-title"><span>Remember what to pack</span><span class="smallcap">02 / Tasks</span></div>
+            <div class="row"><strong>You</strong><p>Add “Pack a torch” to my Trips category for Friday.</p></div>
+            <div class="row"><strong>Bob</strong><p>I saved “Pack a torch” in SOGo under the Trips category. It’s due Friday.</p></div>
+            <p class="access">Needs permission to read and save tasks</p>
+          </div>
+          <div class="example" id="calendar-copy">
+            <div class="example-title"><span>Check the time</span><span class="smallcap">03 / Calendar</span></div>
+            <div class="row"><strong>You</strong><p>Am I free on Saturday from 10 am until noon?</p></div>
+            <div class="row"><strong>Bob</strong><p>Your Ponsonby calendar is clear for those two hours. I can only see busy times on that calendar.</p></div>
+            <p class="access">Needs availability access only</p>
+          </div>
+        </div>
+      </fieldset>
+    </div>
+  </section>
+  <div class="frame">
+    <section id="access" aria-labelledby="access-title">
+      <p class="status">Permissions</p>
+      <h2 id="access-title">Choose what your assistant can do.</h2>
+      <div class="steps">
+        <div class="step">
+          <span class="num">01</span>
+          <h3>Connect your mailbox</h3>
+          <p>Your administrator sets the limits for your server. When you connect an MCP client, sign in with Mailcow and review the choices on Allow access.</p>
+        </div>
+        <div class="step">
+          <span class="num">02</span>
+          <h3>Start small</h3>
+          <p>Give your assistant just the fields it needs. Search by subject without opening a message. Check when you’re free without sharing appointment titles.</p>
+        </div>
+        <div class="step">
+          <span class="num">03</span>
+          <h3>Decide what can change</h3>
+          <p>Saving drafts, marking mail as read and editing appointments have separate permissions. You can edit saved drafts in your mail app.</p>
+        </div>
+      </div>
+      <aside class="note"><strong>What leaves your server?</strong><p>Your AI client and its model provider can receive the results of tool calls. Even a subject, preview, search match or busy time can reveal private information.</p></aside>
+    </section>
+    <section id="faq" aria-labelledby="faq-title">
+      <div>
+        <p class="status">FAQ</p>
+        <h2 id="faq-title">Before you connect</h2>
+      </div>
+      <div>
+        <details>
+          <summary>Can I install Ponsonby today?</summary>
+          <p>You can <a href="https://github.com/Void-Deck/Ponsonby#build-and-test">build and test the Rust source</a> with fictional data. First-time setup and public container images are not yet available. The upgrade launcher requires an existing, enrolled installation.</p>
+        </details>
+        <details>
+          <summary>What does MCP mean?</summary>
+          <p>The Model Context Protocol lets an AI client discover and use tools. Ponsonby provides those tools and checks your permissions when the client makes a request.</p>
+        </details>
+        <details>
+          <summary>Where do my drafts and tasks live?</summary>
+          <p>Drafts stay in the mail folder you choose. Tasks and appointments live in the dedicated calendar you approve in SOGo. Ponsonby also stores local access and operation records to check permissions and track changes.</p>
+        </details>
+        <details>
+          <summary>Can my assistant send mail or invitations?</summary>
+          <p>No. With your permission, Ponsonby can save editable drafts and manage private, one-off appointments. You send the email yourself. Ponsonby cannot invite guests.</p>
+        </details>
+        <details>
+          <summary>Do I approve each change?</summary>
+          <p>Permissions can let an assistant act again without asking. Only grant changes you’re comfortable delegating. Permanent deletion of tasks and private appointments requires separate permission.</p>
+        </details>
+      </div>
+    </section>
+  </div>
+</main>
+<div class="frame">
+  <footer>
+    <a class="brand" href="#top">Ponsonby</a>
+    <span>A Void Deck project · <a href="https://github.com/Void-Deck/Ponsonby/blob/main/LICENSE">AGPL-3.0-only</a></span>
+    <a href="#top">Back to top <span aria-hidden="true">↑</span></a>
+  </footer>
+</div>
+</body>
+</html>
