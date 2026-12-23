@@ -3,6 +3,16 @@
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
+output=
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+if [[ $# == 2 && $1 == --stage ]]; then
+    output=$2
+    mkdir -m 700 -- "$output"
+elif [[ $# != 0 ]]; then
+    echo 'Usage: bash Scripts/build-image [--stage NEW_DIRECTORY]' >&2
+    exit 2
+fi
 revision=$(git rev-parse --verify 'HEAD^{commit}')
 tag="ponsonby:git-$revision"
 
@@ -12,11 +22,18 @@ git archive --format=tar "$revision" -- \
     rust/mcp/Cargo.toml rust/mcp/src rust/packaging/reader.Dockerfile \
     rust/packaging/reader.Dockerfile.dockerignore |
     docker buildx build --platform linux/amd64 --target installed --load \
-        --file rust/packaging/reader.Dockerfile --tag "$tag" \
+        --file rust/packaging/reader.Dockerfile --iidfile "$scratch/image-id" \
         --label org.opencontainers.image.source=https://github.com/Void-Deck/Ponsonby \
         --label "org.opencontainers.image.revision=$revision" \
         --label org.opencontainers.image.licenses=AGPL-3.0-only -
 
-image_id=$(docker image inspect --format '{{.Id}}' "$tag")
+image_id=$(cat "$scratch/image-id")
 bash tests/check_image.sh "$image_id" "$revision"
+docker image tag "$image_id" "$tag"
+if [[ -n ${output:-} ]]; then
+    skopeo copy --format v2s2 --dest-compress "docker-daemon:$image_id" "dir:$output/image"
+    jq -e --arg id "$image_id" '.schemaVersion == 2 and .config.digest == $id' \
+        "$output/image/manifest.json" >/dev/null
+    printf '%s\n' "$image_id" > "$output/image-id"
+fi
 printf 'Verified %s (%s)\n' "$tag" "$image_id"

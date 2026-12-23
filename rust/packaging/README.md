@@ -24,8 +24,8 @@ binaries, trust roots and license files. It runs with a read-only filesystem,
 no external network and no mailbox data. An unenrolled server must refuse to
 start. The proxy must listen and stop cleanly on a termination signal.
 
-The [image workflow](../../.github/workflows/image.yml) runs the same command
-on GitHub-hosted Linux. It does not need a registry login or a live server.
+The [image workflow](../../.github/workflows/image.yml) runs the build on
+GitHub-hosted Linux. Building and testing need no registry login or live mailbox.
 
 ## Limits
 
@@ -33,3 +33,31 @@ This is a build preview. Starting the image by itself will not enroll a
 mailbox or create a new installation. The existing upgrade launcher and
 Compose layouts expect an enrolled installation and a verified digest from
 the private package. A local image ID is not a registry manifest digest.
+
+## Versioned images
+
+Pull requests and pushes to `main` only build and test. They also exercise
+the local registry export using Skopeo and run the publisher against
+offline command doubles. No image moves between jobs.
+
+To release an approved commit, a maintainer publishes a GitHub Release in
+the upstream repository. Use a tag such as `v1.2.3` or `v1.2.3-rc.1` at
+the current tip of `main`. A tag push alone does not publish an image.
+The release job starts from `main`, checks the event commit, rebuilds and
+tests the image, and stages its platform manifest on the same runner.
+Only this job receives permission to write packages.
+
+The [publisher](../../Scripts/publish-image) rechecks the live tag and
+`main` and publishes to `ghcr.io/void-deck/ponsonby-server` under the
+exact version tag. It does not move `latest`. It compares the remote
+manifest bytes by tag and by digest with the tested export. A matching
+tag can be verified again. A different manifest or an uncertain registry
+response stops the job. Check the remote version and digest before
+retrying. Rebuilding the same source can produce different image bytes.
+Only this workflow should write those tags.
+
+Check the job summary for the verified digest. Record it in the release
+notes with a link to the source commit. Confirm the package visibility
+and a pull by digest before announcing availability. The first public
+release needs a separate visibility decision. Do not change the visibility
+of the older package used for upgrades.

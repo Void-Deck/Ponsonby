@@ -25,7 +25,7 @@ ENTRYPOINT ["/opt/ponsonby/ponsonby-stage"]
 FROM runtime AS installed
 # COPY may apply the file mode to missing parents. Make them traversable first.
 USER 0:0
-RUN --network=none install -d -m 0755 /etc/ssl /etc/ssl/certs
+RUN --network=none install -d -m 0755 /etc/ssl /etc/ssl/certs /usr/share/licenses/ponsonby
 COPY --chmod=0444 LICENSE LICENSES/MIT.txt /usr/share/licenses/ponsonby/
 USER 62070:62070
 COPY --from=build --chmod=0555 /build/rust/target/release/ponsonby-stage \
