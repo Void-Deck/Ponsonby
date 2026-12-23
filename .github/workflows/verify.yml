@@ -56,6 +56,12 @@ jobs:
         run: cargo build --frozen --release --workspace --all-targets --all-features
       - name: Exercise the installed enrollment with the Rust owner commands
         run: python3 -I -B ../tests/check_enrollment.py "$PWD/target/release/ponsonby-stage"
+      - name: Exercise per-mailbox consent and separation with disposable providers
+        run: |
+          stage="$PWD/target/release/ponsonby-stage"
+          python3 -B ../tests/check_advanced_enrollment.py "$stage"
+          python3 -I -B ../tests/installed_upgrade/mailbox_consent.py --candidate "$stage" --case fresh --case limits --case folders
+          python3 -I -B ../tests/installed_upgrade/account_calendar.py --candidate "$stage"
       - name: Test the workspace
         run: cargo test --frozen --release --workspace --all-targets --all-features
       - name: Test documentation

@@ -19,7 +19,9 @@ use unicode_normalization::UnicodeNormalization;
 
 use super::{
     CalendarChoice, HolderChoices, InboxConsent, LedgerUnavailable, SearchChoice,
-    calendar_consent::CalendarPermissions, opaque_id, storage::MIXED_SCHEMA,
+    calendar_consent::CalendarPermissions,
+    opaque_id,
+    storage::{EXTENDED_MIXED, MIXED_SCHEMA},
 };
 
 const NONCE_BYTES: usize = 12;
@@ -33,7 +35,7 @@ pub(super) fn read(
     let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     match version {
         1 | 2 => return Ok(None),
-        3 | MIXED_SCHEMA => {}
+        3 | MIXED_SCHEMA | EXTENDED_MIXED => {}
         _ => return Err(LedgerUnavailable),
     }
 

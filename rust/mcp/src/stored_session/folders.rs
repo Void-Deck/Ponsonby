@@ -13,12 +13,24 @@ impl StoredSearch<'_> {
         provide: impl FnOnce(Vec<&'a FolderChoice>) -> T,
     ) -> T {
         let session = self.session;
-        let Some(source) = self.drafts.filter(|_| {
-            !session.folders.is_empty()
-                && !decision.is_mail_blocked
-                && session.folders == decision.folders
-                && session.request.inbox.scope.has_search_identity()
-        }) else {
+        if session.folders.is_empty()
+            || decision.is_mail_blocked
+            || session.folders != decision.folders
+            || !session.request.inbox.scope.has_search_identity()
+        {
+            return provide(Vec::new());
+        }
+        if let Some(mailbox) = decision.account_mailbox {
+            // The account decision already checked its policy and draft
+            // history while holding the grant and account session locks.
+            let folders = if self.imap.username == mailbox && session.request.now().is_some() {
+                session.folders.iter().collect()
+            } else {
+                Vec::new()
+            };
+            return provide(folders);
+        }
+        let Some(source) = self.drafts else {
             return provide(Vec::new());
         };
 

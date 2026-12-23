@@ -66,6 +66,8 @@ struct Decision<'a> {
     calendar: Option<CalendarChoice<'a>>,
     consent_calendar: Option<CalendarChoice<'a>>,
     drafts: Option<DraftGrant<'a>>,
+    account_mail: Option<&'a crate::account_folders::AccountMailPermissions>,
+    account_mailbox: Option<&'a str>,
     session_grant: &'a str,
     session_expires_at: i64,
     has_exchanged_consent: bool,
@@ -81,6 +83,7 @@ pub(crate) enum Principal {
 }
 
 struct Request<'a> {
+    drafts: Option<&'a DraftSource<'a>>,
     principal: Principal,
     inbox: StoredInbox<'a>,
     access: VerifiedAccess<'a>,
@@ -101,7 +104,7 @@ impl<'a> StoredInbox<'a> {
         } else {
             Principal::Holder
         };
-        self.bind_for(access, current_time, principal)
+        self.bind_for(access, current_time, principal, None)
     }
 
     pub(crate) fn bind_for(
@@ -109,11 +112,13 @@ impl<'a> StoredInbox<'a> {
         access: VerifiedAccess<'a>,
         current_time: &'a dyn Fn() -> Option<i64>,
         principal: Principal,
+        drafts: Option<&'a DraftSource<'a>>,
     ) -> Option<StoredSession<'a>> {
         if !self.scope.has_identifiers() {
             return None;
         }
         let request = Request {
+            drafts,
             principal,
             inbox: self,
             access,
@@ -175,20 +180,26 @@ impl Request<'_> {
                                 {
                                     return None;
                                 }
-                                let permissions = InboxGrants::decode(
-                                    account.body && snapshot.permissions.can_open_body(),
-                                    account.list.then(|| snapshot.permissions.masks().0),
-                                    None,
-                                    None,
-                                )
-                                .ok()?;
+                                let rights = &account.permissions;
+                                let permissions = rights.inbox(&snapshot.permissions)?;
+                                let folders = self
+                                    .drafts
+                                    .and_then(|source| {
+                                        source.account_folder_choices(
+                                            &account.mailbox,
+                                            &account.draft_history,
+                                            &rights.mail,
+                                            &account.session_id,
+                                            snapshot.revision,
+                                        )
+                                    })
+                                    .unwrap_or_default();
                                 let authorization = hash_fields(&[
-                                    "ponsonby/account-inbox/v1",
+                                    "ponsonby/account-permissions/v2",
                                     &account.subject,
                                     &account.session_id,
                                     snapshot.revision,
-                                    if account.list { "list" } else { "no-list" },
-                                    if account.body { "body" } else { "no-body" },
+                                    &rights.revision().ok()?,
                                 ])
                                 .ok()?;
                                 let revision = hash_fields(&[
@@ -200,10 +211,14 @@ impl Request<'_> {
                                 apply(Decision {
                                     authorization_revision: &authorization,
                                     operator_revision: snapshot.revision,
-                                    search_epoch: None,
-                                    folders: Vec::new(),
-                                    calendar: None,
-                                    consent_calendar: None,
+                                    search_epoch: permissions
+                                        .can_search()
+                                        .then_some(account.session_id.as_str()),
+                                    folders,
+                                    account_mail: Some(&rights.mail),
+                                    account_mailbox: Some(&account.mailbox),
+                                    calendar: rights.calendar.choice(),
+                                    consent_calendar: rights.calendar.choice(),
                                     drafts: None,
                                     session_grant: &authorization,
                                     session_expires_at: self.access.expires,
@@ -252,6 +267,8 @@ impl Request<'_> {
                             apply(Decision {
                                 authorization_revision: &authorization_revision,
                                 folders: choices.folders,
+                                account_mail: None,
+                                account_mailbox: None,
                                 search_epoch,
                                 calendar: choices.calendar,
                                 consent_calendar: choices.calendar,

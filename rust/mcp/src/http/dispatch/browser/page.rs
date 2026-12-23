@@ -18,14 +18,14 @@ use ring::digest::{SHA256, digest};
 
 const STYLE: &str = include_str!("page.css");
 
-fn text(value: &str) -> String {
+pub(super) fn text(value: &str) -> String {
     value
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
 
-fn rights(grants: &InboxGrants, has_inbox_scope: bool) -> String {
+pub(super) fn rights(grants: &InboxGrants, has_inbox_scope: bool) -> String {
     let mut items = String::new();
     if grants.can_list() {
         let mut fields = vec!["a message reference"];
@@ -60,7 +60,7 @@ fn rights(grants: &InboxGrants, has_inbox_scope: bool) -> String {
     items
 }
 
-fn search_fields(grants: &InboxGrants) -> String {
+pub(super) fn search_fields(grants: &InboxGrants) -> String {
     [
         (SearchField::From, "sender"),
         (SearchField::Subject, "subject"),
@@ -79,12 +79,11 @@ fn choice_option(choice: MailChoice, label: &str, current: &str) -> String {
     format!(r#"<option value="{value}"{selected}>{label}</option>"#)
 }
 
-fn inbox_search(grants: &InboxGrants, mail: &MailReview) -> String {
+fn inbox_search(grants: &InboxGrants, current: &str) -> String {
     let choices = inbox_search_choices(grants);
     if choices.iter().all(Option::is_none) {
         return String::new();
     }
-    let current = mail.choice("INBOX");
     let mut options = choice_option(MailChoice::Off, "No search", current);
     if choices.contains(&Some(MailChoice::Search)) {
         options.push_str(&choice_option(
@@ -535,10 +534,9 @@ pub(super) fn render(
         .as_ref()
         .filter(|_| grants.can_change_read_state())
         .map(|mail| mail.has_mark_permission);
-    let inbox_search = review
-        .mail
-        .as_ref()
-        .map_or_else(String::new, |mail| inbox_search(grants, mail));
+    let inbox_search = review.mail.as_ref().map_or_else(String::new, |mail| {
+        inbox_search(grants, mail.choice("INBOX"))
+    });
     let private_folders = review
         .mail
         .as_ref()
@@ -636,6 +634,7 @@ pub(super) fn account(
     review: crate::session_ledger::accounts::AccountReview,
     mailbox: &str,
     offline: bool,
+    options: super::account::Options,
 ) -> Result<Reply, Failure> {
     let mailbox = text(mailbox);
     let client = text(&settings.client_id);
@@ -645,14 +644,14 @@ pub(super) fn account(
         "listing",
         "List inbox messages",
         grants.can_list(),
-        false,
+        options.list,
         None,
     );
     let body = checkbox(
         "body",
         "Open message text",
         grants.can_open_body(),
-        false,
+        options.body,
         None,
     );
     let duration = if offline {
@@ -660,7 +659,7 @@ pub(super) fn account(
     } else {
         "Access ends when this connection expires."
     };
-    let options = if listing.is_empty() && body.is_empty() {
+    let options = if listing.is_empty() && body.is_empty() && !options.can_check {
         "<p>The administrator has disabled inbox access. Contact them before connecting.</p>"
             .to_owned()
     } else {
@@ -674,16 +673,49 @@ pub(super) fn account(
             (
                 "Mailcow app password",
                 " required",
-                "Create an app password for IMAP in Mailcow. Keep your regular login password private.",
+                "Create an app password for IMAP in Mailcow. Include CalDAV for calendars and tasks. Keep your regular login password private.",
             )
         };
-        let allowed = rights(grants, false);
+        let password = if options.prepared {
+            "<p>App password verified for this review. Restart sign-in to use a different password.</p>".to_owned()
+        } else {
+            format!(
+                r#"<div class="mail-choice"><label for="password">{label}</label>
+<p id="password-help">{hint} Ponsonby encrypts the password during review and saves it when you allow access. The connected app never receives it.</p>
+<input type="password" id="password" name="password" autocomplete="off" maxlength="1024" aria-describedby="password-help"{required}></div>"#
+            )
+        };
+        let check = if options.can_check {
+            r#"<p>Check your private folders, drafts and calendars to see more choices. This grants no access. Rechecking resets those choices.</p>
+<button type="submit" name="decision" value="checkAccess">Check folders and calendars</button>"#
+        } else {
+            ""
+        };
+        let extra = options.extra;
+        let inbox = if grants.can_list() || grants.can_open_body() {
+            let allowed = rights(grants, false);
+            let search = inbox_search(grants, options.search);
+            let marking = checkbox(
+                "inboxReadState",
+                "Mark INBOX messages as read or unread",
+                grants.can_list() && grants.can_change_read_state(),
+                options.read_state,
+                None,
+            );
+            let hint = if !marking.is_empty() || !search.is_empty() {
+                "<p>Listing is required for search and read status changes. Body search also needs access to message text.</p>"
+            } else {
+                ""
+            };
+            format!(
+                r#"<fieldset class="mail-choice"><legend>Choose access to INBOX</legend>
+{listing}{body}<ul>{allowed}</ul>{search}{marking}{hint}</fieldset>"#
+            )
+        } else {
+            String::new()
+        };
         format!(
-            r#"<fieldset class="mail-choice"><legend>Choose access to INBOX</legend>
-{listing}{body}<ul>{allowed}</ul></fieldset>
-<div class="mail-choice"><label for="password">{label}</label>
-<p id="password-help">{hint} Ponsonby verifies the app password and stores it encrypted on this server. The connected app never receives it.</p>
-<input type="password" id="password" name="password" autocomplete="off" maxlength="1024" aria-describedby="password-help"{required}></div>
+            r#"{password}{check}{inbox}{extra}
 <button type="submit" name="decision" value="allow">Allow access</button>"#
         )
     };
@@ -694,7 +726,7 @@ pub(super) fn account(
 <main><header>Ponsonby</header><h1>Allow access</h1>
 <p>Connect <strong><bdi>{mailbox}</bdi></strong> to the app below.</p>
 <dl><dt>Client ID</dt><dd><bdi>{client}</bdi></dd><dt>MCP server</dt><dd><bdi>{resource}</bdi></dd></dl>
-<p>{duration} The app can only read what you select. It cannot send or change messages.</p>
+<p>{duration} Choose what this connection can do with this mailbox. It cannot send email.</p>
 <form method="post" action="/authorize">
 <input type="hidden" name="state" value="{state}">
 <input type="hidden" name="csrf" value="{csrf}">

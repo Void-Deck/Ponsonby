@@ -29,6 +29,16 @@ const SETTINGS: [(&str, &str); 5] = [
 impl CalDavAccount<'_> {
     /// A reliable home inventory and bind permission are required even if no calendar was selectable.
     pub(crate) async fn can_create_calendar(&self, current: &impl Fn() -> bool) -> Option<bool> {
+        self.can_provision_calendar(false, current).await
+    }
+
+    /// An ordinary event calendar cannot serve as a managed task list.
+    /// The inventory still has to prove a fresh target and creation rights.
+    pub(crate) async fn can_provision_calendar(
+        &self,
+        needs_managed_tasks: bool,
+        current: &impl Fn() -> bool,
+    ) -> Option<bool> {
         let home = self.setup_home()?;
         if !current() {
             return None;
@@ -46,7 +56,10 @@ impl CalDavAccount<'_> {
             confirmed_combined: None,
         };
         let choices = xml::read(&home, &bytes, policy)?;
-        Some(choices.options.is_empty() && reliable_inventory(&home, &bytes).is_some())
+        Some(
+            (needs_managed_tasks || choices.options.is_empty())
+                && reliable_inventory(&home, &bytes).is_some(),
+        )
     }
 
     /// The caller has already recorded a durable attempt. No result from this

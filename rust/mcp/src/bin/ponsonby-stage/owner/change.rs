@@ -173,9 +173,6 @@ impl Command {
         let authorize = |expands| owner.approve(&store, expands);
         let output = match self {
             Self::Preview(setting, enabled) => {
-                if s.enrollment.is_server_wide() && matches!(setting, GrantSetting::ReadState) {
-                    return Err(GrantMutationError::Restricted.message());
-                }
                 let (field, action, effect) = match (&setting, enabled) {
                     (GrantSetting::Body, true) => (
                         Some("plainTextBody"),
@@ -233,9 +230,7 @@ impl Command {
                     return Err(INVALID);
                 }
                 let change: InboxAccess = serde_json::from_slice(&input).map_err(|_| INVALID)?;
-                let selection = change
-                    .selection(s.enrollment.is_server_wide())
-                    .ok_or(INVALID)?;
+                let selection = change.selection().ok_or(INVALID)?;
                 let inspect =
                     |snapshot: InboxSnapshot<'_>| StatusCommand::InboxAccess.encode(snapshot);
                 let committed = store
@@ -299,18 +294,8 @@ struct InboxAccess {
 }
 
 impl InboxAccess {
-    fn selection(&self, server_wide: bool) -> Option<InboxGrants> {
+    fn selection(&self) -> Option<InboxGrants> {
         if self.expected_revision.is_empty() {
-            return None;
-        }
-        if server_wide
-            && (self.full_text_search
-                || !self.search_fields.is_empty()
-                || self
-                    .list_fields
-                    .iter()
-                    .any(|field| matches!(field, VisibleField::Preview)))
-        {
             return None;
         }
         let mut listing = u64::from(self.list_enabled);

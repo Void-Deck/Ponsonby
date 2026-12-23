@@ -2,6 +2,10 @@
 
 //! Durable calendar provisioning on the anchored task store.
 
+mod initialize;
+
+pub(crate) use initialize::initialize;
+
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD as B64, Engine as _};

@@ -22,9 +22,20 @@ use serde_json::json;
 const LIFETIME: i64 = 300;
 const MAX_PENDING: i64 = 256;
 const MAX_REQUEST: usize = 8192;
+// Bounded encrypted discovery metadata for an interactive account only.
+// The limits for untrusted form fields and other pending requests are unchanged.
+const MAX_DISCOVERY: usize = 32768;
+
+fn sealed_limit(phase: &str) -> usize {
+    if phase == "account-consent" {
+        MAX_DISCOVERY
+    } else {
+        MAX_REQUEST
+    }
+}
 const IV: usize = 12;
 const TAG: usize = 16;
-pub(super) const READ_LIMIT: i64 = (IV + TAG + MAX_REQUEST + 1) as i64;
+pub(super) const READ_LIMIT: i64 = (IV + TAG + MAX_DISCOVERY + 1) as i64;
 
 pub(crate) struct BrowserProof<'a> {
     pub state: &'a str,
@@ -114,7 +125,7 @@ impl BrowserProof<'_> {
     ) -> Result<Vec<u8>, LedgerUnavailable> {
         let mut record = vec![0; IV + TAG];
         serde_json::to_writer(&mut record, &fields).map_err(|_| LedgerUnavailable)?;
-        if record.len() > IV + TAG + MAX_REQUEST {
+        if record.len() > IV + TAG + sealed_limit(phase) {
             return Err(LedgerUnavailable);
         }
         let mut iv = [0; IV];
@@ -141,7 +152,7 @@ impl BrowserProof<'_> {
         phase: &str,
         record: &'r mut [u8],
     ) -> Result<&'r [u8], LedgerUnavailable> {
-        if !(IV + TAG + 1..=IV + TAG + MAX_REQUEST).contains(&record.len()) {
+        if !(IV + TAG + 1..=IV + TAG + sealed_limit(phase)).contains(&record.len()) {
             return Err(LedgerUnavailable);
         }
         let (iv, body) = record.split_at_mut(IV);

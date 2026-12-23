@@ -3,6 +3,7 @@
 //! Resolve the operator-approved destination and keep the selection leased
 //! until the caller finishes checking the same enrolled draft ledger.
 
+mod account;
 mod exclusions;
 mod review;
 mod selection;

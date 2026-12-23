@@ -294,6 +294,9 @@ impl Connection<'_> {
             approval: Vec::new(),
         };
         let approval = keys.seal(code.authentication_fields(&hash), permissions)?;
+        if approval.len() > 128 {
+            crate::session_ledger::storage::ensure_account_capacity(db)?;
+        }
         db.execute(
             "INSERT INTO authorization_code VALUES (?, ?, ?, ?, ?, NULL)",
             params![hash, code.grant, code.exchange, code.scope, code.expires],
@@ -506,9 +509,9 @@ impl SessionLedger {
                 subject: account.subject,
                 session_id: session.id,
                 mailbox: account.credential.mailbox,
+                draft_history: account.credential.draft_history,
                 password: account.credential.password,
-                list: permissions.list,
-                body: permissions.body,
+                permissions,
             })))
         })
     }

@@ -6,7 +6,7 @@ use serde_json::json;
 
 use super::{
     Account, AccountApproval, AccountDecision, AccountKeys, AccountReview, AccountReviewCheck,
-    Permissions, valid_mailbox, valid_password,
+    PreparedReview, valid_mailbox, valid_password,
 };
 use crate::{
     authorization::AuthorizationRequest,
@@ -27,6 +27,8 @@ struct ReviewOffer {
     mailbox: String,
     subject: Option<String>,
     expires: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prepared: Option<PreparedReview>,
 }
 
 impl Connection<'_> {
@@ -72,6 +74,7 @@ impl Connection<'_> {
                     mailbox: mailbox.to_owned(),
                     subject,
                     expires,
+                    prepared: None,
                 })],
             )?;
             let now = self.clock()?;
@@ -141,9 +144,75 @@ impl Connection<'_> {
             }
             self.ledger.file.verify_connection(db)?;
             Ok(Some(AccountReviewCheck {
+                offline: offer.request.scope == crate::session_ledger::OFFLINE,
+                prepared: offer.prepared,
                 mailbox: offer.mailbox,
+                draft_history: account
+                    .as_ref()
+                    .map(|a| a.credential.draft_history.clone())
+                    .unwrap_or_default(),
                 password: account.map(|account| account.credential.password),
                 review_hash,
+            }))
+        })
+    }
+
+    /// Rotate the proof without extending its lifetime. Only the browser
+    /// holding the new cookie can recover the pending discovery results.
+    pub(crate) fn prepare_account_review(
+        &self,
+        proof: &BrowserProof<'_>,
+        checked: &AccountReviewCheck,
+        prepared: PreparedReview,
+    ) -> Result<Option<AccountReview>, LedgerUnavailable> {
+        let keys = self.account_keys()?;
+        let holder = &self.ledger.holder;
+        self.ledger.file.write_request(holder, |db| {
+            let state = self.state(proof.state)?;
+            let Some((mut offer, hash, expiry)) =
+                self.account_review(db, proof, &state, self.clock()?)?
+            else {
+                return Ok(None);
+            };
+            keys.verify_installation(db)?;
+            if hash != checked.review_hash
+                || offer.request.revision != self.revision
+                || !offer.matches_account(Account::by_mailbox(db, &keys, &offer.mailbox)?.as_ref())
+                || prepared
+                    .password
+                    .as_deref()
+                    .is_some_and(|p| !valid_password(p))
+            {
+                return Ok(None);
+            }
+            let cookie = nonce()?;
+            let next = BrowserProof {
+                state: proof.state,
+                token: &cookie,
+            };
+            let csrf = next.csrf()?;
+            offer.prepared = Some(prepared);
+            let sealed = next.seal_fields(holder, PHASE, vec![json!(offer)])?;
+            let remaining = expiry - self.clock()?;
+            if remaining <= 0 {
+                return Ok(None);
+            }
+            let updated = db.execute(
+                "UPDATE browser_authorization SET browser_hash=?, request=?
+                 WHERE state_hash=? AND browser_hash=? AND expires_at=?",
+                params![
+                    self.cookie(&cookie)?,
+                    sealed,
+                    state,
+                    self.cookie(proof.token)?,
+                    expiry
+                ],
+            )?;
+            Ok((updated == 1).then_some(AccountReview {
+                cookie,
+                csrf,
+                remaining,
+                has_credential: true,
             }))
         })
     }
@@ -184,15 +253,21 @@ impl Connection<'_> {
 
                 let valid_review =
                     checked.review_hash == review_hash && offer.request.revision == self.revision;
-                let allowed = (approval.list || approval.body)
-                    && (!approval.body || self.grants.can_open_body())
-                    && (!approval.list || self.grants.can_list());
+                let allowed = !approval.permissions.is_empty()
+                    && approval.permissions.inbox(&self.grants).is_some();
                 if !valid_review || !allowed {
                     return Ok(None);
                 }
                 let prior = Account::by_mailbox(db, &keys, &offer.mailbox)?;
                 let now = self.clock()?;
                 if !offer.matches_account(prior.as_ref()) || expiry <= now {
+                    return Ok(None);
+                }
+                if prior
+                    .as_ref()
+                    .is_some_and(|a| a.credential.draft_history != checked.draft_history)
+                    || approval.draft_id.is_some() != approval.permissions.mail.draft.is_some()
+                {
                     return Ok(None);
                 }
                 let subject = match approval.password {
@@ -207,10 +282,10 @@ impl Connection<'_> {
                         prior.subject
                     }
                 };
-                let permissions = Permissions {
-                    list: approval.list,
-                    body: approval.body,
-                };
+                if let Some(id) = approval.draft_id {
+                    Account::remember_draft(db, &keys, &subject, id)?;
+                }
+                let permissions = approval.permissions;
                 let code =
                     self.issue_account_code(db, &keys, now, &offer.request, subject, permissions)?;
                 Ok(Some(AccountDecision {

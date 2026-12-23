@@ -7,7 +7,10 @@ use std::{ffi::OsString, path::PathBuf};
 
 use ponsonby_mcp::{
     grant_snapshot::InboxSnapshot,
-    http::{InstalledRoute, enable_multi_mailbox, inspect_installed},
+    http::{
+        InstalledRoute, enable_multi_mailbox, initialize_account_calendar_storage,
+        inspect_installed,
+    },
 };
 use serde::Serialize;
 
@@ -81,6 +84,15 @@ pub(crate) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), &'stat
     if words == ["enable-multi-mailbox"] {
         enable_multi_mailbox(&root, uid).ok_or(REFUSED)?;
         return write_reply(br#"{"status":"multi-mailbox-enabled"}"#.to_vec()).map_err(|_| REFUSED);
+    }
+    if words == ["initialize-account-calendar-storage"] {
+        let store_id = initialize_account_calendar_storage(&root, uid).ok_or(REFUSED)?;
+        let output = serde_json::to_vec(&serde_json::json!({
+            "status": "account-calendar-storage-initialized",
+            "storeId": store_id,
+        }))
+        .map_err(|_| REFUSED)?;
+        return write_reply(output).map_err(|_| REFUSED);
     }
     let check = Check::parse(&words).ok_or(REFUSED)?;
     let output = inspect_installed(&root, uid, |snapshot, route| check.encode(snapshot, route))

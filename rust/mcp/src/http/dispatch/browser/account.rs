@@ -3,6 +3,9 @@
 //! One verified Mailcow login per browser review. The browser cannot choose
 //! an address or a server. Only the proof can select the pending account.
 
+mod calendar;
+mod folders;
+
 use super::{
     BrowserProof, ConsentPost, Endpoint,
     Failure::{self, *},
@@ -10,8 +13,12 @@ use super::{
 };
 use crate::{
     authorization::{browser::is_canonical_32_byte_base64url, form_fields},
-    session_ledger::accounts::AccountApproval,
+    session_ledger::{
+        SearchChoice,
+        accounts::{AccountApproval, AccountReviewCheck, Permissions, PreparedReview},
+    },
 };
+use std::time::{Duration, Instant};
 
 impl Endpoint {
     /// The two forms share state and denial fields. Select the handler
@@ -77,75 +84,207 @@ impl Endpoint {
             return Err(Invalid);
         }
         let decision = fields.remove("decision").ok_or(Invalid)?;
-        let password = fields.remove("password").filter(|s| !s.is_empty());
+        if decision == "deny" {
+            return self.finish_account(reg, &proof, None, send);
+        }
+        if !matches!(
+            decision.as_ref(),
+            "checkAccess" | "createCalendar" | "allow"
+        ) {
+            return Err(Invalid);
+        }
+        let issuer = self.issuer();
+        let inspect = || {
+            self.grants
+                .with_current_record(|snapshot, drafts| {
+                    let connection = reg.connection(self, reg.client(&issuer), &snapshot, drafts);
+                    let checked = connection
+                        .inspect_account_review(&proof)
+                        .map_err(|_| Unavailable)?
+                        .ok_or(Invalid)?;
+                    Ok::<_, Failure>((checked, connection.grants))
+                })
+                .map_err(|_| Unavailable)?
+        };
+        let (review, grants) = inspect()?;
+        let prepared = review.prepared.as_ref();
+        let entered = fields.remove("password").filter(|s| !s.is_empty());
+        if entered.as_deref().is_some_and(|p| {
+            prepared.is_some() || p.len() > 1024 || p.chars().any(char::is_control)
+        }) {
+            return Err(Invalid);
+        }
+        let password = entered.as_deref().or_else(|| prepared?.password.as_deref());
+        let calendar = calendar::request(&mut fields)?;
+        let offer = prepared.and_then(|p| p.mail.as_ref());
+        let mail = match offer {
+            Some(offer) => folders::select(offer, &mut fields).ok_or(Invalid)?,
+            None => Default::default(),
+        };
+        let search = match fields.remove("mail-INBOX").as_deref() {
+            None | Some("off") => SearchChoice::Off,
+            Some("search") => SearchChoice::Fields,
+            Some("full") => SearchChoice::Full,
+            _ => return Err(Invalid),
+        };
         let mut checked = |name: &str| match fields.remove(name).as_deref() {
             Some("on") => Ok(true),
             None => Ok(false),
             _ => Err(Invalid),
         };
-        let list = checked("listing")?;
-        let body = checked("body")?;
-        if !fields.is_empty() {
+        let mut rights = Permissions {
+            list: checked("listing")?,
+            body: checked("body")?,
+            read_state: checked("inboxReadState")?,
+            search,
+            mail,
+            calendar: Default::default(),
+        };
+        if !fields.is_empty() || rights.inbox(&grants).is_none() {
             return Err(Invalid);
         }
+        let creation = calendar.creation.as_ref();
+        if calendar.selection.as_ref().is_some_and(|choice| {
+            !prepared.is_some_and(|p| p.calendars.iter().any(|id| id == choice.id()))
+        }) || creation.is_some() && creation != prepared.and_then(|p| p.creation.as_ref())
+            || decision == "createCalendar" && (creation.is_none() || calendar.selection.is_some())
+            || decision == "checkAccess" && !Options::initial(self).can_check
+        {
+            return Err(Invalid);
+        }
+        if decision == "allow" && rights.is_empty() && calendar.selection.is_none() {
+            return super::page::account_error("Choose at least one permission.");
+        }
 
-        let issuer = self.issuer();
-        let review;
-        let approval = match decision.as_ref() {
-            "deny" => None,
-            "allow" => {
-                if !list && !body {
-                    return super::page::account_error("Choose at least one inbox permission.");
-                }
-                if password
-                    .as_deref()
-                    .is_some_and(|p| p.len() > 1024 || p.chars().any(char::is_control))
-                {
-                    return Err(Invalid);
-                }
-                review = self
-                    .grants
-                    .with_current_record(|snapshot, drafts| {
-                        let connection =
-                            reg.connection(self, reg.client(&issuer), &snapshot, drafts);
-                        if (list && !connection.grants.can_list())
-                            || (body && !connection.grants.can_open_body())
-                        {
-                            return Err(Invalid);
-                        }
-                        connection
-                            .inspect_account_review(&proof)
-                            .map_err(|_| Unavailable)?
-                            .ok_or(Invalid)
-                    })
-                    .map_err(|_| Unavailable)??;
-                // Do not hold the grant or session lock across network I/O.
-                // The commit checks the exact review and credential again.
-                if !reply_open(send) {
-                    return Err(Unavailable);
-                }
-                let mut imap = self.provider();
-                imap.username = &review.mailbox;
-                imap.password = password
-                    .as_deref()
-                    .or(review.password.as_deref())
-                    .ok_or(Invalid)?;
-                if imap.check_login().is_err() {
-                    return super::page::account_error(
-                        "Ponsonby couldn’t verify the IMAP login. Check the app password for the mailbox shown and try again.",
-                    );
-                }
-                Some((
-                    &review,
-                    AccountApproval {
-                        password: password.as_deref(),
-                        list,
-                        body,
-                    },
-                ))
-            }
-            _ => return Err(Invalid),
+        // No storage lock spans a provider call. Every observation belongs
+        // to the exact signed-in mailbox and the same pending browser proof.
+        let current = || {
+            reply_open(send)
+                && inspect().is_ok_and(|(live, _)| live.review_hash == review.review_hash)
         };
+        let mut imap = self.provider();
+        imap.username = &review.mailbox;
+        imap.password = password.or(review.password.as_deref()).ok_or(Invalid)?;
+        if !reply_open(send) {
+            return Err(Unavailable);
+        }
+        if imap.check_login().is_err() {
+            return super::page::account_error(
+                "Ponsonby couldn’t verify the IMAP login. Check the app password for the mailbox shown and try again.",
+            );
+        }
+        let setup = self
+            .account_calendar_setup
+            .as_ref()
+            .filter(|s| s.is_enabled());
+        let key = &self.config.reference_key;
+        let drafts = self.drafts();
+        if decision != "allow" {
+            if decision == "createCalendar" {
+                setup
+                    .ok_or(Invalid)?
+                    .create(
+                        key,
+                        imap.username,
+                        imap.password,
+                        creation.ok_or(Invalid)?,
+                        &current,
+                    )
+                    .ok_or(Unavailable)?;
+            }
+            let mail = folders::discover(
+                drafts.as_ref(),
+                &imap,
+                &review.draft_history,
+                deadline()?,
+                current,
+            );
+            let calendars =
+                setup.map(|setup| setup.review(key, imap.username, imap.password, &current));
+            let mut extra = mail.as_ref().map(folders::render).unwrap_or_default();
+            let mut next = PreparedReview {
+                password: password.map(str::to_owned),
+                mail,
+                calendars: Vec::new(),
+                creation: None,
+            };
+            if let Some(calendars) = calendars {
+                extra.push_str(&calendar::controls(&calendars));
+                next.calendars = calendars.calendars.into_iter().map(|c| c.id).collect();
+                next.creation = calendars.creation;
+            }
+            if extra.is_empty() {
+                extra.push_str(
+                    "<p>No eligible private folders or calendars were found for this mailbox.</p>",
+                );
+            }
+            let options = Options::prepared(&rights, extra);
+            let _writer = self.issuer_writer.lock().map_err(|_| Unavailable)?;
+            if !reply_open(send) {
+                return Err(Unavailable);
+            }
+            return self
+                .grants
+                .with_current_record(|snapshot, drafts| {
+                    let connection = reg.connection(self, reg.client(&issuer), &snapshot, drafts);
+                    let updated = connection
+                        .prepare_account_review(&proof, &review, next)
+                        .map_err(|_| Unavailable)?
+                        .ok_or(Invalid)?;
+                    super::page::account(
+                        &self.config,
+                        &connection.grants,
+                        &state,
+                        updated,
+                        &review.mailbox,
+                        review.offline,
+                        options,
+                    )
+                })
+                .map_err(|_| Unavailable)?;
+        }
+
+        if let Some(selection) = calendar.selection {
+            rights.calendar = setup
+                .ok_or(Invalid)?
+                .approve(key, imap.username, imap.password, &selection, &current)
+                .ok_or(Invalid)?;
+        }
+        if !rights.mail.is_empty()
+            && !folders::verify_selection(
+                drafts.as_ref().ok_or(Invalid)?,
+                &imap,
+                offer.ok_or(Invalid)?,
+                &rights.mail,
+                deadline()?,
+                current,
+            )
+        {
+            return Err(Invalid);
+        }
+        self.finish_account(
+            reg,
+            &proof,
+            Some((
+                &review,
+                AccountApproval {
+                    draft_id: None,
+                    password,
+                    permissions: rights,
+                },
+            )),
+            send,
+        )
+    }
+
+    fn finish_account(
+        &self,
+        reg: &Registration,
+        proof: &BrowserProof<'_>,
+        mut approval: Option<(&AccountReviewCheck, AccountApproval<'_>)>,
+        send: &Sender<Reply>,
+    ) -> Result<Reply, Failure> {
+        let issuer = self.issuer();
         let _writer = self.issuer_writer.lock().map_err(|_| Unavailable)?;
         if approval.is_some() && !reply_open(send) {
             return Err(Unavailable);
@@ -153,12 +292,39 @@ impl Endpoint {
         let result = self
             .grants
             .with_current_record(|snapshot, drafts| {
+                if let Some((review, selected)) = &mut approval {
+                    if !selected.permissions.mail.is_empty() {
+                        let offer = review
+                            .prepared
+                            .as_ref()
+                            .and_then(|p| p.mail.as_ref())
+                            .ok_or(Invalid)?;
+                        selected.draft_id = self
+                            .drafts()
+                            .ok_or(Invalid)?
+                            .approve_account_mail(
+                                &review.mailbox,
+                                &review.draft_history,
+                                offer,
+                                &selected.permissions.mail,
+                            )
+                            .ok_or(Invalid)?;
+                    }
+                    if !selected.permissions.calendar.is_empty()
+                        && !self
+                            .account_calendar_setup
+                            .as_ref()
+                            .is_some_and(|s| s.installation_current())
+                    {
+                        return Err(Invalid);
+                    }
+                }
                 reg.connection(self, reg.client(&issuer), &snapshot, drafts)
-                    .decide_account(&proof, approval)
+                    .decide_account(proof, approval)
+                    .map_err(|_| Unavailable)?
+                    .ok_or(Invalid)
             })
-            .map_err(|_| Unavailable)?
-            .map_err(|_| Unavailable)?
-            .ok_or(Invalid)?;
+            .map_err(|_| Unavailable)??;
         let (field, value) = result
             .code
             .as_deref()
@@ -166,6 +332,53 @@ impl Endpoint {
         let url = reg
             .client(&issuer)
             .response(field, value, result.state.as_deref());
-        redirect(&url, Some(&set_cookie(&state, "", 0)))
+        redirect(&url, Some(&set_cookie(proof.state, "", 0)))
+    }
+}
+
+fn deadline() -> Result<Instant, Failure> {
+    crate::request_budget::before(Instant::now() + Duration::from_secs(15)).ok_or(Unavailable)
+}
+
+#[derive(Default)]
+pub(super) struct Options {
+    pub(super) can_check: bool,
+    pub(super) prepared: bool,
+    pub(super) extra: String,
+    pub(super) list: bool,
+    pub(super) body: bool,
+    pub(super) read_state: bool,
+    pub(super) search: &'static str,
+}
+
+impl Options {
+    pub(super) fn initial(endpoint: &Endpoint) -> Self {
+        Self {
+            can_check: endpoint
+                .drafts()
+                .is_some_and(|d| d.can_offer_account_mail())
+                || endpoint
+                    .account_calendar_setup
+                    .as_ref()
+                    .is_some_and(|s| s.is_enabled()),
+            search: "off",
+            ..Default::default()
+        }
+    }
+
+    fn prepared(permissions: &Permissions, extra: String) -> Self {
+        Self {
+            can_check: true,
+            prepared: true,
+            extra,
+            list: permissions.list,
+            body: permissions.body,
+            read_state: permissions.read_state,
+            search: match permissions.search {
+                SearchChoice::Off => "off",
+                SearchChoice::Fields => "search",
+                SearchChoice::Full => "full",
+            },
+        }
     }
 }

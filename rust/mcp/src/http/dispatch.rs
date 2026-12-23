@@ -298,7 +298,6 @@ impl Endpoint {
         };
         let mut inbox = self.inbox();
         let mut provider = self.provider();
-        let account;
         let instant = now().ok_or(Failure::Unauthorized)?;
         use crate::stored_session::Principal;
         let issuer = self.issuer();
@@ -308,23 +307,29 @@ impl Endpoint {
         let principal = issuer
             .principal(&self.sessions, &subject)
             .ok_or(Failure::Unauthorized)?;
-        if principal == Principal::Account {
-            account = self
-                .grants
-                .with_current(|snapshot| {
-                    self.sessions.account_for_access(
-                        &access.id,
-                        snapshot.revision,
-                        &self.config.mail_key,
-                        || now().unwrap_or(0),
-                    )
-                })
-                .map_err(|_| Failure::Unavailable)?
-                .map_err(|_| Failure::Unavailable)?
-                .filter(|a| {
-                    a.subject == subject && !a.mailbox.eq_ignore_ascii_case(&self.config.mailbox)
-                })
-                .ok_or(Failure::Unauthorized)?;
+        let account = if principal == Principal::Account {
+            Some(
+                self.grants
+                    .with_current(|snapshot| {
+                        self.sessions.account_for_access(
+                            &access.id,
+                            snapshot.revision,
+                            &self.config.mail_key,
+                            || now().unwrap_or(0),
+                        )
+                    })
+                    .map_err(|_| Failure::Unavailable)?
+                    .map_err(|_| Failure::Unavailable)?
+                    .filter(|a| {
+                        a.subject == subject
+                            && !a.mailbox.eq_ignore_ascii_case(&self.config.mailbox)
+                    })
+                    .ok_or(Failure::Unauthorized)?,
+            )
+        } else {
+            None
+        };
+        if let Some(account) = &account {
             // Use a single authenticated record for both the IMAP login and
             // the associated data on every opaque message and cursor.
             inbox.scope.owner_id = &account.subject;
@@ -332,8 +337,9 @@ impl Endpoint {
             provider.username = &account.mailbox;
             provider.password = &account.password;
         }
+        let drafts = self.drafts();
         let session = inbox
-            .bind_for(access.claims(), &now, principal)
+            .bind_for(access.claims(), &now, principal, drafts.as_ref())
             .ok_or(Failure::Unauthorized)?;
         if headers.contains_key(header::CONTENT_ENCODING) {
             return Err(Failure::Invalid);
@@ -341,19 +347,29 @@ impl Endpoint {
         let version = validate_media(headers)?;
         let body = collect(body)?;
         let target;
-        let (drafts, calendar) = match principal {
-            Principal::Account => (None, None),
-            Principal::Holder => {
+        let account_calendar;
+        let calendar = match &account {
+            Some(account) => {
+                account_calendar = self.account_calendar_setup.as_ref().and_then(|setup| {
+                    setup.access(
+                        &self.config.reference_key,
+                        &account.mailbox,
+                        &account.password,
+                        &account.permissions.calendar,
+                    )
+                });
+                account_calendar.as_ref().map(|access| access.source())
+            }
+            None => {
                 target = session.existing_calendar_target();
-                let calendar = match &target {
+                match &target {
                     Some((enrollment, collection)) => {
                         self.calendar_setup.as_ref().and_then(|setup| {
                             setup.existing_source(&self.config, enrollment, collection)
                         })
                     }
                     None => self.calendar(),
-                };
-                (self.drafts(), calendar)
+                }
             }
         };
         let search = StoredSearch {

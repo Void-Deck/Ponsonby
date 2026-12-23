@@ -32,8 +32,8 @@ GitHub-hosted Linux. Building and testing need no registry login or live mailbox
 Use the [first-time setup guide](../../deploy/first_install/README.md) to
 build the server image from this checkout and prepare a new installation.
 The launcher renders a direct HTTPS Compose project for Traefik. Each
-mailbox holder signs in through Mailcow and grants read-only access to
-their own inbox. The published v0.1.0-rc.1 image predates this setup.
+mailbox holder signs in through Mailcow and chooses access to their own
+mailbox within the configured limits. The published v0.1.0-rc.1 image predates this setup.
 
 The existing upgrade launcher expects an enrolled installation and a verified
 digest from the private package. A local image ID is not a registry manifest digest.
@@ -49,15 +49,16 @@ already accept additional accounts.
 Changing the image alone keeps the single-mailbox policy. Running
 `enable-multi-mailbox` lets other active mailboxes on the same Mailcow
 server connect through the existing OAuth registration. Each new user
-must sign in, supply their own IMAP app password and approve listing,
-message text or both. The existing operator inbox limits apply. Check
-that those limits, including the allowed list fields, suit additional users
-before proceeding. Only enable this if you intend to accept these sign-ins.
+must sign in, provide their own app password and review the permissions.
+Review the server’s inbox limits before allowing these sign-ins. The published
+rc.3 image offers additional accounts inbox listing and message text only.
 
 The original mailbox keeps its identity, IMAP credential, grants, consent,
 message references and valid sessions. Its draft folder, calendar and
-task settings stay in place. Additional accounts cannot use those tools
-or change read state. The migration adds account storage to the sign-in
+task settings stay in place. In the development source, other accounts can
+select their own eligible resources. See [per-mailbox limits and storage](../../deploy/first_install/permissions.md)
+before updating a server that already accepts multiple accounts.
+The migration adds account storage to the sign-in
 database in one transaction. It does not contact Mailcow or copy mail,
 drafts, tasks or events.
 

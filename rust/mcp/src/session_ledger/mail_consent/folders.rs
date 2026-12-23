@@ -4,6 +4,7 @@
 
 use super::{MailFolder, Object, SavedMail};
 use crate::{
+    account_folders::AccountFolder,
     inbox_grants::{InboxGrants, ListField, SearchField},
     session_ledger::hash_fields,
     universal_search::Folder,
@@ -23,6 +24,44 @@ pub(crate) struct FolderChoice {
 }
 
 impl FolderChoice {
+    pub(crate) fn account(
+        key: &str,
+        folder: &AccountFolder,
+        permissions: InboxGrants,
+        session: &str,
+        revision: &str,
+    ) -> Option<Self> {
+        let (listing, search) = permissions.masks();
+        let binding = hash_fields(&[
+            "ponsonby/account-private-folder/v1",
+            session,
+            revision,
+            key,
+            &folder.path,
+            &folder.uid_validity.to_string(),
+            folder.provider_id.as_deref().unwrap_or(""),
+            &listing.to_string(),
+            &search.to_string(),
+            if permissions.can_open_body() {
+                "body"
+            } else {
+                "no-body"
+            },
+        ])
+        .ok()?;
+        let choice = Self {
+            key: key.to_owned(),
+            path: folder.path.clone(),
+            validity: folder.uid_validity,
+            list_binding: binding.clone(),
+            list_revision: revision.to_owned(),
+            binding,
+            provider_id: folder.provider_id.clone(),
+            permissions,
+        };
+        choice.folder().valid().then_some(choice)
+    }
+
     pub(crate) fn listing_folder(&self) -> Folder<'_> {
         self.bound_folder(&self.list_binding)
     }

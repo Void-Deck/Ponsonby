@@ -57,8 +57,10 @@ pub enum InboxConsent<'a> {
 }
 
 /// Only an exchanged choice on the current session can enable search.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum SearchChoice {
+    #[default]
     Off,
     Fields,
     Full,

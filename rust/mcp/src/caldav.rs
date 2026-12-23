@@ -25,6 +25,7 @@ pub(crate) use inventory::task::{
 pub use inventory::{
     VerifiedInventory, evaluate_event_only_report, evaluate_event_report, evaluate_inventory,
 };
+pub(crate) use multistatus::selectable as selectable_collection;
 
 const MAX_HOME_BYTES: usize = 2 * 1024 * 1024;
 

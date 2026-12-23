@@ -150,6 +150,49 @@ impl ImapAccount<'_> {
         is_current().then_some(()).ok_or(MessageUnavailable)
     }
 
+    /// Qualify an exact operator path and discover its account-specific identity.
+    pub(crate) fn inspect_private_folder(
+        &self,
+        path: &str,
+        deadline: std::time::Instant,
+        is_current: impl Fn() -> bool,
+    ) -> Result<(NonZeroU32, Option<String>), MessageUnavailable> {
+        is_current().then_some(()).ok_or(MessageUnavailable)?;
+        if !path.is_ascii()
+            || path.contains('&')
+            || !crate::mail_read::valid_private_folder_path(path)
+        {
+            return Err(MessageUnavailable);
+        }
+        let mut session = Session::login_before(
+            self.address,
+            self.server_name,
+            self.roots,
+            self.username,
+            self.password,
+            deadline,
+        )?;
+        session.guard_private_selection();
+        let discover = PrivateFolder {
+            owner: self.username,
+            provider_id: None,
+        }
+        .inspect(&mut session, path, &is_current)?;
+        is_current().then_some(()).ok_or(MessageUnavailable)?;
+        let selected = examine_folder_with_identity(
+            &mut session,
+            path,
+            None,
+            None,
+            discover,
+            Examination::Initial,
+        )?;
+        session.require_no_pending_response()?;
+        is_current()
+            .then_some((selected.uid_validity, selected.provider_id))
+            .ok_or(MessageUnavailable)
+    }
+
     /// Bind the trusted account to live grant lookups for the same session.
     /// The transport still owns the final authorization check at disclosure.
     pub fn listing_source<'source, F>(

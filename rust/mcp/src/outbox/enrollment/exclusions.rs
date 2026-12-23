@@ -34,6 +34,21 @@ impl Exclusions {
             || provider.is_some_and(|id| self.providers.contains(id))
     }
 
+    pub(super) fn exclude_path(&mut self, path: &str) {
+        self.paths.insert(normalized(path));
+    }
+
+    pub(super) fn exclude_account_folder(
+        &mut self,
+        folder: &crate::account_folders::AccountFolder,
+    ) {
+        self.exclude_path(&folder.path);
+        self.epochs.insert(folder.uid_validity);
+        if let Some(id) = &folder.provider_id {
+            self.providers.insert(id.clone());
+        }
+    }
+
     fn reconcile(&mut self, db: &Connection, selection: &Selection) -> Option<HashSet<String>> {
         match selection.creation {
             Some(Creation::Claimed) => return None,

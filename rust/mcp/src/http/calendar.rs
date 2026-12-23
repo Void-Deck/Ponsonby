@@ -5,6 +5,7 @@ use ring::hmac;
 use rustls::RootCertStore;
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod account;
 pub(crate) mod setup;
 
 /// Display hints only. No provider values enter the user's sign-in page.

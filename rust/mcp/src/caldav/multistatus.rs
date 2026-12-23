@@ -131,7 +131,7 @@ pub(super) fn document(xml: &[u8], max_bytes: usize, calendar_data: bool) -> Opt
     Some(doc)
 }
 
-pub(super) fn selectable(id: &str) -> bool {
+pub(crate) fn selectable(id: &str) -> bool {
     (1..=128).contains(&id.len())
         && id
             .bytes()

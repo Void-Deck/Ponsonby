@@ -65,6 +65,13 @@ impl Setup {
             present(&anchor_dir)?,
         ] {
             [false, false, false, false] => return Ok(None),
+            // A migrated installation may provision only additional account
+            // calendars. Their policy never enrolls the original holder.
+            [false, false, true, true]
+                if present(&root.join("config").join(super::super::account::POLICY_NAME))? =>
+            {
+                return Ok(None);
+            }
             [true, true, true, true] => {}
             _ => return Err(Unavailable),
         }
@@ -150,7 +157,9 @@ impl Setup {
                 .bind_confirmed(config, files, &record, child)
                 .ok_or(Unavailable)?;
         }
-        if setup.policy.as_ref().ok_or(Unavailable)?.raw != saved || !setup.installation_current() {
+        if setup.policy.as_ref().ok_or(Unavailable)?.operator.raw != saved
+            || !setup.installation_current()
+        {
             return Err(Unavailable);
         }
         state.verify()?;

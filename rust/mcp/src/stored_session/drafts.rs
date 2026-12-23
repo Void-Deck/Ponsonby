@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use super::{Decision, StoredSession};
 use crate::{
+    account_folders::{AccountMailOffer, AccountMailPermissions},
     imap::ImapAccount,
     outbox::{
         self, Access, Authority, Claim, ClaimOutcome, Draft, Grant, Outbox, Reference, SaveOutcome,
@@ -13,6 +14,7 @@ use crate::{
         ledger::Ledger,
     },
     protocol::{Revision, request_id},
+    session_ledger::FolderChoice,
 };
 
 pub(crate) struct DraftSource<'a> {
@@ -22,12 +24,120 @@ pub(crate) struct DraftSource<'a> {
 }
 
 impl DraftSource<'_> {
+    pub(crate) fn can_offer_account_mail(&self) -> bool {
+        self.settings.account_policy().is_some_and(|(policy, _)| {
+            !policy.folders.is_empty() || !policy.drafts.folders.is_empty()
+        })
+    }
+
+    pub(crate) fn account_folder_choices(
+        &self,
+        mailbox: &str,
+        history: &[String],
+        permissions: &AccountMailPermissions,
+        session: &str,
+        operator_revision: &str,
+    ) -> Option<Vec<FolderChoice>> {
+        if permissions.folders.is_empty() {
+            return Some(Vec::new());
+        }
+        let (policy, version) = self.settings.account_policy()?;
+        let exclusions = self
+            .settings
+            .account_exclusions(mailbox, &policy, history)?;
+        let mut folders = permissions.clone();
+        folders.folders.retain(|choice| {
+            policy.permits_folder(choice)
+                && !exclusions.contains(
+                    choice.folder.target(&choice.key),
+                    choice.folder.provider_id.as_deref(),
+                )
+        });
+        if self.settings.account_policy()?.1 != version {
+            return None;
+        }
+        folders.folder_choices(session, operator_revision)
+    }
+
+    pub(crate) fn approve_account_mail(
+        &self,
+        mailbox: &str,
+        history: &[String],
+        offer: &AccountMailOffer,
+        permissions: &AccountMailPermissions,
+    ) -> Option<Option<String>> {
+        if !offer.is_valid() || !permissions.is_valid() {
+            return None;
+        }
+        let (policy, version) = self.settings.account_policy()?;
+        if version != offer.policy {
+            return None;
+        }
+        if !permissions.is_empty() {
+            let excluded = self
+                .settings
+                .account_exclusions(mailbox, &policy, history)?;
+            if permissions.folders.iter().any(|choice| {
+                !policy.permits_folder(choice)
+                    || !offer.folders.iter().any(|option| {
+                        option.key == choice.key
+                            && option.folder == choice.folder
+                            && option.rights.includes(choice.rights)
+                    })
+                    || excluded.contains(
+                        choice.folder.target(&choice.key),
+                        choice.folder.provider_id.as_deref(),
+                    )
+            }) {
+                return None;
+            }
+        }
+        let id = if let Some(draft) = &permissions.draft {
+            if !policy.permits_draft(draft)
+                || !offer.drafts.iter().any(|option| {
+                    option.folder == draft.folder
+                        && (!draft.read || option.read)
+                        && (!draft.write || option.write)
+                })
+            {
+                return None;
+            }
+            Some(self.settings.prepare_account_enrollment(mailbox, draft)?)
+        } else {
+            None
+        };
+        (self.settings.account_policy()?.1 == version).then_some(id)
+    }
+
     fn with_grant<T>(
         &self,
         session: &StoredSession<'_>,
         decision: &Decision<'_>,
         work: impl FnOnce(&Enrollment, Grant) -> Option<T>,
     ) -> Option<T> {
+        if let Some(mailbox) = decision.account_mailbox {
+            let draft = decision.account_mail?.draft.as_ref()?;
+            let (policy, version) = self.settings.account_policy()?;
+            let read_drafts = draft.read && policy.drafts.read;
+            let write_drafts = draft.write && policy.drafts.write;
+            if !(read_drafts || write_drafts) || !policy.drafts.folders.contains(&draft.folder.path)
+            {
+                return None;
+            }
+            let enrollment = self.settings.account_enrollment(mailbox, draft)?;
+            if self.settings.account_policy()?.1 != version {
+                return None;
+            }
+            session.request.now()?;
+            let grant = Grant {
+                scope: enrollment.scope.clone(),
+                enrollment_id: enrollment.enrollment_id.clone(),
+                revision: decision.operator_revision.to_owned(),
+                read_drafts,
+                write_drafts,
+            };
+            return work(&enrollment, grant);
+        }
         let operator = decision.drafts?;
         self.settings
             .with_current(operator.enrollment, |enrollment| {
@@ -321,7 +431,14 @@ impl StoredSession<'_> {
         let access = call.access();
         let authority = source.and_then(|source| {
             self.with_decision(|decision| {
-                source.with_grant(self, &decision?, |enrollment, initial| {
+                let decision = decision?;
+                if decision
+                    .account_mailbox
+                    .is_some_and(|mailbox| mailbox != provider.username)
+                {
+                    return None;
+                }
+                source.with_grant(self, &decision, |enrollment, initial| {
                     let allowed = match access {
                         Access::Read => initial.read_drafts,
                         Access::Write => initial.write_drafts,

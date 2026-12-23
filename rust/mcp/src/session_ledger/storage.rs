@@ -18,10 +18,29 @@ use crate::{
 const MAILBOX_SCHEMA: i64 = 3;
 const SERVER_SCHEMA: i64 = 4;
 pub(super) const MIXED_SCHEMA: i64 = 5;
+const EXTENDED_SERVER: i64 = 6;
+pub(super) const EXTENDED_MIXED: i64 = 7;
+
+/// Upgrade only when a new consent needs more than the initial two flags.
+/// This runs in the same transaction as approval and preserves all sessions.
+pub(super) fn ensure_account_capacity(db: &Transaction<'_>) -> Result<(), LedgerUnavailable> {
+    let next = match check_schema(db)? {
+        SERVER_SCHEMA => EXTENDED_SERVER,
+        MIXED_SCHEMA => EXTENDED_MIXED,
+        EXTENDED_SERVER | EXTENDED_MIXED => return Ok(()),
+        _ => return Err(LedgerUnavailable),
+    };
+    db.execute_batch(include_str!("accounts/expand.sql"))?;
+    db.pragma_update(None, "user_version", next)?;
+    if check_schema(db)? != next {
+        return Err(LedgerUnavailable);
+    }
+    check_integrity(db)
+}
 
 pub(super) fn has_mixed_schema(db: &Connection) -> Result<bool, LedgerUnavailable> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    Ok(version == MIXED_SCHEMA)
+    Ok(matches!(version, MIXED_SCHEMA | EXTENDED_MIXED))
 }
 
 pub(super) fn require_active_request() -> Result<(), LedgerUnavailable> {
@@ -74,10 +93,10 @@ impl Profile {
     fn supports(&self, version: i64) -> bool {
         match self {
             Self::Mailbox { migrated } if migrated.load(Ordering::Acquire) => {
-                version == MIXED_SCHEMA
+                matches!(version, MIXED_SCHEMA | EXTENDED_MIXED)
             }
             Self::Mailbox { .. } => (1..=MAILBOX_SCHEMA).contains(&version),
-            Self::Server => version == SERVER_SCHEMA,
+            Self::Server => matches!(version, SERVER_SCHEMA | EXTENDED_SERVER),
         }
     }
 }
@@ -104,7 +123,7 @@ impl super::SessionLedger {
         };
         self.file.write_in(
             &self.holder,
-            |version| matches!(version, MAILBOX_SCHEMA | MIXED_SCHEMA),
+            |version| matches!(version, MAILBOX_SCHEMA | MIXED_SCHEMA | EXTENDED_MIXED),
             || false,
             |transaction, version| {
                 if !is_current() {
@@ -158,12 +177,13 @@ impl LedgerFile {
             let mut db = ledger.database.connect()?;
             let transaction = db.transaction()?;
             let version = ledger.check_ledger(&transaction, holder, |version| {
-                ledger.profile.supports(version) || (!server && version == MIXED_SCHEMA)
+                ledger.profile.supports(version)
+                    || (!server && matches!(version, MIXED_SCHEMA | EXTENDED_MIXED))
             })?;
             check_integrity(&transaction)?;
             version
         };
-        if version == MIXED_SCHEMA {
+        if matches!(version, MIXED_SCHEMA | EXTENDED_MIXED) {
             ledger.profile = Profile::Mailbox {
                 migrated: AtomicBool::new(true),
             };
@@ -327,6 +347,14 @@ fn check_schema(transaction: &Transaction<'_>) -> Result<i64, LedgerUnavailable>
         MAILBOX_SCHEMA => (
             "47af9ffbf4900337d6beb93aa7ec914ac274f939bc15e0c817524a7132ca33c7",
             13,
+        ),
+        EXTENDED_SERVER => (
+            "5012b9c8d6d0ef09ff3e6ae02f443fc2fb7fa8bdb045b876dbf15d70ec8cfd2c",
+            16,
+        ),
+        EXTENDED_MIXED => (
+            "215eeeef3a9c83648110f596cc0e01d11a6cbe1516b49c34570385fbc48292a2",
+            19,
         ),
         SERVER_SCHEMA => (
             "b3d32aed26013ee413a28e9b8516e481f0f30debed64cd590258aa090b831bc9",
