@@ -14,7 +14,8 @@
 body{margin:0;color:var(--ink);background:var(--paper);font:17px/1.6 var(--sans);-webkit-font-smoothing:antialiased}
 body:before{content:"";height:6px;display:block;background:repeating-linear-gradient(120deg,var(--ink) 0 16px,transparent 16px 29px,var(--accent) 29px 45px,transparent 45px 58px)}
 a{color:inherit;text-underline-offset:5px}
-a:focus-visible,summary:focus-visible,input:focus-visible+label{outline:3px solid #da4b21;outline-offset:5px}
+a:focus-visible,summary:focus-visible{outline:3px solid #da4b21;outline-offset:5px}
+.choice:focus-visible+label{outline:3px solid #fdae87;outline-offset:2px}
 .frame{max-width:1260px;margin:auto;padding:0 5%}
 header,.brand,nav,.actions,footer,.status,.example-title,.access,.row{display:flex;align-items:center}
 header,footer,.example-title{justify-content:space-between}
