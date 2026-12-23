@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Publish one tested platform manifest from a GitHub release on upstream main."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+
+REPOSITORY = "Void-Deck/Ponsonby"
+PACKAGE = "ghcr.io/void-deck/ponsonby-server"
+VERSION = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[0-9]+)?")
+
+
+def require(condition, message):
+    if not condition:
+        raise SystemExit(message)
+
+
+def check_source(source, ref):
+    main = "refs/heads/main"
+    peeled = ref + "^{}"
+    result = subprocess.run(
+        ["git", "ls-remote", f"https://github.com/{REPOSITORY}.git", main, ref, peeled],
+        capture_output=True, timeout=30, check=True,
+    )
+    refs = {}
+    for row in result.stdout.decode("ascii").splitlines():
+        sha, name = row.split("\t")
+        require(name in (main, ref, peeled) and name not in refs, "Unexpected release refs.")
+        refs[name] = sha
+    require(ref in refs and refs.get(peeled, refs[ref]) == source and refs.get(main) == source,
+            "The release tag and current main must both match the tested commit.")
+
+
+def registry(step, *args, password=None, missing_ok=False):
+    # Keep registry diagnostics and credentials out of the workflow log.
+    result = subprocess.run(
+        ["skopeo", *args], input=password, capture_output=True, timeout=600,
+    )
+    if result.returncode == 0:
+        return result.stdout
+    if missing_ok and not result.stdout and re.search(
+        rb': manifest unknown(?:: manifest unknown)?"?\s*$', result.stderr
+    ):
+        return None
+    raise SystemExit(f"GHCR {step} failed. Check registry state before trying again.")
+
+
+def release_version(source):
+    require(os.environ["GITHUB_REPOSITORY"] == REPOSITORY
+            and os.environ["GITHUB_REPOSITORY_ID"] == "1507871327"
+            and os.environ["GITHUB_EVENT_NAME"] == "workflow_run"
+            and os.environ["GITHUB_REF"] == "refs/heads/main"
+            and re.fullmatch("[0-9a-f]{40}", source), "Invalid publisher identity.")
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+    run = event["workflow_run"]
+    version = run["display_title"]
+    require(event["action"] == "completed" and run["conclusion"] == "success"
+            and run["event"] == "release" and run["path"] == ".github/workflows/image.yml"
+            and run["head_repository"]["id"] == 1507871327 and run["head_sha"] == source
+            and len(version) <= 128 and VERSION.fullmatch(version), "Invalid release run.")
+    return version
+
+
+def check_release(source, version, token):
+    check_source(source, f"refs/tags/{version}")
+    result = subprocess.run(
+        ["gh", "api", f"repos/{REPOSITORY}/releases/tags/{version}"],
+        env={**os.environ, "GH_TOKEN": token},
+        capture_output=True, timeout=30, check=True,
+    )
+    release = json.loads(result.stdout)
+    require(release["tag_name"] == version and release["draft"] is False
+            and release["published_at"], "The GitHub release is no longer published.")
+
+
+def publish(stage):
+    source = os.environ["GITHUB_SHA"]
+    version = release_version(source)
+    token = os.environ.pop("GH_TOKEN")
+    require(token, "Missing registry credential.")
+    image_id = (stage.parent / "image-id").read_text(encoding="ascii").strip()
+    raw = (stage / "manifest.json").read_bytes()
+    manifest = json.loads(raw)
+    require(re.fullmatch("sha256:[0-9a-f]{64}", image_id)
+            and manifest["schemaVersion"] == 2 and manifest["config"]["digest"] == image_id,
+            "Staged image differs from the tested image.")
+    digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+    tag = f"docker://{PACKAGE}:{version}"
+    by_digest = f"docker://{PACKAGE}@{digest}"
+
+    check_release(source, version, token)
+    with tempfile.TemporaryDirectory(prefix="ponsonby-registry-") as workspace:
+        authfile = str(Path(workspace) / "auth.json")
+        registry("login", "login", "--authfile", authfile, "--username",
+                 os.environ["GITHUB_ACTOR"], "--password-stdin", "ghcr.io",
+                 password=token.encode())
+        inspect = ["inspect", "--raw", "--authfile", authfile]
+        current = registry("tag lookup", *inspect, tag, missing_ok=True)
+        if current is None:
+            check_release(source, version, token)
+            registry("upload", "copy", "--preserve-digests", "--dest-authfile",
+                     authfile, f"dir:{stage}", tag)
+            current = registry("tag readback", *inspect, tag)
+        require(current == raw, "The version tag does not match the tested manifest.")
+        require(registry("digest readback", *inspect, by_digest) == raw,
+                "The digest does not match the tested manifest.")
+    print(f"Verified {PACKAGE}:{version} at {source}")
+    print(f"{PACKAGE}@{digest}")
+
+
+if __name__ == "__main__":
+    require(len(sys.argv) == 2, "Usage: python3 -I -B Scripts/publish-image STAGE_DIR")
+    try:
+        publish(Path(sys.argv[1]))
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        sys.exit("Release verification failed. Check the source, manifest and registry state.")
