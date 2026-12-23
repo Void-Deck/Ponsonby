@@ -78,7 +78,9 @@ all system options. No mailbox settings go on the command line.
 4. Save the **second** client ID and secret for your assistant in a
    password manager. Check the callback address supplied by your assistant.
    Keep the default for the standard ChatGPT callback. Other clients
-   need an exact HTTPS callback with a path and no query or fragment.
+   need the exact registered HTTPS callback. Use a lowercase host and the
+   original path, including its case. Omit the default port, dot segments,
+   query and fragment.
 5. Choose **Verify and start Ponsonby**. The launcher first checks
    Mailcow HTTPS and IMAPS certificate trust using temporary storage. It
    saves the enrollment and starts the reader and two public proxies

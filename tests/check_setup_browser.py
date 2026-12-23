@@ -391,6 +391,43 @@ class BrowserContract(unittest.TestCase):
                 self.assertNotIn("install", provider.calls)
                 self.assertNotIn("start", provider.calls)
 
+    def test_custom_callback_preserves_non_default_port_and_path_case(self):
+        redirect = "https://assistant.example.test:8443/Accounts/MailCallback"
+        with self.wizard() as (server, browser, code, provider, worker):
+            token, _ = self.unlock(browser, code)
+            response = browser.request("POST", "/install", {
+                **REGISTRATION_FIELDS, "token": token, "redirect": redirect,
+            })
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive(), "Successful custom callback setup did not stop the wizard")
+            self.assertTrue(server.completed)
+            self.assertEqual(provider.calls, ["prepare", "check", "install", "start"])
+            self.assertEqual(len(provider.registrations), 1)
+            self.assertEqual(provider.registrations[0][1].redirect, redirect)
+            self.assert_secrets_omitted(str(response[1]) + response[2], code, token)
+
+    def test_rejects_noncanonical_custom_callbacks_before_provider_check(self):
+        callbacks = (
+            "http://assistant.example.test:8443/Accounts/MailCallback",
+            "https://Assistant.example.test:8443/Accounts/MailCallback",
+            "https://assistant.example.test:443/Accounts/MailCallback",
+            "https://assistant.example.test:8443/Accounts/./MailCallback",
+            "https://assistant.example.test:8443/Stale/../Accounts/MailCallback",
+            "https://assistant.example.test:8443/Accounts/%2e/MailCallback",
+            "https://assistant.example.test:8443/Stale/.%2E/Accounts/MailCallback",
+        )
+        for redirect in callbacks:
+            with self.subTest(redirect=redirect), self.wizard(lifetime=1) as (
+                server, browser, code, provider, _
+            ):
+                token, _ = self.unlock(browser, code)
+                response = browser.request("POST", "/install", {
+                    **REGISTRATION_FIELDS, "token": token, "redirect": redirect,
+                })
+                self.assert_rejected(response, code)
+                self.assertFalse(server.completed)
+                self.assertFalse({"check", "install", "start"}.intersection(provider.calls))
+
     def test_listing_and_body_permissions_are_independent(self):
         for listing, body in ((True, False), (False, True), (True, True)):
             with self.subTest(listing=listing, body=body), self.wizard() as (

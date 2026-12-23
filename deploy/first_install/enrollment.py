@@ -4,13 +4,14 @@
 from dataclasses import dataclass, field
 import hashlib
 import io
+from ipaddress import ip_address
 import json
 import secrets
 import subprocess
 import tarfile
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
-from .stack import Host, SetupError, Stack
+from .stack import Host, SetupError, Stack, _is_dns_name
 
 ROOT = "/var/lib/ponsonby"
 CALLBACK = "https://chatgpt.com/connector_platform_oauth_redirect"
@@ -33,17 +34,30 @@ class MailcowRegistration:
         if ":" in self.client_id:
             raise ValueError("Check the Mailcow OAuth client ID.")
         try:
-            url = urlsplit(self.redirect)
-            if url.hostname == "chatgpt.com" and self.redirect != CALLBACK:
-                raise ValueError
-            if (not self.redirect.startswith("https://") or not url.hostname
-                    or url.username is not None or "#" in self.redirect or url.query
-                    or any(c in self.redirect for c in (" ", "\\", "?"))
-                    or not url.path.startswith("/") or url.port == 0):
-                raise ValueError
+            _check_callback(self.redirect)
         except ValueError:
-            raise ValueError("Use the exact HTTPS client callback, including its path, "
-                             "without a query or fragment.") from None
+            raise ValueError("Use the exact HTTPS client callback with a lowercase host and the registered path. "
+                             "Omit the default port, dot segments, query and fragment.") from None
+
+
+def _check_callback(value: str) -> None:
+    """Reject spellings that would change during URL parsing. Never rewrite the callback."""
+    url = urlsplit(value)
+    host = url.hostname
+    if not host or not value.isascii() or not url.path.startswith("/") or url.port == 0:
+        raise ValueError
+    if host == "chatgpt.com" and value != CALLBACK:
+        raise ValueError
+    if not _is_dns_name(host):
+        address = ip_address(host)
+        host = f"[{address}]" if address.version == 6 else str(address)
+    port = f":{url.port}" if url.port and url.port != 443 else ""
+    if value != f"https://{host}{port}{url.path}":
+        raise ValueError
+    if (quote(url.path, safe="/:!$&'()*+,;=@%[]|") != url.path
+            or any(unquote(segment) in (".", "..") for segment in url.path.split("/"))):
+        raise ValueError
+
 
 
 @dataclass(frozen=True)

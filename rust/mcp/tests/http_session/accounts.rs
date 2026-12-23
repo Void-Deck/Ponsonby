@@ -352,6 +352,56 @@ async fn offline_withdrawal_revokes_both_sessions_and_retains_verified_account_c
         .await;
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn access_token_revocation_preserves_refresh_and_the_other_account() {
+    LocalSet::new()
+        .run_until(async {
+            let fixture = BrowserFixture::launch_shared().await;
+            let alice_review = review(&fixture, ALICE, 106, PasswordEntry::FirstConnection).await;
+            let alice_code = approve(
+                &fixture,
+                ALICE,
+                &alice_review,
+                LISTING,
+                Some(ALICE.password),
+            )
+            .await;
+            let alice = Session::issued(
+                exchange(fixture.issuer, &alice_code, &alice_review.verifier).await,
+            );
+            let bob =
+                connect_with_password(&fixture, BOB, 107, PasswordEntry::FirstConnection).await;
+            assert_tools(&fixture, &alice, LISTING).await;
+            let bob_reference = list(&fixture, &bob, BOB).await;
+            assert_body(&fixture, &bob, BOB, &bob_reference).await;
+
+            let access = alice
+                .bearer
+                .strip_prefix("Bearer ")
+                .expect("access credential");
+            let revoked = receive(
+                issuer_request(
+                    fixture.issuer,
+                    "/revoke",
+                    &[("token", access), ("token_type_hint", "access_token")],
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(revoked.status, 200);
+            assert_revoked(&fixture, &alice).await;
+            assert_tools(&fixture, &bob, LISTING_AND_BODY).await;
+            assert_body(&fixture, &bob, BOB, &bob_reference).await;
+
+            let refreshed = Session::issued(refresh(&fixture, &alice).await);
+            assert_eq!(refreshed.subject, alice.subject);
+            assert_tools(&fixture, &refreshed, LISTING).await;
+            list(&fixture, &refreshed, ALICE).await;
+            assert_revoked(&fixture, &alice).await;
+        })
+        .await;
+}
+
 struct Session {
     bearer: String,
     refresh: String,

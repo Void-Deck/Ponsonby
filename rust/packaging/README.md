@@ -30,9 +30,10 @@ GitHub-hosted Linux. Building and testing need no registry login or live mailbox
 ## Limits
 
 Use the [first-time setup guide](../../deploy/first_install/README.md) to
-prepare a new Mailcow installation with the pinned public image. The setup
-launcher renders the direct Compose layout for Traefik and one read-only
-inbox. Starting the image by itself does not enroll a mailbox.
+build the server image from this checkout and prepare a new installation.
+The launcher renders a direct HTTPS Compose project for Traefik. Each
+mailbox holder signs in through Mailcow and grants read-only access to
+their own inbox. The published v0.1.0-rc.1 image predates this setup.
 
 The existing upgrade launcher expects an enrolled installation and a verified
 digest from the private package. A local image ID is not a registry manifest digest.
