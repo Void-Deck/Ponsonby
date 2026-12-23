@@ -1,0 +1,54 @@
+name: Published mailbox upgrade
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/upgrade.yml
+      - tests/installed_upgrade/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rehearse:
+    name: Upgrade rc.1 to rc.3 and restore rc.1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      PREVIOUS_IMAGE: ghcr.io/void-deck/ponsonby-server@sha256:86c0bdd2af11a3755fb1672fb881948e34bb328a21124f23250e92e41b1cd949
+      PREVIOUS_REVISION: d663179c98643007a9a7bf773c8454d4fc96f2b7
+      CANDIDATE_IMAGE: ghcr.io/void-deck/ponsonby-server@sha256:9d4217aa0527396a2753504859aed7eaea51af7c2372c5847dffcc5c65ae6eeb
+      CANDIDATE_REVISION: 98b09625b79a7421c63dde481b01d49f37a7413c
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Get the released enrollment fixtures
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+          ref: ${{ env.CANDIDATE_REVISION }}
+          path: fixture-source
+      - name: Verify both checkouts and pull the public releases anonymously
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C fixture-source rev-parse HEAD)" = "$CANDIDATE_REVISION"
+          export DOCKER_CONFIG="$RUNNER_TEMP/anonymous"
+          mkdir -m 700 "$DOCKER_CONFIG"
+          docker pull --platform linux/amd64 "$PREVIOUS_IMAGE"
+          docker pull --platform linux/amd64 "$CANDIDATE_IMAGE"
+      - name: Check grants, sessions, mailbox isolation and offline rollback
+        shell: bash
+        run: |
+          set -euo pipefail
+          previous="$(docker image inspect --format '{{.Id}}' "$PREVIOUS_IMAGE")"
+          candidate="$(docker image inspect --format '{{.Id}}' "$CANDIDATE_IMAGE")"
+          printf 'rc.1 image ID %s\nrc.3 image ID %s\n' "$previous" "$candidate"
+          python3 -I -B tests/installed_upgrade/rehearse.py \
+            --public-source "$GITHUB_WORKSPACE/fixture-source" \
+            --previous "$previous" --previous-ref "$PREVIOUS_IMAGE" --previous-revision "$PREVIOUS_REVISION" \
+            --candidate "$candidate" --candidate-ref "$CANDIDATE_IMAGE" --candidate-revision "$CANDIDATE_REVISION"
