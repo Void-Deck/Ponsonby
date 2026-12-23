@@ -4,6 +4,7 @@
 //! The launcher selects a pair of private sockets or ephemeral loopback ports.
 
 pub(crate) mod calendar;
+pub use calendar::account::initialize_account_calendar_storage;
 mod dispatch;
 mod installed;
 pub use installed::{
@@ -86,6 +87,8 @@ struct Endpoint {
     config: Settings,
     calendar: Option<calendar::Confirmed>,
     calendar_setup: Option<calendar::setup::Setup>,
+    account_calendar_setup: Option<calendar::account::AccountSetup>,
+    account_outbox: Option<Outbox>,
     calendar_picker: bool,
     grants: GrantStore,
     sessions: SessionLedger,
@@ -201,6 +204,8 @@ impl Endpoint {
             config: c,
             calendar,
             calendar_setup,
+            account_calendar_setup: None,
+            account_outbox: None,
             calendar_picker,
             grants,
             sessions,
@@ -242,7 +247,7 @@ impl Endpoint {
 
     fn drafts(&self) -> Option<DraftSource<'_>> {
         let c = &self.config;
-        let outbox = c.outbox.as_ref()?;
+        let outbox = c.outbox.as_ref().or(self.account_outbox.as_ref())?;
         Some(DraftSource {
             settings: enrollment::Settings {
                 uid: c.uid,

@@ -45,7 +45,7 @@ def registration(host, client, token, message=""):
     issuer, mcp = escape(host.issuer), escape(host.mcp)
     return page("Connect a Mailcow server", f"""
 {notice}<p>Each person signs in through Mailcow, then chooses what their
-assistant may read from their inbox.</p>
+assistant may do with that mailbox. These limits grant no access by themselves.</p>
 <form method="post" action="/install" autocomplete="off">
 <input type="hidden" name="token" value="{token}">
 <fieldset><legend>1. Register Ponsonby in Mailcow</legend>
@@ -57,14 +57,50 @@ autocapitalize="none" spellcheck="false"><small>Use the DNS name on its HTTPS an
 <label>Mailcow OAuth client secret<input name="client_secret" type="password" required autocomplete="off"></label>
 </fieldset>
 <fieldset><legend>2. Set inbox permission limits</legend>
-<p>Choose which permissions people may grant when they connect. Both start off.
+<p>Choose which permissions people may grant when they connect. All options start off.
 The assistant’s provider can receive data returned by its tools.</p>
 <label><input type="checkbox" name="listing">List messages
 <small>Includes message references, sender, subject, received time and read state.</small></label>
 <label><input type="checkbox" name="body">Read message text
 <small>Includes readable text extracted from HTML. No attachments.</small></label>
 </fieldset>
-<fieldset><legend>3. Save the settings for your assistant</legend>
+<fieldset><legend>3. Inbox search and read status</legend>
+<p>Each option requires listing. Searching bodies also requires message text.</p>
+<label><input type="checkbox" name="preview">Include short message previews when listing the inbox</label>
+<label><input type="checkbox" name="search">Search sender, subject, received date and any enabled previews</label>
+<label><input type="checkbox" name="full_text">Search message bodies</label>
+<label><input type="checkbox" name="read_state">Mark messages as read or unread</label>
+</fieldset>
+<fieldset><legend>4. Private folders and drafts</legend>
+<p>Use the exact IMAP paths on this server. Each person can choose from the
+private folders Ponsonby verifies in their own mailbox.</p>
+<label><input type="checkbox" name="archive">Offer archive access
+<small>Allows listing, reading and searching, including full text. The mailbox holder chooses the level.</small></label>
+<label>Archive folder<input name="archive_path" value="Archive" maxlength="255" spellcheck="false"></label>
+<label><input type="checkbox" name="draft_read">Open drafts managed by Ponsonby</label>
+<label><input type="checkbox" name="draft_write">Save drafts without sending</label>
+<label>Draft folder<input name="draft_path" value="Drafts" maxlength="255" spellcheck="false"></label>
+</fieldset>
+<fieldset><legend>5. Private calendar and tasks</legend>
+<p>Ponsonby checks a calendar’s ownership and sharing settings before offering it.
+SOGo may return complete events to the server even for availability checks.</p>
+<label>Calendar time zone<input name="zone" value="UTC" maxlength="255" spellcheck="false">
+<small>Use an IANA name such as America/Los_Angeles.</small></label>
+<label><input type="checkbox" name="history_unlimited">I verified that SOGo has no DAV history cutoff
+<small>Required for calendar and task access. Missing history can make a busy time look free.</small></label>
+<label><input type="checkbox" name="availability">Check busy times</label>
+<label><input type="checkbox" name="details">Read appointments</label>
+<label><input type="checkbox" name="location">Read locations with appointments</label>
+<label><input type="checkbox" name="calendar_write">Save and edit appointments
+<small>Requires reading appointments. Offers permanent deletion as a separate choice.</small></label>
+<label><input type="checkbox" name="create_calendar">Offer calendar creation
+<small>Requires appointment editing or task access. The empty calendar may briefly be visible and SOGo may send an advisory.</small></label>
+<p>To offer tasks on this new server, also enable calendar creation. Editing requires reading. Deleting requires editing.</p>
+<label><input type="checkbox" name="task_read">Read tasks and categories</label>
+<label><input type="checkbox" name="task_write">Save and edit tasks</label>
+<label><input type="checkbox" name="task_delete">Permanently delete tasks</label>
+</fieldset>
+<fieldset><legend>6. Save the settings for your assistant</legend>
 <p>Save these in a password manager. You will need them when adding
 Ponsonby to your assistant after setup.</p>
 <dl><dt>MCP server URL</dt><dd><code>https://{mcp}/mcp</code></dd>
@@ -85,6 +121,6 @@ def success(host):
 with OAuth and the client ID and secret you saved.</p>
 <dl><dt>MCP server URL</dt><dd><code>https://{escape(host.mcp)}/mcp</code></dd></dl>
 <p>Sign in through Mailcow and review <strong>Allow access</strong>.
-If asked for inbox access, enter your dedicated IMAP app password on this sign-in site.
+Use a dedicated Mailcow app password for IMAP. Include CalDAV if you need calendars or tasks.
 This first sign-in tests the public routes and Mailcow OAuth registration.</p>
 <p>Setup has closed. You can close this tab and the SSH tunnel.</p>""")

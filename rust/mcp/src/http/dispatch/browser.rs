@@ -464,6 +464,7 @@ impl Endpoint {
                         review,
                         &mailbox,
                         callback.request.scope() == crate::session_ledger::OFFLINE,
+                        account::Options::initial(self),
                     )
                 })
                 .map_err(|_| Unavailable)?;

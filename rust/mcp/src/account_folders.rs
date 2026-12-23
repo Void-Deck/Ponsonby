@@ -1,0 +1,362 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The account-specific result of reviewing private mail access.
+
+use std::{collections::HashSet, num::NonZeroU32};
+
+use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
+
+use crate::{
+    inbox_grants::{InboxGrants, ListField, SearchField},
+    outbox,
+    session_ledger::{FolderChoice, valid_folder_key},
+    universal_search::Folder,
+};
+
+pub(crate) const MAX_FOLDERS: usize = 12;
+
+#[derive(Clone, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct AccountMailPermissions {
+    pub(crate) folders: Vec<AccountFolderChoice>,
+    pub(crate) draft: Option<AccountDraftChoice>,
+}
+
+#[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AccountFolderChoice {
+    pub(crate) key: String,
+    pub(crate) folder: AccountFolder,
+    pub(crate) rights: FolderRights,
+}
+
+#[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AccountDraftChoice {
+    pub(crate) folder: AccountFolder,
+    pub(crate) read: bool,
+    pub(crate) write: bool,
+}
+
+#[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AccountFolder {
+    pub(crate) path: String,
+    pub(crate) uid_validity: NonZeroU32,
+    pub(crate) provider_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FolderRights {
+    pub(crate) body: bool,
+    pub(crate) listing: u64,
+    pub(crate) search: u64,
+}
+
+#[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AccountMailOffer {
+    pub(crate) policy: String,
+    pub(crate) folders: Vec<AccountFolderChoice>,
+    pub(crate) drafts: Vec<AccountDraftChoice>,
+}
+
+impl AccountMailPermissions {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.folders.is_empty() && self.draft.is_none()
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        self.folders.len() <= MAX_FOLDERS
+            && self.draft.as_ref().is_none_or(AccountDraftChoice::is_valid)
+            && unique_folders(&self.folders)
+            && self.folders.iter().all(|choice| {
+                self.draft
+                    .as_ref()
+                    .is_none_or(|draft| !draft.folder.overlaps(&choice.folder))
+            })
+    }
+
+    pub(crate) fn folder_choices(
+        &self,
+        session: &str,
+        operator_revision: &str,
+    ) -> Option<Vec<FolderChoice>> {
+        self.folders
+            .iter()
+            .map(|choice| {
+                FolderChoice::account(
+                    &choice.key,
+                    &choice.folder,
+                    choice.rights.inbox()?,
+                    session,
+                    operator_revision,
+                )
+            })
+            .collect()
+    }
+}
+
+impl AccountMailOffer {
+    pub(crate) fn is_valid(&self) -> bool {
+        outbox::is_lowercase_hex(&self.policy, 64)
+            && self.folders.len() <= MAX_FOLDERS
+            && self.drafts.len() <= MAX_FOLDERS
+            && unique_folders(&self.folders)
+            && self.drafts.iter().enumerate().all(|(index, draft)| {
+                draft.is_valid()
+                    && !self.drafts[..index]
+                        .iter()
+                        .any(|other| draft.folder.aliases(&other.folder))
+            })
+            && self.folders.iter().all(|choice| {
+                !self
+                    .drafts
+                    .iter()
+                    .any(|draft| draft.folder.overlaps(&choice.folder))
+            })
+    }
+}
+
+fn unique_folders(folders: &[AccountFolderChoice]) -> bool {
+    let mut keys = HashSet::new();
+    let mut paths = HashSet::new();
+    let mut provider_ids = HashSet::new();
+    folders.iter().all(|choice| {
+        choice.is_valid()
+            && keys.insert(choice.key.to_ascii_lowercase())
+            && paths.insert(choice.folder.path.to_ascii_lowercase())
+            && choice
+                .folder
+                .provider_id
+                .as_ref()
+                .is_none_or(|id| provider_ids.insert(id))
+    })
+}
+
+impl AccountFolderChoice {
+    pub(crate) fn is_valid(&self) -> bool {
+        self.folder.target(&self.key).valid()
+            && self.folder.valid_provider()
+            && self.rights.inbox().is_some()
+    }
+}
+
+impl AccountFolder {
+    pub(crate) fn target<'a>(&'a self, key: &'a str) -> Folder<'a> {
+        Folder::Private {
+            key,
+            path: &self.path,
+            uid_validity: self.uid_validity,
+            binding: key,
+        }
+    }
+
+    fn valid_provider(&self) -> bool {
+        self.provider_id.as_deref().is_none_or(|id| {
+            (1..=255).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+        })
+    }
+
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+        self.uid_validity == other.uid_validity || self.aliases(other)
+    }
+
+    pub(crate) fn aliases(&self, other: &Self) -> bool {
+        normalized(&self.path) == normalized(&other.path)
+            || self
+                .provider_id
+                .as_ref()
+                .is_some_and(|id| other.provider_id.as_ref() == Some(id))
+    }
+}
+
+fn normalized(path: &str) -> String {
+    path.nfc().collect::<String>().to_lowercase()
+}
+
+impl AccountDraftChoice {
+    fn is_valid(&self) -> bool {
+        (self.read || self.write)
+            && outbox::valid_folder(&self.folder.path)
+            && self.folder.valid_provider()
+    }
+}
+
+impl FolderRights {
+    pub(crate) fn inbox(self) -> Option<InboxGrants> {
+        let rights =
+            InboxGrants::decode(self.body, Some(self.listing), Some(self.search), None).ok()?;
+        rights.can_list().then_some(rights)
+    }
+
+    pub(crate) fn includes(self, choice: Self) -> bool {
+        (!choice.body || self.body)
+            && choice.listing & !self.listing == 0
+            && choice.search & !self.search == 0
+            && choice.inbox().is_some()
+    }
+
+    pub(crate) fn selected(self, mode: &str) -> Option<Self> {
+        let (body, search) = match mode {
+            "list" => (false, 0),
+            "read" if self.body => (true, 0),
+            "search" => (false, self.search & !(SearchField::Body as u64)),
+            "read-search" if self.body => (true, self.search & !(SearchField::Body as u64)),
+            "full" if self.body && self.search & SearchField::Body as u64 != 0 => {
+                (true, self.search)
+            }
+            _ => return None,
+        };
+        if matches!(mode, "search" | "read-search" | "full") && search == 0 {
+            return None;
+        }
+        Some(Self {
+            body,
+            search,
+            listing: self.listing,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct AccountMailPolicy {
+    version: u8,
+    pub(crate) folders: Vec<FolderPolicy>,
+    pub(crate) drafts: DraftPolicy,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct FolderPolicy {
+    pub(crate) key: String,
+    pub(crate) path: String,
+    list_fields: Vec<ListPermission>,
+    plain_text_body: bool,
+    #[serde(default)]
+    search_fields: Vec<SearchPermission>,
+    #[serde(default)]
+    full_text_search: bool,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum ListPermission {
+    From,
+    Subject,
+    ReceivedAt,
+    Read,
+    Preview,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum SearchPermission {
+    From,
+    Subject,
+    ReceivedAt,
+    Preview,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DraftPolicy {
+    pub(crate) folders: Vec<String>,
+    pub(crate) read: bool,
+    pub(crate) write: bool,
+}
+
+impl AccountMailPolicy {
+    pub(crate) fn is_valid(&self) -> bool {
+        let mut keys = HashSet::new();
+        let mut paths = HashSet::new();
+        self.version == 1
+            && self.folders.len() <= MAX_FOLDERS
+            && self.drafts.folders.len() <= MAX_FOLDERS
+            && (self.drafts.folders.is_empty() || self.drafts.read || self.drafts.write)
+            && self.folders.iter().all(|folder| {
+                valid_folder_key(&folder.key)
+                    && !folder.key.eq_ignore_ascii_case("inbox")
+                    && !folder.key.eq_ignore_ascii_case("all")
+                    && folder.path.is_ascii()
+                    && !folder.path.contains('&')
+                    && crate::mail_read::valid_private_folder_path(&folder.path)
+                    && folder.rights().is_some()
+                    && keys.insert(folder.key.to_ascii_lowercase())
+                    && paths.insert(normalized(&folder.path))
+            })
+            && self
+                .drafts
+                .folders
+                .iter()
+                .all(|path| outbox::valid_folder(path) && paths.insert(normalized(path)))
+    }
+
+    pub(crate) fn permits_folder(&self, choice: &AccountFolderChoice) -> bool {
+        self.folders.iter().any(|folder| {
+            folder.key == choice.key
+                && folder.path == choice.folder.path
+                && folder
+                    .rights()
+                    .is_some_and(|rights| rights.includes(choice.rights))
+        })
+    }
+
+    pub(crate) fn permits_draft(&self, choice: &AccountDraftChoice) -> bool {
+        (!choice.read || self.drafts.read)
+            && (!choice.write || self.drafts.write)
+            && self.drafts.folders.contains(&choice.folder.path)
+    }
+}
+
+impl FolderPolicy {
+    pub(crate) fn rights(&self) -> Option<FolderRights> {
+        if self.list_fields.len() > 5 || self.search_fields.len() > 4 {
+            return None;
+        }
+        let mut listing = 1;
+        for field in &self.list_fields {
+            let bit = match field {
+                ListPermission::From => ListField::From,
+                ListPermission::Subject => ListField::Subject,
+                ListPermission::ReceivedAt => ListField::ReceivedAt,
+                ListPermission::Read => ListField::Read,
+                ListPermission::Preview => ListField::Preview,
+            } as u64;
+            if listing & bit != 0 {
+                return None;
+            }
+            listing |= bit;
+        }
+        let mut search = if self.full_text_search {
+            SearchField::Body as u64
+        } else {
+            0
+        };
+        for field in &self.search_fields {
+            let bit = match field {
+                SearchPermission::From => SearchField::From,
+                SearchPermission::Subject => SearchField::Subject,
+                SearchPermission::ReceivedAt => SearchField::ReceivedAt,
+                SearchPermission::Preview => SearchField::Preview,
+            } as u64;
+            if search & bit != 0 {
+                return None;
+            }
+            search |= bit;
+        }
+        let rights = FolderRights {
+            body: self.plain_text_body,
+            listing,
+            search,
+        };
+        rights.inbox()?;
+        Some(rights)
+    }
+}

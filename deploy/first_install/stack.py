@@ -63,6 +63,7 @@ class Host:
     resolver: str
     entrypoint: str
     image: str
+    calendar_storage: bool = False
 
     def validate(self, *, system_only: bool = False) -> None:
         if not isinstance(self.image, str) or not _IMAGE_ID.fullmatch(self.image.removeprefix(_PUBLIC_PACKAGE)):
@@ -150,6 +151,9 @@ def _mount(name: str, target: str, *, read_only: bool = False) -> str:
 class Stack:
     def __init__(self, host: Host):
         self.host = host
+        self._calendar_volumes = ("task-state", "task-anchor") if host.calendar_storage else ()
+        self._state_volumes = _STATE_VOLUMES + self._calendar_volumes
+        self._volumes = {**_VOLUMES, **dict.fromkeys(self._calendar_volumes, ("62070:62070", "0700"))}
         self._run = secrets.token_hex(16)
         self._compose_bytes = b""
         self._image_id = ""
@@ -208,6 +212,13 @@ class Stack:
                         raise SetupError(error)
                 service["image"] = host.image
                 service["labels"] = {"traefik.enable": "false", _RUN_LABEL: self._run}
+            for role in self._calendar_volumes:
+                model["volumes"][role] = {"external": True, "name": self._volume(role)}
+                for service in ("ponsonby", "owner"):
+                    services[service]["volumes"].append({
+                        "type": "volume", "source": role, "target": f"{_STATE}/{role}",
+                        "read_only": service == "owner", "volume": {"nocopy": True},
+                    })
             del model["networks"]["mcp-clients"]
             mcp = services["mcp"]
             mcp["networks"]["traefik"] = mcp["networks"].pop("mcp-clients")
@@ -310,7 +321,7 @@ class Stack:
             raise SetupError(error)
 
     def _check_volume_ownership(self) -> None:
-        names = [self._volume(role) for role in _VOLUMES]
+        names = [self._volume(role) for role in self._volumes]
         if self._project_volumes() != {name.encode("ascii") for name in names}:
             raise SetupError("The Docker project volume inventory changed.")
         for name in names:
@@ -318,7 +329,7 @@ class Stack:
 
     def _provision(self) -> None:
         mounts, check, provision = [], [], []
-        for role, (owner, mode) in _VOLUMES.items():
+        for role, (owner, mode) in self._volumes.items():
             name = self._volume(role)
             # Docker can return an existing volume on create. Claim config first and prove each label.
             _docker("volume", "create", "--driver", "local", "--label", f"{_RUN_LABEL}={self._run}",
@@ -450,7 +461,7 @@ class Stack:
         if temporary:
             arguments.extend(("--tmpfs", f"{_STATE}:{tmpfs}"))
         else:
-            for role in _STATE_VOLUMES:
+            for role in self._state_volumes:
                 arguments.extend(("--mount", _mount(self._volume(role), f"{_STATE}/{role}")))
         return self._helper(tuple(arguments), script, payload=payload, error="The private enrollment container reported a failure.")
 

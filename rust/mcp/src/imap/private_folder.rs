@@ -51,6 +51,16 @@ impl PrivateFolder<'_> {
             .map(|(namespace, _)| namespace)
     }
 
+    pub(super) fn inspect(
+        &self,
+        session: &mut Session,
+        path: &str,
+        current: &dyn Fn() -> bool,
+    ) -> Result<bool, MessageUnavailable> {
+        self.verify_path(session, path, Use::Archive, true, current)
+            .map(|(_, metadata)| metadata.object_id)
+    }
+
     pub(super) fn verify_draft(
         &self,
         session: &mut Session,

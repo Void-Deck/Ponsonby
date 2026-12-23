@@ -8,6 +8,8 @@
 use std::fmt;
 
 #[cfg(unix)]
+mod account_folders;
+#[cfg(unix)]
 pub mod authorization;
 pub mod caldav;
 #[cfg(unix)]

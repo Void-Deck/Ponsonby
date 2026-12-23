@@ -1,9 +1,10 @@
 # Set up Ponsonby for a Mailcow server
 
 This preview sets up a **new** Ponsonby Docker project on Linux AMD64.
-Each person connects their own Mailcow inbox. The operator sets the maximum
-permissions for message listing and reading text. Read-state changes, sending,
-drafts, search, tasks and appointments are unavailable with this setup.
+The operator sets the permissions mailbox holders can offer their apps.
+Each holder chooses access for a single mailbox on **Allow access**.
+Use a build of this checkout for the [expanded permissions](permissions.md).
+The published rc.3 image offers fewer choices. Sending mail stays disabled.
 
 ## Before you start
 
@@ -75,6 +76,9 @@ all system options. No mailbox settings go on the command line.
    start off. Listing includes sender, subject, receipt time, read state and references.
    Reading includes text derived from HTML. Opening a message requires a
    reference, so usually enable listing if you want to read messages.
+   Previews, search, changing read status, private folders, drafts,
+   calendars and tasks are optional. Only confirm unrestricted DAV history
+   after verifying it on your server.
 4. Save the **second** client ID and secret for your assistant in a
    password manager. Check the callback address supplied by your assistant.
    Keep the default for the standard ChatGPT callback. Other clients
@@ -91,10 +95,12 @@ all system options. No mailbox settings go on the command line.
 Add the MCP URL, such as `https://mcp.example.org/mcp`, in your assistant.
 Choose OAuth and enter the assistant client ID and secret you saved.
 Sign in through Mailcow and review **Allow access** for the account shown.
-On your first inbox connection, enter a dedicated IMAP app password on
+Enter a dedicated app password for IMAP and, if needed, CalDAV on
 the Ponsonby HTTPS sign-in page. Ponsonby checks it against the signed-in
 mailbox before saving it with your consent. The same account can reuse its
-saved credential on reconnect. The first connection checks the public
+saved credential on reconnect. Choose **Check folders and calendars** for
+additional choices. Checking does not grant access. Review the permissions
+again and select **Allow access**. The first connection checks the public
 routes and the Mailcow OAuth client registration.
 
 The server stores each verified account and app password encrypted in the
@@ -162,8 +168,17 @@ repository root on an isolated Linux AMD64 test host, run
 ```sh
 python3 -I -B tests/check_setup_browser.py
 python3 -I -B tests/check_enrollment.py "$PWD/rust/target/release/ponsonby-stage"
+stage="$PWD/rust/target/release/ponsonby-stage"
+python3 -B tests/check_advanced_enrollment.py "$stage"
+python3 -I -B tests/installed_upgrade/mailbox_consent.py --candidate "$stage" --previous "$PREVIOUS_STAGE"
+python3 -I -B tests/installed_upgrade/account_calendar.py --candidate "$stage"
 python3 -I -B tests/check_first_stack.py --docker --image "$(cat ponsonby-image.id)"
 ```
+
+Set `PREVIOUS_STAGE` to the absolute path of the separate rc.3
+`ponsonby-stage` binary before running the checks above. Use a non-root
+account. The native tests exercise synthetic peers and the Docker suite
+checks the extra task mounts on an isolated project.
 
 To repeat the two-mailbox test, run
 `cargo test --locked --release -p ponsonby-mcp --test http_session accounts::`

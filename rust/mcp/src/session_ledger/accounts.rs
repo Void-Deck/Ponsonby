@@ -14,8 +14,13 @@ use ring::{
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use super::{LedgerUnavailable, connection::nonce};
+use super::{LedgerUnavailable, SearchChoice, connection::nonce};
 use crate::authorization::browser::is_canonical_32_byte_base64url;
+use crate::{
+    account_folders::{AccountMailOffer, AccountMailPermissions},
+    inbox_grants::{InboxGrants, SearchField},
+    session_ledger::calendar_consent::AccountCalendarGrant,
+};
 
 const NONCE_LENGTH: usize = 12;
 const PASSWORD_LIMIT: usize = 1024;
@@ -29,15 +34,26 @@ pub(crate) struct AccountReview {
 }
 
 pub(crate) struct AccountReviewCheck {
+    pub draft_history: Vec<String>,
     pub mailbox: String,
     pub password: Option<String>,
-    review_hash: String,
+    pub(crate) prepared: Option<PreparedReview>,
+    pub(crate) offline: bool,
+    pub(crate) review_hash: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PreparedReview {
+    pub(crate) password: Option<String>,
+    pub(crate) mail: Option<AccountMailOffer>,
+    pub(crate) calendars: Vec<String>,
+    pub(crate) creation: Option<String>,
 }
 
 pub(crate) struct AccountApproval<'a> {
     pub password: Option<&'a str>,
-    pub list: bool,
-    pub body: bool,
+    pub permissions: Permissions,
 }
 
 pub(crate) struct AccountDecision {
@@ -46,19 +62,69 @@ pub(crate) struct AccountDecision {
 }
 
 pub(crate) struct AccountAccess {
+    pub draft_history: Vec<String>,
     pub subject: String,
     pub session_id: String,
     pub mailbox: String,
     pub password: String,
-    pub list: bool,
-    pub body: bool,
+    pub permissions: Permissions,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Permissions {
-    list: bool,
-    body: bool,
+pub(crate) struct Permissions {
+    pub list: bool,
+    pub body: bool,
+    #[serde(default, skip_serializing_if = "no_search")]
+    pub search: SearchChoice,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_state: bool,
+    #[serde(default, skip_serializing_if = "AccountMailPermissions::is_empty")]
+    pub mail: AccountMailPermissions,
+    #[serde(default, skip_serializing_if = "AccountCalendarGrant::is_empty")]
+    pub calendar: AccountCalendarGrant,
+}
+
+fn no_search(choice: &SearchChoice) -> bool {
+    *choice == SearchChoice::Off
+}
+
+impl Permissions {
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.list && !self.body && self.mail.is_empty() && self.calendar.is_empty()
+    }
+
+    pub(crate) fn inbox(&self, ceiling: &InboxGrants) -> Option<InboxGrants> {
+        if !self.mail.is_valid()
+            || !self.calendar.is_valid()
+            || self.list && !ceiling.can_list()
+            || self.body && !ceiling.can_open_body()
+            || self.read_state && !(self.list && ceiling.can_change_read_state())
+        {
+            return None;
+        }
+        let (listing, search) = ceiling.masks();
+        let fields = search & !(SearchField::Body as u64);
+        let allowed = match self.search {
+            SearchChoice::Off => 0,
+            SearchChoice::Fields if self.list && fields != 0 => fields,
+            SearchChoice::Full if self.list && self.body && ceiling.searches(SearchField::Body) => {
+                search
+            }
+            _ => return None,
+        };
+        InboxGrants::decode(
+            self.body,
+            self.list.then_some(listing),
+            Some(allowed),
+            Some(self.read_state),
+        )
+        .ok()
+    }
+
+    pub(crate) fn revision(&self) -> Result<String, LedgerUnavailable> {
+        super::sha256_hex(&encode(self)?)
+    }
 }
 
 struct AccountKeys {
@@ -168,6 +234,9 @@ pub(super) fn verify(
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Credential {
+    // An absent local folder record must never reopen a former draft folder to search.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    draft_history: Vec<String>,
     mailbox: String,
     password: String,
 }
@@ -228,6 +297,33 @@ impl Account {
         })
     }
 
+    fn remember_draft(
+        db: &Transaction<'_>,
+        keys: &AccountKeys,
+        subject: &str,
+        draft_id: String,
+    ) -> Result<(), LedgerUnavailable> {
+        let mut credential = Self::by_subject(db, keys, subject.to_owned())?.credential;
+        if credential.draft_history.contains(&draft_id) {
+            return Ok(());
+        }
+        // Leave space for the maximum credential when a password is replaced.
+        if credential.draft_history.len() >= 128 {
+            return Err(LedgerUnavailable);
+        }
+        credential.draft_history.push(draft_id);
+        let key = keys.mailbox_key(&credential.mailbox)?;
+        let record = keys.seal(("credential", subject, key.as_ref()), credential)?;
+        if db.execute(
+            "UPDATE account SET credential=? WHERE subject=?",
+            params![record, subject],
+        )? != 1
+        {
+            return Err(LedgerUnavailable);
+        }
+        Ok(())
+    }
+
     fn install(
         db: &Transaction<'_>,
         keys: &AccountKeys,
@@ -235,6 +331,10 @@ impl Account {
         password: &str,
         prior: Option<Self>,
     ) -> Result<String, LedgerUnavailable> {
+        let draft_history = prior
+            .as_ref()
+            .map(|a| a.credential.draft_history.clone())
+            .unwrap_or_default();
         if let Some(prior) = prior {
             // Discard the old binding before inserting the replacement. If
             // any part of approval fails, the transaction restores it all.
@@ -260,6 +360,7 @@ impl Account {
         let subject = nonce()?;
         let key = keys.mailbox_key(&mailbox)?;
         let credential = Credential {
+            draft_history,
             mailbox,
             password: password.to_owned(),
         };

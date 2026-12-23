@@ -16,7 +16,7 @@ use rustls::{
 };
 use tokio::{net::UnixStream, task, time::timeout};
 
-use super::calendar::setup::Setup;
+use super::calendar::{account::AccountSetup, setup::Setup};
 use super::{Endpoint, Imaps, Listeners, Outbox, Settings, SigningKey, dispatch::Registration};
 use crate::{
     grant_snapshot::{EnrolledStores, GrantStore, InboxSnapshot, InstallationIdentity, installed},
@@ -124,9 +124,20 @@ fn check_calendar(root: &Path, settings: &Settings, prepared: Option<&Setup>) ->
 
 impl InstalledReader {
     pub fn prepare(root: &Path, uid: u32, pem: &[u8], now: fn() -> Option<i64>) -> Option<Self> {
-        let (settings, files) = reader(root, uid, trust(pem)?)?;
+        let enrollment = installed::load(root, uid).ok()?;
+        let account_outbox = enrollment.0.is_server_wide().then(|| Outbox {
+            config_dir: root.join("config"),
+            imap_host: enrollment.0.imap_host.clone(),
+            imap_port: enrollment.0.imap_port,
+        });
+        let (settings, files) = configured_reader(root, uid, trust(pem)?, enrollment)?;
         let calendar = calendar_setup(root, &settings)?;
         let mut endpoint = Endpoint::open(settings, now)?;
+        if endpoint.sessions.accepts_accounts() {
+            endpoint.account_calendar_setup =
+                AccountSetup::installed(root, &endpoint.config, calendar.as_ref()).ok()?;
+            endpoint.account_outbox = account_outbox;
+        }
         endpoint.calendar_picker = calendar.is_some();
         endpoint.calendar_setup = calendar;
         endpoint
@@ -147,6 +158,19 @@ impl InstalledReader {
                 &endpoint.config,
                 endpoint.calendar_setup.as_ref(),
             )?;
+            if endpoint.sessions.accepts_accounts() {
+                let current = AccountSetup::installed(
+                    &self.root,
+                    &endpoint.config,
+                    endpoint.calendar_setup.as_ref(),
+                )
+                .ok()?;
+                match (current, &endpoint.account_calendar_setup) {
+                    (None, None) => {}
+                    (Some(now), Some(prepared)) if now.same_installation(prepared) => {}
+                    _ => return None,
+                }
+            }
             endpoint.sessions.verify_installation().ok()
         };
         current(&self.endpoint)?;
@@ -184,6 +208,7 @@ pub fn inspect_installed<T>(
     let (settings, files) = reader(root, uid, RootCertStore::empty())?;
     let current = installed::Current::pin(root, uid, &files)?;
     let calendar = calendar_setup(root, &settings)?;
+    let accounts = AccountSetup::installed(root, &settings, calendar.as_ref()).ok()?;
     let route = InstalledRoute {
         resource: &settings.resource,
         issuer: &settings.issuer,
@@ -194,6 +219,12 @@ pub fn inspect_installed<T>(
         .with_current(|snapshot| report(snapshot, route))
         .ok()?;
     check_calendar(root, &settings, calendar.as_ref())?;
+    if !accounts
+        .as_ref()
+        .is_none_or(AccountSetup::installation_current)
+    {
+        return None;
+    }
     current.verify()?;
     Some(result)
 }

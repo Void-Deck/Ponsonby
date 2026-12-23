@@ -53,13 +53,13 @@ pub(crate) struct Setup {
     confirmed: OnceLock<Confirmed>,
 }
 
-struct PolicyInput {
+pub(super) struct PolicyInput {
     file: PrivateDirectory,
     name: String,
 }
 
 impl PolicyInput {
-    fn open(path: &Path, uid: u32) -> Option<Self> {
+    pub(super) fn open(path: &Path, uid: u32) -> Option<Self> {
         if path.components().collect::<PathBuf>() != path {
             return None;
         }
@@ -69,27 +69,37 @@ impl PolicyInput {
         })
     }
 
-    fn read(&self, limit: usize) -> Option<String> {
+    pub(super) fn read(&self, limit: usize) -> Option<String> {
         let bytes = self.file.read_bounded(&self.name, limit).ok()??;
         String::from_utf8(bytes).ok()
     }
 }
 
 struct LivePolicy {
-    stock: Option<installed::StockPolicy>,
-    file: PolicyInput,
+    operator: Arc<OperatorPolicy>,
     password_file: PolicyInput,
-    raw: String,
     password: String,
     allows_creation: bool,
 }
 
-impl ExistingPolicy for LivePolicy {
+struct OperatorPolicy {
+    stock: Option<installed::StockPolicy>,
+    file: PolicyInput,
+    raw: String,
+}
+
+impl ExistingPolicy for OperatorPolicy {
     fn is_current(&self) -> bool {
         self.stock
             .as_ref()
             .is_none_or(installed::StockPolicy::is_current)
             && self.file.read(4096).as_deref() == Some(&self.raw)
+    }
+}
+
+impl ExistingPolicy for LivePolicy {
+    fn is_current(&self) -> bool {
+        self.operator.is_current()
             && self
                 .password_file
                 .read(1026)
@@ -156,7 +166,7 @@ fn scope(config: &super::Settings) -> Scope<'_> {
     }
 }
 
-fn authenticated(key: &[u8; 32], fields: &impl Serialize) -> Option<String> {
+pub(super) fn authenticated(key: &[u8; 32], fields: &impl Serialize) -> Option<String> {
     use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
     let key = hmac::Key::new(hmac::HMAC_SHA256, key);
     Some(BASE64_URL_SAFE_NO_PAD.encode(hmac::sign(&key, &serde_json::to_vec(fields).ok()?)))
@@ -281,9 +291,7 @@ impl Setup {
             return None;
         }
         let policy = LivePolicy {
-            stock,
-            file,
-            raw,
+            operator: Arc::new(OperatorPolicy { stock, file, raw }),
             password_file,
             password: enrollment.password.clone(),
             allows_creation,
@@ -297,7 +305,7 @@ impl Setup {
         if !policy.allows_creation || !policy.is_current() {
             return None;
         }
-        let operation = files.operation(&policy.raw, &policy.password)?;
+        let operation = files.operation(&policy.operator.raw, &policy.password)?;
         Some((files, policy, operation))
     }
 
@@ -322,6 +330,29 @@ impl Setup {
         })
     }
 
+    pub(super) fn account_policy(&self) -> Option<super::account::PolicyValues> {
+        let policy = self.policy.as_ref()?;
+        let limits = CalendarPermissions {
+            availability: self.enrollment.availability,
+            details: self.enrollment.details,
+            location: self.enrollment.details && self.enrollment.location,
+            write: self.enrollment.details && self.enrollment.write,
+            delete: self.enrollment.details && self.enrollment.write,
+            task_read: self.enrollment.task_read,
+            task_categories: self.enrollment.task_read,
+            task_write: self.enrollment.task_write,
+            task_delete: self.enrollment.task_delete,
+        };
+        Some(super::account::PolicyValues {
+            current: policy.operator.clone(),
+            revision: policy.operator.raw.clone(),
+            zone: self.enrollment.zone.clone(),
+            limits,
+            allows_creation: policy.allows_creation,
+            store_id: self.files.as_ref().map(|files| files.store_id().to_owned()),
+        })
+    }
+
     fn existing_is_current(&self) -> bool {
         self.existing_authority()
             .is_some_and(ExistingAuthority::is_current)
@@ -339,7 +370,7 @@ impl Setup {
                 &self.enrollment.origin,
                 &path,
                 "consent",
-                &policy.raw,
+                &policy.operator.raw,
                 self.existing_authority()?.store.map(SetupStore::store_id),
             ),
         )
@@ -515,7 +546,7 @@ impl Setup {
                 &enrollment.origin,
                 &path,
                 "consent",
-                &policy.raw,
+                &policy.operator.raw,
                 files.store_id(),
             ),
         )?;

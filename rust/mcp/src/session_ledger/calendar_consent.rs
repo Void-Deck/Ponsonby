@@ -4,10 +4,15 @@
 //! Only the surrounding adapter can authenticate external evidence or commit
 //! effects. This state owns no provider, database or token issuer.
 
+mod account;
+
+pub(crate) use account::{AccountCalendarGrant, AccountSelection};
+
 use std::{collections::BTreeMap, fmt};
 
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use ring::digest::{SHA256, digest};
+use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
 use super::{
@@ -71,7 +76,8 @@ impl CalendarTarget {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CalendarPermissions {
     pub availability: bool,
     pub details: bool,
@@ -109,7 +115,7 @@ impl CalendarPermissions {
         }
     }
 
-    pub(super) fn permits(self, requested: Self) -> bool {
+    pub(crate) fn permits(self, requested: Self) -> bool {
         self.retained(requested) == requested
     }
 }

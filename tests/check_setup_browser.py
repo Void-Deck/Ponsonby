@@ -42,6 +42,28 @@ REGISTRATION_FIELDS = {
     "saved": "on",
 }
 
+PERMISSION_CHECKBOXES = (
+    "listing",
+    "body",
+    "preview",
+    "search",
+    "full_text",
+    "read_state",
+    "archive",
+    "draft_read",
+    "draft_write",
+    "availability",
+    "details",
+    "location",
+    "calendar_write",
+    "create_calendar",
+    "task_read",
+    "task_write",
+    "task_delete",
+    "history_unlimited",
+)
+PERMISSION_DEFAULTS = {"archive_path": "Archive", "draft_path": "Drafts", "zone": "UTC"}
+
 
 class Page(HTMLParser):
     def __init__(self, body):
@@ -230,13 +252,17 @@ class BrowserContract(unittest.TestCase):
         self.assertIn(f"https://{ISSUER}/callback", response[2])
         self.assertCountEqual(
             [field["name"] for field in page.inputs if "name" in field],
-            [*REGISTRATION_FIELDS, "token", "listing", "body"],
+            [*REGISTRATION_FIELDS, "token", *PERMISSION_CHECKBOXES, *PERMISSION_DEFAULTS],
         )
-        for name in ("listing", "body"):
+        for name in PERMISSION_CHECKBOXES:
             fields = page.fields(name)
             self.assertEqual(len(fields), 1, f"Expected one {name} option")
             self.assertEqual(fields[0].get("type"), "checkbox")
+            self.assertEqual(fields[0].get("value", "on"), "on")
             self.assertNotIn("checked", fields[0])
+        for name, value in PERMISSION_DEFAULTS.items():
+            self.assertEqual(len(page.fields(name)), 1, f"Expected one {name} setting")
+            self.assertEqual(page.fields(name)[0].get("value", value), value)
         return self.install_token(page), unescape(response[2])
 
     def assert_rejected(self, response, code):
@@ -382,6 +408,20 @@ class BrowserContract(unittest.TestCase):
             ("mailbox password", {"password": REJECTED_MAILBOX_PASSWORD}, {}, ""),
             ("invalid listing checkbox", {"listing": "true"}, {}, ""),
             ("invalid body checkbox", {"body": "false"}, {}, ""),
+            ("malformed new checkbox", {"listing": "on", "search": "true"}, {}, ""),
+            ("field search without listing", {"search": "on"}, {}, ""),
+            ("mark-read without listing", {"read_state": "on"}, {}, ""),
+            ("body search without body", {"listing": "on", "search": "on", "full_text": "on"}, {}, ""),
+            ("availability without explicit calendar history", {"availability": "on"}, {}, ""),
+            ("task read without explicit calendar history", {"task_read": "on", "create_calendar": "on"}, {}, ""),
+            ("task read without calendar creation", {"task_read": "on", "history_unlimited": "on"}, {}, ""),
+            ("calendar location without details", {"location": "on", "history_unlimited": "on"}, {}, ""),
+            ("calendar write without details", {"calendar_write": "on", "history_unlimited": "on"}, {}, ""),
+            ("calendar creation without write", {"details": "on", "create_calendar": "on",
+                                                  "history_unlimited": "on"}, {}, ""),
+            ("task write without read", {"task_write": "on", "history_unlimited": "on"}, {}, ""),
+            ("task deletion without write", {"task_read": "on", "task_delete": "on", "create_calendar": "on",
+                                               "history_unlimited": "on"}, {}, ""),
             ("invalid mailcow", {"mailcow": f"https://{MAILCOW}/"}, {}, ""),
             ("wrong redirect", {"redirect": REDIRECT + "/"}, {}, ""),
         )
@@ -457,6 +497,54 @@ class BrowserContract(unittest.TestCase):
                 self.assertIs(mailcow.listing, listing)
                 self.assertIs(mailcow.body, body)
                 self.assert_secrets_omitted(str(response[1]) + response[2], code, token)
+
+    def test_operator_can_offer_mail_features_and_keep_others_off(self):
+        cases = (
+            ({"listing", "body", "search", "full_text", "read_state"}, {}),
+            ({"listing", "preview", "search"}, {}),
+            ({"archive", "draft_read", "draft_write"},
+             {"archive_path": "Private/Projects", "draft_path": "Private/Drafts"}),
+        )
+        for checked, names in cases:
+            with self.subTest(checked=checked), self.wizard() as (
+                server, browser, code, provider, worker
+            ):
+                token, _ = self.unlock(browser, code)
+                form = {**REGISTRATION_FIELDS, "token": token, **names,
+                        **{name: "on" for name in sorted(checked)}}
+                response = browser.request("POST", "/install", form)
+                worker.join(timeout=2)
+                self.assertFalse(worker.is_alive(), "Successful install did not stop the wizard")
+                self.assertTrue(server.completed)
+                self.assertEqual(provider.calls, ["prepare", "check", "install", "start"])
+                self.assertEqual(len(provider.registrations), 1)
+                mailcow = provider.registrations[0][1]
+                for name in ("listing", "body"):
+                    self.assertIs(getattr(mailcow, name), name in checked)
+                for name in ("preview", "search", "full_text", "read_state", "archive", "draft_read", "draft_write"):
+                    self.assertIs(getattr(mailcow.limits, name), name in checked)
+                for name in ("archive_path", "draft_path"):
+                    self.assertEqual(getattr(mailcow.limits, name), names.get(name, PERMISSION_DEFAULTS[name]))
+                self.assert_secrets_omitted(str(response[1]) + response[2], code, token)
+
+    def test_task_read_can_create_its_calendar_without_appointment_permissions(self):
+        with self.wizard() as (server, browser, code, provider, worker):
+            token, _ = self.unlock(browser, code)
+            response = browser.request("POST", "/install", {
+                **REGISTRATION_FIELDS, "token": token, "task_read": "on",
+                "create_calendar": "on", "history_unlimited": "on",
+            })
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive(), "Successful install did not stop the wizard")
+            self.assertTrue(server.completed)
+            self.assertEqual(provider.calls, ["prepare", "check", "install", "start"])
+            self.assertEqual(len(provider.registrations), 1)
+            limits = provider.registrations[0][1].limits
+            for name in ("task_read", "create_calendar", "history_unlimited"):
+                self.assertIs(getattr(limits, name), True, name)
+            for name in ("availability", "details", "location", "calendar_write", "task_write", "task_delete"):
+                self.assertIs(getattr(limits, name), False, name)
+            self.assert_secrets_omitted(str(response[1]) + response[2], code, token)
 
     def test_provider_failure_requires_fresh_token_before_retry(self):
         with self.wizard() as (server, browser, code, provider, worker):

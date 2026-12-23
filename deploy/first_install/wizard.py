@@ -14,10 +14,11 @@ from urllib.parse import parse_qsl
 
 from . import pages
 from .enrollment import Client, MailcowRegistration, Registration, RegistrationRefused
+from .limits import FLAGS, NAMES, Limits
 from .stack import SetupError, Stack
 
 _REQUIRED = {"token", "mailcow", "client_id", "client_secret", "redirect", "saved"}
-_OPTIONAL = {"listing", "body"}
+_OPTIONAL = {"listing", "body"} | FLAGS
 
 
 class _Wizard(HTTPServer):
@@ -99,22 +100,28 @@ class _Wizard(HTTPServer):
         if not self.token or not secrets.compare_digest(self.token.encode(), data.get("token", "").encode()):
             return 403, None
         self.token = None
-        if (not _REQUIRED <= data.keys() <= (_REQUIRED | _OPTIONAL)
+        if (not _REQUIRED <= data.keys() <= (_REQUIRED | _OPTIONAL | NAMES)
                 or any(data.get(key, "on") != "on" for key in _OPTIONAL | {"saved"})):
             return 400, self.form("Review the fields and confirm you saved the client settings.")
-        host = replace(self.host, mailcow=data["mailcow"])
+        limits = Limits.from_form(data)
+        host = replace(self.host, mailcow=data["mailcow"], calendar_storage=limits.needs_storage)
         mailcow = MailcowRegistration(data["client_id"], data["client_secret"],
-                                      "listing" in data, "body" in data, data["redirect"])
+                                      "listing" in data, "body" in data, data["redirect"], limits)
         try:
             host.validate()
             mailcow.validate()
+            if limits.task_read and not limits.create_calendar:
+                raise ValueError("Offer calendar creation for tasks on a fresh server.")
         except SetupError:
             return 400, self.form("Check the Mailcow server name. Use a separate DNS name without https:// or a path.")
         except ValueError as error:
             return 400, self.form(str(error))
 
+        if self.stack is not None and limits.needs_storage and not self.has_storage:
+            return 400, self.form("Restart setup with a fresh project to add calendar storage.")
         registration = self.registration_factory(host, mailcow, self.client)
         if self.stack is None:
+            self.has_storage = limits.needs_storage
             self.stack = self.stack_factory(host)
             self.stack.prepare()
         try:
@@ -186,7 +193,7 @@ class _Handler(BaseHTTPRequestHandler):
         if len(raw) != int(length) or re.search(rb"%(?![0-9a-fA-F]{2})", raw):
             raise ValueError
         pairs = parse_qsl(raw.decode("ascii"), keep_blank_values=True, strict_parsing=True,
-                          max_num_fields=len(_REQUIRED | _OPTIONAL), errors="strict")
+                          max_num_fields=len(_REQUIRED | _OPTIONAL | NAMES), errors="strict")
         if len(dict(pairs)) != len(pairs):
             raise ValueError
         return dict(pairs)

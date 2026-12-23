@@ -2,6 +2,10 @@
 
 //! Durable calendar provisioning on the anchored task store.
 
+mod initialize;
+
+pub(crate) use initialize::initialize;
+
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD as B64, Engine as _};
@@ -26,9 +30,9 @@ pub(crate) struct Files {
 
 pub(crate) struct SetupStore {
     files: Files,
-    state: DatabaseFile,
-    anchor: DatabaseFile,
-    attempt_lock: DatabaseFile,
+    state: Arc<DatabaseFile>,
+    anchor: Arc<DatabaseFile>,
+    attempt_lock: Arc<DatabaseFile>,
     scope: String,
     key: hmac::Key,
 }
@@ -82,6 +86,29 @@ impl SetupStore {
         if !identity(&files.store_id) {
             return None;
         }
+        let (scope, key) = Self::binding(&files, reference_key, mailbox)?;
+        let state = DatabaseFile::open(&files.state_dir, owner_uid, Database::TaskClaims).ok()?;
+        let anchor =
+            DatabaseFile::open(&files.anchor_dir, owner_uid, Database::TaskClaimAnchor).ok()?;
+        state.require_separate_claim_anchor(&anchor).ok()?;
+        let attempt_lock =
+            DatabaseFile::open(&files.anchor_dir, owner_uid, Database::TaskClaimAttemptLock)
+                .ok()?;
+        Some(Self {
+            files,
+            state: Arc::new(state),
+            anchor: Arc::new(anchor),
+            attempt_lock: Arc::new(attempt_lock),
+            scope,
+            key,
+        })
+    }
+
+    fn binding(
+        files: &Files,
+        reference_key: &[u8; 32],
+        mailbox: &str,
+    ) -> Option<(String, hmac::Key)> {
         let key = hmac::Key::new(hmac::HMAC_SHA256, reference_key);
         let scope = claim_key(
             &key,
@@ -92,18 +119,18 @@ impl SetupStore {
                 mailbox,
             ],
         )?;
-        let state = DatabaseFile::open(&files.state_dir, owner_uid, Database::TaskClaims).ok()?;
-        let anchor =
-            DatabaseFile::open(&files.anchor_dir, owner_uid, Database::TaskClaimAnchor).ok()?;
-        state.require_separate_claim_anchor(&anchor).ok()?;
-        let attempt_lock =
-            DatabaseFile::open(&files.anchor_dir, owner_uid, Database::TaskClaimAttemptLock)
-                .ok()?;
-        Some(Self {
-            files,
-            state,
-            anchor,
-            attempt_lock,
+        Some((scope, key))
+    }
+
+    /// Keep the original state, anchor and attempt-lock identities for the
+    /// reader's lifetime. Only the account-specific scope and key change.
+    pub(crate) fn for_mailbox(&self, reference_key: &[u8; 32], mailbox: &str) -> Option<Self> {
+        let (scope, key) = Self::binding(&self.files, reference_key, mailbox)?;
+        self.is_current().then(|| Self {
+            files: self.files.clone(),
+            state: self.state.clone(),
+            anchor: self.anchor.clone(),
+            attempt_lock: self.attempt_lock.clone(),
             scope,
             key,
         })

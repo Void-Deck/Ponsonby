@@ -17,15 +17,20 @@ This is a **source preview**. You can also [download the Docker image](#docker-i
 For a new direct HTTPS installation, build the image from this checkout
 and follow the [first-time setup guide](deploy/first_install/README.md).
 The earlier `v0.1.0-rc.1` image predates this setup flow.
-One server can connect multiple Mailcow accounts. Each person signs in through Mailcow
-and chooses whether their app can list messages, open message text, or both.
-On first connection, enter a dedicated IMAP app password on Ponsonby’s consent page.
-Keep it out of the assistant chat. This setup only offers read-only inbox access.
+One installation can connect several Mailcow accounts. Each holder signs in
+through Mailcow and chooses permissions on **Allow access**. The current
+source supports inbox search, read status changes, private folders, drafts,
+tasks and appointments within the operator’s limits. These expanded choices
+are development work toward 1.0. The published rc.3 image predates them.
+
+Enter a dedicated app password only on Ponsonby’s HTTPS consent page.
+See [permissions for each mailbox](deploy/first_install/permissions.md)
+for setup, privacy and existing installations.
 It requires Linux AMD64, Docker Compose, Traefik and a private network to Mailcow.
 
 Already running the single-mailbox release? [Upgrade rc.1 in place](rust/packaging/README.md#enable-more-mailboxes-on-an-rc1-installation)
 to keep the enrolled mailbox and its existing grants. The operator enables
-additional sign-ins once. Each new user approves their own inbox access.
+additional sign-ins once. Each user approves access to their own mailbox.
 
 ## Build and test
 

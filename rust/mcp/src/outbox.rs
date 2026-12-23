@@ -43,7 +43,7 @@ impl Scope {
     }
 }
 
-pub(super) fn valid_folder(folder: &str) -> bool {
+pub(crate) fn valid_folder(folder: &str) -> bool {
     !folder.is_empty()
         && folder.len() <= 255
         && folder == folder.trim()
@@ -381,8 +381,9 @@ impl<'a> Outbox<'a> {
             return None;
         }
         let grant = self.grant(Access::Read)?;
-        self.select(mailbox, Access::Read)?;
+        // Resolve the reference within this mailbox before contacting IMAP.
         let head = self.authority.head(&grant, reference)?;
+        self.select(mailbox, Access::Read)?;
         let draft = self.read_at(mailbox, &grant, ReadPurpose::Open, &head)?;
         let current = self.authority.head(&grant, reference)?;
         (head == current && self.still_authorized(&grant, Access::Read)).then_some(OpenedDraft {
@@ -578,7 +579,7 @@ pub(crate) fn valid_request_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
-fn is_lowercase_hex(value: &str, length: usize) -> bool {
+pub(crate) fn is_lowercase_hex(value: &str, length: usize) -> bool {
     value.len() == length
         && value
             .bytes()
