@@ -50,7 +50,7 @@ def main():
         print("Keep this terminal open. Do not share the code or the client secret.")
         server.serve()
         if not server.completed:
-            raise SetupError("Setup closed without confirming activation.")
+            raise SetupError(server.failure or "Setup closed without confirming activation.")
     print(f"All four services are healthy. Keep {host.directory}/compose.yaml and the Docker volumes.")
     print(f"Connect to https://{host.mcp}/mcp with OAuth and approve access in your browser.")
 

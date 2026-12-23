@@ -108,6 +108,15 @@ has_tmpfs() {
 has_tmpfs /work
 """
 
+EMPTY_DURABLE_STORAGE = r"""
+data_mounts=$(awk '$5 ~ /^\/var\/lib\/ponsonby\/[^/]+$/ {print $5}' /proc/self/mountinfo)
+test "$(printf '%s\n' "$data_mounts" | wc -l)" -eq 6
+for directory in $data_mounts; do
+    mount_contents=$(ls -A "$directory")
+    test -z "$mount_contents"
+done
+"""
+
 
 @unittest.skipUnless("--docker" in sys.argv[1:], "pass --docker on a disposable Linux AMD64 daemon")
 class DockerStackTests(unittest.TestCase):
@@ -263,14 +272,7 @@ class DockerStackTests(unittest.TestCase):
         project_containers = set(self.project_containers())
         for temporary, check_storage in (
             (True, 'has_tmpfs /var/lib/ponsonby\ncontents=$(ls -A /var/lib/ponsonby)\ntest -z "$contents"\n'),
-            (False, r"""
-data_mounts=$(awk '$5 ~ /^\/var\/lib\/ponsonby\/[^/]+$/ {print $5}' /proc/self/mountinfo)
-test "$(printf '%s\n' "$data_mounts" | wc -l)" -eq 6
-for directory in $data_mounts; do
-    mount_contents=$(ls -A "$directory")
-    test -z "$mount_contents"
-done
-"""),
+            (False, EMPTY_DURABLE_STORAGE),
         ):
             with self.subTest(temporary=temporary):
                 script = PRIVATE_CONTAINER + check_storage + "cat > /work/input\ncat /work/input\n"
@@ -299,6 +301,18 @@ done
 
         mailbox = Mailbox(address="owner@example.test", password="fictional-pass", client_id="upstream",
                           client_secret="fictional-secret", listing=True, body=True)
+        compose_path = self.host.directory / "compose.yaml"
+        prepared_compose = compose_path.read_bytes()
+        prepared_files = set(self.host.directory.iterdir())
+        prepared_containers = set(self.project_containers())
+        # The fake backend aliases have no provider on the isolated mail network.
+        with self.assertRaises(SetupError):
+            Registration.generate(self.host, mailbox).check(stack)
+        self.assertEqual(stack.run_private("set -eu\n" + EMPTY_DURABLE_STORAGE, b"", temporary=False), b"")
+        self.assertEqual(set(self.host.directory.iterdir()), prepared_files)
+        self.assertTrue(compose_path.read_bytes() == prepared_compose, "provider check changed Compose configuration")
+        self.assertEqual(set(self.project_containers()), prepared_containers)
+
         registration = Registration.generate(self.host, mailbox)
         registration.install(stack)
         stack.start()

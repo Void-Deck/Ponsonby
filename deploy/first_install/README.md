@@ -54,7 +54,8 @@ and the `websecure` Traefik entry point. Use `--imaps`, `--https`,
 all system options. No mailbox settings go on the command line.
 
 1. Open [the setup page](http://127.0.0.1:8766/) in your local browser.
-   Type the code from the terminal into the page within 15 minutes. Keep the terminal open.
+   Type the code from the terminal into the page. Keep the terminal open.
+   You have 15 minutes from launch to complete the form and provider checks.
    Keep the page private. Do not publish this port through a reverse proxy.
 2. Register an OAuth client in Mailcow with the exact redirect URI on the
    page, such as `https://login.example.org/callback`. Enter the public
@@ -97,8 +98,9 @@ docker compose run --rm --no-deps owner doctor-local
 The one-time code authorizes setup of this installation by its Docker
 operator. It confers no Mailcow administrator role. The separate holder
 sign-in and consent are required before the assistant can read mail.
-The temporary page binds only to IPv4 loopback. It closes after setup,
-expiry or five rejected codes. Use one tab and the latest form. Submit
+The temporary page binds only to IPv4 loopback. It stops accepting input
+after setup, expiry or five rejected codes. An activation started before
+expiry can finish. Use one tab and the latest form. Submit
 credentials only through that page. Copy the assistant secret before
 starting, since the wizard will not display it after activation.
 
@@ -110,8 +112,9 @@ connections. Secret files live in private Docker volumes. Protect those
 volumes, the host, swap and backups as you protect the mailbox.
 
 A failed provider check lets you correct the form within the session.
-After three failed checks, interruption or a startup failure, inspect the
-project with `docker compose ps --all` from the generated directory.
+If the browser disconnects, check the installer terminal for the outcome.
+After three failed checks, expiry, interruption or a startup failure,
+inspect the project with `docker compose ps --all` if the directory exists.
 Preserve any existing state. A partial activation may have running services.
 The installer never deletes volumes or reopens a completed enrollment.
 Resolve routing or service problems before starting a second project.
@@ -132,5 +135,6 @@ python3 -I -B tests/check_first_stack.py --docker
 The browser suite uses loopback requests with a simulated backend. The
 native test invokes the Rust owner commands on disposable state. The
 Docker test uses the published image and fictional data on isolated
-networks. It tests service startup without a live Mailcow account or
-public ingress.
+networks. It checks that an unreachable mail server leaves the persistent
+volumes empty. A separate startup check installs a fictional enrollment
+and runs the local doctor without a live Mailcow account or public ingress.

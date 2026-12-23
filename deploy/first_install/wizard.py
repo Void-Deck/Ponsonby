@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """One operator, one installation, one short-lived loopback listener."""
 
+from contextlib import suppress
 from dataclasses import replace
 from html import escape
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import re
 import secrets
+import socket
+import threading
 import time
 from urllib.parse import parse_qsl
 
@@ -29,6 +32,7 @@ class _Wizard(HTTPServer):
         self.attempts = 5
         self.checks = 3
         self.completed = self.closed = False
+        self.failure = None
         self.token = self.stack = self.client = None
         super().__init__(("127.0.0.1", port), _Handler)
         self.authority = f"127.0.0.1:{self.server_port}"
@@ -39,13 +43,39 @@ class _Wizard(HTTPServer):
             while not self.closed and time.monotonic() < self.deadline:
                 self.timeout = min(0.25, max(0, self.deadline - time.monotonic()))
                 self.handle_request()
+            if not self.closed:
+                self.failure = "The 15-minute setup session expired before activation."
         finally:
             self.server_close()
             if self.stack is not None and not self.completed:
-                self.stack.stop_link()
+                try:
+                    self.stack.stop_link()
+                except SetupError as error:
+                    if self.failure:
+                        raise SetupError(f"{self.failure} {error}") from None
+                    raise
+
+    def finish_request(self, request, client_address):
+        # A socket timeout alone resets on every byte. Bound the entire read,
+        # without interrupting a verified activation or its result page.
+        def stop_reading():
+            with suppress(OSError):
+                request.shutdown(socket.SHUT_RD)
+
+        remaining = max(0, self.deadline - time.monotonic())
+        timer = threading.Timer(min(8, remaining), stop_reading)
+        timer.start()
+        try:
+            with suppress(ConnectionError):
+                super().finish_request(request, client_address)
+        finally:
+            timer.cancel()
+            timer.join()
 
     def handle_error(self, request, client_address):
         # Never use the base server's traceback or HTTP request logging.
+        if not self.completed and not self.failure:
+            self.failure = "An unexpected setup error occurred. Inspect the project before restarting."
         self.closed = True
 
     def form(self, message=""):
@@ -58,6 +88,8 @@ class _Wizard(HTTPServer):
         if not secrets.compare_digest(self.code.encode(), data["code"].encode()):
             self.attempts -= 1
             self.closed = self.attempts == 0
+            if self.closed:
+                self.failure = "Five setup codes were rejected. Start a new session."
             return 403, None
         self.code = None
         self.client = Client()
@@ -171,6 +203,7 @@ class _Handler(BaseHTTPRequestHandler):
             status, page = action(fields)
         except SetupError as error:
             self.server.closed = True
+            self.server.failure = str(error)
             status, page = 503, pages.page("Setup stopped", f"<p>{escape(str(error))}</p>"
                                             "<p>Check the installer terminal before trying again.</p>")
         self.reply(status, page)

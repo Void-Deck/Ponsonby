@@ -1,14 +1,18 @@
 """Installer browser contract over loopback HTTP with fictional providers."""
 
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from html import unescape
 from html.parser import HTMLParser
 from http.client import HTTPConnection
 from io import StringIO
 from pathlib import Path
 import secrets
+from socket import SO_LINGER, SOL_SOCKET, create_connection
+from struct import pack
 import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
+from time import monotonic
 import unittest
 from urllib.parse import urlencode, urlsplit
 
@@ -24,6 +28,8 @@ ISSUER = "auth.example.test"
 REDIRECT = "https://chatgpt.com/connector_platform_oauth_redirect"
 MAILBOX_PASSWORD = "fictional-imap-password+123"
 MAILCOW_CLIENT_SECRET = "fictional-mailcow-secret&456"
+PROVIDER_DIAGNOSTIC = "Fictional provider failure"
+STARTUP_DIAGNOSTIC = "The local service could not start."
 MAILBOX_FIELDS = {
     "mailcow": MAILCOW,
     "mailbox": "owner@example.test",
@@ -66,6 +72,7 @@ class StackProbe:
         self.registrations = []
         self.calls = []
         self.failed_checks = 0
+        self.start_failure = None
 
     def stack(self, host):
         self.hosts.append(host)
@@ -84,7 +91,7 @@ class StackProbe:
         self.calls.append("check")
         if self.failed_checks:
             self.failed_checks -= 1
-            raise SetupError(f"Fictional provider failure containing {MAILBOX_PASSWORD}")
+            raise SetupError(f"{PROVIDER_DIAGNOSTIC} containing {MAILBOX_PASSWORD}")
 
     def install(self, stack):
         if stack is not self:
@@ -93,6 +100,8 @@ class StackProbe:
 
     def start(self):
         self.calls.append("start")
+        if self.start_failure is not None:
+            raise SetupError(self.start_failure)
 
     def stop_link(self):
         self.calls.append("stop_link")
@@ -177,13 +186,13 @@ class BrowserContract(unittest.TestCase):
 
     def protected_page(self, response, code):
         _, headers, body = response
+        self.assert_secrets_omitted(str(headers) + body, code)
         cache_directives = [directive.strip().lower() for directive in
                             headers.get("Cache-Control", "").split(",")]
         self.assertIn("no-store", cache_directives)
         policy = headers.get("Content-Security-Policy", "")
         directives = [directive.split() for directive in policy.split(";")]
         self.assertIn(["frame-ancestors", "'none'"], directives)
-        self.assert_secrets_omitted(str(headers) + body, code)
         page = Page(body)
         for resource in page.resources:
             scheme, authority, *_ = urlsplit(resource)
@@ -213,7 +222,7 @@ class BrowserContract(unittest.TestCase):
             self.assertEqual(len(fields), 1, f"Expected one {name} option")
             self.assertEqual(fields[0].get("type"), "checkbox")
             self.assertNotIn("checked", fields[0])
-        return self.install_token(page), response[2]
+        return self.install_token(page), unescape(response[2])
 
     def assert_rejected(self, response, code):
         status, headers, body = response
@@ -298,6 +307,49 @@ class BrowserContract(unittest.TestCase):
             self.assertFalse(server.completed)
             self.assertEqual(provider.calls, [])
 
+    def test_incomplete_request_cannot_extend_wizard_lifetime(self):
+        lifetime = 0.45
+        tolerance = 0.40
+        with self.wizard(lifetime=lifetime) as (server, browser, _, provider, worker):
+            with create_connection((browser.hostname, browser.port), timeout=1) as client:
+                deadline = monotonic() + lifetime + tolerance
+                unfinished_header = f"GET / HTTP/1.1\r\nHost: {browser.authority}\r\nX-Pending: "
+                client.sendall(unfinished_header.encode("ascii"))
+                while worker.is_alive() and monotonic() < deadline:
+                    worker.join(timeout=min(0.05, max(0, deadline - monotonic())))
+                    if worker.is_alive():
+                        try:
+                            client.sendall(b"a")
+                        except (BrokenPipeError, ConnectionResetError):
+                            worker.join(timeout=max(0, deadline - monotonic()))
+                            break
+                self.assertFalse(worker.is_alive(), "An incomplete request kept the wizard open")
+            self.assertFalse(server.completed)
+            self.assertEqual(provider.calls, [])
+
+    def test_incomplete_request_disconnect_leaves_setup_available(self):
+        with self.wizard() as (server, browser, code, provider, worker):
+            with create_connection((browser.hostname, browser.port), timeout=1) as client:
+                partial_request = (
+                    "POST /unlock HTTP/1.1\r\n"
+                    f"Host: {browser.authority}\r\n"
+                    f"Origin: {browser.origin}\r\n"
+                    "Content-Type: application/x-www-form-urlencoded\r\n"
+                    "Content-Length: 64\r\n\r\ncode="
+                )
+                client.sendall(partial_request.encode("ascii"))
+                worker.join(timeout=0.05)
+                # Reset the connection mid-request to exercise an abrupt transport failure.
+                client.setsockopt(SOL_SOCKET, SO_LINGER, pack("ii", 1, 0))
+
+            token, _ = self.unlock(browser, code)
+            response = browser.request("POST", "/install", {**MAILBOX_FIELDS, "token": token})
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive(), "Successful setup did not stop the wizard")
+            self.assertTrue(server.completed)
+            self.assertEqual(provider.calls, ["prepare", "check", "install", "start"])
+            self.assert_secrets_omitted(str(response[1]) + response[2], code, token)
+
     def test_install_rejects_invalid_requests_before_registration(self):
         cases = (
             ("missing host", {}, {"Host": None}, ""),
@@ -358,6 +410,9 @@ class BrowserContract(unittest.TestCase):
             token, _ = self.unlock(browser, code)
             original_form = {**MAILBOX_FIELDS, "token": token}
             failure = browser.request("POST", "/install", original_form)
+            self.assertFalse(PROVIDER_DIAGNOSTIC in failure[2] or
+                             PROVIDER_DIAGNOSTIC in str(failure[1]),
+                             "The browser disclosed the provider error")
             self.assertFalse(server.completed)
             self.assertIn("check", provider.calls)
             self.assertNotIn("install", provider.calls)
@@ -383,6 +438,40 @@ class BrowserContract(unittest.TestCase):
             self.assertEqual(provider.calls.count("start"), 1)
             self.assert_secrets_omitted(str(response[1]) + response[2],
                                         code, corrected_token, corrected_password)
+
+    def test_expiry_after_provider_failure_stops_prepared_link_once(self):
+        with self.wizard(lifetime=1.5) as (server, browser, code, provider, worker):
+            provider.failed_checks = 1
+            token, _ = self.unlock(browser, code)
+            response = browser.request("POST", "/install", {**MAILBOX_FIELDS, "token": token})
+            self.install_token(self.protected_page(response, code))
+            worker.join(timeout=0.1)
+            self.assertTrue(worker.is_alive(), "The wizard should still accept corrected credentials")
+            self.assertIn("prepare", provider.calls)
+            self.assertIn("check", provider.calls)
+            self.assertNotIn("stop_link", provider.calls)
+
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive(), "The wizard did not exit after credentials expired")
+            self.assertFalse(server.completed)
+            self.assertEqual(provider.calls.count("stop_link"), 1)
+            self.assertNotIn("install", provider.calls)
+            self.assertNotIn("start", provider.calls)
+
+    def test_terminal_startup_failure_reports_safe_operator_diagnostic(self):
+        with self.wizard() as (server, browser, code, provider, worker):
+            provider.start_failure = STARTUP_DIAGNOSTIC
+            token, _ = self.unlock(browser, code)
+            response = browser.request("POST", "/install", {**MAILBOX_FIELDS, "token": token})
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive(), "Wizard did not stop after a terminal startup error")
+            self.assertFalse(server.completed)
+            self.assertEqual(provider.calls.count("start"), 1)
+            self.assertIsInstance(server.failure, str)
+            self.assertTrue(server.failure == STARTUP_DIAGNOSTIC,
+                            "The originating terminal did not receive the safe startup diagnosis")
+            self.assert_secrets_omitted(server.failure, code, token)
+            self.assert_secrets_omitted(str(response[1]) + response[2], code, token)
 
 
 if __name__ == "__main__":
