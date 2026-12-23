@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+revision=$(git rev-parse --verify 'HEAD^{commit}')
+tag="ponsonby:git-$revision"
+
+# Label the committed tree, never a local build directory or unstaged edit.
+git archive --format=tar "$revision" -- \
+    LICENSE LICENSES/MIT.txt rust/Cargo.toml rust/Cargo.lock rust/rust-toolchain.toml \
+    rust/mcp/Cargo.toml rust/mcp/src rust/packaging/reader.Dockerfile \
+    rust/packaging/reader.Dockerfile.dockerignore |
+    docker buildx build --platform linux/amd64 --target installed --load \
+        --file rust/packaging/reader.Dockerfile --tag "$tag" \
+        --label org.opencontainers.image.source=https://github.com/Void-Deck/Ponsonby \
+        --label "org.opencontainers.image.revision=$revision" \
+        --label org.opencontainers.image.licenses=AGPL-3.0-only -
+
+image_id=$(docker image inspect --format '{{.Id}}' "$tag")
+bash tests/check_image.sh "$image_id" "$revision"
+printf 'Verified %s (%s)\n' "$tag" "$image_id"

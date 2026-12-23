@@ -1,0 +1,38 @@
+name: Docker image
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - rust/**
+      - LICENSE
+      - LICENSES/MIT.txt
+      - Scripts/build-image
+      - tests/check_image.sh
+      - .github/workflows/image.yml
+  push:
+    branches: [main]
+    paths:
+      - rust/**
+      - LICENSE
+      - LICENSES/MIT.txt
+      - Scripts/build-image
+      - tests/check_image.sh
+      - .github/workflows/image.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test Linux AMD64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Check the source and run the installed image tests
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          bash Scripts/build-image

@@ -40,6 +40,12 @@ cargo test --frozen --release --workspace --doc --all-features
 `cargo fetch --locked` downloads the dependencies. Cargo uses the locked local copies for the build
 and tests. You do not need a mail server, Docker or a model API key.
 
+## Docker image
+
+On Linux x86-64, follow the [image build guide](rust/packaging/README.md)
+to build and test the application container locally. The image checks run
+without mailbox credentials. They do not set up a live installation.
+
 ## What stays private
 
 Self-hosting gives the operator control over the service and its credentials.
