@@ -22,6 +22,7 @@ use crate::{
     grant_snapshot::{GrantStore, InboxSnapshot, installed},
     imap,
     mailcow_https::Origin,
+    session_ledger::SERVER_HOLDER,
 };
 
 fn trust(pem: &[u8]) -> Option<RootCertStore> {
@@ -36,18 +37,23 @@ fn reader(root: &Path, uid: u32, roots: RootCertStore) -> Option<(Settings, inst
     let (id, files) = installed::load(root, uid).ok()?;
     let binding = id.bindings()?;
     let [client, mailcow, password] = files.credentials()?;
-    let browser = Registration::installed(
+    let server_wide = id.is_server_wide();
+    let mailbox = id.mailbox().to_owned();
+    let mut browser = Registration::installed(
         id.redirect_uri,
         id.mailcow_origin,
         id.mailcow_client_id,
         mailcow.to_owned(),
         roots.clone(),
     );
+    if server_wide {
+        browser.can_offer_private_folders = false;
+    }
     let settings = Settings {
         uid,
         binding: binding.grant().to_owned(),
         session_binding: binding.session().to_owned(),
-        mailbox: id.mailbox.clone(),
+        mailbox: mailbox.clone(),
         grant_dir: root.join("grants"),
         anchor_dir: root.join("anchor"),
         session_dir: root.join("sessions"),
@@ -71,13 +77,13 @@ fn reader(root: &Path, uid: u32, roots: RootCertStore) -> Option<(Settings, inst
             server_name: id.imap_server_name,
             port: id.imap_port,
             roots,
-            username: id.mailbox,
+            username: mailbox,
             password: password.to_owned(),
         },
         browser: Some(browser),
         // The draft policy and private mail exclusions share this binding.
         // Resolve the current selection and grants at use, never at startup.
-        outbox: Some(Outbox {
+        outbox: (!server_wide).then(|| Outbox {
             config_dir: root.join("config"),
             imap_host: id.imap_host,
             imap_port: id.imap_port,
@@ -95,8 +101,15 @@ pub struct InstalledReader {
     root: std::path::PathBuf,
 }
 
+fn calendar_setup(root: &Path, settings: &Settings) -> Option<Option<Setup>> {
+    if settings.mailbox == SERVER_HOLDER {
+        return Some(None);
+    }
+    Setup::installed(root, settings).ok()
+}
+
 fn check_calendar(root: &Path, settings: &Settings, prepared: Option<&Setup>) -> Option<()> {
-    let current = Setup::installed(root, settings).ok()?;
+    let current = calendar_setup(root, settings)?;
     (current.is_some() == prepared.is_some() && prepared.is_none_or(Setup::installation_current))
         .then_some(())
 }
@@ -104,7 +117,7 @@ fn check_calendar(root: &Path, settings: &Settings, prepared: Option<&Setup>) ->
 impl InstalledReader {
     pub fn prepare(root: &Path, uid: u32, pem: &[u8], now: fn() -> Option<i64>) -> Option<Self> {
         let (settings, files) = reader(root, uid, trust(pem)?)?;
-        let calendar = Setup::installed(root, &settings).ok()?;
+        let calendar = calendar_setup(root, &settings)?;
         let mut endpoint = Endpoint::open(settings, now)?;
         endpoint.calendar_picker = calendar.is_some();
         endpoint.calendar_setup = calendar;
@@ -162,7 +175,7 @@ pub fn inspect_installed<T>(
 ) -> Option<T> {
     let (settings, files) = reader(root, uid, RootCertStore::empty())?;
     let current = installed::Current::pin(root, uid, &files)?;
-    let calendar = Setup::installed(root, &settings).ok()?;
+    let calendar = calendar_setup(root, &settings)?;
     let route = InstalledRoute {
         resource: &settings.resource,
         issuer: &settings.issuer,
@@ -200,7 +213,7 @@ pub fn revoke_installed(root: &Path, uid: u32) -> Option<()> {
 pub async fn verify_upgrade(root: &Path, uid: u32, relay: Option<(&Path, &[u8])>) -> Option<()> {
     let Some((directory, pem)) = relay else {
         let (settings, _) = reader(root, uid, RootCertStore::empty())?;
-        Setup::installed(root, &settings).ok()?;
+        calendar_setup(root, &settings)?;
         return Some(());
     };
     verify_mailcow(root, uid, directory, pem, MailcowCheck::ImapLogin).await
@@ -212,6 +225,7 @@ pub enum MailcowCheck {
     HttpsTrust,
     ImapLogin,
     HttpsThenImap,
+    ServerTrust,
 }
 
 struct RelaySocket {
@@ -242,8 +256,8 @@ impl RelaySocket {
     }
 }
 
-/// Authenticate HTTPS without an HTTP request. During a paired check the
-/// same enrollment, relay identities and trust store must span both proofs.
+/// Check the provider routes without making an HTTP request.
+/// Server enrollment also performs its IMAPS check without a login.
 pub async fn verify_mailcow(
     root: &Path,
     uid: u32,
@@ -253,13 +267,18 @@ pub async fn verify_mailcow(
 ) -> Option<()> {
     let (settings, files) = reader(root, uid, trust(pem)?)?;
     let enrollment = installed::Current::pin(root, uid, &files)?;
-    let calendar = Setup::installed(root, &settings).ok()?;
+    let calendar = calendar_setup(root, &settings)?;
+    let server_wide = settings.mailbox == SERVER_HOLDER;
     let https = || RelaySocket::pin(directory.join("https.sock"));
     let imap = || RelaySocket::pin(directory.join("imaps.sock"));
     let (https, imap) = match check {
         MailcowCheck::HttpsTrust => (Some(https()?), None),
-        MailcowCheck::ImapLogin => (None, Some(imap()?)),
-        MailcowCheck::HttpsThenImap => (Some(https()?), Some(imap()?)),
+        MailcowCheck::ImapLogin if !server_wide => (None, Some(imap()?)),
+        MailcowCheck::HttpsThenImap if !server_wide => (Some(https()?), Some(imap()?)),
+        MailcowCheck::ServerTrust if server_wide => (Some(https()?), Some(imap()?)),
+        MailcowCheck::ImapLogin | MailcowCheck::HttpsThenImap | MailcowCheck::ServerTrust => {
+            return None;
+        }
     };
     let recheck = || {
         let (current, _) = reader(root, uid, RootCertStore::empty())?;
@@ -272,19 +291,25 @@ pub async fn verify_mailcow(
     };
 
     let budget = Duration::from_secs(10);
-    if let Some(socket) = &https {
+    // This installed profile uses the same validated DNS name for both TLS
+    // peers. Only the legacy IMAPS proof can use the stored login.
+    for socket in https.iter().chain(imap.iter().filter(|_| server_wide)) {
         let browser = settings.browser.as_ref()?;
         let origin = Origin::parse(&browser.origin)?;
         timeout(budget, async {
-            origin
+            let mut tls = origin
                 .authenticate(socket.connect().await?, &browser.roots)
-                .await
+                .await?;
+            if server_wide {
+                tokio::io::AsyncWriteExt::shutdown(&mut tls).await.ok()?;
+            }
+            Some(())
         })
         .await
         .ok()??;
         recheck()?;
     }
-    if let Some(socket) = &imap {
+    if let Some(socket) = imap.as_ref().filter(|_| !server_wide) {
         let deadline = Instant::now() + budget;
         let login = async {
             let socket = socket.connect().await?.into_std().ok()?;

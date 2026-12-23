@@ -39,6 +39,9 @@ impl SessionLedger {
         clock: fn() -> Option<i64>,
         issue: impl FnOnce(i64, i64, String) -> Option<T>,
     ) -> Result<Option<T>, LedgerUnavailable> {
+        if self.is_server() {
+            return Err(LedgerUnavailable);
+        }
         let token = sha256_hex(request.credential.as_bytes())?;
         let [access, _] = self.access_keys(request.access_id, request.revision)?;
         let accepted_replay = Cell::new(false);
@@ -86,10 +89,7 @@ impl SessionLedger {
                 return Ok(None);
             }
             check_capacity(db, now, &family.id)?;
-            let expiry = now
-                .checked_add(600)
-                .ok_or(LedgerUnavailable)?
-                .min(family.expires);
+            let expiry = access_expiry(now)?.min(family.expires);
             let hash = sha256_hex(next.as_bytes())?;
             let response = issue(now, expiry, next).ok_or(LedgerUnavailable)?;
             require_active_request()?;
@@ -116,12 +116,15 @@ impl SessionLedger {
 }
 
 impl Rotation<'_> {
+    pub(super) fn inbox_grant(&self, holder: &str) -> Result<String, LedgerUnavailable> {
+        hash_fields(&[holder, "grant", self.client, self.resource, self.revision])
+    }
+
     // Use an opaque nonce for inbox-only and explicitly declined
     // destinations. A folder-bound credential carries a second binding so
     // inbox access can survive a move without changing the grant on the family.
     fn successor(&self, holder: &str, stored: &str) -> Result<Option<String>, LedgerUnavailable> {
-        let fields = [holder, "grant", self.client, self.resource, self.revision];
-        let inbox = hash_fields(&fields)?;
+        let inbox = self.inbox_grant(holder)?;
         if let Some((previous, suffix)) = self.credential.split_once('.') {
             let binding = |nonce: &str| hash_fields(&["ponsonby/draft-refresh/v1", nonce, &inbox]);
             if binding(previous)? != suffix {
@@ -141,6 +144,34 @@ impl Rotation<'_> {
         .map_err(|_| LedgerUnavailable)?;
         Ok((stored == inbox || stored == sha256_hex(&declined)?).then(|| self.nonce.to_owned()))
     }
+}
+
+pub(super) struct Lifetime {
+    pub access: i64,
+    pub family: i64,
+}
+
+pub(super) fn access_expiry(now: i64) -> Result<i64, LedgerUnavailable> {
+    now.checked_add(600).ok_or(LedgerUnavailable)
+}
+
+pub(super) fn new_session(
+    db: &Transaction<'_>,
+    now: i64,
+    id: &str,
+    scope: &str,
+) -> Result<Lifetime, LedgerUnavailable> {
+    check_capacity(db, now, id)?;
+    if db.query_row("SELECT count(*) FROM session", [], |r| r.get::<_, i64>(0))? >= 256 {
+        return Err(LedgerUnavailable);
+    }
+    let access = access_expiry(now)?;
+    let family = if scope == OFFLINE {
+        now.checked_add(30 * 86400).ok_or(LedgerUnavailable)?
+    } else {
+        access
+    };
+    Ok(Lifetime { access, family })
 }
 
 pub(super) fn check_capacity(

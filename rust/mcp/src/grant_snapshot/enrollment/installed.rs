@@ -9,7 +9,7 @@ use ring::digest::{Digest, SHA256, digest};
 use rustls::pki_types::{SubjectPublicKeyInfoDer, pem::PemObject};
 use serde::Deserialize;
 
-use super::{InstallationIdentity, sha256_hex};
+use super::{InstallationIdentity, InstallationSchema, present, sha256_hex};
 use crate::{
     authorization::{Issuer, SigningKey},
     grant_snapshot::{EnrolledStores, GrantUnavailable},
@@ -20,6 +20,8 @@ use crate::{
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Profile {
+    #[serde(default)]
+    schema: InstallationSchema,
     owner_id: String,
     connection_id: String,
     mailbox_id: String,
@@ -47,7 +49,8 @@ struct SignIn {
     mailcow_origin: String,
     mailcow_client_id: String,
     mailcow_client_secret_file: String,
-    mailcow_owner: String,
+    #[serde(default, deserialize_with = "present")]
+    mailcow_owner: Option<String>,
     #[serde(deserialize_with = "crate::named_fields")]
     mailcow_connect: Relay,
     state_dir: String,
@@ -66,8 +69,10 @@ struct Mailbox {
     host: String,
     port: u16,
     servername: String,
-    user: String,
-    password_file: String,
+    #[serde(default, deserialize_with = "present")]
+    user: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    password_file: Option<String>,
 }
 
 impl SignIn {
@@ -112,14 +117,28 @@ impl Profile {
                 auth.mailcow_client_secret_file,
                 "reader/mailcow-client-secret",
             ),
-            (imap.password_file, "reader/imap-password"),
         ] {
             if OsStr::new(&actual) != root.join(expected).as_os_str() {
                 return None;
             }
         }
+        let password_path = root.join("reader/imap-password");
+        match self.schema {
+            InstallationSchema::Mailbox => {
+                if imap.user.as_deref()?.contains('*')
+                    || OsStr::new(imap.password_file.as_deref()?) != password_path.as_os_str()
+                    || secret(files.imap_password.as_deref()?).is_none()
+                {
+                    return None;
+                }
+            }
+            InstallationSchema::Server => {
+                if imap.password_file.is_some() || files.imap_password.is_some() {
+                    return None;
+                }
+            }
+        }
         if auth.mode != "mailcow"
-            || imap.user.contains('*')
             || imap.host != "127.0.0.1"
             || imap.port != 1993
             || auth.mailcow_connect.host != "127.0.0.1"
@@ -138,6 +157,7 @@ impl Profile {
         SigningKey::parse(str::from_utf8(&files.private_key).ok()?)?.check(&issuer)?;
         let key = SubjectPublicKeyInfoDer::from_pem_slice(&files.public_key).ok()?;
         Some(InstallationIdentity {
+            schema: self.schema,
             owner_id: self.owner_id,
             connection_id: self.connection_id,
             mailbox_id: self.mailbox_id,
@@ -164,7 +184,8 @@ pub(crate) struct Files {
     pub(crate) grant_key: [u8; 32],
     pub(crate) public_key: Vec<u8>,
     pub(crate) private_key: Vec<u8>,
-    credentials: [Vec<u8>; 3],
+    client_secrets: [Vec<u8>; 2],
+    imap_password: Option<Vec<u8>>,
 }
 
 fn secret(bytes: &[u8]) -> Option<&str> {
@@ -180,7 +201,7 @@ fn secret(bytes: &[u8]) -> Option<&str> {
 // Rechecking static files must not reopen the ledger under a session lock.
 pub(crate) struct Current {
     directories: [PrivateDirectory; 3],
-    fingerprints: [Digest; 7],
+    fingerprints: ([Digest; 6], Option<Digest>),
 }
 
 impl Current {
@@ -197,32 +218,44 @@ impl Current {
     pub(crate) fn verify(&self) -> Option<()> {
         let [config, reader, key] = &self.directories;
         let files = Files::read(config, reader, key)?;
-        self.fingerprints
+        let (static_files, imap_password) = files.fingerprints();
+        let (expected_files, expected_password) = &self.fingerprints;
+        let static_match = expected_files
             .iter()
-            .zip(files.fingerprints())
-            .all(|(a, b)| a.as_ref() == b.as_ref())
-            .then_some(())
+            .zip(&static_files)
+            .all(|(a, b)| a.as_ref() == b.as_ref());
+        let password_match = expected_password.as_ref().map(Digest::as_ref)
+            == imap_password.as_ref().map(Digest::as_ref);
+        (static_match && password_match).then_some(())
     }
 }
 
 impl Files {
-    fn fingerprints(&self) -> [Digest; 7] {
-        let [client, mailcow, imap] = &self.credentials;
-        [
-            self.config.as_slice(),
-            &self.grant_key,
-            &self.public_key,
-            &self.private_key,
-            client,
-            mailcow,
-            imap,
-        ]
-        .map(|bytes| digest(&SHA256, bytes))
+    fn fingerprints(&self) -> ([Digest; 6], Option<Digest>) {
+        let [client, mailcow] = &self.client_secrets;
+        (
+            [
+                self.config.as_slice(),
+                &self.grant_key,
+                &self.public_key,
+                &self.private_key,
+                client,
+                mailcow,
+            ]
+            .map(|bytes| digest(&SHA256, bytes)),
+            self.imap_password
+                .as_deref()
+                .map(|bytes| digest(&SHA256, bytes)),
+        )
     }
 
     pub(crate) fn credentials(&self) -> Option<[&str; 3]> {
-        let [client, mailcow, imap] = &self.credentials;
-        Some([secret(client)?, secret(mailcow)?, secret(imap)?])
+        let [client, mailcow] = &self.client_secrets;
+        let imap = match self.imap_password.as_deref() {
+            Some(bytes) => secret(bytes)?,
+            None => "",
+        };
+        Some([secret(client)?, secret(mailcow)?, imap])
     }
 
     fn read(
@@ -241,12 +274,8 @@ impl Files {
             }
         }
         let read = |name| reader.read_bounded(name, LIMIT).ok().flatten();
-        let credentials = [
-            read("client-secret")?,
-            read("mailcow-client-secret")?,
-            read("imap-password")?,
-        ];
-        for bytes in &credentials {
+        let client_secrets = [read("client-secret")?, read("mailcow-client-secret")?];
+        for bytes in &client_secrets {
             secret(bytes)?;
         }
         Some(Self {
@@ -254,7 +283,8 @@ impl Files {
             grant_key: key.read_bounded("grant.key", 32).ok()??.try_into().ok()?,
             public_key: read("issuer.pem")?,
             private_key: read("issuer-private.pem")?,
-            credentials,
+            client_secrets,
+            imap_password: reader.read_bounded("imap-password", LIMIT).ok()?,
         })
     }
 

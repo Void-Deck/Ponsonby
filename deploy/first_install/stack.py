@@ -1,0 +1,500 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Provision the system Docker resources for one fresh installation."""
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import subprocess
+from tempfile import TemporaryDirectory
+
+
+_PUBLIC_PACKAGE = "ghcr.io/void-deck/ponsonby-server@"
+_MAILBOX_ONLY_DIGEST = "sha256:86c0bdd2af11a3755fb1672fb881948e34bb328a21124f23250e92e41b1cd949"
+_IMAGE_ID = re.compile(r"sha256:[a-f0-9]{64}")
+_PLATFORM = "linux/amd64"
+_RECIPE = Path(__file__).resolve().parents[2] / "rust/packaging/compose.direct.yaml"
+_PROJECT_LABEL = "com.docker.compose.project"
+_RUN_LABEL = "io.void-deck.ponsonby.first-install"
+_HELPER_LABEL = "io.void-deck.ponsonby.first-install-helper"
+_STATE = "/var/lib/ponsonby"
+_RELAY = "/run/ponsonby-mail-link"
+_STATE_VOLUMES = ("config", "key", "reader", "grants", "anchor", "sessions")
+_VOLUMES = {
+    **dict.fromkeys(_STATE_VOLUMES, ("62070:62070", "0700")),
+    "mcp-socket": ("62070:62071", "2750"),
+    "sign-in-socket": ("62070:62072", "2750"),
+    "mail-link-sockets": ("62073:62070", "2750"),
+}
+_SERVICES = {"owner", "ponsonby", "mail-link", "mcp", "sign-in"}
+_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_DOCKER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_ID = re.compile(r"[a-f0-9]{64}")
+_HOST_SETTINGS_ERROR = "Invalid first-install host settings."
+
+
+class SetupError(Exception):
+    """A setup failure whose message is safe to show to the operator."""
+
+
+def _is_dns_name(value: object) -> bool:
+    if not isinstance(value, str) or len(value) > 253:
+        return False
+    labels = value.split(".")
+    return all(_DNS_LABEL.fullmatch(label) for label in labels) and not labels[-1].isdigit()
+
+
+@dataclass(frozen=True)
+class Host:
+    directory: Path
+    project: str
+    mcp: str
+    issuer: str
+    mailcow: str
+    proxy_network: str
+    mail_network: str
+    imaps: str
+    https: str
+    resolver: str
+    entrypoint: str
+    image: str
+
+    def validate(self, *, system_only: bool = False) -> None:
+        if not isinstance(self.image, str) or not _IMAGE_ID.fullmatch(self.image.removeprefix(_PUBLIC_PACKAGE)):
+            raise SetupError("Choose a full local image ID or a digest of the public Ponsonby server package.")
+        if self.image == _PUBLIC_PACKAGE + _MAILBOX_ONLY_DIGEST:
+            raise SetupError("The v0.1.0-rc.1 image does not support server-wide setup.")
+        directory = self.directory
+        if (not isinstance(directory, Path) or directory.anchor != "/" or not directory.name
+                or ".." in directory.parts or not str(directory).isprintable()):
+            raise SetupError(_HOST_SETTINGS_ERROR)
+        if not isinstance(self.project, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", self.project):
+            raise SetupError(_HOST_SETTINGS_ERROR)
+        hostnames = (self.mcp, self.issuer) if system_only else (self.mcp, self.issuer, self.mailcow)
+        if not all(_is_dns_name(name) for name in hostnames) or len(set(hostnames)) != len(hostnames):
+            raise SetupError(_HOST_SETTINGS_ERROR)
+        if not all(_is_dns_name(alias) for alias in (self.imaps, self.https)):
+            raise SetupError(_HOST_SETTINGS_ERROR)
+        networks = (self.proxy_network, self.mail_network)
+        for name in (*networks, self.entrypoint, self.resolver):
+            if not isinstance(name, str) or (not _DOCKER_NAME.fullmatch(name) and name != ""):
+                raise SetupError(_HOST_SETTINGS_ERROR)
+        if (not self.entrypoint or self.proxy_network == self.mail_network
+                or any(name in ("", "bridge", "host", "none") for name in networks)):
+            raise SetupError(_HOST_SETTINGS_ERROR)
+
+
+def _docker(*arguments: str, error: str, timeout: int = 15,
+            payload: bytes | None = None, settings: dict[str, str] | None = None) -> bytes:
+    try:
+        # Ignore ambient Docker contexts, registry settings, Compose overrides and .env files.
+        with TemporaryDirectory(prefix="ponsonby-docker-") as client_config:
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "LC_ALL": "C",
+                "DOCKER_HOST": "unix:///var/run/docker.sock",
+                "DOCKER_CONFIG": client_config,
+                "COMPOSE_DISABLE_ENV_FILE": "1",
+                **(settings or {}),
+            }
+            output = subprocess.run(
+                ["docker", *arguments], env=env, check=True, timeout=timeout,
+                stdin=subprocess.DEVNULL if payload is None else None, input=payload,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            ).stdout
+    except (OSError, subprocess.SubprocessError, ValueError):
+        raise SetupError(error) from None
+    if len(output) > 1024 * 1024:
+        raise SetupError(error)
+    return output
+
+
+def _json_object(raw: bytes, error: str) -> dict:
+    try:
+        value = json.loads(raw)
+    except (UnicodeError, ValueError, RecursionError):
+        raise SetupError(error) from None
+    if not isinstance(value, dict):
+        raise SetupError(error)
+    return value
+
+
+@contextmanager
+def _trusted_parent(directory: Path):
+    parent = os.open("/", _DIRECTORY_FLAGS)
+    try:
+        for component in directory.parent.parts[1:]:
+            entry = os.open(component, _DIRECTORY_FLAGS, dir_fd=parent)
+            os.close(parent)
+            parent = entry
+            info = os.fstat(parent)
+            trusted_owner = info.st_uid in (0, os.geteuid())
+            trusted_mode = not info.st_mode & 0o022 or bool(info.st_mode & stat.S_ISVTX)
+            if not trusted_owner or not trusted_mode:
+                raise SetupError("The installation directory needs a trusted existing parent.")
+        yield parent
+    finally:
+        os.close(parent)
+
+
+def _mount(name: str, target: str, *, read_only: bool = False) -> str:
+    base = f"type=volume,source={name},target={target},volume-nocopy"
+    return f"{base},readonly" if read_only else base
+
+
+class Stack:
+    def __init__(self, host: Host):
+        self.host = host
+        self._run = secrets.token_hex(16)
+        self._compose_bytes = b""
+        self._image_id = ""
+        self._link_requested = False
+        self._prepared = False
+        self._activation_requested = False
+
+    def _volume(self, role: str) -> str:
+        return f"{self.host.project}_{role}"
+
+    def _compose_args(self, file: Path) -> tuple[str, ...]:
+        return ("compose", "--env-file", "/dev/null", "--project-name", self.host.project, "--file", str(file))
+
+    def _render(self) -> bytes:
+        host = self.host
+        # The template has three distinct networks. Collapse the MCP key only after rendering.
+        template_mcp_network = "ponsonby-first-install-render"
+        while template_mcp_network in (host.proxy_network, host.mail_network):
+            template_mcp_network += "-unused"
+        settings = {
+            "COMPOSE_PROJECT_NAME": host.project,
+            "PONSONBY_IMAGE_DIGEST": host.image.removeprefix(_PUBLIC_PACKAGE),
+            "PONSONBY_SIGN_IN_HOST": host.issuer,
+            "PONSONBY_TRAEFIK_NETWORK": host.proxy_network,
+            "PONSONBY_TRAEFIK_ENTRYPOINT": host.entrypoint,
+            "PONSONBY_TRAEFIK_CERT_RESOLVER": host.resolver,
+            "PONSONBY_MCP_NETWORK": template_mcp_network,
+            "PONSONBY_MAILCOW_NETWORK": host.mail_network,
+            "PONSONBY_MAILCOW_IMAPS_HOST": host.imaps,
+            "PONSONBY_MAILCOW_HTTPS_HOST": host.https,
+        }
+        error = "The pinned Compose recipe could not be rendered safely."
+        output = _docker(*self._compose_args(_RECIPE), "--profile", "owner", "config", "--format", "json",
+                         settings=settings, error=error)
+        model = _json_object(output, error)
+        try:
+            services = model["services"]
+            if services.keys() != _SERVICES or model["volumes"].keys() != _VOLUMES.keys():
+                raise SetupError(error)
+            for role, volume in model["volumes"].items():
+                if volume.get("external") is not True or volume.get("name") != self._volume(role):
+                    raise SetupError(error)
+            networks = model["networks"]
+            for key, name in (("mailcow", host.mail_network), ("traefik", host.proxy_network),
+                              ("mcp-clients", template_mcp_network)):
+                if networks[key].get("external") is not True or networks[key].get("name") != name:
+                    raise SetupError(error)
+            for service in services.values():
+                if any(service.get(option) for option in ("ports", "privileged", "cap_add", "devices", "volumes_from")):
+                    raise SetupError(error)
+                if (service.get("platform") != _PLATFORM or service.get("pull_policy") != "never"
+                        or service.get("read_only") is not True or service.get("cap_drop") != ["ALL"]):
+                    raise SetupError(error)
+                for volume in service.get("volumes", ()):
+                    if volume.get("type") != "volume" or volume.get("source") not in _VOLUMES:
+                        raise SetupError(error)
+                service["image"] = host.image
+                service["labels"] = {"traefik.enable": "false", _RUN_LABEL: self._run}
+            del model["networks"]["mcp-clients"]
+            mcp = services["mcp"]
+            mcp["networks"]["traefik"] = mcp["networks"].pop("mcp-clients")
+            protected = "/.well-known/oauth-protected-resource"
+            mcp["labels"] = self._route(
+                "mcp", host.mcp, f"Path(`/mcp`) || (Method(`GET`) && (Path(`{protected}`) || Path(`{protected}/mcp`)))",
+            )
+            services["sign-in"]["labels"] = self._route(
+                "sign-in", host.issuer,
+                "(Method(`GET`) && (Path(`/.well-known/oauth-authorization-server`) || Path(`/callback`)))"
+                " || ((Method(`GET`) || Method(`POST`)) && Path(`/authorize`))"
+                " || (Method(`POST`) && (Path(`/token`) || Path(`/revoke`)))",
+            )
+        except (KeyError, TypeError, AttributeError):
+            raise SetupError(error) from None
+        # JSON is valid Compose YAML and preserves interpolation results as literal strings.
+        return (json.dumps(model, indent=2) + "\n").encode("utf-8")
+
+    def _route(self, service: str, domain: str, paths: str) -> dict[str, str]:
+        router_name = f"{self.host.project}-{service}"
+        router = f"traefik.http.routers.{router_name}"
+        labels = {
+            _RUN_LABEL: self._run,
+            "traefik.enable": "true",
+            "traefik.docker.network": self.host.proxy_network,
+            f"{router}.rule": f"Host(`{domain}`) && ({paths})",
+            f"{router}.entrypoints": self.host.entrypoint,
+            f"{router}.tls": "true",
+            f"{router}.observability.accesslogs": "false",
+            f"{router}.observability.tracing": "false",
+            f"{router}.service": router_name,
+            f"traefik.http.services.{router_name}.loadbalancer.server.port": "8080",
+        }
+        if self.host.resolver:
+            labels[f"{router}.tls.certresolver"] = self.host.resolver
+        return labels
+
+    def _containers(self) -> list[str]:
+        return _container_ids(f"{_PROJECT_LABEL}={self.host.project}")
+
+    def _project_volumes(self) -> set[bytes]:
+        error = "Could not check the Docker project volume inventory."
+        prefix = f"{self.host.project}_".encode("ascii")
+        base = ("volume", "ls", "--format", "{{.Name}}")
+        named = _docker(*base, error=error).splitlines()
+        labeled = _docker(*base, "--filter", f"label={_PROJECT_LABEL}={self.host.project}",
+                          error=error).splitlines()
+        return {name for name in named if name.startswith(prefix)} | set(labeled)
+
+    def _check_empty_project(self) -> None:
+        if self._containers() or self._project_volumes():
+            raise SetupError("The Docker project already has containers or volumes.")
+
+    def _preflight(self) -> None:
+        error = "First install requires the local Linux amd64 Docker engine and system Compose plugin."
+        if _docker("version", "--format", "{{.Server.Os}}/{{.Server.Arch}}", error=error).strip() != b"linux/amd64":
+            raise SetupError(error)
+        _docker("compose", "version", error=error)
+        self._check_empty_project()
+        error = "The selected Docker networks must be existing, distinct local bridges."
+        network_ids = set()
+        for name in (self.host.proxy_network, self.host.mail_network):
+            raw = _docker("network", "inspect", "--format", "{{json .}}", name, error=error)
+            item = _json_object(raw, error)
+            network_id = item.get("Id")
+            if (item.get("Name") != name or item.get("Driver") != "bridge" or item.get("Scope") != "local"
+                    or not isinstance(network_id, str) or not _ID.fullmatch(network_id)):
+                raise SetupError(error)
+            network_ids.add(network_id)
+        if len(network_ids) != 2:
+            raise SetupError(error)
+
+    def _prepare_image(self) -> None:
+        reference = self.host.image
+        public = reference.startswith(_PUBLIC_PACKAGE)
+        error = "Could not verify the selected Linux AMD64 Ponsonby image."
+        if public:
+            _docker("pull", "--platform", _PLATFORM, reference, timeout=300, error=error)
+        raw = _docker("image", "inspect", "--format", "{{json .}}", reference, error=error)
+        image = _json_object(raw, error)
+        image_id = image.get("Id")
+        digests = image.get("RepoDigests")
+        if (image.get("Os") != "linux" or image.get("Architecture") != "amd64"
+                or not isinstance(image_id, str) or not _IMAGE_ID.fullmatch(image_id)):
+            raise SetupError(error)
+        if public and (not isinstance(digests, list) or reference not in digests):
+            raise SetupError(error)
+        if not public and image_id != reference:
+            raise SetupError(error)
+        self._image_id = image_id
+
+    def _verify_volume(self, name: str) -> None:
+        error = "A Docker project volume is missing or belongs to another installation."
+        raw = _docker("volume", "inspect", "--format", "{{json .}}", name, error=error)
+        item = _json_object(raw, error)
+        labels = item.get("Labels")
+        if (item.get("Name") != name or item.get("Driver") != "local" or item.get("Scope") != "local"
+                or item.get("Options") not in (None, {}) or not isinstance(labels, dict)
+                or labels.get(_RUN_LABEL) != self._run or labels.get(_PROJECT_LABEL) != self.host.project):
+            raise SetupError(error)
+
+    def _check_volume_ownership(self) -> None:
+        names = [self._volume(role) for role in _VOLUMES]
+        if self._project_volumes() != {name.encode("ascii") for name in names}:
+            raise SetupError("The Docker project volume inventory changed.")
+        for name in names:
+            self._verify_volume(name)
+
+    def _provision(self) -> None:
+        mounts, check, provision = [], [], []
+        for role, (owner, mode) in _VOLUMES.items():
+            name = self._volume(role)
+            # Docker can return an existing volume on create. Claim config first and prove each label.
+            _docker("volume", "create", "--driver", "local", "--label", f"{_RUN_LABEL}={self._run}",
+                    "--label", f"{_PROJECT_LABEL}={self.host.project}", name,
+                    error="Could not create the fresh Docker volumes.")
+            self._verify_volume(name)
+            target = f"/volumes/{role}"
+            mounts.extend(("--mount", _mount(name, target)))
+            check.extend((f"contents=$(find {target} -mindepth 1 -maxdepth 1 -print -quit)", 'test -z "$contents"'))
+            provision.extend((f"chown {owner} {target}", f"chmod {mode} {target}",
+                              f'test "$(stat -c %u:%g:%a {target})" = {owner}:{mode.lstrip("0")}'))
+        self._check_volume_ownership()
+        self._helper(
+            ("--user", "0:0", "--cap-add", "CHOWN", "--cap-add", "FOWNER", "--cap-add", "FSETID", *mounts),
+            "\n".join(check + provision), error="Could not initialize the empty Docker volumes.",
+        )
+
+    def _helper(self, arguments: tuple[str, ...], script: str, *, error: str, payload: bytes | None = None) -> bytes:
+        attempt = secrets.token_hex(16)
+        label = f"{_HELPER_LABEL}={attempt}"
+        base = (
+            "run", "--rm", "--pull", "never", "--platform", _PLATFORM, "--network", "none",
+            "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--log-driver", "none",
+            "--name", f"{self.host.project}-first-install-{attempt}", "--label", label, "--entrypoint", "/bin/sh",
+        )
+        try:
+            return _docker(*base, *arguments, self._image_id, "-ec", script, payload=payload, error=error, timeout=120)
+        except (SetupError, KeyboardInterrupt):
+            # Killing the client may leave its --rm container alive. Remove only this helper.
+            matches = _container_ids(label)
+            if len(matches) > 1:
+                raise SetupError("Could not establish disposable setup container ownership.") from None
+            if matches:
+                _docker("container", "rm", "--force", matches[0], error="Could not remove the disposable setup container.")
+            raise
+
+    def _write_configuration(self, parent: int) -> None:
+        directory = self.host.directory
+        os.mkdir(directory.name, 0o700, dir_fd=parent)
+        fd = os.open(directory.name, _DIRECTORY_FLAGS, dir_fd=parent)
+        try:
+            os.fchmod(fd, 0o700)
+            file_fd = os.open("compose.yaml", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+            with os.fdopen(file_fd, "wb") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(self._compose_bytes)
+        finally:
+            os.close(fd)
+
+    def _installed_compose(self, *arguments: str, error: str, timeout: int = 15) -> None:
+        file = self.host.directory / "compose.yaml"
+        diagnostic = "The private installation Compose file changed."
+        try:
+            with _trusted_parent(self.host.directory) as parent:
+                directory = os.open(self.host.directory.name, _DIRECTORY_FLAGS, dir_fd=parent)
+                try:
+                    identity = os.fstat(directory)
+                    if identity.st_uid != os.geteuid() or stat.S_IMODE(identity.st_mode) != 0o700:
+                        raise SetupError(diagnostic)
+                    fd = os.open(file.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                    with os.fdopen(fd, "rb") as stream:
+                        info = os.fstat(fd)
+                        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+                                or stream.read(len(self._compose_bytes) + 1) != self._compose_bytes):
+                            raise SetupError(diagnostic)
+                finally:
+                    os.close(directory)
+        except OSError:
+            raise SetupError(diagnostic) from None
+        _docker(*self._compose_args(file), *arguments, error=error, timeout=timeout)
+
+    def _owned_project(self) -> dict[str, str]:
+        error = "The Docker project has an unexpected container."
+        services = {}
+        view = '{"labels":{{json .Config.Labels}},"image":{{json .Image}}}'
+        for container in self._containers():
+            item = _json_object(_docker("container", "inspect", "--format", view, container, error=error), error)
+            labels = item.get("labels")
+            if not isinstance(labels, dict):
+                raise SetupError(error)
+            service = labels.get("com.docker.compose.service")
+            if (labels.get(_RUN_LABEL) != self._run or labels.get(_PROJECT_LABEL) != self.host.project
+                    or item.get("image") != self._image_id or not isinstance(service, str)
+                    or service not in _SERVICES or service in services):
+                raise SetupError(error)
+            services[service] = container
+        return services
+
+    def prepare(self) -> None:
+        self.host.validate()
+        try:
+            with _trusted_parent(self.host.directory) as parent:
+                try:
+                    os.stat(self.host.directory.name, dir_fd=parent, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise SetupError("The installation directory already exists.")
+                self._preflight()
+                self._prepare_image()
+                self._compose_bytes = self._render()
+                self._write_configuration(parent)
+        except FileExistsError:
+            raise SetupError("The installation directory already exists.") from None
+        except OSError:
+            raise SetupError("Could not reserve the private installation directory.") from None
+        self._installed_compose("config", "--quiet", error="The generated Compose configuration was refused.")
+        self._check_empty_project()
+        self._provision()
+        if self._containers():
+            raise SetupError("The Docker project already has containers.")
+        self._link_requested = True
+        self._installed_compose("up", "--detach", "--no-deps", "--no-recreate", "--wait", "--wait-timeout", "45", "mail-link",
+                                timeout=60, error="The private Mailcow link did not become healthy.")
+        if self._owned_project().keys() != {"mail-link"}:
+            raise SetupError("The private Mailcow link was not established in isolation.")
+        self._prepared = True
+
+    def run_private(self, script: str, payload: bytes, *, temporary: bool) -> bytes:
+        if not self._prepared or self._activation_requested:
+            raise SetupError("Private enrollment requires a prepared inactive installation.")
+        self._check_volume_ownership()
+        if self._owned_project().keys() != {"mail-link"}:
+            raise SetupError("Private enrollment requires the isolated Mailcow link.")
+        tmpfs = "rw,nosuid,nodev,noexec,uid=62070,gid=62070,mode=0700"
+        arguments = ["-i", "--user", "62070:62070", "--tmpfs", f"/work:{tmpfs}", "--workdir", "/work",
+                     "--mount", _mount(self._volume("mail-link-sockets"), _RELAY, read_only=True)]
+        if temporary:
+            arguments.extend(("--tmpfs", f"{_STATE}:{tmpfs}"))
+        else:
+            for role in _STATE_VOLUMES:
+                arguments.extend(("--mount", _mount(self._volume(role), f"{_STATE}/{role}")))
+        return self._helper(tuple(arguments), script, payload=payload, error="The private enrollment container reported a failure.")
+
+    def start(self) -> None:
+        if not self._prepared or self._activation_requested:
+            raise SetupError("Service activation requires a prepared inactive installation.")
+        self._check_volume_ownership()
+        if self._owned_project().keys() != {"mail-link"}:
+            raise SetupError("The Docker project changed before activation.")
+        self._activation_requested = True
+        self._installed_compose("up", "--detach", "--no-recreate", "--wait", "--wait-timeout", "90", "ponsonby", "mcp", "sign-in",
+                                timeout=110, error="The installed services did not become healthy.")
+        if self._owned_project().keys() != {"mail-link", "ponsonby", "mcp", "sign-in"}:
+            raise SetupError("Could not verify the installed Docker services.")
+
+    def stop_link(self) -> None:
+        if self._link_requested and not self._activation_requested:
+            # Select by the random label, verify both Compose labels, then stop only the exact ID.
+            error = "Could not establish private Mailcow link ownership."
+            containers = _container_ids(f"{_RUN_LABEL}={self._run}")
+            if len(containers) > 1:
+                raise SetupError(error)
+            if containers:
+                container = containers[0]
+                raw = _docker("container", "inspect", "--format", "{{json .Config.Labels}}", container, error=error)
+                expected = {_RUN_LABEL: self._run, _PROJECT_LABEL: self.host.project,
+                            "com.docker.compose.service": "mail-link"}
+                labels = _json_object(raw, error)
+                if any(labels.get(key) != value for key, value in expected.items()):
+                    raise SetupError(error)
+                _docker("container", "stop", "--time", "10", container, timeout=20,
+                        error="Could not stop the private Mailcow link.")
+            self._link_requested = False
+            self._prepared = False
+
+
+def _container_ids(label: str) -> list[str]:
+    error = "Could not establish Docker container ownership."
+    output = _docker("container", "ls", "--all", "--no-trunc", "--format", "{{.ID}}", "--filter", f"label={label}",
+                     error=error)
+    try:
+        ids = output.decode("ascii").splitlines()
+    except UnicodeError:
+        raise SetupError(error) from None
+    if not all(_ID.fullmatch(value) for value in ids):
+        raise SetupError(error)
+    return ids

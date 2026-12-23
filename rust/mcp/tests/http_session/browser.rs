@@ -20,10 +20,9 @@ use super::tls;
 #[path = "imap_boundary.rs"]
 mod imap_boundary;
 
-const FORM_TYPE: (&str, &str) = ("Content-Type", "application/x-www-form-urlencoded");
-const SCOPE: &str = "ponsonby.inbox.interactive offline_access";
-const STATE: &str = "fictional client state + review";
-const UPSTREAM_TOKEN: &str = "fictional-provider-access-token";
+pub(super) const FORM_TYPE: (&str, &str) = ("Content-Type", "application/x-www-form-urlencoded");
+pub(super) const SCOPE: &str = "ponsonby.inbox.interactive offline_access";
+pub(super) const STATE: &str = "fictional client state + review";
 
 #[tokio::test(flavor = "current_thread")]
 async fn browser_consent_and_exchange_scope_tools_to_the_new_session() {
@@ -202,11 +201,11 @@ struct Pending {
     cookie: String,
 }
 
-struct Review {
-    state: String,
-    csrf: String,
-    cookie: String,
-    verifier: String,
+pub(super) struct Review {
+    pub(super) state: String,
+    pub(super) csrf: String,
+    pub(super) cookie: String,
+    pub(super) verifier: String,
 }
 
 async fn begin(issuer: u16, verifier: &str) -> Pending {
@@ -250,11 +249,41 @@ async fn begin(issuer: u16, verifier: &str) -> Pending {
 }
 
 async fn login(fixture: &BrowserFixture, proof_byte: u8) -> Review {
+    let (review, document) = verified_profile(fixture, proof_byte, MAILBOX).await;
+    let marking = Selector::parse("input[type=checkbox][name=inboxReadState]:not([disabled])")
+        .expect("fixture marking checkbox selector");
+    let mut controls = document.select(&marking);
+    let control = controls
+        .next()
+        .expect("compatible holder review must offer the operator-approved marking control");
+    assert!(controls.next().is_none());
+    assert!(
+        control.value().attr("checked").is_none(),
+        "ungranted marking starts unchecked"
+    );
+    review
+}
+
+pub(super) struct ProviderCallback {
+    pub(super) reply: Response,
+    pending: Pending,
+    verifier: String,
+    upstream_code: String,
+    upstream_token: String,
+}
+
+pub(super) async fn callback_with_profile(
+    fixture: &BrowserFixture,
+    proof_byte: u8,
+    principal: Value,
+) -> ProviderCallback {
     let verifier = URL_SAFE_NO_PAD.encode([proof_byte; 32]);
     let pending = begin(fixture.issuer, &verifier).await;
     let presented_challenge = pending.challenge.clone();
     let upstream_code = format!("fictional-upstream-code-{proof_byte}");
     let expected_code = upstream_code.clone();
+    let upstream_token = format!("fictional-provider-access-token-{proof_byte}");
+    let issued_token = upstream_token.clone();
     let peer = fixture.mailcow.serve(move |listener| {
         let token = Exchange::accept(&listener, tls::SERVER_NAME);
         assert_eq!(token.request.method, "POST");
@@ -280,7 +309,7 @@ async fn login(fixture: &BrowserFixture, proof_byte: u8) -> Review {
         );
         assert!(values.get("code") == Some(&expected_code));
         token.reply(&provider_json(&serde_json::json!({
-            "token_type": "Bearer", "access_token": UPSTREAM_TOKEN,
+            "token_type": "Bearer", "access_token": issued_token,
         })));
 
         let profile = Exchange::accept(&listener, tls::SERVER_NAME);
@@ -288,12 +317,10 @@ async fn login(fixture: &BrowserFixture, proof_byte: u8) -> Review {
         assert_eq!(profile.request.path, "/oauth/profile");
         assert!(
             profile.request.header("authorization")
-                == Some(format!("Bearer {UPSTREAM_TOKEN}").as_str())
+                == Some(format!("Bearer {issued_token}").as_str())
         );
         assert!(profile.request.body.is_empty());
-        profile.reply(&provider_json(&serde_json::json!({
-            "success": true, "active": true, "username": MAILBOX, "email": MAILBOX,
-        })));
+        profile.reply(&provider_json(&principal));
     });
     let query = form(&[("state", &pending.state), ("code", &upstream_code)]);
     let reply = get(
@@ -303,6 +330,32 @@ async fn login(fixture: &BrowserFixture, proof_byte: u8) -> Review {
     )
     .await;
     fixture.mailcow.finish(peer).await;
+    ProviderCallback {
+        reply,
+        pending,
+        verifier,
+        upstream_code,
+        upstream_token,
+    }
+}
+
+pub(super) async fn verified_profile(
+    fixture: &BrowserFixture,
+    proof_byte: u8,
+    mailbox: &str,
+) -> (Review, Html) {
+    let ProviderCallback {
+        reply,
+        pending,
+        verifier,
+        upstream_code,
+        upstream_token,
+    } = callback_with_profile(
+        fixture,
+        proof_byte,
+        serde_json::json!({"success": true, "active": true, "username": mailbox, "email": mailbox}),
+    )
+    .await;
     assert_eq!(reply.status, 200, "verified holder receives a consent form");
     assert!(reply.header("location").is_none());
     assert!(
@@ -314,9 +367,9 @@ async fn login(fixture: &BrowserFixture, proof_byte: u8) -> Review {
     assert_private_cache(&reply);
 
     let html = std::str::from_utf8(&reply.body).expect("consent document text");
-    assert!(html.contains(CLIENT) && html.contains(MAILBOX) && html.contains("INBOX"));
+    assert!(html.contains(CLIENT) && html.contains(mailbox) && html.contains("INBOX"));
     for private in [
-        UPSTREAM_TOKEN,
+        &upstream_token,
         &upstream_code,
         &verifier,
         SECRET,
@@ -326,17 +379,6 @@ async fn login(fixture: &BrowserFixture, proof_byte: u8) -> Review {
         assert!(!html.contains(private), "consent exposed a fixture secret");
     }
     let document = Html::parse_document(html);
-    let marking = Selector::parse("input[type=checkbox][name=inboxReadState]:not([disabled])")
-        .expect("fixture marking checkbox selector");
-    let mut controls = document.select(&marking);
-    let control = controls
-        .next()
-        .expect("compatible holder review must offer the operator-approved marking control");
-    assert!(controls.next().is_none());
-    assert!(
-        control.value().attr("checked").is_none(),
-        "ungranted marking starts unchecked"
-    );
     let state = field(&document, "state");
     let csrf = field(&document, "csrf");
     let cookie = browser_cookie(&reply);
@@ -345,12 +387,15 @@ async fn login(fixture: &BrowserFixture, proof_byte: u8) -> Review {
         "the verified holder must receive new browser proof"
     );
     assert!(cookie.starts_with(&format!("__Host-ponsonby-signin-{state}=")));
-    Review {
-        state,
-        csrf,
-        cookie,
-        verifier,
-    }
+    (
+        Review {
+            state,
+            csrf,
+            cookie,
+            verifier,
+        },
+        document,
+    )
 }
 
 async fn approve(issuer: u16, review: &Review, allow_marking: bool) -> String {
@@ -380,7 +425,7 @@ async fn approve(issuer: u16, review: &Review, allow_marking: bool) -> String {
     parameter(&location, "code")
 }
 
-async fn exchange(issuer: u16, code: &str, verifier: &str) -> Response {
+pub(super) async fn exchange(issuer: u16, code: &str, verifier: &str) -> Response {
     receive(exchange_request(issuer, code, verifier).await).await
 }
 
@@ -398,7 +443,7 @@ async fn exchange_request(issuer: u16, code: &str, verifier: &str) -> TcpStream 
     .await
 }
 
-async fn issuer_request(issuer: u16, path: &str, fields: &[(&str, &str)]) -> TcpStream {
+pub(super) async fn issuer_request(issuer: u16, path: &str, fields: &[(&str, &str)]) -> TcpStream {
     send(
         issuer,
         "POST",
@@ -451,7 +496,7 @@ fn bearer(reply: Response) -> String {
     format!("Bearer {access}")
 }
 
-fn assert_rejected(reply: Response) {
+pub(super) fn assert_rejected(reply: Response) {
     assert_eq!(reply.status, 400);
     assert_private_cache(&reply);
     let result = reply.json();
@@ -470,13 +515,13 @@ async fn assert_tools(port: u16, bearer: &str, marking: bool) {
     assert_eq!(tool_names(&tools), expected);
 }
 
-fn redirect(reply: &Response) -> Url {
+pub(super) fn redirect(reply: &Response) -> Url {
     assert_eq!(reply.status, 302);
     Url::parse(reply.header("location").expect("browser redirect location"))
         .expect("valid browser redirect")
 }
 
-fn parameter(location: &Url, name: &str) -> String {
+pub(super) fn parameter(location: &Url, name: &str) -> String {
     let mut values = location
         .query_pairs()
         .filter_map(|(key, value)| (key == name).then_some(value));
@@ -531,7 +576,7 @@ fn browser_cookie(reply: &Response) -> String {
     pair.to_owned()
 }
 
-fn assert_private_cache(reply: &Response) {
+pub(super) fn assert_private_cache(reply: &Response) {
     assert_eq!(reply.header("cache-control"), Some("no-store"));
     assert_eq!(reply.header("pragma"), Some("no-cache"));
 }
@@ -553,7 +598,7 @@ async fn get(port: u16, path: &str, headers: &[(&str, &str)]) -> Response {
     receive(send(port, "GET", path, headers, &[]).await).await
 }
 
-async fn post(
+pub(super) async fn post(
     port: u16,
     path: &str,
     headers: &[(&str, &str)],

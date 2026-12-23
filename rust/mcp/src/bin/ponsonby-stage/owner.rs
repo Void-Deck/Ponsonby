@@ -12,11 +12,12 @@ use std::{
     fs::File,
     io::{self, Write},
     os::fd::AsFd,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use ponsonby_mcp::{
     grant_snapshot::{GrantSetting, GrantStore, InboxSnapshot},
+    http::{self, MailcowCheck},
     inbox_grants::{ListField, SearchField},
 };
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,8 @@ use super::settings;
 pub(super) const ENROLLMENT_REFUSED: &str = "Installed enrollment could not be verified.";
 pub(super) const REVOCATION_REFUSED: &str = "Installed session revocation refused.";
 pub(super) const UPGRADE_REFUSED: &str = "Installed upgrade could not be verified.";
+pub(super) const SERVER_INSTALL_REFUSED: &str =
+    "Installed Mailcow server routes could not be verified.";
 const INVALID_ARGUMENTS: &str = "Invalid private owner arguments.";
 const REFUSED_SETTINGS: &str = "Private settings were refused.";
 const UNAVAILABLE_GRANT: &str = "Grant store is unavailable.";
@@ -200,9 +203,6 @@ pub(super) fn revoke_installed(
 }
 
 pub(super) async fn verify_upgrade(args: Vec<OsString>) -> Result<(), &'static str> {
-    use ponsonby_mcp::http;
-    use std::path::Path;
-
     let uid = settings::current_uid().ok_or(UPGRADE_REFUSED)?;
     let output: &[u8] = match args.as_slice() {
         [root] => {
@@ -212,7 +212,6 @@ pub(super) async fn verify_upgrade(args: Vec<OsString>) -> Result<(), &'static s
             installed::UPGRADE_VERIFIED
         }
         [root, flag, dir, ca] => {
-            use http::MailcowCheck;
             let (check, receipt): (_, &[u8]) = match flag.to_str() {
                 Some("--https") => (MailcowCheck::HttpsTrust, br#"{"status":"https-verified"}"#),
                 Some("--imap") => (MailcowCheck::ImapLogin, br#"{"status":"imap-verified"}"#),
@@ -222,10 +221,7 @@ pub(super) async fn verify_upgrade(args: Vec<OsString>) -> Result<(), &'static s
                 ),
                 _ => return Err(UPGRADE_REFUSED),
             };
-            let dir = Path::new(dir);
-            super::mail_link::MailLink::verify_directory(dir).ok_or(UPGRADE_REFUSED)?;
-            let pem = settings::trust(Path::new(ca), uid).ok_or(UPGRADE_REFUSED)?;
-            http::verify_mailcow(Path::new(root), uid, dir, &pem, check)
+            verify_mailcow(Path::new(root), uid, Path::new(dir), Path::new(ca), check)
                 .await
                 .ok_or(UPGRADE_REFUSED)?;
             receipt
@@ -233,6 +229,35 @@ pub(super) async fn verify_upgrade(args: Vec<OsString>) -> Result<(), &'static s
         _ => return Err(UPGRADE_REFUSED),
     };
     write_reply(output.to_vec()).map_err(|_| UPGRADE_REFUSED)
+}
+
+pub(super) async fn verify_server_install(args: Vec<OsString>) -> Result<(), &'static str> {
+    let [root, dir, ca] = args.as_slice() else {
+        return Err(SERVER_INSTALL_REFUSED);
+    };
+    let uid = settings::current_uid().ok_or(SERVER_INSTALL_REFUSED)?;
+    verify_mailcow(
+        Path::new(root),
+        uid,
+        Path::new(dir),
+        Path::new(ca),
+        MailcowCheck::ServerTrust,
+    )
+    .await
+    .ok_or(SERVER_INSTALL_REFUSED)?;
+    write_reply(br#"{"status":"providers-verified"}"#.to_vec()).map_err(|_| SERVER_INSTALL_REFUSED)
+}
+
+async fn verify_mailcow(
+    root: &Path,
+    uid: u32,
+    dir: &Path,
+    ca: &Path,
+    check: MailcowCheck,
+) -> Option<()> {
+    super::mail_link::MailLink::verify_directory(dir)?;
+    let pem = settings::trust(ca, uid)?;
+    http::verify_mailcow(root, uid, dir, &pem, check).await
 }
 
 fn write_reply(mut output: Vec<u8>) -> Result<(), &'static str> {

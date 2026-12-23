@@ -38,11 +38,13 @@ const SESSION_BINDING: &str = "fictional-browser-session-binding";
 const GRANT_KEY: [u8; 32] = [71; 32];
 const MAIL_KEY: [u8; 32] = [72; 32];
 const REFERENCE_KEY: [u8; 32] = [73; 32];
+const SERVER_HOLDER: &str = "@server";
 
 pub(super) struct BrowserFixture {
     pub(super) mcp: u16,
     pub(super) issuer: u16,
     pub(super) mailcow: Relay,
+    mailbox: &'static str,
     configuration: Vec<u8>,
     listener: JoinHandle<()>,
     scratch: Scratch,
@@ -51,6 +53,18 @@ pub(super) struct BrowserFixture {
 
 impl BrowserFixture {
     pub(super) async fn launch() -> Self {
+        Self::launch_with_enrollment(Enrollment::SingleMailbox).await
+    }
+
+    pub(super) async fn launch_shared() -> Self {
+        Self::launch_with_enrollment(Enrollment::SharedServer).await
+    }
+
+    async fn launch_with_enrollment(enrollment: Enrollment) -> Self {
+        let (mailbox, password) = match enrollment {
+            Enrollment::SingleMailbox => (MAILBOX, IMAP_PASSWORD),
+            Enrollment::SharedServer => (SERVER_HOLDER, ""),
+        };
         let scratch = Scratch::new();
         let state = scratch.0.join("grant");
         let anchor = scratch.0.join("anchor");
@@ -70,7 +84,7 @@ impl BrowserFixture {
             grant_key: &GRANT_KEY,
             grant_binding: GRANT_BINDING,
             session_binding: SESSION_BINDING,
-            mailbox: MAILBOX,
+            mailbox,
             mail_key: &MAIL_KEY,
         }
         .initialize()
@@ -86,25 +100,26 @@ impl BrowserFixture {
         grants
             .replace_inbox(&revision, rights, |_| Ok(()), |_| ())
             .expect("record the fictional operator ceiling");
-        let marking = grants
-            .preview(GrantSetting::ReadState, true, |_| Ok(()))
-            .expect("preview the independent read-state ceiling");
-        assert!(
-            grants
-                .apply(
-                    &marking.token,
-                    |_| Ok(()),
-                    |observation| { observation.permissions.can_change_read_state() }
-                )
-                .expect("apply the independent read-state ceiling")
-        );
-        let ledger =
-            Connection::open(sessions.join("sign-in.sqlite")).expect("open fixture ledger");
-        let version: u8 = ledger
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .expect("read fixture ledger format");
-        assert_eq!(version, 3, "marking needs a version 3 holder ledger");
-        drop(ledger);
+        if matches!(enrollment, Enrollment::SingleMailbox) {
+            let marking = grants
+                .preview(GrantSetting::ReadState, true, |_| Ok(()))
+                .expect("preview the independent read-state ceiling");
+            assert!(
+                grants
+                    .apply(
+                        &marking.token,
+                        |_| Ok(()),
+                        |observation| { observation.permissions.can_change_read_state() }
+                    )
+                    .expect("apply the independent read-state ceiling")
+            );
+            let ledger =
+                Connection::open(sessions.join("sign-in.sqlite")).expect("open fixture ledger");
+            let version: u8 = ledger
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .expect("read fixture ledger format");
+            assert_eq!(version, 3, "marking needs a version 3 holder ledger");
+        }
 
         let mailcow = Relay::new();
         let imap =
@@ -138,7 +153,7 @@ impl BrowserFixture {
             "uid": uid,
             "binding": GRANT_BINDING,
             "sessionBinding": SESSION_BINDING,
-            "mailbox": MAILBOX,
+            "mailbox": mailbox,
             "ownerId": "fictional-browser-owner",
             "connectionId": "fictional-browser-connection",
             "mailboxId": "fictional-browser-mailbox",
@@ -159,8 +174,8 @@ impl BrowserFixture {
                 "serverName": tls::SERVER_NAME,
                 "port": imap.local_addr().unwrap().port(),
                 "caPem": tls::ca_pem(),
-                "username": MAILBOX,
-                "password": IMAP_PASSWORD,
+                "username": mailbox,
+                "password": password,
             },
             "browser": {
                 "origin": MAILCOW,
@@ -177,6 +192,7 @@ impl BrowserFixture {
             mcp,
             issuer,
             mailcow,
+            mailbox,
             configuration,
             listener,
             scratch,
@@ -212,6 +228,7 @@ impl BrowserFixture {
 
     pub(super) async fn withdraw_offline(&self) {
         let root = self.scratch.0.clone();
+        let mailbox = self.mailbox;
         let withdrawal = tokio::task::spawn_blocking(move || {
             let uid = root.metadata().expect("fixture directory owner").uid();
             let grant = GrantStore::open(
@@ -223,7 +240,7 @@ impl BrowserFixture {
             )
             .expect("open the enrolled grant without HTTP");
             let sessions =
-                SessionLedger::open(&root.join("session"), uid, SESSION_BINDING, MAILBOX)
+                SessionLedger::open(&root.join("session"), uid, SESSION_BINDING, mailbox)
                     .expect("open the enrolled sessions without HTTP");
             grant
                 .with_current(|_| sessions.revoke_all(&MAIL_KEY, || true))
@@ -252,6 +269,11 @@ impl BrowserFixture {
             journal,
         }
     }
+}
+
+enum Enrollment {
+    SingleMailbox,
+    SharedServer,
 }
 
 pub(super) struct LedgerReader {

@@ -15,7 +15,7 @@ pub use browser::{
     MailcowReply, consent,
 };
 pub use issuer_request::IssuerRequest as RevocationRequest;
-pub(crate) use issuer_request::{IssuerRequest, is_refresh};
+pub(crate) use issuer_request::{IssuerRequest, form_fields, is_refresh};
 pub use revocation::RevocationReply;
 pub(crate) use signing::{SigningKey, fresh_id};
 
@@ -47,7 +47,7 @@ pub struct Issuer<'a> {
 
 /// A verified credential, never a cached authorization to disclose mail.
 pub struct Access {
-    id: String,
+    pub(crate) id: String,
     starts: i64,
     expires: i64,
 }
@@ -76,6 +76,15 @@ impl Issuer<'_> {
     pub fn verify(&self, authorization: &[&str], now: i64) -> Option<Access> {
         let token = credential(authorization, "Bearer")?;
         self.signed_access(token, now, signed_access::Purpose::Read)
+    }
+
+    pub(crate) fn verify_account(
+        &self,
+        authorization: &[&str],
+        now: i64,
+    ) -> Option<(String, Access)> {
+        let token = credential(authorization, "Bearer")?;
+        self.verified_claims(token, now, signed_access::Purpose::Read)
     }
 
     /// Seed an isolated decision from the authenticated live session and its

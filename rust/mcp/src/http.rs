@@ -166,6 +166,17 @@ impl Settings {
 impl Endpoint {
     fn open(mut c: Settings, now: fn() -> Option<i64>) -> Option<Self> {
         let resource = c.validate_direct()?;
+        if c.mailbox == crate::session_ledger::SERVER_HOLDER
+            && (c.imap.username != c.mailbox
+                || !c.imap.password.is_empty()
+                || c.calendar.is_some()
+                || c.outbox.is_some()
+                || c.browser
+                    .as_ref()
+                    .is_none_or(|reg| reg.can_offer_private_folders))
+        {
+            return None;
+        }
         let challenge = HeaderValue::from_str(&format!(
             "Bearer resource_metadata=\"https://{}/.well-known/oauth-protected-resource/mcp\", scope=\"{INTERACTIVE}\"",
             resource.authority()?

@@ -433,17 +433,10 @@ impl Connection<'_> {
     ) -> Result<Option<Issuance>, LedgerUnavailable> {
         let hash = row.hash;
         let session = nonce()?;
-        renewal::check_capacity(db, now, &session)?;
-        if db.query_row("SELECT count(*) FROM session", [], |r| r.get::<_, i64>(0))? >= 256 {
-            return Err(LedgerUnavailable);
-        }
-        let expiry = now.checked_add(600).ok_or(LedgerUnavailable)?;
+        let lifetime = renewal::new_session(db, now, &session, scope)?;
+        let expiry = lifetime.access;
+        let until = lifetime.family;
         let offline = scope == OFFLINE;
-        let until = if offline {
-            now.checked_add(30 * 86400).ok_or(LedgerUnavailable)?
-        } else {
-            expiry
-        };
         let access = sign(scope, now, expiry).ok_or(LedgerUnavailable)?;
         require_active_request()?;
         db.execute(

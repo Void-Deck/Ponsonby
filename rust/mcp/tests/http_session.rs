@@ -2,6 +2,10 @@
 
 #![cfg(unix)]
 
+#[path = "http_session/account_imap.rs"]
+mod account_imap;
+#[path = "http_session/accounts.rs"]
+mod accounts;
 #[path = "http_session/browser.rs"]
 mod browser;
 #[path = "http_session/browser_fixture.rs"]

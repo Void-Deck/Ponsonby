@@ -114,6 +114,27 @@ impl MailcowSignIn<'_> {
         code: &str,
         verifier: &str,
     ) -> Result<bool, MailcowUnavailable> {
+        Profile::verify(&self.profile(code, verifier).await?, self.mailbox)
+    }
+
+    /// Only an active mailbox profile from the configured Mailcow origin may
+    /// select an account. Never derive the login from browser or MCP fields.
+    pub(crate) async fn active_mailbox(
+        &self,
+        code: &str,
+        verifier: &str,
+    ) -> Result<Option<String>, MailcowUnavailable> {
+        let document = self.profile(code, verifier).await?;
+        let profile =
+            serde_json::from_str::<Profile<Value>>(&document).map_err(|_| MailcowUnavailable)?;
+        let Some(name) = profile.username.as_str() else {
+            return Ok(None);
+        };
+        Ok((crate::imap::mailbox_login(name) && profile.matches(name))
+            .then(|| name.to_ascii_lowercase()))
+    }
+
+    async fn profile(&self, code: &str, verifier: &str) -> Result<String, MailcowUnavailable> {
         let origin = self.target(code, verifier).ok_or(MailcowUnavailable)?;
         let request = self
             .token_request(code, verifier)
@@ -126,8 +147,7 @@ impl MailcowSignIn<'_> {
             .header(header::ACCEPT, "application/json")
             .body(Full::new(Bytes::new()))
             .map_err(|_| MailcowUnavailable)?;
-        let profile = self.fetch(&origin, request).await?;
-        Profile::verify(&profile, self.mailbox)
+        self.fetch(&origin, request).await
     }
 
     fn target(&self, code: &str, verifier: &str) -> Option<Origin<'_>> {

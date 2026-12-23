@@ -136,6 +136,67 @@ impl Request<'_> {
             .grants
             .with_current_record(|snapshot, drafts| {
                 self.now()?;
+                if self.inbox.sessions.is_server() {
+                    return self
+                        .inbox
+                        .sessions
+                        .with_account_access(
+                            self.access.access_id,
+                            snapshot.revision,
+                            self.inbox.mail_key,
+                            || self.now().unwrap_or_default(),
+                            |account| {
+                                if account.subject != self.inbox.scope.owner_id
+                                    || account.subject != self.inbox.scope.mailbox_id
+                                {
+                                    return None;
+                                }
+                                let permissions = InboxGrants::decode(
+                                    account.body && snapshot.permissions.can_open_body(),
+                                    account.list.then(|| snapshot.permissions.masks().0),
+                                    None,
+                                    None,
+                                )
+                                .ok()?;
+                                let authorization = hash_fields(&[
+                                    "ponsonby/account-inbox/v1",
+                                    &account.subject,
+                                    &account.session_id,
+                                    snapshot.revision,
+                                    if account.list { "list" } else { "no-list" },
+                                    if account.body { "body" } else { "no-body" },
+                                ])
+                                .ok()?;
+                                let revision = hash_fields(&[
+                                    "ponsonby/stored-inbox-request/v2",
+                                    self.access.access_id,
+                                    &authorization,
+                                ])
+                                .ok()?;
+                                apply(Decision {
+                                    authorization_revision: &authorization,
+                                    operator_revision: snapshot.revision,
+                                    search_epoch: None,
+                                    folders: Vec::new(),
+                                    calendar: None,
+                                    consent_calendar: None,
+                                    drafts: None,
+                                    session_grant: &authorization,
+                                    session_expires_at: self.access.expires,
+                                    has_exchanged_consent: true,
+                                    is_mail_blocked: false,
+                                    grant: SessionGrant {
+                                        identity: self.identity(&account.session_id),
+                                        revision: &revision,
+                                        permissions,
+                                        reference_key: self.inbox.reference_key,
+                                    },
+                                })
+                            },
+                        )
+                        .ok()?
+                        .flatten();
+                }
                 self.inbox
                     .sessions
                     .with_mail_consent(

@@ -3,6 +3,7 @@
 //! Membership, consent and revocation in a mailbox holder's ledger.
 //! The caller authenticates the request and supplies the operator's body grant.
 
+pub(crate) mod accounts;
 pub mod calendar_consent;
 pub(crate) mod connection;
 pub(crate) mod mail_consent;
@@ -18,6 +19,8 @@ use ring::digest::{SHA256, digest};
 use rusqlite::Transaction;
 
 use storage::LedgerFile;
+
+pub(crate) const SERVER_HOLDER: &str = "@server";
 
 /// Never surface paths, identifiers, SQL or driver diagnostics to callers.
 #[derive(Debug, PartialEq, Eq)]
@@ -111,11 +114,23 @@ impl SessionLedger {
         mail_key: &[u8; 32],
     ) -> Result<(), LedgerUnavailable> {
         let holder = holder_identity(binding, mailbox)?;
-        let record = mail_consent::initial_record(mail_key)?;
+        let server = mailbox == SERVER_HOLDER;
+        let record = if server {
+            accounts::installation_tag(&holder, mail_key)?
+                .as_ref()
+                .to_vec()
+        } else {
+            mail_consent::initial_record(mail_key)?
+        };
         directory.initialize_database(crate::private_storage::Database::SignIn, |db| {
             db.execute_batch(include_str!("session_ledger/schema.sql"))?;
+            if server {
+                db.execute_batch(include_str!("session_ledger/accounts/schema.sql"))?;
+                db.execute("INSERT INTO account_installation VALUES (1, ?)", [record])?;
+            } else {
+                db.execute("INSERT INTO mail_consent VALUES (1, ?1)", [record])?;
+            }
             db.execute("INSERT INTO enrollment VALUES (1, ?1)", [holder])?;
-            db.execute("INSERT INTO mail_consent VALUES (1, ?1)", [record])?;
             Ok(())
         })?;
         Ok(())
@@ -123,7 +138,11 @@ impl SessionLedger {
 
     pub(crate) fn verify_consent(&self, mail_key: &[u8; 32]) -> Result<(), LedgerUnavailable> {
         self.file.read(&self.holder, |db| {
-            mail_consent::read(db, mail_key).map(|_| ())
+            if self.is_server() {
+                accounts::verify(db, &self.holder, mail_key)
+            } else {
+                mail_consent::read(db, mail_key).map(|_| ())
+            }
         })
     }
 
@@ -148,8 +167,13 @@ impl SessionLedger {
         mailbox: &str,
     ) -> Result<Self, LedgerUnavailable> {
         let holder = holder_identity(binding, mailbox)?;
-        let file = LedgerFile::open(state_dir, owner_uid, &holder)?;
+        let server = mailbox == SERVER_HOLDER;
+        let file = LedgerFile::open(state_dir, owner_uid, &holder, server)?;
         Ok(Self { file, holder })
+    }
+
+    pub(crate) fn is_server(&self) -> bool {
+        self.file.is_server()
     }
 
     /// The access ID comes from a verified token. Hold the current grant
@@ -214,6 +238,9 @@ impl SessionLedger {
     /// The caller authenticates the client and validates the complete refresh
     /// credential. A used refresh credential can still revoke its family.
     pub(crate) fn revoke_refresh(&self, credential: &str) -> Result<(), LedgerUnavailable> {
+        if self.is_server() {
+            return Err(LedgerUnavailable);
+        }
         let hash = sha256_hex(credential.as_bytes())?;
         self.file.write(&self.holder, |transaction| {
             transaction.execute(
@@ -227,7 +254,7 @@ impl SessionLedger {
     }
 
     /// Withdraw all browser flows, codes and session families while retaining
-    /// the existing operator folder policy. The caller holds the grant read
+    /// the operator policy and saved IMAP credentials. The caller holds the grant read
     /// lock and must target the authenticated enrollment's existing ledger.
     /// Check the enrollment after taking the write reservation and again
     /// before committing. Any failed check rolls back the entire change.
@@ -240,7 +267,11 @@ impl SessionLedger {
             if !is_current() {
                 return Err(LedgerUnavailable);
             }
-            mail_consent::revoke(transaction, mail_key)?;
+            if self.is_server() {
+                accounts::verify(transaction, &self.holder, mail_key)?;
+            } else {
+                mail_consent::revoke(transaction, mail_key)?;
+            }
             transaction.execute_batch(
                 "DELETE FROM browser_authorization;
                  DELETE FROM authorization_code;
@@ -260,6 +291,9 @@ impl SessionLedger {
         access_id: &str,
         revision: &str,
     ) -> Result<(), LedgerUnavailable> {
+        if self.is_server() {
+            return Err(LedgerUnavailable);
+        }
         let keys = self.access_keys(access_id, revision)?;
         self.file.write(&self.holder, |transaction| {
             transaction.execute("DELETE FROM access_token WHERE jti_hash IN (?1, ?2)", keys)?;
@@ -273,6 +307,9 @@ impl SessionLedger {
         revision: &str,
         inspect: impl FnOnce(&Transaction<'_>, SessionMatch) -> Result<Option<T>, LedgerUnavailable>,
     ) -> Result<Option<T>, LedgerUnavailable> {
+        if self.is_server() {
+            return Err(LedgerUnavailable);
+        }
         let [current, earlier] = self.access_keys(access_id, revision)?;
         self.file.read(&self.holder, |transaction| {
             let Some(session) = lookup(transaction, &current, &earlier)? else {

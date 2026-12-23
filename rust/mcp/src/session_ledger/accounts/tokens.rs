@@ -1,0 +1,523 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::cell::Cell;
+
+use base64::{Engine as _, prelude::BASE64_URL_SAFE_NO_PAD as URL};
+use ring::digest::{SHA256, digest};
+use rusqlite::{OptionalExtension, Transaction, params};
+use subtle::ConstantTimeEq;
+
+use super::{Account, AccountAccess, AccountKeys, Permissions};
+use crate::{
+    authorization::{browser::is_canonical_32_byte_base64url, canonical_scope},
+    session_ledger::{
+        LedgerUnavailable, OFFLINE, Rotation, SessionLedger,
+        connection::{Connection, Issuance, Offer, Redemption, nonce},
+        renewal, sha256_hex,
+        storage::require_active_request,
+    },
+};
+
+struct Code {
+    grant: String,
+    exchange: String,
+    scope: String,
+    expires: i64,
+    spent: Option<String>,
+    subject: String,
+    approval: Vec<u8>,
+}
+
+impl Code {
+    fn load(db: &Transaction<'_>, hash: &str, now: i64) -> Result<Option<Self>, LedgerUnavailable> {
+        Ok(db
+            .query_row(
+                "SELECT grant_hash, exchange_hash, scope, expires_at, session_id, subject, approval
+                 FROM authorization_code LEFT JOIN account_authorization USING (code_hash)
+                 WHERE code_hash=? AND expires_at>?",
+                params![hash, now],
+                |row| {
+                    Ok(Self {
+                        grant: row.get(0)?,
+                        exchange: row.get(1)?,
+                        scope: row.get(2)?,
+                        expires: row.get(3)?,
+                        spent: row.get(4)?,
+                        subject: row.get(5)?,
+                        approval: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    fn authentication_fields(&self, hash: &str) -> impl serde::Serialize {
+        (
+            "code",
+            hash,
+            &self.subject,
+            &self.grant,
+            &self.exchange,
+            &self.scope,
+            self.expires,
+            &self.spent,
+        )
+    }
+}
+
+struct AccountSession {
+    id: String,
+    grant: String,
+    scope: String,
+    expires: i64,
+    subject: String,
+    approval: Vec<u8>,
+}
+
+impl AccountSession {
+    fn load(db: &Transaction<'_>, id: String) -> Result<Self, LedgerUnavailable> {
+        db.query_row(
+            "SELECT grant_hash, scope, expires_at, subject, approval
+             FROM session LEFT JOIN account_session USING (session_id) WHERE session_id=?",
+            [&id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .map(|(grant, scope, expires, subject, approval)| Self {
+            id,
+            grant,
+            scope,
+            expires,
+            subject,
+            approval,
+        })
+        .map_err(Into::into)
+    }
+
+    fn authentication_fields(&self) -> impl serde::Serialize {
+        (
+            "session",
+            &self.id,
+            &self.subject,
+            &self.grant,
+            &self.scope,
+            self.expires,
+        )
+    }
+
+    fn permissions(&self, keys: &AccountKeys) -> Result<Permissions, LedgerUnavailable> {
+        if !is_canonical_32_byte_base64url(&self.id)
+            || canonical_scope(&self.scope) != Some(self.scope.as_str())
+        {
+            return Err(LedgerUnavailable);
+        }
+        keys.open(self.authentication_fields(), self.approval.clone())
+    }
+
+    fn install(
+        &self,
+        db: &Transaction<'_>,
+        keys: &AccountKeys,
+        permissions: &Permissions,
+    ) -> Result<(), LedgerUnavailable> {
+        let approval = keys.seal(self.authentication_fields(), permissions)?;
+        db.execute(
+            "INSERT INTO session VALUES (?, ?, ?, ?)",
+            params![self.id, self.grant, self.scope, self.expires],
+        )?;
+        db.execute(
+            "INSERT INTO account_session VALUES (?, ?, ?)",
+            params![self.id, self.subject, approval],
+        )?;
+        Ok(())
+    }
+}
+
+struct AccessRow {
+    session: String,
+    expires: i64,
+}
+
+impl AccessRow {
+    fn load(
+        db: &Transaction<'_>,
+        keys: &AccountKeys,
+        hash: &str,
+    ) -> Result<Option<Self>, LedgerUnavailable> {
+        let row: Option<(String, i64, Vec<u8>)> = db
+            .query_row(
+                "SELECT session_id, expires_at, authenticator FROM access_token WHERE jti_hash=?",
+                [hash],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        row.map(|(session, expires, tag)| {
+            keys.verify(("access", hash, &session, expires), &tag)?;
+            Ok(Self { session, expires })
+        })
+        .transpose()
+    }
+
+    fn install(
+        db: &Transaction<'_>,
+        keys: &AccountKeys,
+        hash: &str,
+        session: &str,
+        expires: i64,
+    ) -> Result<(), LedgerUnavailable> {
+        let tag = keys.authenticate(("access", hash, session, expires))?;
+        db.execute(
+            "INSERT INTO access_token VALUES (?, ?, ?, ?)",
+            params![hash, session, expires, tag.as_ref()],
+        )?;
+        Ok(())
+    }
+}
+
+struct RefreshRow {
+    session: String,
+    used: bool,
+}
+
+impl RefreshRow {
+    fn fields<'a>(hash: &'a str, session: &'a str, used: bool) -> impl serde::Serialize + use<'a> {
+        ("refresh", hash, session, used)
+    }
+
+    fn load(
+        db: &Transaction<'_>,
+        keys: &AccountKeys,
+        hash: &str,
+    ) -> Result<Option<Self>, LedgerUnavailable> {
+        let row: Option<(String, bool, Vec<u8>)> = db
+            .query_row(
+                "SELECT session_id, used, authenticator FROM refresh_token WHERE token_hash=?",
+                [hash],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        row.map(|(session, used, tag)| {
+            keys.verify(Self::fields(hash, &session, used), &tag)?;
+            Ok(Self { session, used })
+        })
+        .transpose()
+    }
+
+    fn install(
+        db: &Transaction<'_>,
+        keys: &AccountKeys,
+        token: &str,
+        session: &str,
+    ) -> Result<(), LedgerUnavailable> {
+        let hash = sha256_hex(token.as_bytes())?;
+        let tag = keys.authenticate(Self::fields(&hash, session, false))?;
+        db.execute(
+            "INSERT INTO refresh_token (token_hash,session_id,authenticator) VALUES (?,?,?)",
+            params![hash, session, tag.as_ref()],
+        )?;
+        Ok(())
+    }
+
+    fn spend(
+        &self,
+        db: &Transaction<'_>,
+        keys: &AccountKeys,
+        hash: &str,
+    ) -> Result<(), LedgerUnavailable> {
+        let tag = keys.authenticate(Self::fields(hash, &self.session, true))?;
+        if db.execute(
+            "UPDATE refresh_token SET used=1, authenticator=? WHERE token_hash=? AND used=0",
+            params![tag.as_ref(), hash],
+        )? != 1
+        {
+            return Err(LedgerUnavailable);
+        }
+        Ok(())
+    }
+}
+
+impl Connection<'_> {
+    pub(super) fn issue_account_code(
+        &self,
+        db: &Transaction<'_>,
+        keys: &AccountKeys,
+        now: i64,
+        offer: &Offer,
+        subject: String,
+        permissions: Permissions,
+    ) -> Result<String, LedgerUnavailable> {
+        self.reserve_code(db, now)?;
+        let token = nonce()?;
+        let hash = sha256_hex(token.as_bytes())?;
+        let code = Code {
+            grant: self.grant(self.revision)?,
+            exchange: self.exchange_hash(&offer.challenge)?,
+            scope: offer.scope.clone(),
+            expires: now.checked_add(60).ok_or(LedgerUnavailable)?,
+            spent: None,
+            subject,
+            approval: Vec::new(),
+        };
+        let approval = keys.seal(code.authentication_fields(&hash), permissions)?;
+        db.execute(
+            "INSERT INTO authorization_code VALUES (?, ?, ?, ?, ?, NULL)",
+            params![hash, code.grant, code.exchange, code.scope, code.expires],
+        )?;
+        db.execute(
+            "INSERT INTO account_authorization VALUES (?, ?, ?)",
+            params![hash, code.subject, approval],
+        )?;
+        Ok(token)
+    }
+
+    pub(crate) fn redeem_account(
+        &self,
+        input: Redemption<'_>,
+        sign: impl FnOnce(&str, &str, i64, i64) -> Option<String>,
+    ) -> Result<Option<Issuance>, LedgerUnavailable> {
+        let keys = self.account_keys()?;
+        let challenge = URL.encode(digest(&SHA256, input.verifier.as_bytes()));
+        let expected = self.exchange_hash(&challenge)?;
+        let hash = sha256_hex(input.code.as_bytes())?;
+        let grant = self.grant(self.revision)?;
+        let [access_hash, _] = self.ledger.access_keys(input.access_id, self.revision)?;
+        let accepted_replay = Cell::new(false);
+        self.ledger.file.write_checked(&self.ledger.holder, || !accepted_replay.get(), |db| {
+            keys.verify_installation(db)?;
+            let now = self.clock()?;
+            db.execute("DELETE FROM authorization_code WHERE expires_at<=?", [now])?;
+            let Some(mut code) = Code::load(db, &hash, now)? else {
+                return Ok(None);
+            };
+            let scope = canonical_scope(&code.scope)
+                .filter(|scope| *scope == code.scope)
+                .ok_or(LedgerUnavailable)?;
+            if code.grant != grant
+                || !bool::from(expected.as_bytes().ct_eq(code.exchange.as_bytes()))
+                || input.scope.is_some_and(|s| s != scope)
+            {
+                return Ok(None);
+            }
+            let permissions: Permissions =
+                keys.open(code.authentication_fields(&hash), code.approval.clone())?;
+            let account = Account::by_subject(db, &keys, code.subject.clone())?;
+            if let Some(spent) = &code.spent {
+                require_active_request()?;
+                db.execute("DELETE FROM session WHERE session_id=?", [spent])?;
+                accepted_replay.set(true);
+                return Ok(None);
+            }
+            let now = self.clock()?;
+            if code.expires <= now {
+                return Ok(None);
+            }
+            let id = nonce()?;
+            let lifetime = renewal::new_session(db, now, &id, scope)?;
+            let session = AccountSession {
+                id,
+                grant,
+                scope: scope.to_owned(),
+                expires: lifetime.family,
+                subject: account.subject,
+                approval: Vec::new(),
+            };
+            let access = sign(&session.subject, scope, now, lifetime.access).ok_or(LedgerUnavailable)?;
+            require_active_request()?;
+            session.install(db, &keys, &permissions)?;
+            code.spent = Some(session.id.clone());
+            let approval = keys.seal(code.authentication_fields(&hash), permissions)?;
+            if db.execute(
+                "UPDATE authorization_code SET session_id=? WHERE code_hash=? AND session_id IS NULL",
+                params![session.id, hash],
+            )? != 1
+                || db.execute(
+                    "UPDATE account_authorization SET approval=? WHERE code_hash=?",
+                    params![approval, hash],
+                )? != 1
+            {
+                return Err(LedgerUnavailable);
+            }
+            AccessRow::install(db, &keys, &access_hash, &session.id, lifetime.access)?;
+            let refresh = if scope == OFFLINE {
+                let value = nonce()?;
+                RefreshRow::install(db, &keys, &value, &session.id)?;
+                Some(value)
+            } else {
+                None
+            };
+            Ok(Some(Issuance {
+                scope,
+                start: now,
+                expiry: lifetime.access,
+                access,
+                refresh,
+            }))
+        })
+    }
+}
+
+impl SessionLedger {
+    pub(crate) fn account_for_access(
+        &self,
+        access_id: &str,
+        revision: &str,
+        mail_key: &[u8; 32],
+        now_seconds: impl FnOnce() -> i64,
+    ) -> Result<Option<AccountAccess>, LedgerUnavailable> {
+        self.with_account_access(access_id, revision, mail_key, now_seconds, |access| access)
+    }
+
+    pub(crate) fn with_account_access<T>(
+        &self,
+        access_id: &str,
+        revision: &str,
+        mail_key: &[u8; 32],
+        now_seconds: impl FnOnce() -> i64,
+        use_access: impl FnOnce(AccountAccess) -> T,
+    ) -> Result<Option<T>, LedgerUnavailable> {
+        let keys = self.server_keys(mail_key)?;
+        let [hash, _] = self.access_keys(access_id, revision)?;
+        self.file.read(&self.holder, |db| {
+            keys.verify_installation(db)?;
+            let Some(access) = AccessRow::load(db, &keys, &hash)? else {
+                return Ok(None);
+            };
+            let session = AccountSession::load(db, access.session)?;
+            let permissions = session.permissions(&keys)?;
+            let account = Account::by_subject(db, &keys, session.subject)?;
+            let now = now_seconds();
+            if now <= 0 {
+                return Err(LedgerUnavailable);
+            }
+            if now >= access.expires.min(session.expires) {
+                return Ok(None);
+            }
+            self.file.verify_connection(db)?;
+            Ok(Some(use_access(AccountAccess {
+                subject: account.subject,
+                session_id: session.id,
+                mailbox: account.credential.mailbox,
+                password: account.credential.password,
+                list: permissions.list,
+                body: permissions.body,
+            })))
+        })
+    }
+
+    pub(crate) fn rotate_account<T>(
+        &self,
+        request: Rotation<'_>,
+        mail_key: &[u8; 32],
+        clock: fn() -> Option<i64>,
+        issue: impl FnOnce(&str, i64, i64, String) -> Option<T>,
+    ) -> Result<Option<T>, LedgerUnavailable> {
+        let keys = self.server_keys(mail_key)?;
+        let hash = sha256_hex(request.credential.as_bytes())?;
+        let [access, _] = self.access_keys(request.access_id, request.revision)?;
+        let accepted_replay = Cell::new(false);
+        self.file.write_checked(
+            &self.holder,
+            || !accepted_replay.get(),
+            |db| {
+                keys.verify_installation(db)?;
+                let now = clock().filter(|t| *t > 0).ok_or(LedgerUnavailable)?;
+                let Some(refresh) = RefreshRow::load(db, &keys, &hash)? else {
+                    return Ok(None);
+                };
+                let session = AccountSession::load(db, refresh.session.clone())?;
+                if session.expires <= now
+                    || session.scope != OFFLINE
+                    || session.grant != request.inbox_grant(&self.holder)?
+                {
+                    return Ok(None);
+                }
+                session.permissions(&keys)?;
+                let account = Account::by_subject(db, &keys, session.subject)?;
+                if refresh.used {
+                    require_active_request()?;
+                    db.execute("DELETE FROM session WHERE session_id=?", [session.id])?;
+                    accepted_replay.set(true);
+                    return Ok(None);
+                }
+                if request.requested_scope.is_some_and(|s| s != OFFLINE)
+                    || !is_canonical_32_byte_base64url(request.nonce)
+                {
+                    return Ok(None);
+                }
+
+                renewal::check_capacity(db, now, &session.id)?;
+                let expiry = renewal::access_expiry(now)?.min(session.expires);
+                let next = request.nonce.to_owned();
+                let response =
+                    issue(&account.subject, now, expiry, next.clone()).ok_or(LedgerUnavailable)?;
+                require_active_request()?;
+                refresh.spend(db, &keys, &hash)?;
+                // Rotate both tokens together. Other sessions, including any
+                // for the same mailbox, retain their own choices and tokens.
+                db.execute("DELETE FROM access_token WHERE session_id=?", [&session.id])?;
+                AccessRow::install(db, &keys, &access, &session.id, expiry)?;
+                RefreshRow::install(db, &keys, &next, &session.id)?;
+                Ok(Some(response))
+            },
+        )
+    }
+
+    pub(crate) fn revoke_account_access(
+        &self,
+        access_id: &str,
+        revision: &str,
+        subject: &str,
+        mail_key: &[u8; 32],
+    ) -> Result<(), LedgerUnavailable> {
+        let keys = self.server_keys(mail_key)?;
+        let [hash, _] = self.access_keys(access_id, revision)?;
+        self.file.write(&self.holder, |db| {
+            keys.verify_installation(db)?;
+            let Some(access) = AccessRow::load(db, &keys, &hash)? else {
+                return Ok(());
+            };
+            let session = AccountSession::load(db, access.session)?;
+            session.permissions(&keys)?;
+            if session.subject == subject {
+                db.execute("DELETE FROM access_token WHERE jti_hash=?", [hash])?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn revoke_account_refresh(
+        &self,
+        credential: &str,
+        mail_key: &[u8; 32],
+    ) -> Result<(), LedgerUnavailable> {
+        let keys = self.server_keys(mail_key)?;
+        let hash = sha256_hex(credential.as_bytes())?;
+        self.file.write(&self.holder, |db| {
+            keys.verify_installation(db)?;
+            let Some(refresh) = RefreshRow::load(db, &keys, &hash)? else {
+                return Ok(());
+            };
+            let session = AccountSession::load(db, refresh.session)?;
+            session.permissions(&keys)?;
+            if session.scope != OFFLINE {
+                return Err(LedgerUnavailable);
+            }
+            db.execute("DELETE FROM session WHERE session_id=?", [session.id])?;
+            Ok(())
+        })
+    }
+
+    fn server_keys(&self, mail_key: &[u8; 32]) -> Result<AccountKeys, LedgerUnavailable> {
+        if !self.is_server() {
+            return Err(LedgerUnavailable);
+        }
+        AccountKeys::derive(&self.holder, mail_key)
+    }
+}

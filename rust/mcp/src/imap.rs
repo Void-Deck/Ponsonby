@@ -41,6 +41,11 @@ use body::{BodyReader, Target};
 use private_folder::{Namespace, PrivateFolder};
 use session::{Reply, Session};
 
+/// Mailcow mailbox logins must not use Dovecot's master-user syntax.
+pub(crate) fn mailbox_login(name: &str) -> bool {
+    !name.contains('*') && crate::outbox::valid_address(name)
+}
+
 pub(crate) fn verify_login(
     socket: std::os::unix::net::UnixStream,
     server_name: &str,
@@ -70,6 +75,18 @@ pub struct ImapAccount<'a> {
 }
 
 impl ImapAccount<'_> {
+    /// Check only the supplied mailbox login, without selecting a folder.
+    pub(crate) fn check_login(&self) -> Result<(), MessageUnavailable> {
+        Session::login(
+            self.address,
+            self.server_name,
+            self.roots,
+            self.username,
+            self.password,
+        )
+        .map(drop)
+    }
+
     /// Use only fields already authorized for this account and session.
     pub fn read_page(&self, request: PageRequest<'_>) -> Result<InboxPage, InboxUnavailable> {
         if !listing::valid_limit(request.limit) {

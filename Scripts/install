@@ -1,0 +1,68 @@
+#!/usr/bin/env -S python3 -I -B
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Prepare a fresh direct HTTPS installation. Run from a trusted checkout."""
+
+import argparse
+import os
+from pathlib import Path
+import resource
+import secrets
+import shutil
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
+
+from first_install.stack import Host, SetupError
+from first_install.wizard import open_wizard
+
+
+def options():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--directory", type=Path, default=Path("/opt/ponsonby"),
+                        help="new absolute directory for compose.yaml (default /opt/ponsonby)")
+    parser.add_argument("--project", default="ponsonby", help="unused Compose project name")
+    parser.add_argument("--mcp", required=True, help="dedicated DNS name for the MCP server")
+    parser.add_argument("--issuer", required=True, help="separate DNS name for sign-in")
+    parser.add_argument("--proxy-network", required=True, help="existing Traefik Docker bridge")
+    parser.add_argument("--mail-network", required=True, help="existing restricted Mailcow client bridge")
+    parser.add_argument("--imaps", default="dovecot-mailcow", help="IMAPS service alias on the client bridge")
+    parser.add_argument("--https", default="nginx-mailcow", help="HTTPS service alias on the client bridge")
+    parser.add_argument("--image", required=True, help="full local image ID or immutable public server package digest")
+    parser.add_argument("--entrypoint", default="websecure", help="Traefik HTTPS entry point")
+    parser.add_argument("--resolver", default="", help="optional Traefik certificate resolver")
+    return Host(mailcow="", **vars(parser.parse_args()))
+
+
+def main():
+    host = options()
+    host.validate(system_only=True)
+    if not sys.stdout.isatty() or not sys.stdin.isatty():
+        raise SetupError("Start setup interactively in a private terminal.")
+    if os.path.lexists(host.directory):
+        raise SetupError("Choose a new directory. Setup cannot replace an installation.")
+    if not all(shutil.which(tool) for tool in ("docker", "openssl")):
+        raise SetupError("Install Docker with Compose and OpenSSL on this host first.")
+    os.umask(0o077)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    code = secrets.token_urlsafe(24)
+    with open_wizard(host, code) as server:
+        print(f"Open http://{server.authority}/ on this host or through an SSH port forward.")
+        print(f"Enter this one-time code within 15 minutes\n\n    {code}\n")
+        print("Keep this terminal open. Do not share the code or the client secret.")
+        server.serve()
+        if not server.completed:
+            raise SetupError(server.failure or "Setup closed without confirming activation.")
+    print(f"All four services are healthy. Keep {host.directory}/compose.yaml and the Docker volumes.")
+    print(f"Connect to https://{host.mcp}/mcp with OAuth and approve access in your browser.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (SetupError, KeyboardInterrupt, OSError) as error:
+        print(str(error) if isinstance(error, SetupError) else
+              "Setup interrupted. Check access to the installation directory and local port 8766.",
+              file=sys.stderr)
+        print("If any new Docker resources exist, preserve them and inspect their state first.",
+              file=sys.stderr)
+        sys.exit(1)

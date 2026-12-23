@@ -52,6 +52,7 @@ impl From<Unavailable> for LedgerUnavailable {
 pub(super) struct LedgerFile {
     database: DatabaseFile,
     installed: Option<crate::grant_snapshot::installed::Current>,
+    server: bool,
 }
 
 impl super::SessionLedger {
@@ -69,10 +70,12 @@ impl LedgerFile {
         directory: &Path,
         owner_uid: u32,
         holder: &str,
+        server: bool,
     ) -> Result<Self, LedgerUnavailable> {
         let ledger = Self {
             database: DatabaseFile::open(directory, owner_uid, Database::SignIn)?,
             installed: None,
+            server,
         };
         ledger.read(holder, |transaction| {
             let check: String =
@@ -87,6 +90,10 @@ impl LedgerFile {
             Ok(())
         })?;
         Ok(ledger)
+    }
+
+    pub(super) fn is_server(&self) -> bool {
+        self.server
     }
 
     fn verify_installation(&self) -> Result<(), LedgerUnavailable> {
@@ -169,7 +176,7 @@ impl LedgerFile {
         transaction: &Transaction<'_>,
         holder: &str,
     ) -> Result<(), LedgerUnavailable> {
-        check_schema(transaction)?;
+        check_schema(transaction, self.server)?;
         let binding: String = transaction.query_row(
             "SELECT binding FROM enrollment WHERE singleton = 1",
             [],
@@ -184,26 +191,39 @@ impl LedgerFile {
 
 // The baseline compares the complete set of non-null declarations. Pin
 // their sorted digest for each supported schema, independent of row order.
-fn check_schema(transaction: &Transaction<'_>) -> Result<(), LedgerUnavailable> {
+fn check_schema(transaction: &Transaction<'_>, server: bool) -> Result<(), LedgerUnavailable> {
     let mode: String = transaction.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
     let application: i64 = transaction.query_row("PRAGMA application_id", [], |row| row.get(0))?;
     if mode != "delete" || application != 0x5041_5331 {
         return Err(LedgerUnavailable);
     }
     let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    let expected = match version {
-        1 => "6fb0319c9d15129995a2671973f3df1f7faba4edfc440372e7d768a5e545ea47",
-        2 => "41683e78848264422ce14e532e5a9ff7bba15f7ff0e547eef573123e33c8b813",
-        3 => "47af9ffbf4900337d6beb93aa7ec914ac274f939bc15e0c817524a7132ca33c7",
+    let (expected, limit) = match (server, version) {
+        (false, 1) => (
+            "6fb0319c9d15129995a2671973f3df1f7faba4edfc440372e7d768a5e545ea47",
+            13,
+        ),
+        (false, 2) => (
+            "41683e78848264422ce14e532e5a9ff7bba15f7ff0e547eef573123e33c8b813",
+            13,
+        ),
+        (false, 3) => (
+            "47af9ffbf4900337d6beb93aa7ec914ac274f939bc15e0c817524a7132ca33c7",
+            13,
+        ),
+        (true, 4) => (
+            "b3d32aed26013ee413a28e9b8516e481f0f30debed64cd590258aa090b831bc9",
+            16,
+        ),
         _ => return Err(LedgerUnavailable),
     };
     let mut schema =
-        transaction.prepare("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL LIMIT 14")?;
-    let mut rows = schema.query([])?;
+        transaction.prepare("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL LIMIT ?")?;
+    let mut rows = schema.query([(limit + 1) as i64])?;
     let mut declarations = Vec::new();
     while let Some(row) = rows.next()? {
         let sql = row.get_ref(0)?.as_str().map_err(|_| LedgerUnavailable)?;
-        if sql.len() > 1024 || declarations.len() == 13 {
+        if sql.len() > 1024 || declarations.len() == limit {
             return Err(LedgerUnavailable);
         }
         declarations.push(sql.to_owned());
