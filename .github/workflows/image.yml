@@ -10,9 +10,11 @@ on:
       - LICENSE
       - LICENSES/MIT.txt
       - Scripts/build-image
+      - Scripts/check-image-upgrade
       - Scripts/publish-image
       - tests/check_image.sh
       - tests/check_publish_image.py
+      - tests/installed_upgrade/**
       - .github/workflows/image.yml
       - .github/workflows/publish-image.yml
   push:
@@ -22,9 +24,11 @@ on:
       - LICENSE
       - LICENSES/MIT.txt
       - Scripts/build-image
+      - Scripts/check-image-upgrade
       - Scripts/publish-image
       - tests/check_image.sh
       - tests/check_publish_image.py
+      - tests/installed_upgrade/**
       - .github/workflows/image.yml
       - .github/workflows/publish-image.yml
   release:
@@ -43,12 +47,14 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
-      - name: Test release decisions offline
+      - name: Test publication decisions offline
         run: python3 -I -B tests/check_publish_image.py
       - name: Build, test and stage the image without registry credentials
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           bash Scripts/build-image --stage "$RUNNER_TEMP/ponsonby"
+      - name: Rehearse the mailbox upgrade with the packaged executable
+        run: bash Scripts/check-image-upgrade "$(cat "$RUNNER_TEMP/ponsonby/image-id")"
       - name: Remove the staged files
         if: always()
         run: rm -rf -- "$RUNNER_TEMP/ponsonby"

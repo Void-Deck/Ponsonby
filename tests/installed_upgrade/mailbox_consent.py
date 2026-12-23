@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -710,8 +711,43 @@ def retained_upgrade_access(reader, holder, holder_reference, bob, bob_reference
     reader.denied_body(holder.access, bob_reference)
 
 
+def fixture_directory_identities(data, entries):
+    identities = {}
+    for relative, (_, _, _, contents) in entries.items():
+        if contents is None:
+            metadata = (data / relative).lstat()
+            identities[relative] = (metadata.st_dev, metadata.st_ino)
+    return identities
+
+
+def restore_stopped_fixture(data, backup, snapshot, original):
+    require(snapshot(backup) == original, "stopped predecessor backup changed before restore")
+    current = snapshot(data)
+    # Drop candidate-only state from leaves first while keeping the original directories in place.
+    additions = sorted(current.keys() - original.keys(), key=lambda path: len(path.parts), reverse=True)
+    for relative in additions:
+        path = data / relative
+        if current[relative][3] is None:
+            path.rmdir()
+        else:
+            path.unlink()
+    for relative, entry in original.items():
+        if current.get(relative) == entry:
+            continue
+        path = data / relative
+        mode, _, _, contents = entry
+        if contents is not None:
+            if path.exists():
+                path.chmod(0o600)
+            shutil.copyfile(backup / relative, path)
+        path.chmod(mode)
+    require(snapshot(data) == original, "restored fixture differs from the stopped predecessor backup")
+
+
 def exercise_upgrade(previous, candidate, work):
     runtime, reader = install_runtime(work, previous, legacy=True, peer_type=FolderPeers)
+    fixture = importlib.import_module("check_migration")
+    data = runtime.install.data
     enabled = {"status": "multi-mailbox-enabled"}
     with reader.peers.serve(runtime.relay):
         with runtime.listening(previous):
@@ -724,12 +760,30 @@ def exercise_upgrade(previous, candidate, work):
             reader.check_tools(old_bob.access, LIST)
             bob_reference = reader.list_message(old_bob.access, BOB)
             reader.denied_body(old_bob.access, bob_reference)
+            retained_upgrade_access(reader, holder, holder_reference, old_bob, bob_reference)
+            reader.denied_body(old_bob.access, holder_reference)
         version, count, largest = installed_approval_sizes(runtime)
         require(version == 5 and count > 0 and 0 < largest <= 128,
                 "predecessor did not store a schema 5 account approval within the historical limit")
 
+        inbox_before = runtime.installed(previous, "inbox-access", "--status")
+        original = fixture.snapshot(data)
+        original_directories = fixture_directory_identities(data, original)
+        backup = work / "offline-rc3-data"
+        shutil.copytree(data, backup)
+        require(fixture.snapshot(backup) == original, "stopped predecessor backup differs from installed data")
+
+        with runtime.listening(candidate):
+            retained_upgrade_access(reader, holder, holder_reference, old_bob, bob_reference)
+            reader.denied_body(old_bob.access, holder_reference)
+        print("PASS candidate opened the activated rc.3 fixture directly and preserved both sessions", flush=True)
+
         require(runtime.installed(candidate, "enable-multi-mailbox") == enabled,
                 "candidate could not reopen the already-activated installation")
+        reactivated = fixture.snapshot(data / "sessions")
+        require(runtime.installed(candidate, "enable-multi-mailbox") == enabled and
+                fixture.snapshot(data / "sessions") == reactivated,
+                "repeated activation changed the already-activated installation")
         with runtime.listening(candidate):
             retained_upgrade_access(reader, holder, holder_reference, old_bob, bob_reference)
             reconnected = reader.connect_mailbox(BOB, {**LISTING, **BODY})
@@ -740,7 +794,6 @@ def exercise_upgrade(previous, candidate, work):
             reader.denied_body(old_bob.access, bob_reference)
 
         # Widen the available folder and draft choices without changing the INBOX ceiling.
-        fixture = importlib.import_module("check_migration")
         policy = {**MAIL_POLICY, "folders": [{**MAIL_POLICY["folders"][0], "fullTextSearch": True}]}
         fixture.write_settings(runtime.install.data / "config" / "account-mail-policy.json", policy, mode=0o400)
         with runtime.listening(candidate):
@@ -796,6 +849,26 @@ def exercise_upgrade(previous, candidate, work):
             reader.message_body(upgraded_bob.access, bob_match, BOB)
             reader.denied_body(upgraded_bob.access, holder_reference)
             assert_search_denied(reader, alice, field="body")
+
+        require(fixture_directory_identities(data, original) == original_directories,
+                "candidate replaced an original fixture directory")
+        restore_stopped_fixture(data, backup, fixture.snapshot, original)
+        require(fixture_directory_identities(data, original) == original_directories,
+                "offline rollback replaced an original fixture directory")
+        require(runtime.installed(previous, "inbox-access", "--status") == inbox_before,
+                "rollback did not restore the predecessor inbox grant and revision")
+        with runtime.listening(previous):
+            retained_upgrade_access(reader, holder, holder_reference, old_bob, bob_reference)
+            reader.denied_body(old_bob.access, holder_reference)
+            for session in (reconnected, holder_successor, old_bob_successor, expanded_bob, expanded_successor,
+                            alice, upgraded_bob):
+                reader.expect_revoked(session)
+            restored_holder = reader.refresh(holder)
+            restored_bob = reader.refresh(old_bob)
+            retained_upgrade_access(reader, restored_holder, holder_reference, restored_bob, bob_reference)
+            reader.denied_body(restored_bob.access, holder_reference)
+    print("PASS offline native rc.3 fixture rollback restored both original sessions and denied candidate credentials",
+          flush=True)
     print("PASS upgraded installed mailbox preserves predecessor access and supports isolated choices", flush=True)
 
 

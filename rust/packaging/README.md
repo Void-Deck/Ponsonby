@@ -147,19 +147,87 @@ candidate="$(docker image inspect --format '{{.Id}}' "ponsonby:git-$(git rev-par
 python3 -I -B tests/check_migration.py --docker --previous "$previous" --candidate "$candidate"
 ```
 
-## Versioned images
+## Development images
 
-Pull requests and pushes to `main` only build and test. They also exercise
-the local registry export using Skopeo and run the publisher against
-offline command doubles. No image moves between jobs.
+After **Rust source** succeeds on an upstream push to `main`, the
+[publisher](https://github.com/Void-Deck/Ponsonby/actions/workflows/publish-image.yml)
+builds a Linux AMD64 image from that exact commit. It checks that the commit
+is still current before login and again before upload. The only new tag is
+`ghcr.io/void-deck/ponsonby-server:dev-<full commit SHA>`. There is no
+Git tag, GitHub Release, moving `latest` tag or automatic deployment.
+
+Choose the successful publishing job for your commit. A skipped job publishes
+nothing. Check for the anonymous pull confirmation and copy the complete
+`ghcr.io/void-deck/ponsonby-server@sha256:…` line from the summary.
+An interrupted upload or failed readback needs investigation even if the tag
+exists. Keep your previous image and digest available locally. Set `PIN`
+to the copied digest reference before running the commands.
+
+```sh
+docker pull --platform linux/amd64 "$PIN"
+docker image inspect --format '{{.Os}}/{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$PIN"
+```
+
+Confirm `linux/amd64` and the full expected commit before using that pin.
+For a new installation, check out the same commit and follow
+[first-time setup](../../deploy/first_install/README.md).
+
+### Testing an existing multi-mailbox rc.3 installation
+
+1. Review the [operator limits and storage](../../deploy/first_install/permissions.md#existing-installations).
+   Use the original Compose directory, project name, environment and overrides
+   for every command. Keep the networks, registration and volumes. Skip the
+   setup wizard, the private-image launcher and the rc.1 activation command.
+2. Stop the services. Take and verify a private backup of the entire stopped
+   installation, including Compose files, configuration, session database,
+   outboxes, keys, grants, anchors and task volumes. Keep the rollback image.
+   Run these checks before and after changing the pin. Keep the results private.
+
+   ```sh
+   docker compose run --rm --no-deps owner verify-upgrade
+   docker compose run --rm --no-deps owner inbox-access --status
+   docker compose run --rm --no-deps owner inbox-read-state status
+   docker compose run --rm --no-deps owner doctor-local
+   ```
+
+3. Change only the application image references in the installed project.
+   Check `docker compose --profile owner config --images` for the same
+   digest on all four services and the owner profile. Stop on any unexpected
+   change to mounts, permissions or identities. Run `docker compose up -d --wait`.
+4. Verify the anonymous MCP HTTP 401 challenge and both OAuth discovery
+   documents. Check existing connections before reconnecting. Existing
+   tokens retain their permissions.
+   Test distinct new choices on **Allow access** with fictional records.
+
+**Rollback requires the stopped backup.** A larger approval can upgrade the
+session database beyond what rc.3 can read. Stop the services, isolate client
+access and restore the matching files and volume contents in place, preserving
+ownership and modes. Restore the old image references. Verify the baseline
+again before reopening access. Reconcile later revocations and approvals first.
+Restoring local state cannot undo changes already made in Mailcow.
+
+### What the build tests
+
+Pull requests run read-only checks. The Docker check and the development
+publisher each test their own staged image. Both run
+[`Scripts/check-image-upgrade`](../../Scripts/check-image-upgrade) with its
+local image ID as the only argument. The script extracts the packaged
+executables from pinned rc.3 and the candidate. It runs them on the Linux
+runner with disposable mail and calendar providers, including a two-mailbox
+upgrade and offline rollback. It does not contact a live Mailcow server.
+The publishing job compares the remote manifest by tag and digest with its
+tested export, then pulls by digest anonymously and verifies the image ID.
+No image moves between jobs. Never overwrite a mismatched tag.
+
+## Versioned images
 
 To release an approved commit, a maintainer publishes a GitHub Release in
 the upstream repository. Use a tag such as `v1.2.3` or `v1.2.3-rc.1` at
 the current tip of `main`. A tag push alone does not publish an image.
 The release event runs a read-only job. Its run title carries the tag.
 The [publishing workflow](../../.github/workflows/publish-image.yml) runs
-from the default branch after that job succeeds. It accepts only a release
-run for this repository at the current `main` commit. It checks out that
+from the default branch after that job succeeds. For a version tag, it
+requires a release run for this repository at the current `main` commit. It checks out that
 commit independently, rebuilds and tests the image, then stages its
 platform manifest on the same runner. Only the publishing job has
 permission to write packages. The registry token is passed only to the
