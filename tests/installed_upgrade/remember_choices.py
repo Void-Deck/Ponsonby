@@ -212,6 +212,7 @@ def exercise_migrated(stage, work):
 
             live_family = reader.refresh(access_only)
             reader.list_message(live_family.access, mail.HOLDER)
+            reader.search(live_family, mail.HOLDER, "subject", mail.HOLDER.subject)
             reopened = migrated_holder_review(reader, initial_search, "After refreshing the surviving family")
 
             original = reader.finish(reopened, mail.FIELD_SEARCH)

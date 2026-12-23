@@ -2,6 +2,7 @@
 """Exercise OAuth discovery, mailbox consent and token renewal on the installed service."""
 
 import argparse
+from base64 import b64decode
 from html.parser import HTMLParser
 import json
 import os
@@ -9,6 +10,7 @@ from pathlib import Path
 import re
 import sys
 from tempfile import TemporaryDirectory
+from time import time_ns
 from unittest.mock import patch
 from urllib.parse import urlsplit
 from urllib.request import parse_http_list, parse_keqv_list
@@ -145,6 +147,7 @@ def review_scope(reader, scope, *, first):
 
 
 def token_request(reader, form):
+    sent_at = time_ns() // 1_000_000_000
     status, _, body = mc.request(
         reader.issuer,
         "POST",
@@ -152,13 +155,41 @@ def token_request(reader, form):
         headers={"Authorization": mc.basic(reader.client_id, reader.client_secret)},
         form=form,
     )
-    return status, object_from_json(body, "Token endpoint")
+    received_at = time_ns() // 1_000_000_000
+    tokens = object_from_json(body, "Token endpoint")
+    if status == 200:
+        reported_lifetime = tokens.get("expires_in")
+        _, _, expires = access_claims(tokens, "Token endpoint")
+        require(type(reported_lifetime) is int, "Token endpoint expires_in is missing or invalid")
+        require(0 < reported_lifetime <= ACCESS_SECONDS, "Token endpoint expires_in is outside the access lifetime")
+        require(
+            expires - received_at <= reported_lifetime <= expires - sent_at,
+            "Token endpoint expires_in is inconsistent with the request timing",
+        )
+    return status, tokens
+
+
+def access_claims(tokens, operation):
+    access = tokens.get("access_token")
+    require(isinstance(access, str) and access, f"{operation} omitted the access token")
+    segments = access.split(".")
+    require(len(segments) == 3, f"{operation} access token omitted its timestamp claims")
+    payload = segments[1]
+    try:
+        observation = b64decode(payload + "=" * (-len(payload) % 4), altchars=b"-_", validate=True)
+    except ValueError:
+        raise CheckFailed(f"{operation} access timestamp claims could not be decoded") from None
+    # Inspect the synthetic payload only for timestamps.
+    claims = object_from_json(observation, f"{operation} access claims")
+    issued = claims.get("iat")
+    expires = claims.get("exp")
+    require(type(issued) is int and type(expires) is int, f"{operation} access timestamps are invalid")
+    return access, issued, expires
 
 
 def require_access(tokens, operation):
-    require(tokens.get("expires_in") == ACCESS_SECONDS, f"{operation} did not issue 600-second access")
-    access = tokens.get("access_token")
-    require(isinstance(access, str) and access, f"{operation} omitted the access token")
+    access, issued, expires = access_claims(tokens, operation)
+    require(expires - issued == ACCESS_SECONDS, f"{operation} did not issue 600-second access")
     return access
 
 
