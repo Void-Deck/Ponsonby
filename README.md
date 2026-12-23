@@ -4,6 +4,9 @@ Ponsonby connects an AI assistant to mail, tasks and appointments through the
 Model Context Protocol (MCP). It uses IMAP for mail and CalDAV for tasks and
 appointments. The mailbox holder chooses which tools and fields to share.
 
+[Preview the project site](site/README.md) to explore fictional examples of
+mail, task and calendar permissions without connecting an account.
+
 ## What you can try
 
 Build the Rust workspace, run the tests with fictional data and inspect how
@@ -47,8 +50,15 @@ A connected client and its model provider can receive the content returned by a
 tool. A subject, a sender or a calendar location can identify someone even if
 you withhold message bodies. Review permissions before connecting a client.
 
-See the [code guide](rust/README.md), [contribution guide](CONTRIBUTING.md)
-and [private reporting instructions](SECURITY.md).
+See the [contribution guide](CONTRIBUTING.md) and
+[private reporting instructions](SECURITY.md).
+
+## Source guides
+
+| Component | Source root and guide |
+| --- | --- |
+| Ponsonby Rust workspace | [`rust/`](rust/README.md) |
+| Project site | [`site/`](site/README.md) |
 
 ## License
 
