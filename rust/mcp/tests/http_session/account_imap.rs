@@ -52,6 +52,7 @@ pub(super) enum Exchange {
     },
     Listing,
     Body,
+    MarkRead,
 }
 
 pub(super) async fn with_imap<T>(
@@ -89,6 +90,8 @@ async fn serve(listener: &TcpListener, account: Account, exchange: Exchange) {
     let mut selected = false;
     let mut subject_returned = false;
     let mut body_returned = false;
+    let mut flags_fetches = 0;
+    let mut seen_stored = false;
     for _ in 0..20 {
         let Some(command) = read_command(&mut wire).await else {
             break;
@@ -101,7 +104,9 @@ async fn serve(listener: &TcpListener, account: Account, exchange: Exchange) {
             "LOGIN" => {
                 let (password, accepted) = match exchange {
                     Exchange::Credential { password, accepted } => (password, accepted),
-                    Exchange::Listing | Exchange::Body => (account.password, true),
+                    Exchange::Listing | Exchange::Body | Exchange::MarkRead => {
+                        (account.password, true)
+                    }
                 };
                 let fields = arguments.split_ascii_whitespace().skip(1);
                 assert!(!saw_login, "one login per connection");
@@ -119,10 +124,37 @@ async fn serve(listener: &TcpListener, account: Account, exchange: Exchange) {
                     format!("{tag} NO LOGIN refused\r\n")
                 }
             }
+            "SELECT" if matches!(exchange, Exchange::MarkRead) => {
+                assert!(authenticated && !selected && argument.trim_matches('"') == "INBOX");
+                selected = true;
+                format!(
+                    "* FLAGS (\\Seen \\Flagged)\r\n* 1 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY {UID_VALIDITY}] identity\r\n\
+                     * OK [PERMANENTFLAGS (\\Seen \\Flagged)] writable flags\r\n{tag} OK [READ-WRITE] SELECT\r\n"
+                )
+            }
+            "UID" if selected && matches!(exchange, Exchange::MarkRead) => match argument {
+                "FETCH 707 (UID FLAGS)" | "FETCH 707 (FLAGS UID)" => {
+                    assert_eq!(flags_fetches, u8::from(seen_stored));
+                    flags_fetches += 1;
+                    let flags = if seen_stored {
+                        "\\Flagged \\Seen"
+                    } else {
+                        "\\Flagged"
+                    };
+                    format!("* 1 FETCH (UID {UID} FLAGS ({flags}))\r\n{tag} OK FETCH\r\n")
+                }
+                "STORE 707 +FLAGS.SILENT (\\SEEN)" => {
+                    assert_eq!(flags_fetches, 1);
+                    assert!(!seen_stored);
+                    seen_stored = true;
+                    format!("{tag} OK STORE\r\n")
+                }
+                _ => panic!("unexpected read-state operation in synthetic account exchange"),
+            },
             "EXAMINE" => {
                 assert!(authenticated && argument.trim_matches('"') == "INBOX");
                 assert!(
-                    !matches!(exchange, Exchange::Credential { .. }),
+                    matches!(exchange, Exchange::Listing | Exchange::Body),
                     "consent login must not browse the mailbox"
                 );
                 selected = true;
@@ -207,6 +239,7 @@ async fn serve(listener: &TcpListener, account: Account, exchange: Exchange) {
         Exchange::Credential { .. } => assert!(!selected),
         Exchange::Listing => assert!(subject_returned && !body_returned),
         Exchange::Body => assert!(body_returned && !subject_returned),
+        Exchange::MarkRead => assert!(seen_stored && flags_fetches == 2),
     }
 }
 

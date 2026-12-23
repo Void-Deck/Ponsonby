@@ -131,6 +131,9 @@ expiry can finish. Use one tab and the latest form. Submit the OAuth
 registration through the setup page. Copy the assistant secret before
 starting, since the wizard will not display it after activation.
 
+For an existing rc.1 deployment, follow the [in-place upgrade](../../rust/packaging/README.md#enable-more-mailboxes-on-an-rc1-installation)
+instead. Keep the original OAuth registration and volumes.
+
 The launcher refuses an existing directory, project containers or project
 volumes. It uses the pinned image for isolated initialization and the
 four running services. Containers never receive the Docker socket. The

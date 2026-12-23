@@ -14,6 +14,44 @@ use crate::{
 };
 
 impl Endpoint {
+    /// The two forms share state and denial fields. Select the handler
+    /// from the server's pending proof, never from submitted permissions.
+    pub(super) fn uses_account_review(
+        &self,
+        reg: &Registration,
+        post: &ConsentPost<'_>,
+    ) -> Result<bool, Failure> {
+        if !self.sessions.is_migrated() {
+            return Ok(self.sessions.is_server());
+        }
+        let [media_type] = post.content_types else {
+            return Err(Invalid);
+        };
+        if post.origins != [self.config.issuer.as_str()] {
+            return Err(Invalid);
+        }
+        let fields = form_fields(media_type, post.body).ok_or(Invalid)?;
+        let state = fields
+            .get("state")
+            .filter(|s| is_canonical_32_byte_base64url(s))
+            .ok_or(Invalid)?;
+        let proof = BrowserProof {
+            state,
+            token: matching_cookie(state, post.cookies).ok_or(Invalid)?,
+        };
+        if !proof.accepts_csrf(fields.get("csrf").ok_or(Invalid)?) {
+            return Err(Invalid);
+        }
+        let issuer = self.issuer();
+        self.grants
+            .with_current_record(|snapshot, drafts| {
+                reg.connection(self, reg.client(&issuer), &snapshot, drafts)
+                    .is_account_review(&proof)
+                    .map_err(|_| Unavailable)
+            })
+            .map_err(|_| Unavailable)?
+    }
+
     pub(super) fn account_consent(
         &self,
         reg: &Registration,

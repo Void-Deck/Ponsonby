@@ -451,7 +451,7 @@ impl Connection<'_> {
             return Err(LedgerUnavailable);
         }
         db.execute(
-            "INSERT INTO access_token VALUES(?,?,?)",
+            "INSERT INTO access_token (jti_hash,session_id,expires_at) VALUES(?,?,?)",
             params![access_hash, session, expiry],
         )?;
         let refresh = if offline {

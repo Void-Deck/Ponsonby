@@ -26,6 +26,12 @@ jobs:
             --tag ponsonby:first-install -f rust/packaging/reader.Dockerfile .
           image_id="$(docker image inspect --format '{{.Id}}' ponsonby:first-install)"
           python3 -I -B tests/check_first_stack.py --docker --image "$image_id"
+      - name: Upgrade an existing rc.1 enrollment and check offline rollback
+        run: |
+          previous=ghcr.io/void-deck/ponsonby-server@sha256:86c0bdd2af11a3755fb1672fb881948e34bb328a21124f23250e92e41b1cd949
+          docker pull --platform linux/amd64 "$previous"
+          candidate="$(docker image inspect --format '{{.Id}}' ponsonby:first-install)"
+          python3 -I -B tests/check_migration.py --docker --previous "$previous" --candidate "$candidate"
 
   verify:
     name: Verify Rust

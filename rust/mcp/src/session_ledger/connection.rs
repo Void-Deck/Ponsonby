@@ -211,6 +211,7 @@ pub(crate) enum DecisionOutcome<T> {
 pub(super) struct ReviewRecord {
     pub(super) sealed: Vec<u8>,
     pub(super) expires_at: i64,
+    pub(super) account: bool,
 }
 
 enum MailLedger {
@@ -882,15 +883,35 @@ impl Connection<'_> {
         state: &str,
         now: i64,
     ) -> Result<Option<ReviewRecord>, LedgerUnavailable> {
+        Ok(self
+            .read_review_record(db, proof, state, now)?
+            .filter(|record| !record.account))
+    }
+
+    pub(super) fn read_review_record(
+        &self,
+        db: &Transaction<'_>,
+        proof: &BrowserProof<'_>,
+        state: &str,
+        now: i64,
+    ) -> Result<Option<ReviewRecord>, LedgerUnavailable> {
+        let sql = if self.ledger.is_migrated() {
+            "SELECT substr(request, 1, ?), expires_at, account_review IS NOT NULL
+             FROM browser_authorization
+             WHERE state_hash=? AND browser_hash=? AND request IS NOT NULL AND expires_at>?"
+        } else {
+            "SELECT substr(request, 1, ?), expires_at, 0 FROM browser_authorization
+             WHERE state_hash=? AND browser_hash=? AND request IS NOT NULL AND expires_at>?"
+        };
         Ok(db
             .query_row(
-                "SELECT substr(request, 1, ?), expires_at FROM browser_authorization
-             WHERE state_hash=? AND browser_hash=? AND request IS NOT NULL AND expires_at>?",
+                sql,
                 params![pending::READ_LIMIT, state, self.cookie(proof.token)?, now],
                 |r| {
                     Ok(ReviewRecord {
                         sealed: r.get(0)?,
                         expires_at: r.get(1)?,
+                        account: self.ledger.is_server() || r.get(2)?,
                     })
                 },
             )

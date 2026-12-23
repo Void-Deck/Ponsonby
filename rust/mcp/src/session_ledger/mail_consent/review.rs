@@ -569,8 +569,13 @@ impl BrowserMail {
         db: &Transaction<'_>,
         now: i64,
     ) -> Result<Vec<String>, LedgerUnavailable> {
-        let mut query =
-            db.prepare("SELECT session_id FROM session WHERE expires_at > ? LIMIT 257")?;
+        let sql = if crate::session_ledger::storage::has_mixed_schema(db)? {
+            "SELECT session_id FROM session WHERE expires_at > ?
+               AND session_id NOT IN (SELECT session_id FROM account_session) LIMIT 257"
+        } else {
+            "SELECT session_id FROM session WHERE expires_at > ? LIMIT 257"
+        };
+        let mut query = db.prepare(sql)?;
         let ids = query
             .query_map([now], |row| row.get(0))?
             .collect::<Result<Vec<_>, _>>()?;
@@ -590,10 +595,13 @@ impl BrowserMail {
 
     fn retire_unfinished(db: &Transaction<'_>, keep: &str) -> Result<(), LedgerUnavailable> {
         // Older requests must not finish a mail approval after withdrawal.
-        db.execute(
-            "DELETE FROM authorization_code WHERE code_hash <> ? AND session_id IS NULL",
-            [keep],
-        )?;
+        let sql = if crate::session_ledger::storage::has_mixed_schema(db)? {
+            "DELETE FROM authorization_code WHERE code_hash <> ? AND session_id IS NULL
+               AND code_hash NOT IN (SELECT code_hash FROM account_authorization)"
+        } else {
+            "DELETE FROM authorization_code WHERE code_hash <> ? AND session_id IS NULL"
+        };
+        db.execute(sql, [keep])?;
         pending::retire_browser_transactions(db)
     }
 

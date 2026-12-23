@@ -44,6 +44,7 @@ impl From<rusqlite::Error> for LedgerUnavailable {
 pub struct SessionLedger {
     file: LedgerFile,
     holder: String,
+    mailbox: String,
 }
 
 /// The holder's current INBOX decision. Baseline and Reviewed require a
@@ -126,6 +127,7 @@ impl SessionLedger {
             db.execute_batch(include_str!("session_ledger/schema.sql"))?;
             if server {
                 db.execute_batch(include_str!("session_ledger/accounts/schema.sql"))?;
+                db.execute_batch(include_str!("session_ledger/accounts/tables.sql"))?;
                 db.execute("INSERT INTO account_installation VALUES (1, ?)", [record])?;
             } else {
                 db.execute("INSERT INTO mail_consent VALUES (1, ?1)", [record])?;
@@ -138,11 +140,13 @@ impl SessionLedger {
 
     pub(crate) fn verify_consent(&self, mail_key: &[u8; 32]) -> Result<(), LedgerUnavailable> {
         self.file.read(&self.holder, |db| {
-            if self.is_server() {
-                accounts::verify(db, &self.holder, mail_key)
-            } else {
-                mail_consent::read(db, mail_key).map(|_| ())
+            if self.accepts_accounts() {
+                accounts::verify(db, &self.holder, mail_key)?;
             }
+            if !self.is_server() {
+                mail_consent::read(db, mail_key)?;
+            }
+            Ok(())
         })
     }
 
@@ -169,11 +173,23 @@ impl SessionLedger {
         let holder = holder_identity(binding, mailbox)?;
         let server = mailbox == SERVER_HOLDER;
         let file = LedgerFile::open(state_dir, owner_uid, &holder, server)?;
-        Ok(Self { file, holder })
+        Ok(Self {
+            file,
+            holder,
+            mailbox: mailbox.to_owned(),
+        })
     }
 
     pub(crate) fn is_server(&self) -> bool {
         self.file.is_server()
+    }
+
+    pub(crate) fn is_migrated(&self) -> bool {
+        self.file.is_migrated()
+    }
+
+    pub(crate) fn accepts_accounts(&self) -> bool {
+        self.is_server() || self.is_migrated()
     }
 
     /// The access ID comes from a verified token. Hold the current grant
@@ -267,9 +283,10 @@ impl SessionLedger {
             if !is_current() {
                 return Err(LedgerUnavailable);
             }
-            if self.is_server() {
+            if self.accepts_accounts() {
                 accounts::verify(transaction, &self.holder, mail_key)?;
-            } else {
+            }
+            if !self.is_server() {
                 mail_consent::revoke(transaction, mail_key)?;
             }
             transaction.execute_batch(
@@ -340,13 +357,7 @@ impl SessionLedger {
         access_id: &str,
         revision: &str,
     ) -> Result<[String; 2], LedgerUnavailable> {
-        if !(16..=128).contains(&access_id.len())
-            || !opaque_id(access_id)
-            || revision.is_empty()
-            || revision.encode_utf16().take(129).count() > 128
-        {
-            return Err(LedgerUnavailable);
-        }
+        validate_access_key_inputs(access_id, revision)?;
         Ok([
             hash_fields(&[&self.holder, "folder-aware-access", access_id, revision])?,
             hash_fields(&[&self.holder, "access", access_id, revision])?,
@@ -371,6 +382,17 @@ impl SessionLedger {
         self.file.verify_connection(transaction)?;
         Ok(Some(use_session(&session.id)))
     }
+}
+
+fn validate_access_key_inputs(access_id: &str, revision: &str) -> Result<(), LedgerUnavailable> {
+    if !(16..=128).contains(&access_id.len())
+        || !opaque_id(access_id)
+        || revision.is_empty()
+        || revision.encode_utf16().take(129).count() > 128
+    {
+        return Err(LedgerUnavailable);
+    }
+    Ok(())
 }
 
 pub(crate) struct SessionMatch {

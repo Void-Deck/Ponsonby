@@ -38,7 +38,7 @@ impl Connection<'_> {
         mailbox: &str,
     ) -> Result<Option<AccountReview>, LedgerUnavailable> {
         let keys = self.account_keys()?;
-        if !valid_mailbox(mailbox) {
+        if !self.is_account_mailbox(mailbox) {
             return Err(LedgerUnavailable);
         }
         let offer = Offer::new(request, self.revision);
@@ -78,9 +78,15 @@ impl Connection<'_> {
             if expires <= now {
                 return Ok(None);
             }
-            let changed = db.execute(
+            let store = if self.ledger.is_migrated() {
+                "UPDATE browser_authorization SET browser_hash=?, request=?, account_review=1
+                 WHERE state_hash=? AND browser_hash=? AND request IS NULL AND expires_at=?"
+            } else {
                 "UPDATE browser_authorization SET browser_hash=?, request=?
-                 WHERE state_hash=? AND browser_hash=? AND request IS NULL AND expires_at=?",
+                 WHERE state_hash=? AND browser_hash=? AND request IS NULL AND expires_at=?"
+            };
+            let changed = db.execute(
+                store,
                 params![self.cookie(&cookie)?, sealed, state, original, expires],
             )?;
             Ok((changed == 1).then_some(AccountReview {
@@ -89,6 +95,27 @@ impl Connection<'_> {
                 remaining: expires - now,
                 has_credential,
             }))
+        })
+    }
+
+    pub(crate) fn is_account_review(
+        &self,
+        proof: &BrowserProof<'_>,
+    ) -> Result<bool, LedgerUnavailable> {
+        if !self.ledger.is_migrated() {
+            return Ok(self.ledger.is_server());
+        }
+        self.ledger.file.read(&self.ledger.holder, |db| {
+            let state = self.state(proof.state)?;
+            let Some(mut record) = self.read_review_record(db, proof, &state, self.clock()?)?
+            else {
+                return Ok(false);
+            };
+            // A tampered marker cannot preserve a usable holder review
+            // through withdrawal or dispatch either review to the other path.
+            let phase = if record.account { PHASE } else { "consent" };
+            proof.open(&self.ledger.holder, phase, &mut record.sealed)?;
+            Ok(record.account)
         })
     }
 
@@ -140,6 +167,7 @@ impl Connection<'_> {
                 else {
                     return Ok(None);
                 };
+                keys.verify_installation(db)?;
                 if db.execute(
                     "DELETE FROM browser_authorization WHERE state_hash=?",
                     [state],
@@ -162,7 +190,6 @@ impl Connection<'_> {
                 if !valid_review || !allowed {
                     return Ok(None);
                 }
-                keys.verify_installation(db)?;
                 let prior = Account::by_mailbox(db, &keys, &offer.mailbox)?;
                 let now = self.clock()?;
                 if !offer.matches_account(prior.as_ref()) || expiry <= now {
@@ -195,10 +222,15 @@ impl Connection<'_> {
     }
 
     pub(super) fn account_keys(&self) -> Result<AccountKeys, LedgerUnavailable> {
-        if !self.ledger.is_server() {
+        if !self.ledger.accepts_accounts() {
             return Err(LedgerUnavailable);
         }
         AccountKeys::derive(&self.ledger.holder, self.mail_key)
+    }
+
+    fn is_account_mailbox(&self, mailbox: &str) -> bool {
+        valid_mailbox(mailbox)
+            && (!self.ledger.is_migrated() || !mailbox.eq_ignore_ascii_case(&self.ledger.mailbox))
     }
 
     fn account_review(
@@ -208,7 +240,10 @@ impl Connection<'_> {
         state: &str,
         now: i64,
     ) -> Result<Option<(ReviewOffer, String, i64)>, LedgerUnavailable> {
-        let Some(mut record) = self.review_record(db, proof, state, now)? else {
+        let Some(mut record) = self
+            .read_review_record(db, proof, state, now)?
+            .filter(|record| record.account)
+        else {
             return Ok(None);
         };
         let review_hash = sha256_hex(&record.sealed)?;
@@ -218,7 +253,7 @@ impl Connection<'_> {
         if offer.expires != record.expires_at {
             return Err(LedgerUnavailable);
         }
-        if !self.matches(&offer.request) || !valid_mailbox(&offer.mailbox) {
+        if !self.matches(&offer.request) || !self.is_account_mailbox(&offer.mailbox) {
             return Ok(None);
         }
         Ok(Some((offer, review_hash, record.expires_at)))

@@ -13,10 +13,36 @@ use crate::{
     session_ledger::{
         LedgerUnavailable, OFFLINE, Rotation, SessionLedger,
         connection::{Connection, Issuance, Offer, Redemption, nonce},
-        renewal, sha256_hex,
+        hash_fields, renewal, sha256_hex,
         storage::require_active_request,
+        validate_access_key_inputs,
     },
 };
+
+const MIXED_CREDENTIAL_DOMAIN: &str = "ponsonby/sign-in/accounts/v5";
+
+#[derive(Clone, Copy)]
+enum AccountCredential {
+    Code,
+    Refresh,
+}
+
+impl AccountCredential {
+    fn domain(self) -> &'static str {
+        match self {
+            Self::Code => "code",
+            Self::Refresh => "refresh",
+        }
+    }
+
+    fn exists(self, db: &Transaction<'_>, hash: &str) -> Result<bool, LedgerUnavailable> {
+        let sql = match self {
+            Self::Code => "SELECT 1 FROM authorization_code WHERE code_hash=?",
+            Self::Refresh => "SELECT 1 FROM refresh_token WHERE token_hash=?",
+        };
+        Ok(db.prepare(sql)?.exists([hash])?)
+    }
+}
 
 struct Code {
     grant: String,
@@ -174,7 +200,8 @@ impl AccessRow {
     ) -> Result<(), LedgerUnavailable> {
         let tag = keys.authenticate(("access", hash, session, expires))?;
         db.execute(
-            "INSERT INTO access_token VALUES (?, ?, ?, ?)",
+            "INSERT INTO access_token (jti_hash,session_id,expires_at,authenticator)
+             VALUES (?, ?, ?, ?)",
             params![hash, session, expires, tag.as_ref()],
         )?;
         Ok(())
@@ -213,11 +240,10 @@ impl RefreshRow {
     fn install(
         db: &Transaction<'_>,
         keys: &AccountKeys,
-        token: &str,
+        hash: &str,
         session: &str,
     ) -> Result<(), LedgerUnavailable> {
-        let hash = sha256_hex(token.as_bytes())?;
-        let tag = keys.authenticate(Self::fields(&hash, session, false))?;
+        let tag = keys.authenticate(Self::fields(hash, session, false))?;
         db.execute(
             "INSERT INTO refresh_token (token_hash,session_id,authenticator) VALUES (?,?,?)",
             params![hash, session, tag.as_ref()],
@@ -255,9 +281,11 @@ impl Connection<'_> {
     ) -> Result<String, LedgerUnavailable> {
         self.reserve_code(db, now)?;
         let token = nonce()?;
-        let hash = sha256_hex(token.as_bytes())?;
+        let hash = self
+            .ledger
+            .account_credential_hash(AccountCredential::Code, &token)?;
         let code = Code {
-            grant: self.grant(self.revision)?,
+            grant: self.ledger.account_grant(&self.grant(self.revision)?)?,
             exchange: self.exchange_hash(&offer.challenge)?,
             scope: offer.scope.clone(),
             expires: now.checked_add(60).ok_or(LedgerUnavailable)?,
@@ -285,9 +313,13 @@ impl Connection<'_> {
         let keys = self.account_keys()?;
         let challenge = URL.encode(digest(&SHA256, input.verifier.as_bytes()));
         let expected = self.exchange_hash(&challenge)?;
-        let hash = sha256_hex(input.code.as_bytes())?;
-        let grant = self.grant(self.revision)?;
-        let [access_hash, _] = self.ledger.access_keys(input.access_id, self.revision)?;
+        let hash = self
+            .ledger
+            .account_credential_hash(AccountCredential::Code, input.code)?;
+        let grant = self.ledger.account_grant(&self.grant(self.revision)?)?;
+        let access_hash = self
+            .ledger
+            .account_access_hash(input.access_id, self.revision)?;
         let accepted_replay = Cell::new(false);
         self.ledger.file.write_checked(&self.ledger.holder, || !accepted_replay.get(), |db| {
             keys.verify_installation(db)?;
@@ -347,7 +379,8 @@ impl Connection<'_> {
             AccessRow::install(db, &keys, &access_hash, &session.id, lifetime.access)?;
             let refresh = if scope == OFFLINE {
                 let value = nonce()?;
-                RefreshRow::install(db, &keys, &value, &session.id)?;
+                let hash = self.ledger.account_credential_hash(AccountCredential::Refresh, &value)?;
+                RefreshRow::install(db, &keys, &hash, &session.id)?;
                 Some(value)
             } else {
                 None
@@ -364,6 +397,75 @@ impl Connection<'_> {
 }
 
 impl SessionLedger {
+    pub(crate) fn uses_account_code(&self, code: &str) -> Result<bool, LedgerUnavailable> {
+        self.uses_account_credential(AccountCredential::Code, code)
+    }
+
+    pub(crate) fn uses_account_refresh(&self, credential: &str) -> Result<bool, LedgerUnavailable> {
+        self.uses_account_credential(AccountCredential::Refresh, credential)
+    }
+
+    fn uses_account_credential(
+        &self,
+        kind: AccountCredential,
+        value: &str,
+    ) -> Result<bool, LedgerUnavailable> {
+        if !self.is_migrated() {
+            return Ok(self.is_server());
+        }
+        let hash = self.account_credential_hash(kind, value)?;
+        let legacy_hash = sha256_hex(value.as_bytes())?;
+        self.file.read(&self.holder, |db| {
+            // A missing or corrupt approval still belongs to the account
+            // credential domain. Its consumer verifies the approval.
+            let is_account = kind.exists(db, &hash)?;
+            if is_account && kind.exists(db, &legacy_hash)? {
+                return Err(LedgerUnavailable);
+            }
+            Ok(is_account)
+        })
+    }
+
+    fn account_credential_hash(
+        &self,
+        kind: AccountCredential,
+        value: &str,
+    ) -> Result<String, LedgerUnavailable> {
+        if self.is_migrated() {
+            hash_fields(&[MIXED_CREDENTIAL_DOMAIN, kind.domain(), &self.holder, value])
+        } else {
+            sha256_hex(value.as_bytes())
+        }
+    }
+
+    fn account_access_hash(
+        &self,
+        access_id: &str,
+        revision: &str,
+    ) -> Result<String, LedgerUnavailable> {
+        if self.is_migrated() {
+            validate_access_key_inputs(access_id, revision)?;
+            hash_fields(&[
+                MIXED_CREDENTIAL_DOMAIN,
+                "access",
+                &self.holder,
+                access_id,
+                revision,
+            ])
+        } else {
+            let [hash, _] = self.access_keys(access_id, revision)?;
+            Ok(hash)
+        }
+    }
+
+    fn account_grant(&self, holder_grant: &str) -> Result<String, LedgerUnavailable> {
+        if self.is_migrated() {
+            hash_fields(&[MIXED_CREDENTIAL_DOMAIN, "grant", holder_grant])
+        } else {
+            Ok(holder_grant.to_owned())
+        }
+    }
+
     pub(crate) fn account_for_access(
         &self,
         access_id: &str,
@@ -382,8 +484,8 @@ impl SessionLedger {
         now_seconds: impl FnOnce() -> i64,
         use_access: impl FnOnce(AccountAccess) -> T,
     ) -> Result<Option<T>, LedgerUnavailable> {
-        let keys = self.server_keys(mail_key)?;
-        let [hash, _] = self.access_keys(access_id, revision)?;
+        let keys = self.account_keys(mail_key)?;
+        let hash = self.account_access_hash(access_id, revision)?;
         self.file.read(&self.holder, |db| {
             keys.verify_installation(db)?;
             let Some(access) = AccessRow::load(db, &keys, &hash)? else {
@@ -418,9 +520,9 @@ impl SessionLedger {
         clock: fn() -> Option<i64>,
         issue: impl FnOnce(&str, i64, i64, String) -> Option<T>,
     ) -> Result<Option<T>, LedgerUnavailable> {
-        let keys = self.server_keys(mail_key)?;
-        let hash = sha256_hex(request.credential.as_bytes())?;
-        let [access, _] = self.access_keys(request.access_id, request.revision)?;
+        let keys = self.account_keys(mail_key)?;
+        let hash = self.account_credential_hash(AccountCredential::Refresh, request.credential)?;
+        let access = self.account_access_hash(request.access_id, request.revision)?;
         let accepted_replay = Cell::new(false);
         self.file.write_checked(
             &self.holder,
@@ -434,7 +536,7 @@ impl SessionLedger {
                 let session = AccountSession::load(db, refresh.session.clone())?;
                 if session.expires <= now
                     || session.scope != OFFLINE
-                    || session.grant != request.inbox_grant(&self.holder)?
+                    || session.grant != self.account_grant(&request.inbox_grant(&self.holder)?)?
                 {
                     return Ok(None);
                 }
@@ -463,7 +565,8 @@ impl SessionLedger {
                 // for the same mailbox, retain their own choices and tokens.
                 db.execute("DELETE FROM access_token WHERE session_id=?", [&session.id])?;
                 AccessRow::install(db, &keys, &access, &session.id, expiry)?;
-                RefreshRow::install(db, &keys, &next, &session.id)?;
+                let next_hash = self.account_credential_hash(AccountCredential::Refresh, &next)?;
+                RefreshRow::install(db, &keys, &next_hash, &session.id)?;
                 Ok(Some(response))
             },
         )
@@ -476,8 +579,8 @@ impl SessionLedger {
         subject: &str,
         mail_key: &[u8; 32],
     ) -> Result<(), LedgerUnavailable> {
-        let keys = self.server_keys(mail_key)?;
-        let [hash, _] = self.access_keys(access_id, revision)?;
+        let keys = self.account_keys(mail_key)?;
+        let hash = self.account_access_hash(access_id, revision)?;
         self.file.write(&self.holder, |db| {
             keys.verify_installation(db)?;
             let Some(access) = AccessRow::load(db, &keys, &hash)? else {
@@ -497,8 +600,8 @@ impl SessionLedger {
         credential: &str,
         mail_key: &[u8; 32],
     ) -> Result<(), LedgerUnavailable> {
-        let keys = self.server_keys(mail_key)?;
-        let hash = sha256_hex(credential.as_bytes())?;
+        let keys = self.account_keys(mail_key)?;
+        let hash = self.account_credential_hash(AccountCredential::Refresh, credential)?;
         self.file.write(&self.holder, |db| {
             keys.verify_installation(db)?;
             let Some(refresh) = RefreshRow::load(db, &keys, &hash)? else {
@@ -514,8 +617,8 @@ impl SessionLedger {
         })
     }
 
-    fn server_keys(&self, mail_key: &[u8; 32]) -> Result<AccountKeys, LedgerUnavailable> {
-        if !self.is_server() {
+    fn account_keys(&self, mail_key: &[u8; 32]) -> Result<AccountKeys, LedgerUnavailable> {
+        if !self.accepts_accounts() {
             return Err(LedgerUnavailable);
         }
         AccountKeys::derive(&self.holder, mail_key)

@@ -38,6 +38,104 @@ their own inbox. The published v0.1.0-rc.1 image predates this setup.
 The existing upgrade launcher expects an enrolled installation and a verified
 digest from the private package. A local image ID is not a registry manifest digest.
 
+## Enable more mailboxes on an rc.1 installation
+
+Use this procedure once for an existing **direct HTTPS** deployment with
+the original Mailcow mailbox enrolled as its own sign-in. The rc.1 and
+rc.2 binaries predate the migration command. Build this checkout or
+choose a verified image that includes it. Fresh multi-mailbox installations
+already accept additional accounts.
+
+Changing the image alone keeps the single-mailbox policy. Running
+`enable-multi-mailbox` lets other active mailboxes on the same Mailcow
+server connect through the existing OAuth registration. Each new user
+must sign in, supply their own IMAP app password and approve listing,
+message text or both. The existing operator inbox limits apply. Check
+that those limits, including the allowed list fields, suit additional users
+before proceeding. Only enable this if you intend to accept these sign-ins.
+
+The original mailbox keeps its identity, IMAP credential, grants, consent,
+message references and valid sessions. Its draft folder, calendar and
+task settings stay in place. Additional accounts cannot use those tools
+or change read state. The migration adds account storage to the sign-in
+database in one transaction. It does not contact Mailcow or copy mail,
+drafts, tasks or events.
+
+### Upgrade and verify
+
+Use the current Compose directory, project name, environment and overrides
+for every command below. Stop on any error. Keep credentials and snapshots
+private. Skip the first-install wizard.
+
+1. Obtain the new Linux AMD64 image before the maintenance window. Keep
+   the installed image available for rollback. Confirm the running image,
+   project and volume names. Stop all project services and compare the
+   stopped installation with your recorded permissions.
+
+   ```sh
+   docker compose stop
+   docker compose run --rm --no-deps owner verify-upgrade
+   docker compose run --rm --no-deps owner inbox-access --status
+   ```
+
+2. Take a consistent private backup of the Compose files, settings and
+   all data volumes, including the entire `sessions` volume. Verify the
+   backup before proceeding. Keep the original volumes in place. The
+   grant anchor checks filesystem identities. Never run `down -v`.
+3. Set all application services and the owner profile to the same
+   verified image. Check `docker compose --profile owner config --images`
+   and confirm the resolved mounts still use the same volumes and paths.
+   Keep the networks, proxy addresses, keys and registration unchanged.
+   The reader service named `ponsonby` runs the one-time command with its
+   normal writable session mount and no Docker network. The diagnostic
+   `owner` service keeps its read-only mounts.
+
+   ```sh
+   docker compose run --rm --no-deps owner verify-upgrade
+   docker compose run --rm --no-deps ponsonby owner-installed /var/lib/ponsonby enable-multi-mailbox
+   docker compose run --rm --no-deps owner verify-upgrade
+   docker compose run --rm --no-deps owner inbox-access --status
+   docker compose run --rm --no-deps owner doctor-local
+   ```
+
+4. Require `{"status":"multi-mailbox-enabled"}`, both verification receipts,
+   the unchanged inbox revision and permissions, and a successful doctor.
+   Repeating the enable command on the same migrated installation is safe.
+   A failed or interrupted command may have committed before it could
+   report success. Keep the services stopped and verify again.
+5. Run `docker compose up -d` and `docker compose ps`. Check the anonymous
+   MCP challenge and OAuth discovery on the original URLs. Verify the
+   original connection first. Follow [Connect and check](../../deploy/first_install/README.md#connect-and-check)
+   in a separate client connection for each additional mailbox.
+
+### Offline rollback
+
+Before reopening traffic, stop all services, restore the previous Compose
+files and image pin, and restore the complete pre-upgrade `sessions` contents
+with their original ownership and modes. Compare the restored file list
+and checksums with the offline backup. Keep all other original volumes,
+including the grant and anchor files, in place. Verify the previous
+`owner verify-upgrade`, permissions and doctor results before restarting.
+The older image cannot read the expanded ledger. Once clients have used the
+new server, restoring an old session snapshot could revive revoked access
+and discard new approvals. Keep the system offline and reconcile those
+changes before recovery.
+
+### Rehearse without a real mailbox
+
+Run as a non-root Docker user on Linux AMD64 after building the candidate.
+The test initializes fictional storage with the published rc.1 image,
+sets nonempty grants, migrates twice and restores the offline backup.
+It also checks refusal of invalid inputs. The test containers have no
+network access.
+
+```sh
+previous=ghcr.io/void-deck/ponsonby-server@sha256:86c0bdd2af11a3755fb1672fb881948e34bb328a21124f23250e92e41b1cd949
+docker pull --platform linux/amd64 "$previous"
+candidate="$(docker image inspect --format '{{.Id}}' "ponsonby:git-$(git rev-parse HEAD)")"
+python3 -I -B tests/check_migration.py --docker --previous "$previous" --candidate "$candidate"
+```
+
 ## Versioned images
 
 Pull requests and pushes to `main` only build and test. They also exercise

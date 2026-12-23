@@ -22,7 +22,10 @@ and chooses whether their app can list messages, open message text, or both.
 On first connection, enter a dedicated IMAP app password on Ponsonby’s consent page.
 Keep it out of the assistant chat. This setup only offers read-only inbox access.
 It requires Linux AMD64, Docker Compose, Traefik and a private network to Mailcow.
-Existing installations should keep their current upgrade procedure.
+
+Already running the single-mailbox release? [Upgrade rc.1 in place](rust/packaging/README.md#enable-more-mailboxes-on-an-rc1-installation)
+to keep the enrolled mailbox and its existing grants. The operator enables
+additional sign-ins once. Each new user approves their own inbox access.
 
 ## Build and test
 
@@ -54,11 +57,12 @@ and tests. You do not need a mail server, Docker or a model API key.
 Pull the public Linux AMD64 preview without signing in to GitHub.
 
 ```sh
-docker pull --platform linux/amd64 ghcr.io/void-deck/ponsonby-server:v0.1.0-rc.1
+docker pull --platform linux/amd64 ghcr.io/void-deck/ponsonby-server:v0.1.0-rc.2
 ```
 
-The [release notes](https://github.com/Void-Deck/Ponsonby/releases/tag/v0.1.0-rc.1)
-include the verified digest for pinning this exact image.
+[rc.2](https://github.com/Void-Deck/Ponsonby/releases/tag/v0.1.0-rc.2)
+supports new multi-mailbox installations. For an **in-place upgrade**,
+use a build of this checkout or a release that includes the migration command.
 
 On Linux x86-64, follow the [image build guide](rust/packaging/README.md)
 to build and test the application container locally. The image checks run

@@ -38,6 +38,7 @@ impl Endpoint {
             _ => return Err(UnsupportedGrant),
         };
         let access_id = fresh_id().ok_or(Unavailable)?;
+        let account_token;
         let pending = if exchange {
             let registration = self.config.browser.as_ref().ok_or(Unavailable)?;
             if field("redirect_uri") != Some(registration.redirect_uri.as_str()) {
@@ -59,7 +60,11 @@ impl Endpoint {
                 scope: requested_scope,
                 access_id: &access_id,
             };
-            let evidence = if self.sessions.is_server() {
+            account_token = self
+                .sessions
+                .uses_account_code(code)
+                .map_err(|_| Unavailable)?;
+            let evidence = if account_token {
                 None
             } else {
                 let verified =
@@ -82,6 +87,13 @@ impl Endpoint {
             };
             Some((registration, redemption, evidence))
         } else {
+            let credential = field("refresh_token")
+                .filter(|v| is_refresh(v))
+                .ok_or(InvalidGrant)?;
+            account_token = self
+                .sessions
+                .uses_account_refresh(credential)
+                .map_err(|_| Unavailable)?;
             None
         };
         let _writer = self.issuer_writer.lock().map_err(|_| Unavailable)?;
@@ -106,6 +118,9 @@ impl Endpoint {
                         }
                         None => {
                             holder.redeem_account(redemption, |subject, scope, start, expiry| {
+                                if self.sessions.is_migrated() && subject == issuer.subject {
+                                    return None;
+                                }
                                 let user = crate::authorization::Issuer { subject, ..issuer };
                                 key.access(&user, scope, &access_id, start, expiry)
                             })
@@ -113,9 +128,7 @@ impl Endpoint {
                     }
                     .map_err(|_| Unavailable)
                 } else {
-                    let credential = field("refresh_token")
-                        .filter(|v| is_refresh(v))
-                        .ok_or(InvalidGrant)?;
+                    let credential = field("refresh_token").ok_or(InvalidGrant)?;
                     let nonce = fresh_id().ok_or(Unavailable)?;
                     let rotation = Rotation {
                         client: issuer.client_id,
@@ -127,6 +140,10 @@ impl Endpoint {
                         nonce: &nonce,
                     };
                     let sign = |subject: &str, start, expiry, next| {
+                        if account_token && self.sessions.is_migrated() && subject == issuer.subject
+                        {
+                            return None;
+                        }
                         let user = crate::authorization::Issuer { subject, ..issuer };
                         let access = key.access(&user, OFFLINE, &access_id, start, expiry)?;
                         Some(Issuance {
@@ -137,7 +154,7 @@ impl Endpoint {
                             refresh: Some(next),
                         })
                     };
-                    if self.sessions.is_server() {
+                    if account_token {
                         self.sessions.rotate_account(
                             rotation,
                             &self.config.mail_key,
@@ -182,7 +199,7 @@ impl Endpoint {
                         .map_err(|_| Unavailable)
                 };
                 let time = || (self.now)().unwrap_or(0);
-                if self.sessions.is_server() {
+                if account_token {
                     self.sessions.with_account_access(
                         &access_id,
                         snapshot.revision,

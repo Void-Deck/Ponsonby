@@ -743,3 +743,364 @@ fn assert_commit_busy(writer: &Connection) {
     ));
     assert!(!writer.is_autocommit());
 }
+
+const MIGRATION_GRANT_KEY: [u8; 32] = [0x24; 32];
+
+struct MigrationFixture {
+    legacy: Fixture,
+    state: PathBuf,
+    anchor: PathBuf,
+    sessions: PathBuf,
+}
+
+impl MigrationFixture {
+    fn new(consent: &[u8]) -> Self {
+        let legacy = Fixture::new(3, "folder-aware-access");
+        legacy.save_record(consent);
+        legacy
+            .database()
+            .execute_batch(
+                "INSERT INTO browser_authorization VALUES (
+                printf('%064x', 1), printf('%064x', 2), NULL, 130
+            );
+            INSERT INTO authorization_code VALUES (
+                printf('%064x', 3), printf('%064x', 4), printf('%064x', 5),
+                'ponsonby.inbox.interactive', 125,
+                (SELECT session_id FROM session)
+            );
+            INSERT INTO refresh_token VALUES (
+                printf('%064x', 6), (SELECT session_id FROM session), 0
+            );
+            INSERT INTO refresh_token VALUES (
+                printf('%064x', 7), (SELECT session_id FROM session), 1
+            );
+            INSERT INTO task_authorization VALUES (printf('%064x', 3), printf('%064x', 8));
+            INSERT INTO task_session VALUES (
+                (SELECT session_id FROM session), printf('%064x', 9)
+            );",
+            )
+            .unwrap();
+        let root = legacy.directory.canonicalize().unwrap();
+        let state = root.join("state");
+        let anchor = root.join("anchor");
+        let sessions = root.join("sessions");
+        for dir in [&state, &anchor, &sessions] {
+            DirBuilder::new().mode(0o700).create(dir).unwrap();
+        }
+        let fixture = Self {
+            legacy,
+            state,
+            anchor,
+            sessions,
+        };
+        fixture.stores(&KEY).initialize().unwrap();
+        fs::rename(
+            fixture.legacy.directory.join("sign-in.sqlite"),
+            fixture.session_path(),
+        )
+        .unwrap();
+        fixture
+    }
+
+    fn stores<'a>(&'a self, key: &'a [u8; 32]) -> ponsonby_mcp::grant_snapshot::EnrolledStores<'a> {
+        ponsonby_mcp::grant_snapshot::EnrolledStores {
+            state: &self.state,
+            anchor: &self.anchor,
+            sessions: &self.sessions,
+            uid: self.legacy.owner_uid,
+            grant_key: &MIGRATION_GRANT_KEY,
+            grant_binding: BINDING,
+            session_binding: BINDING,
+            mailbox: MAILBOX,
+            mail_key: key,
+        }
+    }
+
+    fn session_path(&self) -> PathBuf {
+        self.sessions.join("sign-in.sqlite")
+    }
+
+    fn ledger(&self) -> SessionLedger {
+        SessionLedger::open(&self.sessions, self.legacy.owner_uid, BINDING, MAILBOX).unwrap()
+    }
+
+    fn grants(&self) -> ponsonby_mcp::grant_snapshot::GrantStore {
+        ponsonby_mcp::grant_snapshot::GrantStore::open(
+            &self.state,
+            &self.anchor,
+            self.legacy.owner_uid,
+            &MIGRATION_GRANT_KEY,
+            BINDING,
+        )
+        .unwrap()
+    }
+}
+
+const LEGACY_AUTHORIZATION_TABLES: [&str; 7] = [
+    "browser_authorization",
+    "session",
+    "authorization_code",
+    "access_token",
+    "refresh_token",
+    "task_authorization",
+    "task_session",
+];
+
+type StoredRow = Vec<(String, rusqlite::types::Value)>;
+
+fn stored_rows(database: &Connection, table: &str) -> Vec<StoredRow> {
+    let table = table.replace('"', "\"\"");
+    let mut statement = database
+        .prepare(&format!("SELECT * FROM \"{table}\""))
+        .unwrap();
+    let columns: Vec<_> = statement.column_names().map(str::to_owned).collect();
+    statement
+        .query_map([], |row| {
+            columns
+                .iter()
+                .enumerate()
+                .map(|(index, name)| row.get(index).map(|value| (name.clone(), value)))
+                .collect()
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn all_stored_rows(database: &Connection) -> Vec<StoredRow> {
+    let mut tables = database
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        .unwrap();
+    tables
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .flat_map(|table| stored_rows(database, &table.unwrap()))
+        .collect()
+}
+
+fn assert_existing_access(ledger: &SessionLedger) {
+    assert_eq!(
+        ledger
+            .with_active(ACCESS_ID, REVISION, || NOW, str::to_owned)
+            .unwrap()
+            .as_deref(),
+        Some(SESSION),
+    );
+}
+
+#[test]
+fn enabling_multiple_mailboxes_keeps_active_legacy_consent_and_grants() {
+    use ponsonby_mcp::grant_snapshot::GrantSetting;
+    use ponsonby_mcp::inbox_grants::InboxGrants;
+    use rusqlite::types::Value::Blob;
+
+    let archive_listing = json!([{ "key": "Archive", "choice": "list" }]);
+    for (case, selected, active_calendar, without_marking) in [
+        ("read-state choice", json!([]), false, Decision::Baseline),
+        (
+            "folder and read-state choices",
+            archive_listing.clone(),
+            false,
+            Decision::Reviewed,
+        ),
+        (
+            "calendar, folder and read-state choices",
+            archive_listing,
+            true,
+            Decision::Reviewed,
+        ),
+    ] {
+        let mut state = saved_mail();
+        state["folders"] = json!([folder("Archive", "Archive", "fixture-archive")]);
+        state["selected"] = selected;
+        state["readState"] = json!(true);
+        if active_calendar {
+            let mut calendar_choice = calendar();
+            calendar_choice["enrollment"] = json!(SESSION);
+            state["calendar"] = calendar_choice;
+        }
+        state["pending"] = json!({
+            "code": "fixture-pending-code",
+            "scope": REVISION,
+            "selected": [{ "key": "Archive", "choice": "full" }],
+            "calendar": calendar(),
+            "linked": true,
+            "readState": true,
+            "draft": { "path": "Drafts", "uidValidity": "8", "providerId": "fixture-drafts" }
+        });
+        let sealed = encrypt(state.to_string().as_bytes());
+        let fixture = MigrationFixture::new(&sealed);
+
+        let grant = fixture.grants();
+        let initial = grant
+            .with_current(|snapshot| snapshot.revision.to_owned())
+            .unwrap();
+        let rights = InboxGrants::decode(true, Some(5), Some(2), None).unwrap();
+        grant
+            .replace_inbox(&initial, rights, |_| Ok(()), |_| ())
+            .unwrap();
+        let marking = grant
+            .preview(GrantSetting::ReadState, true, |_| Ok(()))
+            .unwrap();
+        grant.apply(&marking.token, |_| Ok(()), |_| ()).unwrap();
+        let observe_grant = || {
+            fixture
+                .grants()
+                .with_current(|snapshot| {
+                    assert_eq!(snapshot.permissions.masks(), (5, 2));
+                    assert!(snapshot.permissions.can_open_body());
+                    assert!(snapshot.permissions.can_change_read_state());
+                    (
+                        snapshot.enrollment_id.to_owned(),
+                        snapshot.revision.to_owned(),
+                    )
+                })
+                .unwrap()
+        };
+        let observe_ledger = || {
+            let ledger = fixture.ledger();
+            assert_existing_access(&ledger);
+            assert!(
+                ledger
+                    .with_active(ACCESS_ID, REVISION, || NOW + 10, |_| ())
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(decision(&ledger, false, EPOCH), without_marking, "{case}");
+            assert_eq!(decision(&ledger, true, EPOCH), Decision::Reviewed, "{case}");
+        };
+        let original_grant = observe_grant();
+        observe_ledger();
+
+        let original_rows: Vec<_> = {
+            let legacy = Connection::open(fixture.session_path()).unwrap();
+            LEGACY_AUTHORIZATION_TABLES
+                .into_iter()
+                .map(|table| (table, stored_rows(&legacy, table)))
+                .collect()
+        };
+        for _ in 0..2 {
+            fixture.stores(&KEY).enable_multi_mailbox(|| true).unwrap();
+            assert_eq!(observe_grant(), original_grant);
+            observe_ledger();
+
+            let database = Connection::open(fixture.session_path()).unwrap();
+            let rows = all_stored_rows(&database);
+            assert!(
+                rows.iter()
+                    .flatten()
+                    .any(|(_, value)| matches!(value, Blob(bytes) if bytes == &sealed)),
+                "the original ciphertext is absent from live SQLite rows"
+            );
+            for (table, originals) in &original_rows {
+                assert!(!originals.is_empty(), "empty legacy fixture table {table}");
+                for original in originals {
+                    assert!(
+                        rows.iter()
+                            .any(|row| original.iter().all(|value| row.contains(value))),
+                        "legacy authorization row values changed or disappeared from {table}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn enabling_multiple_mailboxes_refuses_bad_legacy_consent_without_writing() {
+    let valid = encrypt(saved_mail().to_string().as_bytes());
+    let malformed = encrypt(b"{");
+    let wrong_key = [0x19; 32];
+    for (case, sealed, key) in [
+        ("wrong mail key", valid.as_slice(), &wrong_key),
+        ("invalid authenticated consent", malformed.as_slice(), &KEY),
+        ("truncated consent", &valid[..27], &KEY),
+    ] {
+        let fixture = MigrationFixture::new(sealed);
+        let before = fs::read(fixture.session_path()).unwrap();
+        assert_rejected(&fixture.ledger(), key, case);
+        assert!(
+            fixture.stores(key).enable_multi_mailbox(|| true).is_err(),
+            "{case}"
+        );
+        assert_eq!(fs::read(fixture.session_path()).unwrap(), before, "{case}");
+        assert_rejected(&fixture.ledger(), key, case);
+        assert_existing_access(&fixture.ledger());
+    }
+}
+
+#[test]
+fn enabling_multiple_mailboxes_can_retry_after_sqlite_contention() {
+    let mut state = saved_mail();
+    state["readState"] = json!(true);
+    let fixture = MigrationFixture::new(&encrypt(state.to_string().as_bytes()));
+    let before = fs::read(fixture.session_path()).unwrap();
+    let reader = Connection::open(fixture.session_path()).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM session;")
+        .unwrap();
+    let busy = fixture.stores(&KEY).enable_multi_mailbox(|| true);
+    reader.execute_batch("ROLLBACK;").unwrap();
+    assert!(busy.is_err());
+    assert_eq!(fs::read(fixture.session_path()).unwrap(), before);
+    assert_eq!(decision(&fixture.ledger(), true, EPOCH), Decision::Reviewed);
+    fixture.stores(&KEY).enable_multi_mailbox(|| true).unwrap();
+    assert_eq!(decision(&fixture.ledger(), true, EPOCH), Decision::Reviewed);
+}
+
+#[test]
+fn enabling_multiple_mailboxes_rolls_back_when_the_installation_changes_before_commit() {
+    use ponsonby_mcp::grant_snapshot::GrantSetting;
+
+    let mut state = saved_mail();
+    state["readState"] = json!(true);
+    let fixture = MigrationFixture::new(&encrypt(state.to_string().as_bytes()));
+    let grants = fixture.grants();
+    let marking = grants
+        .preview(GrantSetting::ReadState, true, |_| Ok(()))
+        .unwrap();
+    grants.apply(&marking.token, |_| Ok(()), |_| ()).unwrap();
+    let observe_grant = || {
+        fixture
+            .grants()
+            .with_current(|snapshot| {
+                assert!(snapshot.permissions.can_change_read_state());
+                (
+                    snapshot.enrollment_id.to_owned(),
+                    snapshot.revision.to_owned(),
+                    snapshot.permissions.masks(),
+                    snapshot.permissions.can_open_body(),
+                )
+            })
+            .unwrap()
+    };
+    let observe_access = || {
+        let ledger = fixture.ledger();
+        assert_existing_access(&ledger);
+        assert_eq!(decision(&ledger, false, EPOCH), Decision::Baseline);
+        assert_eq!(decision(&ledger, true, EPOCH), Decision::Reviewed);
+    };
+    let original_grant = observe_grant();
+    observe_access();
+    let original_database = fs::read(fixture.session_path()).unwrap();
+
+    let guard_calls = Cell::new(0);
+    let attempt = fixture.stores(&KEY).enable_multi_mailbox(|| {
+        let previous = guard_calls.get();
+        guard_calls.set(previous + 1);
+        previous == 0
+    });
+    assert_eq!(
+        guard_calls.get(),
+        2,
+        "check entry and recheck before commit"
+    );
+    assert!(attempt.is_err(), "a stale installation was activated");
+    assert_eq!(fs::read(fixture.session_path()).unwrap(), original_database);
+    assert_eq!(observe_grant(), original_grant);
+    observe_access();
+
+    fixture.stores(&KEY).enable_multi_mailbox(|| true).unwrap();
+    assert_eq!(observe_grant(), original_grant);
+    observe_access();
+}

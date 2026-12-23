@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Storage for a single enrollment. A fresh initialization grants no
-//! permissions. An upgrade can only inspect existing, matching stores.
+//! permissions. Inspection and explicit mailbox expansion are separate.
 
 use std::path::Path;
 
@@ -61,6 +61,34 @@ impl EnrolledStores<'_> {
             Ok(())
         })?;
         self.verify()
+    }
+
+    /// Enable additional Mailcow logins on a stopped, single-mailbox
+    /// installation. Keep the original holder, grant anchor and issuance keys.
+    ///
+    /// Supply the same authenticated enrollment used for verification.
+    /// The guard must recheck its immutable inputs without re-entering
+    /// either store. A failed check under the write lock aborts the change.
+    pub fn enable_multi_mailbox(
+        &self,
+        is_current: impl Fn() -> bool,
+    ) -> Result<(), GrantUnavailable> {
+        if !crate::imap::mailbox_login(self.mailbox) {
+            return Err(GrantUnavailable);
+        }
+        let store = GrantStore::open(
+            self.state,
+            self.anchor,
+            self.uid,
+            self.grant_key,
+            self.grant_binding,
+        )?;
+        store.with_current(|_| {
+            store
+                .open_sign_in(self.sessions, self.uid, self.session_binding, self.mailbox)?
+                .enable_multi_mailbox(self.mail_key, is_current)
+                .map_err(|_| GrantUnavailable)
+        })?
     }
 
     /// Read-only, including when the source is incomplete or uses an

@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use ponsonby_mcp::grant_snapshot::{EnrolledStores, GrantSetting, GrantStore};
+use ponsonby_mcp::grant_snapshot::{EnrolledStores, GrantSetting, GrantStore, GrantUnavailable};
 use ponsonby_mcp::http::Listeners;
 use ponsonby_mcp::inbox_grants::InboxGrants;
 use ponsonby_mcp::session_ledger::SessionLedger;
@@ -201,6 +201,33 @@ impl BrowserFixture {
     }
 
     pub(super) async fn restart(&mut self) {
+        self.stop().await;
+        (self.mcp, self.issuer, self.listener) = start(&self.configuration).await;
+    }
+
+    pub(super) async fn enable_multi_mailbox(
+        &mut self,
+        mailbox: &str,
+    ) -> Result<(), GrantUnavailable> {
+        self.stop().await;
+        let root = &self.scratch.0;
+        let result = EnrolledStores {
+            state: &root.join("grant"),
+            anchor: &root.join("anchor"),
+            sessions: &root.join("session"),
+            uid: root.metadata().expect("fixture directory owner").uid(),
+            grant_key: &GRANT_KEY,
+            grant_binding: GRANT_BINDING,
+            session_binding: SESSION_BINDING,
+            mailbox,
+            mail_key: &MAIL_KEY,
+        }
+        .enable_multi_mailbox(|| true);
+        (self.mcp, self.issuer, self.listener) = start(&self.configuration).await;
+        result
+    }
+
+    async fn stop(&mut self) {
         self.listener.abort();
         assert!(
             (&mut self.listener)
@@ -208,7 +235,6 @@ impl BrowserFixture {
                 .expect_err("fixture listener aborted")
                 .is_cancelled()
         );
-        (self.mcp, self.issuer, self.listener) = start(&self.configuration).await;
     }
 
     pub(super) fn assert_no_imap(&self) {

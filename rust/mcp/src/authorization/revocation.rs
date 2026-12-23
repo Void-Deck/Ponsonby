@@ -49,34 +49,33 @@ impl Issuer<'_> {
         if now <= 0 {
             return RevocationReply::Unavailable;
         }
-        let outcome = if sessions.is_server() {
-            let Some(key) = account_key else {
-                return RevocationReply::Unavailable;
-            };
-            if is_refresh(&token) {
-                sessions.revoke_account_refresh(&token, key)
-            } else {
-                let Some((subject, access)) = self.verified_claims(&token, now, Purpose::Revoke)
-                else {
-                    return RevocationReply::Ok;
-                };
-                let Ok(outcome) = grants.with_current(|snapshot| {
-                    sessions.revoke_account_access(&access.id, snapshot.revision, &subject, key)
-                }) else {
-                    return RevocationReply::Unavailable;
-                };
-                outcome
+        use crate::stored_session::Principal;
+        let outcome = if is_refresh(&token) {
+            match sessions.uses_account_refresh(&token) {
+                Ok(false) => sessions.revoke_refresh(&token),
+                Ok(true) => {
+                    let Some(key) = account_key else {
+                        return RevocationReply::Unavailable;
+                    };
+                    sessions.revoke_account_refresh(&token, key)
+                }
+                Err(_) => return RevocationReply::Unavailable,
             }
-        } else if is_refresh(&token) {
-            sessions.revoke_refresh(&token)
         } else {
-            let Some(access) = self.signed_access(&token, now, Purpose::Revoke) else {
+            let Some((subject, access)) = self.verified_claims(&token, now, Purpose::Revoke) else {
+                return RevocationReply::Ok;
+            };
+            let Some(principal) = self.principal(sessions, &subject) else {
                 return RevocationReply::Ok;
             };
             // Take the grant lock before the session lock, as on disclosure.
-            let Ok(outcome) = grants
-                .with_current(|snapshot| sessions.revoke_access(&access.id, snapshot.revision))
-            else {
+            let Ok(outcome) = grants.with_current(|snapshot| match principal {
+                Principal::Account => {
+                    let key = account_key.ok_or(crate::session_ledger::LedgerUnavailable)?;
+                    sessions.revoke_account_access(&access.id, snapshot.revision, &subject, key)
+                }
+                Principal::Holder => sessions.revoke_access(&access.id, snapshot.revision),
+            }) else {
                 return RevocationReply::Unavailable;
             };
             outcome
