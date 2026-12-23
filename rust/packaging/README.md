@@ -123,6 +123,16 @@ changes before recovery.
 
 ### Rehearse without a real mailbox
 
+To check both published images, use the [rc.1 to rc.3 rehearsal](../../tests/installed_upgrade/README.md).
+It signs in a fictional mailbox on rc.1 and tests its access token, refresh
+token and message reference after migration and after offline rollback.
+It also checks that a second mailbox can connect only after activation
+and cannot read the first mailbox's messages. The
+[GitHub-hosted workflow](../../.github/workflows/upgrade.yml) pins both
+public image digests and runs with read-only repository access.
+
+To check a local build, use the shorter enrollment test below.
+
 Run as a non-root Docker user on Linux AMD64 after building the candidate.
 The test initializes fictional storage with the published rc.1 image,
 sets nonempty grants, migrates twice and restores the offline backup.
