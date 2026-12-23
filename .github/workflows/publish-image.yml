@@ -59,12 +59,12 @@ jobs:
         shell: bash
         run: |
           stage="$RUNNER_TEMP/ponsonby"
-          export DOCKER_CONFIG="$stage/anonymous"
-          mkdir -m 700 "$DOCKER_CONFIG"
           digest="$(sha256sum "$stage/image/manifest.json" | cut -d' ' -f1)"
           pin="ghcr.io/void-deck/ponsonby-server@sha256:$digest"
-          docker pull --platform linux/amd64 "$pin"
-          test "$(docker image inspect --format '{{.Id}}' "$pin")" = "$(cat "$stage/image-id")"
+          # Pull into an empty directory so the build daemon cannot supply cached layers.
+          mkdir -m 700 "$stage/anonymous"
+          skopeo copy --src-no-creds --preserve-digests "docker://$pin" "dir:$stage/anonymous"
+          cmp "$stage/image/manifest.json" "$stage/anonymous/manifest.json"
           echo "Anonymous development image pull verified." >> "$GITHUB_STEP_SUMMARY"
           printf '\n```sh\ndocker pull --platform linux/amd64 %s\n```\n' "$pin" >> "$GITHUB_STEP_SUMMARY"
       - name: Remove the staged files

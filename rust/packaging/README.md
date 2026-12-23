@@ -172,7 +172,11 @@ Confirm `linux/amd64` and the full expected commit before using that pin.
 For a new installation, check out the same commit and follow
 [first-time setup](../../deploy/first_install/README.md).
 
-### Testing an existing multi-mailbox rc.3 installation
+### Testing rc.3 after a single-mailbox migration
+
+This rehearsal covers a server that enabled additional mailboxes on an
+existing enrollment. A fresh server-wide rc.3 installation uses a different
+session layout. Its upgrade and rollback still need a separate rehearsal.
 
 1. Review the [operator limits and storage](../../deploy/first_install/permissions.md#existing-installations).
    Use the original Compose directory, project name, environment and overrides
@@ -196,8 +200,11 @@ For a new installation, check out the same commit and follow
    change to mounts, permissions or identities. Run `docker compose up -d --wait`.
 4. Verify the anonymous MCP HTTP 401 challenge and both OAuth discovery
    documents. Check existing connections before reconnecting. Existing
-   tokens retain their permissions.
-   Test distinct new choices on **Allow access** with fictional records.
+   tokens retain their permissions. Test distinct choices on **Allow access**
+   with fictional records. Compare the offers to the saved limits. INBOX
+   search and read status require those permissions to be enabled already.
+   Folder, draft and calendar choices also depend on the installed policies
+   and eligible resources. Record missing options separately from the image test.
 
 **Rollback requires the stopped backup.** A larger approval can upgrade the
 session database beyond what rc.3 can read. Stop the services, isolate client
@@ -213,10 +220,13 @@ publisher each test their own staged image. Both run
 [`Scripts/check-image-upgrade`](../../Scripts/check-image-upgrade) with its
 local image ID as the only argument. The script extracts the packaged
 executables from pinned rc.3 and the candidate. It runs them on the Linux
-runner with disposable mail and calendar providers, including a two-mailbox
-upgrade and offline rollback. It does not contact a live Mailcow server.
+runner with disposable mail and calendar providers. The rehearsal opens
+the migrated two-mailbox fixture directly, expands its test permissions,
+then restores its stopped backup on rc.3. It does not exercise a live
+Mailcow server or restore production Docker volumes.
 The publishing job compares the remote manifest by tag and digest with its
-tested export, then pulls by digest anonymously and verifies the image ID.
+tested export, then pulls by digest without credentials into an empty
+directory and compares the downloaded manifest with the original.
 No image moves between jobs. Never overwrite a mismatched tag.
 
 ## Versioned images

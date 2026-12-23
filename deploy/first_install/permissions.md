@@ -46,10 +46,17 @@ and both task volumes. Keep the previous image and Compose files. Restore
 a consistent set for offline rollback. A stale backup can revive old grants
 and sessions. Review access before reconnecting clients.
 
-The operator’s inbox limits apply to all accounts. A migrated original
-mailbox retains its original folder choices. Additional accounts do not
-inherit its folders or its consent. To offer private IMAP folders to other
-accounts, install a private service-owned file at
+The operator’s inbox limits apply to all accounts. An image upgrade keeps
+these limits. Check `owner inbox-access --status` for `searchFields` and
+`fullTextSearch`. Missing fields mean that form of search is off. Check
+`owner inbox-read-state status` for `readState`. These commands report
+the limits. The installed owner profile has no command to raise them.
+Leave disabled options off during an upgrade. Never edit the grant files directly.
+
+A migrated original mailbox retains its original folder choices.
+Additional accounts do not inherit its folders or its consent.
+To offer private IMAP folders to other accounts, install a private
+service-owned file at
 `config/account-mail-policy.json` in the configuration volume. For example
 
 ```json

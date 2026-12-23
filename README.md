@@ -62,7 +62,8 @@ and tests. You do not need a mail server, Docker or a model API key.
 To test the latest mailbox permissions, choose a successful **Publish
 Docker image** run for the intended `main` commit. Use the digest in its
 summary. [Development builds and rollback](rust/packaging/README.md#development-images)
-cover existing rc.3 installations. Development builds do not create releases.
+cover rc.3 servers migrated from a single mailbox. Development builds
+do not create releases.
 
 For the earlier Linux AMD64 preview, pull rc.3 without signing in to GitHub.
 
