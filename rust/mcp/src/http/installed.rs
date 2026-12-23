@@ -221,7 +221,7 @@ pub fn enable_multi_mailbox(root: &Path, uid: u32) -> Option<()> {
         mail_key: &settings.mail_key,
     };
     stores
-        .enable_multi_mailbox_if_current(|| current.verify().is_some())
+        .enable_multi_mailbox(|| current.verify().is_some())
         .ok()?;
     stores.verify().ok()?;
     check_calendar(root, &settings, calendar.as_ref())?;

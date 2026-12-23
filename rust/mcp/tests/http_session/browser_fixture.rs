@@ -222,7 +222,7 @@ impl BrowserFixture {
             mailbox,
             mail_key: &MAIL_KEY,
         }
-        .enable_multi_mailbox();
+        .enable_multi_mailbox(|| true);
         (self.mcp, self.issuer, self.listener) = start(&self.configuration).await;
         result
     }

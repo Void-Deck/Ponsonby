@@ -112,7 +112,8 @@ private. Skip the first-install wizard.
 
 Before reopening traffic, stop all services, restore the previous Compose
 files and image pin, and restore the complete pre-upgrade `sessions` contents
-with their original ownership and modes. Keep all other original volumes,
+with their original ownership and modes. Compare the restored file list
+and checksums with the offline backup. Keep all other original volumes,
 including the grant and anchor files, in place. Verify the previous
 `owner verify-upgrade`, permissions and doctor results before restarting.
 The older image cannot read the expanded ledger. Once clients have used the

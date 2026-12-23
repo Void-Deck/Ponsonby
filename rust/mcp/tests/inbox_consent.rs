@@ -980,7 +980,7 @@ fn enabling_multiple_mailboxes_keeps_active_legacy_consent_and_grants() {
                 .collect()
         };
         for _ in 0..2 {
-            fixture.stores(&KEY).enable_multi_mailbox().unwrap();
+            fixture.stores(&KEY).enable_multi_mailbox(|| true).unwrap();
             assert_eq!(observe_grant(), original_grant);
             observe_ledger();
 
@@ -1020,7 +1020,7 @@ fn enabling_multiple_mailboxes_refuses_bad_legacy_consent_without_writing() {
         let before = fs::read(fixture.session_path()).unwrap();
         assert_rejected(&fixture.ledger(), key, case);
         assert!(
-            fixture.stores(key).enable_multi_mailbox().is_err(),
+            fixture.stores(key).enable_multi_mailbox(|| true).is_err(),
             "{case}"
         );
         assert_eq!(fs::read(fixture.session_path()).unwrap(), before, "{case}");
@@ -1039,11 +1039,68 @@ fn enabling_multiple_mailboxes_can_retry_after_sqlite_contention() {
     reader
         .execute_batch("BEGIN; SELECT count(*) FROM session;")
         .unwrap();
-    let busy = fixture.stores(&KEY).enable_multi_mailbox();
+    let busy = fixture.stores(&KEY).enable_multi_mailbox(|| true);
     reader.execute_batch("ROLLBACK;").unwrap();
     assert!(busy.is_err());
     assert_eq!(fs::read(fixture.session_path()).unwrap(), before);
     assert_eq!(decision(&fixture.ledger(), true, EPOCH), Decision::Reviewed);
-    fixture.stores(&KEY).enable_multi_mailbox().unwrap();
+    fixture.stores(&KEY).enable_multi_mailbox(|| true).unwrap();
     assert_eq!(decision(&fixture.ledger(), true, EPOCH), Decision::Reviewed);
+}
+
+#[test]
+fn enabling_multiple_mailboxes_rolls_back_when_the_installation_changes_before_commit() {
+    use ponsonby_mcp::grant_snapshot::GrantSetting;
+
+    let mut state = saved_mail();
+    state["readState"] = json!(true);
+    let fixture = MigrationFixture::new(&encrypt(state.to_string().as_bytes()));
+    let grants = fixture.grants();
+    let marking = grants
+        .preview(GrantSetting::ReadState, true, |_| Ok(()))
+        .unwrap();
+    grants.apply(&marking.token, |_| Ok(()), |_| ()).unwrap();
+    let observe_grant = || {
+        fixture
+            .grants()
+            .with_current(|snapshot| {
+                assert!(snapshot.permissions.can_change_read_state());
+                (
+                    snapshot.enrollment_id.to_owned(),
+                    snapshot.revision.to_owned(),
+                    snapshot.permissions.masks(),
+                    snapshot.permissions.can_open_body(),
+                )
+            })
+            .unwrap()
+    };
+    let observe_access = || {
+        let ledger = fixture.ledger();
+        assert_existing_access(&ledger);
+        assert_eq!(decision(&ledger, false, EPOCH), Decision::Baseline);
+        assert_eq!(decision(&ledger, true, EPOCH), Decision::Reviewed);
+    };
+    let original_grant = observe_grant();
+    observe_access();
+    let original_database = fs::read(fixture.session_path()).unwrap();
+
+    let guard_calls = Cell::new(0);
+    let attempt = fixture.stores(&KEY).enable_multi_mailbox(|| {
+        let previous = guard_calls.get();
+        guard_calls.set(previous + 1);
+        previous == 0
+    });
+    assert_eq!(
+        guard_calls.get(),
+        2,
+        "check entry and recheck before commit"
+    );
+    assert!(attempt.is_err(), "a stale installation was activated");
+    assert_eq!(fs::read(fixture.session_path()).unwrap(), original_database);
+    assert_eq!(observe_grant(), original_grant);
+    observe_access();
+
+    fixture.stores(&KEY).enable_multi_mailbox(|| true).unwrap();
+    assert_eq!(observe_grant(), original_grant);
+    observe_access();
 }

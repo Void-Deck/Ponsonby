@@ -65,11 +65,11 @@ impl EnrolledStores<'_> {
 
     /// Enable additional Mailcow logins on a stopped, single-mailbox
     /// installation. Keep the original holder, grant anchor and issuance keys.
-    pub fn enable_multi_mailbox(&self) -> Result<(), GrantUnavailable> {
-        self.enable_multi_mailbox_if_current(|| true)
-    }
-
-    pub(crate) fn enable_multi_mailbox_if_current(
+    ///
+    /// Supply the same authenticated enrollment used for verification.
+    /// The guard must recheck its immutable inputs without re-entering
+    /// either store. A failed check under the write lock aborts the change.
+    pub fn enable_multi_mailbox(
         &self,
         is_current: impl Fn() -> bool,
     ) -> Result<(), GrantUnavailable> {
