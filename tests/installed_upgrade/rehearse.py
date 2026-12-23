@@ -21,7 +21,7 @@ from uuid import uuid4
 SOURCE = Path(__file__).resolve().parent
 sys.path.insert(0, str(SOURCE))
 
-from protocol import HOLDER, MAILCOW, OTHER, TOOLS, Reader, RehearsalError, SyntheticPeers, require
+from protocol import ConsentFlow, HOLDER, MAILCOW, OTHER, TOOLS, Reader, RehearsalError, SyntheticPeers, require
 
 WORK_DATA = "/var/lib/ponsonby"
 STAGE = "/opt/ponsonby/ponsonby-stage"
@@ -261,7 +261,7 @@ def run_rehearsal(options, work, fixture):
         ensure_access(runtime, candidate, granted)
         with runtime.listening(candidate):
             verify_holder(reader, original.access, original_reference)
-            reader.connect(OTHER, refused=True)
+            reader.connect(OTHER, flow=ConsentFlow.REFUSED_MAILBOX)
         print("PASS candidate before activation reused the original bearer and refused the second mailbox", flush=True)
 
         before_activation = fixture.snapshot(sessions)
@@ -275,11 +275,19 @@ def run_rehearsal(options, work, fixture):
 
         with runtime.listening(candidate):
             verify_holder(reader, original.access, original_reference)
-            other_session = reader.connect(OTHER, additional=True)
+            other_session = reader.connect(OTHER, flow=ConsentFlow.LIST_ONLY)
             require(other_session.access != original.access, "second mailbox did not receive a distinct bearer")
             reader.check_tools(other_session.access, frozenset({"list_messages"}))
             other_reference = reader.list_message(other_session.access, OTHER)
             require(other_reference != original_reference, "different mailboxes reused a message reference")
+            reader.denied_body(other_session.access, original_reference)
+            reader.denied_body(other_session.access, other_reference)
+            other_body_session = reader.connect(OTHER, flow=ConsentFlow.RECONNECT_FOR_BODY)
+            require(other_body_session.access not in {original.access, other_session.access},
+                    "secondary reconnect did not issue a distinct bearer")
+            reader.check_tools(other_body_session.access, TOOLS)
+            reader.message_body(other_body_session.access, other_reference, OTHER)
+            reader.denied_body(other_body_session.access, original_reference)
             reader.denied_body(original.access, other_reference)
             reader.message_body(original.access, original_reference, HOLDER)
             verify_holder(reader, reader.refresh(original).access, original_reference)
@@ -297,6 +305,7 @@ def run_rehearsal(options, work, fixture):
         with runtime.listening(previous):
             verify_holder(reader, original.access, original_reference)
             reader.rpc(other_session.access, "tools/list", status=401)
+            reader.rpc(other_body_session.access, "tools/list", status=401)
             verify_holder(reader, reader.refresh(original).access, original_reference)
     print("PASS rollback restored all sessions files, original access, refresh, reference and grant revision", flush=True)
 

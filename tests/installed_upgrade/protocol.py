@@ -3,6 +3,7 @@
 from base64 import b64encode, urlsafe_b64encode
 from collections import namedtuple
 from contextlib import contextmanager
+from enum import Enum, auto
 from hashlib import sha256
 from hmac import compare_digest
 from html.parser import HTMLParser
@@ -29,11 +30,20 @@ HOLDER = Account("reader@example.test", "fictional-legacy-imap-password",
 OTHER = Account("bob-fixture@example.test", "app-credential-bob-fictional",
                 "Fictional paper telescope", "The fictional paper telescope is complete.")
 TOOLS = frozenset({"get_message", "list_messages"})
+MESSAGE_SEQUENCE = 1
+MESSAGE_UID = 707
 MAX_HTTP = 65536
 
 
 class RehearsalError(Exception):
     """An operator-safe stage and failure reason."""
+
+
+class ConsentFlow(Enum):
+    HOLDER = auto()
+    REFUSED_MAILBOX = auto()
+    LIST_ONLY = auto()
+    RECONNECT_FOR_BODY = auto()
 
 
 def require(condition, reason):
@@ -124,9 +134,9 @@ class Consent(HTMLParser):
         if tag == "input":
             self.fields.append(dict(attributes))
 
-    def has_password(self):
-        return any(field.get("name") == "password" and field.get("type") == "password"
-                   and "disabled" not in field for field in self.fields)
+    def password_fields(self):
+        return [field for field in self.fields if field.get("name") == "password" and
+                field.get("type") == "password" and "disabled" not in field]
 
 
 class SyntheticPeers:
@@ -136,6 +146,7 @@ class SyntheticPeers:
         self.pending_profile = None
         self.events = []
         self.errors = []
+        self.imap_connections = 0
 
     @contextmanager
     def serve(self, directory):
@@ -149,7 +160,7 @@ class SyntheticPeers:
                 listener.bind(str(directory / (name + ".sock")))
                 listener.listen(4)
                 listener.settimeout(0.2)
-                worker = threading.Thread(target=self.accept, args=(listener, protocol, stop), daemon=True)
+                worker = threading.Thread(target=self.accept, args=(listener, name, protocol, stop), daemon=True)
                 worker.start()
                 workers.append(worker)
             yield self
@@ -162,7 +173,7 @@ class SyntheticPeers:
             require(not any(worker.is_alive() for worker in workers), "synthetic peer did not stop")
             require(not self.errors, self.errors[0] if self.errors else "synthetic peer failed")
 
-    def accept(self, listener, protocol, stop):
+    def accept(self, listener, name, protocol, stop):
         while not stop.is_set():
             try:
                 connection, _ = listener.accept()
@@ -171,6 +182,8 @@ class SyntheticPeers:
             except OSError as error:
                 self.errors.append(f"synthetic peer accept failed ({type(error).__name__})")
                 return
+            if name == "imaps":
+                self.imap_connections += 1
             with connection:
                 connection.settimeout(5)
                 try:
@@ -265,10 +278,11 @@ class SyntheticPeers:
                     selected = True
                     self.events.append(("imap-examine", account.address))
                     reply = ("* FLAGS (\\Seen)\r\n* 1 EXISTS\r\n* 0 RECENT\r\n"
-                             "* OK [UIDVALIDITY 303] identity\r\n* OK [UIDNEXT 708] next message\r\n"
+                             f"* OK [UIDVALIDITY 303] identity\r\n* OK [UIDNEXT {MESSAGE_UID + 1}] next message\r\n"
                              f"{tag} OK [READ-ONLY] EXAMINE\r\n")
                 elif selected and (verb == "SEARCH" or argument.upper().startswith("SEARCH ") and verb == "UID"):
-                    reply = f"* SEARCH {707 if verb == 'UID' else 1}\r\n{tag} OK SEARCH\r\n"
+                    number = MESSAGE_UID if verb == "UID" else MESSAGE_SEQUENCE
+                    reply = f"* SEARCH {number}\r\n{tag} OK SEARCH\r\n"
                 elif selected and (verb == "FETCH" or argument.upper().startswith("FETCH ") and verb == "UID"):
                     reply = self.fetch(account, tag, verb, argument.upper())
                 elif verb == "NOOP" and account is not None:
@@ -283,10 +297,13 @@ class SyntheticPeers:
 
     def fetch(self, account, tag, verb, argument):
         fields = argument.removeprefix("FETCH ") if verb == "UID" else argument
-        _, items = fields.split(" ", 1)
+        selector, items = fields.split(" ", 1)
+        number = MESSAGE_UID if verb == "UID" else MESSAGE_SEQUENCE
+        if selector not in {str(number), f"{number}:{number}"}:
+            return f"{tag} OK FETCH\r\n"
         items = items.removeprefix("(").removesuffix(")").removeprefix("UID ").removesuffix(" UID")
         if items == "UID":
-            return f"* 1 FETCH (UID 707)\r\n{tag} OK FETCH\r\n"
+            return f"* {MESSAGE_SEQUENCE} FETCH (UID {MESSAGE_UID})\r\n{tag} OK FETCH\r\n"
         match = re.fullmatch(r"BODY\.PEEK\[([^\]]*)\](?:<0\.\d+>)?", items)
         require(match is not None, "synthetic IMAP expected a read-only BODY.PEEK fetch")
         section = match[1]
@@ -301,7 +318,8 @@ class SyntheticPeers:
         else:
             raise RehearsalError("synthetic IMAP requested an unexpected message section")
         origin = "<0>" if "<0." in items else ""
-        return f"* 1 FETCH (UID 707 BODY[{section}]{origin} {{{len(literal)}}}\r\n{literal})\r\n{tag} OK FETCH\r\n"
+        return (f"* {MESSAGE_SEQUENCE} FETCH (UID {MESSAGE_UID} BODY[{section}]{origin} {{{len(literal)}}}\r\n"
+                f"{literal})\r\n{tag} OK FETCH\r\n")
 
     def checked_events(self, start):
         require(not self.errors, self.errors[0] if self.errors else "synthetic peer failed")
@@ -316,7 +334,7 @@ class Reader:
         self.client_secret = client_secret
         self.peers = peers
 
-    def connect(self, account, *, additional=False, refused=False):
+    def connect(self, account, *, flow=ConsentFlow.HOLDER):
         begin_at = len(self.peers.events)
         verifier = secrets.token_urlsafe(48)
         state = secrets.token_urlsafe(24)
@@ -339,7 +357,7 @@ class Reader:
                                         headers={"Cookie": cookie(headers)})
         upstream = [("upstream-token", account.address), ("upstream-profile", account.address)]
         require(self.peers.checked_events(begin_at) == upstream, "callback did not verify the synthetic upstream profile")
-        if refused:
+        if flow is ConsentFlow.REFUSED_MAILBOX:
             location = headers.get("Location")
             require((200 <= status < 500) and
                     (not location or "code" not in parse_qs(urlsplit(location).query)),
@@ -350,13 +368,19 @@ class Reader:
             return None
         require(status == 200 and account.address.encode("ascii") in page, "mailbox consent page was unavailable")
         controls = Consent(page)
-        require(controls.has_password() == additional, "consent password entry differs from the enrolled account")
+        password_fields = controls.password_fields()
         fields = {"decision": "allow", "state": controls.hidden("state"), "csrf": controls.hidden("csrf")}
-        if additional:
+        if flow is ConsentFlow.LIST_ONLY:
+            require(len(password_fields) == 1, "initial secondary consent needs one password field")
             fields.update(listing="on", password=account.password)
+        elif flow is ConsentFlow.RECONNECT_FOR_BODY:
+            require(all("required" not in field for field in password_fields), "reconnect required a new password")
+            fields.update(listing="on", body="on")
+        else:
+            require(not password_fields, "enrolled holder consent offered a password field")
         status, headers, _ = request(self.issuer, "POST", "/authorize",
                                      headers={"Origin": ISSUER, "Cookie": cookie(headers)}, form=fields)
-        expected_events = upstream + ([("imap-login", account.address)] if additional else [])
+        expected_events = upstream if flow is ConsentFlow.HOLDER else upstream + [("imap-login", account.address)]
         require(self.peers.checked_events(begin_at) == expected_events, "consent did not follow the expected IMAP policy")
         query = redirect(status, headers, REDIRECT)
         require(form_query(query, "state") == state, "client OAuth state did not round trip")
@@ -447,7 +471,9 @@ class Reader:
 
     def denied_body(self, token, reference):
         start = len(self.peers.events)
+        connections = self.peers.imap_connections
         result = self.rpc(token, "tools/call", {"name": "get_message", "arguments": {"reference": reference}})
         require(result == {"isError": True, "content": [{"type": "text", "text": "Message unavailable."}]},
-                "reader did not refuse a reference to another mailbox")
-        require(self.peers.checked_events(start) == [], "denied cross-mailbox reference contacted IMAP")
+                "reader did not deny the message body")
+        require(self.peers.checked_events(start) == [] and self.peers.imap_connections == connections,
+                "denied message body contacted IMAP")

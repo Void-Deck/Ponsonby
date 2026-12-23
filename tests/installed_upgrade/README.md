@@ -36,8 +36,10 @@ activation, then on rc.1 after restoring the complete backup. The
 original refresh token issues a successor that can read the same
 reference after activation and again after rollback. The test checks
 the grant revision and permissions throughout. The second mailbox is
-refused before activation, reads its own inbox after activation and
-loses access after rollback.
+refused before activation. After activation it can list its own inbox
+and can read its earlier message reference only after granting body
+access. Both mailboxes are denied access to each other's references.
+Both sessions for the second mailbox are rejected after rollback.
 
 For supplementary native evidence, use `--native` and pass the absolute
 paths of the compiled stage executables as `--previous` and `--candidate`.
