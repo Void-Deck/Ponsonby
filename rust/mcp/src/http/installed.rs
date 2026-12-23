@@ -19,7 +19,7 @@ use tokio::{net::UnixStream, task, time::timeout};
 use super::calendar::setup::Setup;
 use super::{Endpoint, Imaps, Listeners, Outbox, Settings, SigningKey, dispatch::Registration};
 use crate::{
-    grant_snapshot::{GrantStore, InboxSnapshot, installed},
+    grant_snapshot::{EnrolledStores, GrantStore, InboxSnapshot, InstallationIdentity, installed},
     imap,
     mailcow_https::Origin,
     session_ledger::SERVER_HOLDER,
@@ -34,7 +34,15 @@ fn trust(pem: &[u8]) -> Option<RootCertStore> {
 }
 
 fn reader(root: &Path, uid: u32, roots: RootCertStore) -> Option<(Settings, installed::Files)> {
-    let (id, files) = installed::load(root, uid).ok()?;
+    configured_reader(root, uid, roots, installed::load(root, uid).ok()?)
+}
+
+fn configured_reader(
+    root: &Path,
+    uid: u32,
+    roots: RootCertStore,
+    (id, files): (InstallationIdentity, installed::Files),
+) -> Option<(Settings, installed::Files)> {
     let binding = id.bindings()?;
     let [client, mailcow, password] = files.credentials()?;
     let server_wide = id.is_server_wide();
@@ -188,6 +196,36 @@ pub fn inspect_installed<T>(
     check_calendar(root, &settings, calendar.as_ref())?;
     current.verify()?;
     Some(result)
+}
+
+/// Offline operator opt-in. The sole writable enrollment store is the
+/// session ledger. Recheck the immutable configuration inside its transaction.
+pub fn enable_multi_mailbox(root: &Path, uid: u32) -> Option<()> {
+    let enrollment = installed::load(root, uid).ok()?;
+    let (id, _) = &enrollment;
+    if id.is_server_wide() || id.mailbox() != id.mailcow_owner() {
+        return None;
+    }
+    let (settings, files) = configured_reader(root, uid, RootCertStore::empty(), enrollment)?;
+    let current = installed::Current::pin(root, uid, &files)?;
+    let calendar = calendar_setup(root, &settings)?;
+    let stores = EnrolledStores {
+        state: &settings.grant_dir,
+        anchor: &settings.anchor_dir,
+        sessions: &settings.session_dir,
+        uid,
+        grant_key: &settings.grant_key,
+        grant_binding: &settings.binding,
+        session_binding: &settings.session_binding,
+        mailbox: &settings.mailbox,
+        mail_key: &settings.mail_key,
+    };
+    stores
+        .enable_multi_mailbox_if_current(|| current.verify().is_some())
+        .ok()?;
+    stores.verify().ok()?;
+    check_calendar(root, &settings, calendar.as_ref())?;
+    current.verify()
 }
 
 /// Withdraw current sessions and pending sign-ins for a direct installation.

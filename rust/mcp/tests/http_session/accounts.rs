@@ -14,6 +14,9 @@ use super::browser::{
 use super::browser_fixture::{BrowserFixture, ISSUER, REDIRECT};
 use super::client::{Response, call, discover, receive, rpc, tool_names};
 
+#[path = "migration.rs"]
+mod migration;
+
 const LISTING: &[&str] = &["list_messages"];
 const BODY: &[&str] = &["get_message"];
 const LISTING_AND_BODY: &[&str] = &["get_message", "list_messages"];

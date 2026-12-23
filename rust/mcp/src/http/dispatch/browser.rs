@@ -225,7 +225,7 @@ impl Endpoint {
                     content_types: &[one(headers, header::CONTENT_TYPE)?],
                     body: &bytes,
                 };
-                if self.sessions.is_server() {
+                if self.uses_account_review(reg, &post)? {
                     let reply = self.account_consent(reg, post, send)?;
                     return send.try_send(reply).map_err(|_| Unavailable);
                 }
@@ -420,7 +420,7 @@ impl Endpoint {
             state,
             token: matching_cookie(state, cookies).ok_or(Invalid)?,
         };
-        if self.sessions.is_server() {
+        let account = if self.sessions.accepts_accounts() {
             let mailbox = match tokio::runtime::Handle::current()
                 .block_on(provider.active_mailbox(&code, &verifier))
             {
@@ -428,6 +428,18 @@ impl Endpoint {
                 Ok(None) => return denied("access_denied"),
                 Ok(Some(mailbox)) => mailbox,
             };
+            (!mailbox.eq_ignore_ascii_case(&self.config.mailbox)).then_some(mailbox)
+        } else {
+            match tokio::runtime::Handle::current()
+                .block_on(provider.matches_holder(&code, &verifier))
+            {
+                Err(_) => return denied("temporarily_unavailable"),
+                Ok(false) => return denied("access_denied"),
+                Ok(true) => {}
+            }
+            None
+        };
+        if let Some(mailbox) = account {
             let _writer = self.issuer_writer.lock().map_err(|_| Unavailable)?;
             if !reply_open(send) {
                 return Err(Unavailable);
@@ -455,12 +467,6 @@ impl Endpoint {
                     )
                 })
                 .map_err(|_| Unavailable)?;
-        }
-        match tokio::runtime::Handle::current().block_on(provider.matches_holder(&code, &verifier))
-        {
-            Err(_) => return denied("temporarily_unavailable"),
-            Ok(false) => return denied("access_denied"),
-            Ok(true) => {}
         }
         let calendar_current = || {
             self.calendar_probe(reg, send, |connection| {

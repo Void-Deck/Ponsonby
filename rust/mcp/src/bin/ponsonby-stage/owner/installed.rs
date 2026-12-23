@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Offline diagnostics on a stopped installation. Keep the accepted commands
+//! Offline operations on a stopped installation. Keep the accepted commands
 //! separate from the mutable operator profile, even when storage is writable.
 
 use std::{ffi::OsString, path::PathBuf};
 
 use ponsonby_mcp::{
     grant_snapshot::InboxSnapshot,
-    http::{InstalledRoute, inspect_installed},
+    http::{InstalledRoute, enable_multi_mailbox, inspect_installed},
 };
 use serde::Serialize;
 
@@ -77,8 +77,12 @@ pub(crate) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), &'stat
         .map(|arg| arg.to_str())
         .collect::<Option<Vec<_>>>()
         .ok_or(REFUSED)?;
-    let check = Check::parse(&words).ok_or(REFUSED)?;
     let uid = owner_uid().map_err(|_| REFUSED)?;
+    if words == ["enable-multi-mailbox"] {
+        enable_multi_mailbox(&root, uid).ok_or(REFUSED)?;
+        return write_reply(br#"{"status":"multi-mailbox-enabled"}"#.to_vec()).map_err(|_| REFUSED);
+    }
+    let check = Check::parse(&words).ok_or(REFUSED)?;
     let output = inspect_installed(&root, uid, |snapshot, route| check.encode(snapshot, route))
         .ok_or(REFUSED)?
         .map_err(|_| REFUSED)?;

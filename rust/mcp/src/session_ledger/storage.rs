@@ -2,17 +2,27 @@
 
 use std::{
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
 
 use rusqlite::{Connection, Error, ErrorCode, Transaction, TransactionBehavior};
 
-use super::{LedgerUnavailable, hash_fields};
+use super::{LedgerUnavailable, accounts, hash_fields, mail_consent};
 use crate::{
     private_storage::{Database, DatabaseFile, LOCK_WAIT, Unavailable},
     request_budget,
 };
+
+const MAILBOX_SCHEMA: i64 = 3;
+const SERVER_SCHEMA: i64 = 4;
+pub(super) const MIXED_SCHEMA: i64 = 5;
+
+pub(super) fn has_mixed_schema(db: &Connection) -> Result<bool, LedgerUnavailable> {
+    let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    Ok(version == MIXED_SCHEMA)
+}
 
 pub(super) fn require_active_request() -> Result<(), LedgerUnavailable> {
     request_budget::is_active()
@@ -52,7 +62,24 @@ impl From<Unavailable> for LedgerUnavailable {
 pub(super) struct LedgerFile {
     database: DatabaseFile,
     installed: Option<crate::grant_snapshot::installed::Current>,
-    server: bool,
+    profile: Profile,
+}
+
+enum Profile {
+    Mailbox { migrated: AtomicBool },
+    Server,
+}
+
+impl Profile {
+    fn supports(&self, version: i64) -> bool {
+        match self {
+            Self::Mailbox { migrated } if migrated.load(Ordering::Acquire) => {
+                version == MIXED_SCHEMA
+            }
+            Self::Mailbox { .. } => (1..=MAILBOX_SCHEMA).contains(&version),
+            Self::Server => version == SERVER_SCHEMA,
+        }
+    }
 }
 
 impl super::SessionLedger {
@@ -63,6 +90,50 @@ impl super::SessionLedger {
     pub(crate) fn verify_installation(&self) -> Result<(), LedgerUnavailable> {
         self.file.verify_installation()
     }
+
+    /// Enable the mixed profile while the owner holds the grant read lock.
+    /// Preserve the entire mailbox ledger and verify both consent records
+    /// before publishing the new profile in memory.
+    pub(crate) fn enable_multi_mailbox(
+        &self,
+        mail_key: &[u8; 32],
+        is_current: impl Fn() -> bool,
+    ) -> Result<(), LedgerUnavailable> {
+        let Profile::Mailbox { migrated } = &self.file.profile else {
+            return Err(LedgerUnavailable);
+        };
+        self.file.write_in(
+            &self.holder,
+            |version| matches!(version, MAILBOX_SCHEMA | MIXED_SCHEMA),
+            || false,
+            |transaction, version| {
+                if !is_current() {
+                    return Err(LedgerUnavailable);
+                }
+                check_integrity(transaction)?;
+                mail_consent::read(transaction, mail_key)?.ok_or(LedgerUnavailable)?;
+                if version == MAILBOX_SCHEMA {
+                    transaction.execute_batch(include_str!("accounts/migrate.sql"))?;
+                    transaction.execute_batch(include_str!("accounts/tables.sql"))?;
+                    let tag = accounts::installation_tag(&self.holder, mail_key)?;
+                    transaction.execute(
+                        "INSERT INTO account_installation VALUES (1, ?)",
+                        [tag.as_ref()],
+                    )?;
+                    if check_schema(transaction)? != MIXED_SCHEMA {
+                        return Err(LedgerUnavailable);
+                    }
+                }
+                accounts::verify(transaction, &self.holder, mail_key)?;
+                if !is_current() {
+                    return Err(LedgerUnavailable);
+                }
+                Ok(())
+            },
+        )?;
+        migrated.store(true, Ordering::Release);
+        Ok(())
+    }
 }
 
 impl LedgerFile {
@@ -72,28 +143,40 @@ impl LedgerFile {
         holder: &str,
         server: bool,
     ) -> Result<Self, LedgerUnavailable> {
-        let ledger = Self {
+        let mut ledger = Self {
             database: DatabaseFile::open(directory, owner_uid, Database::SignIn)?,
             installed: None,
-            server,
+            profile: if server {
+                Profile::Server
+            } else {
+                Profile::Mailbox {
+                    migrated: AtomicBool::new(false),
+                }
+            },
         };
-        ledger.read(holder, |transaction| {
-            let check: String =
-                transaction.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
-            if check != "ok"
-                || transaction
-                    .prepare("PRAGMA foreign_key_check")?
-                    .exists([])?
-            {
-                return Err(LedgerUnavailable);
-            }
-            Ok(())
-        })?;
+        let version = {
+            let mut db = ledger.database.connect()?;
+            let transaction = db.transaction()?;
+            let version = ledger.check_ledger(&transaction, holder, |version| {
+                ledger.profile.supports(version) || (!server && version == MIXED_SCHEMA)
+            })?;
+            check_integrity(&transaction)?;
+            version
+        };
+        if version == MIXED_SCHEMA {
+            ledger.profile = Profile::Mailbox {
+                migrated: AtomicBool::new(true),
+            };
+        }
         Ok(ledger)
     }
 
     pub(super) fn is_server(&self) -> bool {
-        self.server
+        matches!(self.profile, Profile::Server)
+    }
+
+    pub(super) fn is_migrated(&self) -> bool {
+        matches!(&self.profile, Profile::Mailbox { migrated } if migrated.load(Ordering::Acquire))
     }
 
     fn verify_installation(&self) -> Result<(), LedgerUnavailable> {
@@ -115,7 +198,9 @@ impl LedgerFile {
     ) -> Result<T, LedgerUnavailable> {
         let mut db = self.database.connect()?;
         let transaction = db.transaction()?;
-        self.check_ledger(&transaction, holder)?;
+        self.check_ledger(&transaction, holder, |version| {
+            self.profile.supports(version)
+        })?;
         inspect(&transaction)
     }
 
@@ -141,11 +226,26 @@ impl LedgerFile {
         needs_live_request: impl Fn() -> bool,
         change: impl FnOnce(&Transaction<'_>) -> Result<T, LedgerUnavailable>,
     ) -> Result<T, LedgerUnavailable> {
+        self.write_in(
+            holder,
+            |version| self.profile.supports(version),
+            needs_live_request,
+            |transaction, _| change(transaction),
+        )
+    }
+
+    fn write_in<T>(
+        &self,
+        holder: &str,
+        supports: impl FnOnce(i64) -> bool,
+        needs_live_request: impl Fn() -> bool,
+        change: impl FnOnce(&Transaction<'_>, i64) -> Result<T, LedgerUnavailable>,
+    ) -> Result<T, LedgerUnavailable> {
         // Keep a read lock on the checked rollback database until the writer
         // holds its reservation. This prevents recovery and journal-mode changes.
         let mut reader = self.database.connect()?;
         let read = reader.transaction()?;
-        self.check_ledger(&read, holder)?;
+        let version = self.check_ledger(&read, holder, supports)?;
 
         let mut writer = self.database.connect_sign_in_writer()?;
         let transaction = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -156,7 +256,7 @@ impl LedgerFile {
         if needs_live_request() {
             require_active_request()?;
         }
-        let result = change(&transaction)?;
+        let result = change(&transaction, version)?;
         self.verify_installation()?;
         self.database.verify_sign_in_write(&transaction)?;
         if needs_live_request() {
@@ -175,8 +275,12 @@ impl LedgerFile {
         &self,
         transaction: &Transaction<'_>,
         holder: &str,
-    ) -> Result<(), LedgerUnavailable> {
-        check_schema(transaction, self.server)?;
+        supports: impl FnOnce(i64) -> bool,
+    ) -> Result<i64, LedgerUnavailable> {
+        let version = check_schema(transaction)?;
+        if !supports(version) {
+            return Err(LedgerUnavailable);
+        }
         let binding: String = transaction.query_row(
             "SELECT binding FROM enrollment WHERE singleton = 1",
             [],
@@ -185,35 +289,52 @@ impl LedgerFile {
         if binding != holder {
             return Err(LedgerUnavailable);
         }
-        self.verify_connection(transaction)
+        self.verify_connection(transaction)?;
+        Ok(version)
     }
+}
+
+fn check_integrity(transaction: &Transaction<'_>) -> Result<(), LedgerUnavailable> {
+    let check: String = transaction.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+    if check != "ok"
+        || transaction
+            .prepare("PRAGMA foreign_key_check")?
+            .exists([])?
+    {
+        return Err(LedgerUnavailable);
+    }
+    Ok(())
 }
 
 // The baseline compares the complete set of non-null declarations. Pin
 // their sorted digest for each supported schema, independent of row order.
-fn check_schema(transaction: &Transaction<'_>, server: bool) -> Result<(), LedgerUnavailable> {
+fn check_schema(transaction: &Transaction<'_>) -> Result<i64, LedgerUnavailable> {
     let mode: String = transaction.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
     let application: i64 = transaction.query_row("PRAGMA application_id", [], |row| row.get(0))?;
     if mode != "delete" || application != 0x5041_5331 {
         return Err(LedgerUnavailable);
     }
     let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    let (expected, limit) = match (server, version) {
-        (false, 1) => (
+    let (expected, limit) = match version {
+        1 => (
             "6fb0319c9d15129995a2671973f3df1f7faba4edfc440372e7d768a5e545ea47",
             13,
         ),
-        (false, 2) => (
+        2 => (
             "41683e78848264422ce14e532e5a9ff7bba15f7ff0e547eef573123e33c8b813",
             13,
         ),
-        (false, 3) => (
+        MAILBOX_SCHEMA => (
             "47af9ffbf4900337d6beb93aa7ec914ac274f939bc15e0c817524a7132ca33c7",
             13,
         ),
-        (true, 4) => (
+        SERVER_SCHEMA => (
             "b3d32aed26013ee413a28e9b8516e481f0f30debed64cd590258aa090b831bc9",
             16,
+        ),
+        MIXED_SCHEMA => (
+            "40765998b6bea44410b95137037b60890fe3ef1bf2d86e53577ec331337cce49",
+            19,
         ),
         _ => return Err(LedgerUnavailable),
     };
@@ -233,5 +354,5 @@ fn check_schema(transaction: &Transaction<'_>, server: bool) -> Result<(), Ledge
     if hash_fields(&fields)? != expected {
         return Err(LedgerUnavailable);
     }
-    Ok(())
+    Ok(version)
 }

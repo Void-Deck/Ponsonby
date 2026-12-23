@@ -223,13 +223,18 @@ impl SessionLedger {
     }
 }
 
-/// Stop unfinished approvals in this holder's ledger after an explicit
-/// withdrawal. Frozen reviews have no version or readable target outside
-/// their ciphertext, and draft claims can have a null request.
+/// Stop unfinished holder approvals after an explicit withdrawal.
+/// A browser login whose mailbox has not been verified is still eligible
+/// for withdrawal, as are frozen holder reviews and draft claims.
 pub(super) fn retire_browser_transactions(
     db: &rusqlite::Transaction<'_>,
 ) -> Result<(), LedgerUnavailable> {
-    db.execute("DELETE FROM browser_authorization", [])?;
+    let sql = if super::storage::has_mixed_schema(db)? {
+        "DELETE FROM browser_authorization WHERE account_review IS NULL"
+    } else {
+        "DELETE FROM browser_authorization"
+    };
+    db.execute(sql, [])?;
     Ok(())
 }
 

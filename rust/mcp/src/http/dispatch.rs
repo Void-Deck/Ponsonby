@@ -300,11 +300,15 @@ impl Endpoint {
         let mut provider = self.provider();
         let account;
         let instant = now().ok_or(Failure::Unauthorized)?;
-        let access = if self.sessions.is_server() {
-            let (subject, access) = self
-                .issuer()
-                .verify_account(&[token], instant)
-                .ok_or(Failure::Unauthorized)?;
+        use crate::stored_session::Principal;
+        let issuer = self.issuer();
+        let (subject, access) = issuer
+            .verify_account(&[token], instant)
+            .ok_or(Failure::Unauthorized)?;
+        let principal = issuer
+            .principal(&self.sessions, &subject)
+            .ok_or(Failure::Unauthorized)?;
+        if principal == Principal::Account {
             account = self
                 .grants
                 .with_current(|snapshot| {
@@ -317,7 +321,9 @@ impl Endpoint {
                 })
                 .map_err(|_| Failure::Unavailable)?
                 .map_err(|_| Failure::Unavailable)?
-                .filter(|a| a.subject == subject)
+                .filter(|a| {
+                    a.subject == subject && !a.mailbox.eq_ignore_ascii_case(&self.config.mailbox)
+                })
                 .ok_or(Failure::Unauthorized)?;
             // Use a single authenticated record for both the IMAP login and
             // the associated data on every opaque message and cursor.
@@ -325,26 +331,30 @@ impl Endpoint {
             inbox.scope.mailbox_id = &account.subject;
             provider.username = &account.mailbox;
             provider.password = &account.password;
-            access
-        } else {
-            self.issuer()
-                .verify(&[token], instant)
-                .ok_or(Failure::Unauthorized)?
-        };
-        let session = access.bind(inbox, &now).ok_or(Failure::Unauthorized)?;
+        }
+        let session = inbox
+            .bind_for(access.claims(), &now, principal)
+            .ok_or(Failure::Unauthorized)?;
         if headers.contains_key(header::CONTENT_ENCODING) {
             return Err(Failure::Invalid);
         }
         let version = validate_media(headers)?;
         let body = collect(body)?;
-        let drafts = self.drafts();
-        let target = session.existing_calendar_target();
-        let calendar = match &target {
-            Some((enrollment, collection)) => self
-                .calendar_setup
-                .as_ref()
-                .and_then(|setup| setup.existing_source(&self.config, enrollment, collection)),
-            None => self.calendar(),
+        let target;
+        let (drafts, calendar) = match principal {
+            Principal::Account => (None, None),
+            Principal::Holder => {
+                target = session.existing_calendar_target();
+                let calendar = match &target {
+                    Some((enrollment, collection)) => {
+                        self.calendar_setup.as_ref().and_then(|setup| {
+                            setup.existing_source(&self.config, enrollment, collection)
+                        })
+                    }
+                    None => self.calendar(),
+                };
+                (self.drafts(), calendar)
+            }
         };
         let search = StoredSearch {
             session: &session,

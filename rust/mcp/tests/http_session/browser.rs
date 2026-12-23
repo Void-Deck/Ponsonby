@@ -344,6 +344,16 @@ pub(super) async fn verified_profile(
     proof_byte: u8,
     mailbox: &str,
 ) -> (Review, Html) {
+    verified_profile_matching_display(fixture, proof_byte, mailbox, |html| html.contains(mailbox))
+        .await
+}
+
+pub(super) async fn verified_profile_matching_display(
+    fixture: &BrowserFixture,
+    proof_byte: u8,
+    mailbox: &str,
+    mailbox_is_visible: impl FnOnce(&str) -> bool,
+) -> (Review, Html) {
     let ProviderCallback {
         reply,
         pending,
@@ -367,7 +377,7 @@ pub(super) async fn verified_profile(
     assert_private_cache(&reply);
 
     let html = std::str::from_utf8(&reply.body).expect("consent document text");
-    assert!(html.contains(CLIENT) && html.contains(mailbox) && html.contains("INBOX"));
+    assert!(html.contains(CLIENT) && mailbox_is_visible(html) && html.contains("INBOX"));
     for private in [
         &upstream_token,
         &upstream_code,
@@ -398,7 +408,7 @@ pub(super) async fn verified_profile(
     )
 }
 
-async fn approve(issuer: u16, review: &Review, allow_marking: bool) -> String {
+pub(super) async fn approve(issuer: u16, review: &Review, allow_marking: bool) -> String {
     let mut fields = vec![
         ("decision", "allow"),
         ("state", review.state.as_str()),

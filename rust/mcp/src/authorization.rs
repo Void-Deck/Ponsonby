@@ -23,7 +23,7 @@ use crate::session_ledger::{
     calendar_consent::{CalendarConsent, HolderBinding},
     opaque_id,
 };
-use crate::stored_session::{StoredInbox, StoredSession, VerifiedAccess};
+use crate::stored_session::{Principal, StoredInbox, StoredSession, VerifiedAccess};
 
 pub(crate) const INTERACTIVE: &str = "ponsonby.inbox.interactive";
 
@@ -60,14 +60,15 @@ impl Access {
         inbox: StoredInbox<'a>,
         current_time: &'a dyn Fn() -> Option<i64>,
     ) -> Option<StoredSession<'a>> {
-        inbox.bind(
-            VerifiedAccess {
-                access_id: &self.id,
-                starts: self.starts,
-                expires: self.expires,
-            },
-            current_time,
-        )
+        inbox.bind(self.claims(), current_time)
+    }
+
+    pub(crate) fn claims(&self) -> VerifiedAccess<'_> {
+        VerifiedAccess {
+            access_id: &self.id,
+            starts: self.starts,
+            expires: self.expires,
+        }
     }
 }
 
@@ -76,6 +77,22 @@ impl Issuer<'_> {
     pub fn verify(&self, authorization: &[&str], now: i64) -> Option<Access> {
         let token = credential(authorization, "Bearer")?;
         self.signed_access(token, now, signed_access::Purpose::Read)
+    }
+
+    /// A migrated installation retains the original subject. All other
+    /// subjects must match the account stored for that exact access ID.
+    pub(crate) fn principal(
+        &self,
+        sessions: &crate::session_ledger::SessionLedger,
+        subject: &str,
+    ) -> Option<Principal> {
+        if !sessions.is_server() && subject == self.subject {
+            Some(Principal::Holder)
+        } else if sessions.accepts_accounts() {
+            Some(Principal::Account)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn verify_account(

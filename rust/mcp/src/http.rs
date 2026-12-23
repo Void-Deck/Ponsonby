@@ -7,8 +7,8 @@ pub(crate) mod calendar;
 mod dispatch;
 mod installed;
 pub use installed::{
-    InstalledReader, InstalledRoute, MailcowCheck, inspect_installed, revoke_installed,
-    verify_mailcow, verify_upgrade,
+    InstalledReader, InstalledRoute, MailcowCheck, enable_multi_mailbox, inspect_installed,
+    revoke_installed, verify_mailcow, verify_upgrade,
 };
 mod transport;
 

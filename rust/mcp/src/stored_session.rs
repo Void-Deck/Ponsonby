@@ -72,7 +72,16 @@ struct Decision<'a> {
     is_mail_blocked: bool,
 }
 
+/// The credential family selected by the issuer. Never retry a failed
+/// session lookup against the other family's permissions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Principal {
+    Holder,
+    Account,
+}
+
 struct Request<'a> {
+    principal: Principal,
     inbox: StoredInbox<'a>,
     access: VerifiedAccess<'a>,
     current_time: &'a dyn Fn() -> Option<i64>,
@@ -87,10 +96,25 @@ impl<'a> StoredInbox<'a> {
         access: VerifiedAccess<'a>,
         current_time: &'a dyn Fn() -> Option<i64>,
     ) -> Option<StoredSession<'a>> {
+        let principal = if self.sessions.is_server() {
+            Principal::Account
+        } else {
+            Principal::Holder
+        };
+        self.bind_for(access, current_time, principal)
+    }
+
+    pub(crate) fn bind_for(
+        self,
+        access: VerifiedAccess<'a>,
+        current_time: &'a dyn Fn() -> Option<i64>,
+        principal: Principal,
+    ) -> Option<StoredSession<'a>> {
         if !self.scope.has_identifiers() {
             return None;
         }
         let request = Request {
+            principal,
             inbox: self,
             access,
             current_time,
@@ -136,7 +160,7 @@ impl Request<'_> {
             .grants
             .with_current_record(|snapshot, drafts| {
                 self.now()?;
-                if self.inbox.sessions.is_server() {
+                if self.principal == Principal::Account {
                     return self
                         .inbox
                         .sessions
