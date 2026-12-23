@@ -16,7 +16,7 @@ mod storage;
 use std::{fmt, path::Path};
 
 use ring::digest::{SHA256, digest};
-use rusqlite::Transaction;
+use rusqlite::{OptionalExtension, Transaction};
 
 use storage::LedgerFile;
 
@@ -255,18 +255,28 @@ impl SessionLedger {
 
     /// The caller authenticates the client and validates the complete refresh
     /// credential. A used refresh credential can still revoke its family.
-    pub(crate) fn revoke_refresh(&self, credential: &str) -> Result<(), LedgerUnavailable> {
+    pub(crate) fn revoke_refresh(
+        &self,
+        credential: &str,
+        mail_key: Option<&[u8; 32]>,
+    ) -> Result<(), LedgerUnavailable> {
         if self.is_server() {
             return Err(LedgerUnavailable);
         }
         let hash = sha256_hex(credential.as_bytes())?;
         self.file.write(&self.holder, |transaction| {
-            transaction.execute(
-                "DELETE FROM session WHERE session_id = (
+            let session: Option<String> = transaction
+                .query_row(
+                    "DELETE FROM session WHERE session_id = (
                     SELECT session_id FROM refresh_token WHERE token_hash = ?1
-                )",
-                [hash],
-            )?;
+                ) RETURNING session_id",
+                    [hash],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let (Some(key), Some(id)) = (mail_key, session) {
+                mail_consent::withdraw_suggestions(transaction, key, &id)?;
+            }
             Ok(())
         })
     }
@@ -309,13 +319,24 @@ impl SessionLedger {
         &self,
         access_id: &str,
         revision: &str,
+        mail_key: Option<&[u8; 32]>,
     ) -> Result<(), LedgerUnavailable> {
         if self.is_server() {
             return Err(LedgerUnavailable);
         }
         let keys = self.access_keys(access_id, revision)?;
         self.file.write(&self.holder, |transaction| {
-            transaction.execute("DELETE FROM access_token WHERE jti_hash IN (?1, ?2)", keys)?;
+            let mut delete = transaction.prepare(
+                "DELETE FROM access_token WHERE jti_hash IN (?1, ?2) RETURNING session_id",
+            )?;
+            let removed = delete
+                .query_map(keys, |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            if let Some(key) = mail_key {
+                for session in removed {
+                    mail_consent::withdraw_suggestions(transaction, key, &session)?;
+                }
+            }
             Ok(())
         })
     }

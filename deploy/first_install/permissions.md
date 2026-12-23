@@ -16,7 +16,8 @@ Choose the connection carefully when giving instructions.
    can expose previews even when opening a full message is off. Field
    search uses the offered fields. Searching bodies also requires text
    access. Opening a message leaves its read status alone.
-3. Choose **Check folders and calendars** to discover eligible resources.
+3. If you see **Check folders and calendars**, use it to discover eligible
+   resources.
    This checks metadata and keeps an encrypted pending review until it
    expires or completes. Each check restores eligible saved choices and
    replaces unsaved edits to folders, drafts, calendars and tasks.
@@ -45,19 +46,23 @@ After a successful connection, Ponsonby can suggest the same choices
 again, even after the access token expires. You still decide what to allow.
 Permanent deletion of tasks and appointments always starts unchecked.
 
-On a multi-mailbox installation, **Check folders and calendars** loads
-saved choices for resources the server can still verify. If you skip this
-step, the new connection gets only the inbox permissions you select.
-Review all choices before approving. A changed policy, a replacement app
-password or an unavailable folder or calendar can leave a choice blank.
+For a new installation or an additional mailbox, **Check folders and
+calendars** loads saved choices for resources the server can still verify.
+If you skip this step, the new connection gets only the inbox permissions
+you select. The original mailbox of a migrated installation shows eligible
+folders, draft destinations and calendar choices directly on **Allow access**.
+Review all choices before approving. A changed policy, a replacement
+app password or an unavailable resource can leave a choice blank.
 
 Ponsonby saves suggestions with the encrypted account record when the
 client exchanges the authorization code. It uses the most recent successful
 exchange for this mailbox, client and policy. A refresh never changes those
 choices. Revoking the associated session clears its suggestions without
-choosing an older session. The original mailbox of a migrated installation
-uses its existing consent record. It can also withdraw access immediately
-when you clear a permission and approve the change.
+choosing an older session. For the migrated original mailbox, clearing a
+permission and approving the change can withdraw access immediately.
+Revocations made before this upgrade may be indistinguishable from expired
+sessions in the original mailbox’s record. Check suggestions carefully on
+its first reconnect. A suggestion alone never restores access.
 
 ### How long a connection lasts
 

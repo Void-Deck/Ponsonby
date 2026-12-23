@@ -14,6 +14,7 @@ sys.path[:0] = [str(SOURCE), str(SOURCE.parent)]
 import account_calendar as calendar
 import mailbox_consent as mail
 from protocol import require
+from renewable_access import refuse_refresh
 
 
 INBOX_REVIEW_BOXES = ("listing", "body", "inboxReadState")
@@ -162,12 +163,23 @@ def exercise_fresh(stage, work):
             )
 
 
+def migrated_holder_review(reader, search, case):
+    review = reader.review(mail.HOLDER, first=False)
+    require(selected(review, INBOX_SELECT) == search, f"{case}: wrong migrated holder search default")
+    check_password_blank(review)
+    return review
+
+
 def exercise_migrated(stage, work):
     runtime, reader = mail.install_runtime(work, stage, legacy=True, search=True, read_state=True)
+    field_search = mail.FIELD_SEARCH[INBOX_SELECT]
+    full_search = mail.FULL_SEARCH[INBOX_SELECT]
     with reader.peers.serve(runtime.relay):
         with runtime.listening(stage):
-            holder = reader.review(mail.HOLDER, first=False)
-            reader.finish(holder, mail.FIELD_SEARCH)
+            holder_review = reader.review(mail.HOLDER, first=False)
+            initial_search = selected(holder_review, INBOX_SELECT)
+            require(initial_search not in (field_search, full_search), "Initial holder review selected search")
+            holder = reader.finish(holder_review, mail.FIELD_SEARCH)
 
         require(
             runtime.installed(stage, "enable-multi-mailbox") == {"status": "multi-mailbox-enabled"},
@@ -175,15 +187,43 @@ def exercise_migrated(stage, work):
         )
 
         with runtime.listening(stage):
-            reader.connect_mailbox(mail.ALICE, BROAD_INBOX, password=mail.ALICE.password)
+            additional = reader.connect_mailbox(mail.ALICE, BROAD_INBOX, password=mail.ALICE.password)
         with runtime.listening(stage):
-            holder = reader.review(mail.HOLDER, first=False)
-            require(
-                selected(holder, INBOX_SELECT) == mail.FIELD_SEARCH[INBOX_SELECT],
-                "Migrated holder did not keep its own INBOX field selection",
-            )
-            check_password_blank(holder)
+            migrated_holder_review(reader, field_search, "After migration")
             check_broad_inbox(reader.review(mail.ALICE, first=False), "Migrated additional mailbox")
+
+            reader.revoke(holder)
+            reader.expect_revoked(holder)
+            refuse_refresh(reader, holder.refresh, "Revoked migrated holder grant")
+            reopened = migrated_holder_review(reader, initial_search, "After explicit family revocation")
+
+            access_only = reader.finish(reopened, mail.FIELD_SEARCH)
+            migrated_holder_review(reader, field_search, "Before access-token revocation")
+            status, _, _ = mail.request(
+                reader.issuer,
+                "POST",
+                "/revoke",
+                headers={"Authorization": mail.basic(reader.client_id, reader.client_secret)},
+                form={"token": access_only.access, "token_type_hint": "access_token"},
+            )
+            require(status == 200, "Migrated holder access-token revocation failed")
+            reader.rpc(access_only.access, "tools/list", status=401)
+            migrated_holder_review(reader, initial_search, "After access-token revocation")
+
+            live_family = reader.refresh(access_only)
+            reader.list_message(live_family.access, mail.HOLDER)
+            reopened = migrated_holder_review(reader, initial_search, "After refreshing the surviving family")
+
+            original = reader.finish(reopened, mail.FIELD_SEARCH)
+            rotated = reader.refresh(original)
+            migrated_holder_review(reader, field_search, "After normal refresh")
+            refuse_refresh(reader, original.refresh, "Migrated holder replayed refresh token")
+            reader.expect_revoked(rotated)
+            refuse_refresh(reader, rotated.refresh, "Migrated holder refresh family after replay")
+            migrated_holder_review(reader, initial_search, "After refresh replay")
+
+            reader.check_tools(additional.access, BROAD_TOOLS)
+            check_broad_inbox(reader.review(mail.ALICE, first=False), "After holder withdrawal")
 
 
 def check_private_mail_unavailable(controls):

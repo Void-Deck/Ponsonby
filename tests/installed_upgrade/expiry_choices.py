@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Reopen installed consent after real 600-second interactive access expiry."""
+"""Exercise consent and renewal after real 600-second access expiry."""
 
 import argparse
 import os
@@ -19,6 +19,7 @@ from remember_choices import (
     BROAD_TOOLS,
     INBOX_REVIEW_BOXES,
     INBOX_SELECT,
+    SEARCH_CALL,
     check_password_blank,
     checked,
     selected,
@@ -26,9 +27,13 @@ from remember_choices import (
 from renewable_access import (
     ACCESS_SECONDS,
     INTERACTIVE,
+    OFFLINE,
     CheckFailed,
+    authorize,
     require,
     require_access,
+    require_renewable,
+    rotate,
     token_request,
 )
 
@@ -75,14 +80,24 @@ def exercise(stage, previous, work):
                 reader, additional, {**BROAD_INBOX, "password": additional.password}, first=True
             )
             reader.check_tools(additional_access, BROAD_TOOLS)
+            renewable = require_renewable(
+                authorize(reader, f"{INTERACTIVE} {OFFLINE}", first=True),
+                "Initial renewable authorization",
+            )
+            reader.check_tools(renewable.access, mail.LIST)
 
         delay = ACCESS_SECONDS + 2
-        print(f"Both interactive sessions verified. Waiting {delay} seconds for expiry.", flush=True)
+        print(f"Two interactive sessions and one renewable session verified. Waiting {delay} seconds.", flush=True)
         sleep(delay)
 
         with runtime.listening(stage):
-            # A successful exchange lets the normal session lifecycle retire expired grants.
-            latest = reader.connect_mailbox(other, mail.LISTING, password=other.password)
+            reader.rpc(renewable.access, "tools/list", status=401)
+            renewed = rotate(reader, renewable)
+            reader.list_message(renewed.access, other)
+            reader.denied_call(renewed, "search_messages", SEARCH_CALL)
+
+            # A separate sign-in and exchange let the normal session lifecycle retire expired grants.
+            latest = reader.connect_mailbox(other, mail.LISTING)
             reader.check_tools(latest.access, mail.LIST)
             reader.rpc(holder_access, "tools/list", status=401)
             reader.rpc(additional_access, "tools/list", status=401)
@@ -130,7 +145,7 @@ def main():
     except Exception as failure:
         print(f"Consent expiry fixture failed ({type(failure).__name__})", file=sys.stderr)
         return 1
-    print("Expired original holder and additional mailbox choices were restored without access.")
+    print("Expired interactive choices were restored without access. Renewable access rotated with listing only.")
     return 0
 
 

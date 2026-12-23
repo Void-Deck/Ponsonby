@@ -207,6 +207,8 @@ pub(in crate::session_ledger) struct BrowserMail {
     has_mark_permission: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pending: Option<PendingMail>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suggestions_withdrawn: Option<True>,
 }
 
 #[derive(Serialize)]
@@ -315,6 +317,7 @@ impl SavedMail {
             epoch: self.epoch,
             selected,
             is_calendar_only: self.calendar_only,
+            suggestions_withdrawn: self.suggestions_withdrawn,
             mail_blocked_sessions: self.mail_blocked_sessions,
             calendar: self.calendar.map(|Object(calendar)| calendar),
             scope: self.scope,
@@ -487,6 +490,10 @@ impl BrowserMail {
         })
     }
 
+    pub(in crate::session_ledger) fn suggestions_withdrawn(&self) -> bool {
+        self.suggestions_withdrawn.is_some()
+    }
+
     // Use the enrolled holder's authenticated record for the initial page
     // even after session expiry. The POST path calls review() afresh and
     // must only retain rights backed by a live link.
@@ -496,6 +503,13 @@ impl BrowserMail {
         revision: &str,
         grants: &InboxGrants,
     ) {
+        // Revoking just one access token leaves its family live. Never
+        // display the live rights copied by review() as defaults in that case.
+        review.selected.clear();
+        review.has_mark_permission = false;
+        if self.suggestions_withdrawn() {
+            return;
+        }
         let Some((session, scope)) = self.session_binding() else {
             return;
         };
@@ -534,8 +548,10 @@ impl BrowserMail {
                     .calendar
                     .as_ref()
                     .filter(|grant| {
-                        self.session_binding()
-                            .is_some_and(|(_, scope)| scope == revision)
+                        !self.suggestions_withdrawn()
+                            && self
+                                .session_binding()
+                                .is_some_and(|(_, scope)| scope == revision)
                             && grant.is_for(
                                 &evidence.enrollment,
                                 &evidence.collection,
@@ -560,7 +576,7 @@ impl BrowserMail {
             .collect();
         review.calendar = Some(CalendarReview {
             calendars,
-            mail_is_off: self.mail_starts_off(db, now)?,
+            mail_is_off: self.suggestions_withdrawn() || self.mail_starts_off(db, now)?,
         });
         review.offer.calendar_only = Some(True);
         let selected = review
@@ -876,6 +892,7 @@ impl BrowserMail {
         self.is_calendar_only = pending.calendar_only.or(self.is_calendar_only);
         self.calendar = pending.calendar;
         self.session = Some(session.to_owned());
+        self.suggestions_withdrawn = None;
         self.scope = Some(pending.scope);
         self.selected = pending.selected;
         self.has_mark_permission = pending.requests_mark_permission;
@@ -943,6 +960,27 @@ fn seal_record(
     record[..NONCE_BYTES].copy_from_slice(&iv);
     record[NONCE_BYTES..NONCE_BYTES + TAG_BYTES].copy_from_slice(tag.as_ref());
     Ok(record)
+}
+
+/// An explicit withdrawal is distinct from normal expiry. Preserve the
+/// authorization record, including any other pending exchange and the rights
+/// of any surviving tokens. Only a new exchange can reset this marker.
+pub(in crate::session_ledger) fn withdraw_suggestions(
+    db: &Transaction<'_>,
+    mail_key: &[u8; 32],
+    session: &str,
+) -> Result<(), LedgerUnavailable> {
+    // A missing or unreadable record cannot offer choices. Do not let it
+    // prevent the caller from withdrawing the credential itself.
+    let Ok(Some(mut saved)) = super::read(db, mail_key) else {
+        return Ok(());
+    };
+    if saved.session.as_deref() == Some(session) && saved.suggestions_withdrawn.is_none() {
+        saved.suggestions_withdrawn = Some(True);
+        saved.review_id = Some(nonce()?);
+        save_record(db, mail_key, &saved)?;
+    }
+    Ok(())
 }
 
 pub(in crate::session_ledger) fn revoke(

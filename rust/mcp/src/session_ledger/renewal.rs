@@ -36,6 +36,7 @@ impl SessionLedger {
     pub(crate) fn rotate<T>(
         &self,
         request: Rotation<'_>,
+        mail_key: &[u8; 32],
         clock: fn() -> Option<i64>,
         issue: impl FnOnce(i64, i64, String) -> Option<T>,
     ) -> Result<Option<T>, LedgerUnavailable> {
@@ -79,6 +80,7 @@ impl SessionLedger {
             if family.spent {
                 require_active_request()?;
                 db.execute("DELETE FROM session WHERE session_id = ?", [&family.id])?;
+                super::mail_consent::withdraw_suggestions(db, mail_key, &family.id)?;
                 accepted_replay.set(true);
                 return Ok(None);
             }

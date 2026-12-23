@@ -63,7 +63,8 @@ python3 -I -B tests/installed_upgrade/expiry_choices.py --candidate "$stage" --s
 The first two checks run in CI. They exercise separate mailbox approvals,
 declined and unfinished reviews, provider eligibility, revocation, discovery
 and refresh token rotation. The last check waits just over ten minutes
-with the reader stopped, then checks the expired tokens and remembered
-choices after restart. Its optional `--previous` accepts a prior stage that
-supports interactive sign-in and inbox field search for the original holder.
+with the reader stopped. After restart it checks the expired tokens,
+renewal without a new sign-in and remembered choices. Its optional
+`--previous` accepts a prior stage that supports interactive sign-in and
+inbox field search for the original holder.
 These local clients cannot establish which scopes a hosted app requests.

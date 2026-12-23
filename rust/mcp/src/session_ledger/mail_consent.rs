@@ -8,7 +8,7 @@ mod review;
 pub(in crate::session_ledger) use calendar::CalendarOption;
 pub(crate) use calendar::{CalendarEvidence, CalendarReview, StockOffer};
 pub(crate) use folders::FolderChoice;
-pub(super) use review::{BrowserMail, MailOffer, initial_record, revoke};
+pub(super) use review::{BrowserMail, MailOffer, initial_record, revoke, withdraw_suggestions};
 pub(crate) use review::{MailProbe, MailReview, VerifiedMail, inbox_search_choices};
 
 use crate::mail_read::valid_private_folder_path;
@@ -65,29 +65,67 @@ pub(super) fn read(
     Ok(Some(saved))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct SavedMail {
-    #[serde(default, deserialize_with = "present")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     calendar_only: Option<bool>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     mail_blocked_sessions: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     calendar: Option<Object<CalendarGrant>>,
     revision: String,
     folders: Vec<Object<MailFolder>>,
     epoch: String,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     review_id: Option<String>,
     selected: Vec<Object<Selection>>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     scope: Option<String>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     session: Option<String>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     read_state: Option<bool>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pending: Option<Object<PendingMail>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    suggestions_withdrawn: Option<True>,
 }
 
 impl SavedMail {
@@ -212,21 +250,44 @@ impl SavedMail {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PendingMail {
-    #[serde(default, deserialize_with = "present")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     calendar: Option<Object<CalendarGrant>>,
-    #[serde(rename = "calendarOnly", default, deserialize_with = "present")]
+    #[serde(
+        rename = "calendarOnly",
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     is_calendar_only: Option<bool>,
-    #[serde(rename = "linked", default, deserialize_with = "present")]
+    #[serde(
+        rename = "linked",
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     requires_prior_link: Option<True>,
     code: String,
     scope: String,
     selected: Vec<Object<Selection>>,
-    #[serde(rename = "readState", default, deserialize_with = "present")]
+    #[serde(
+        rename = "readState",
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     requests_mark_permission: Option<bool>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     draft: Option<Object<PendingDraft>>,
 }
 
