@@ -46,6 +46,7 @@ pub(super) struct BrowserFixture {
     pub(super) mailcow: Relay,
     mailbox: &'static str,
     configuration: Vec<u8>,
+    clock: fn() -> Option<i64>,
     listener: JoinHandle<()>,
     scratch: Scratch,
     imap: TcpListener,
@@ -53,14 +54,22 @@ pub(super) struct BrowserFixture {
 
 impl BrowserFixture {
     pub(super) async fn launch() -> Self {
-        Self::launch_with_enrollment(Enrollment::SingleMailbox).await
+        Self::launch_with_clock(clock).await
+    }
+
+    pub(super) async fn launch_with_clock(clock: fn() -> Option<i64>) -> Self {
+        Self::launch_with_enrollment(Enrollment::SingleMailbox, clock).await
     }
 
     pub(super) async fn launch_shared() -> Self {
-        Self::launch_with_enrollment(Enrollment::SharedServer).await
+        Self::launch_shared_with_clock(clock).await
     }
 
-    async fn launch_with_enrollment(enrollment: Enrollment) -> Self {
+    pub(super) async fn launch_shared_with_clock(clock: fn() -> Option<i64>) -> Self {
+        Self::launch_with_enrollment(Enrollment::SharedServer, clock).await
+    }
+
+    async fn launch_with_enrollment(enrollment: Enrollment, clock: fn() -> Option<i64>) -> Self {
         let (mailbox, password) = match enrollment {
             Enrollment::SingleMailbox => (MAILBOX, IMAP_PASSWORD),
             Enrollment::SharedServer => (SERVER_HOLDER, ""),
@@ -187,13 +196,14 @@ impl BrowserFixture {
             },
         }))
         .expect("encode the public launcher configuration");
-        let (mcp, issuer, listener) = start(&configuration).await;
+        let (mcp, issuer, listener) = start(&configuration, clock).await;
         Self {
             mcp,
             issuer,
             mailcow,
             mailbox,
             configuration,
+            clock,
             listener,
             scratch,
             imap,
@@ -202,7 +212,7 @@ impl BrowserFixture {
 
     pub(super) async fn restart(&mut self) {
         self.stop().await;
-        (self.mcp, self.issuer, self.listener) = start(&self.configuration).await;
+        (self.mcp, self.issuer, self.listener) = start(&self.configuration, self.clock).await;
     }
 
     pub(super) async fn enable_multi_mailbox(
@@ -223,11 +233,11 @@ impl BrowserFixture {
             mail_key: &MAIL_KEY,
         }
         .enable_multi_mailbox(|| true);
-        (self.mcp, self.issuer, self.listener) = start(&self.configuration).await;
+        (self.mcp, self.issuer, self.listener) = start(&self.configuration, self.clock).await;
         result
     }
 
-    async fn stop(&mut self) {
+    pub(super) async fn stop(&mut self) {
         self.listener.abort();
         assert!(
             (&mut self.listener)
@@ -342,7 +352,7 @@ pub(super) fn basic(client: &str, secret: &str) -> String {
     format!("Basic {}", STANDARD.encode(format!("{client}:{secret}")))
 }
 
-async fn start(configuration: &[u8]) -> (u16, u16, JoinHandle<()>) {
+async fn start(configuration: &[u8], clock: fn() -> Option<i64>) -> (u16, u16, JoinHandle<()>) {
     let listeners = Listeners::open(configuration, clock)
         .await
         .expect("open fixture HTTP listeners");

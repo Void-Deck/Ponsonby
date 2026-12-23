@@ -153,6 +153,16 @@ pub(super) struct Lifetime {
     pub family: i64,
 }
 
+// Both authorization-code stores persist the deadline, not a separate approval time.
+// The fixed lifetime is part of their stored format.
+const CODE_SECONDS: i64 = 60;
+
+pub(super) fn code_expiry(approved_at: i64) -> Result<i64, LedgerUnavailable> {
+    approved_at
+        .checked_add(CODE_SECONDS)
+        .ok_or(LedgerUnavailable)
+}
+
 pub(super) fn access_expiry(now: i64) -> Result<i64, LedgerUnavailable> {
     now.checked_add(600).ok_or(LedgerUnavailable)
 }
@@ -162,6 +172,7 @@ pub(super) fn new_session(
     now: i64,
     id: &str,
     scope: &str,
+    code_expires_at: i64,
 ) -> Result<Lifetime, LedgerUnavailable> {
     check_capacity(db, now, id)?;
     if db.query_row("SELECT count(*) FROM session", [], |r| r.get::<_, i64>(0))? >= 256 {
@@ -169,7 +180,13 @@ pub(super) fn new_session(
     }
     let access = access_expiry(now)?;
     let family = if scope == OFFLINE {
-        now.checked_add(30 * 86400).ok_or(LedgerUnavailable)?
+        let approved_at = code_expires_at
+            .checked_sub(CODE_SECONDS)
+            .ok_or(LedgerUnavailable)?
+            .min(now);
+        approved_at
+            .checked_add(30 * 86_400)
+            .ok_or(LedgerUnavailable)?
     } else {
         access
     };

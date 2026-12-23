@@ -20,6 +20,10 @@ cargo clippy --frozen --release --workspace --all-targets --all-features -- -D w
 
 Use a regression test that someone can repeat with a local peer or controlled
 inputs. For access changes, cover denial and revocation as well as success.
+For changes to consent or renewal, exercise the [rendered choices and
+resulting permissions](tests/installed_upgrade/README.md#reconnect-and-renew-access-on-the-installed-service).
+Use the [mailbox journeys](rust/README.md#replay-consent-and-renewal) for
+deadlines and operations whose order affects access.
 For writes, include the case where the provider might have saved the change
 before the connection failed. Avoid recording actual provider traffic.
 

@@ -57,12 +57,21 @@ Use a short, absolute scratch path without symlinks. On macOS, use
 stage="$PWD/rust/target/release/ponsonby-stage"
 python3 -I -B tests/installed_upgrade/remember_choices.py --candidate "$stage" --scratch-root /tmp
 python3 -I -B tests/installed_upgrade/renewable_access.py --candidate "$stage" --scratch-root /tmp
+python3 -I -B tests/installed_upgrade/reconnect_forms.py --candidate "$stage" --scratch-root /tmp
 python3 -I -B tests/installed_upgrade/expiry_choices.py --candidate "$stage" --scratch-root /tmp
 ```
 
-The first two checks run in CI. They exercise separate mailbox approvals,
+The first three checks run in CI. They exercise separate mailbox approvals,
 declined and unfinished reviews, provider eligibility, revocation, discovery
-and refresh token rotation. The last check waits just over ten minutes
+and refresh token rotation.
+
+`reconnect_forms.py` reads the HTML returned by the installed service.
+It submits the displayed choices after a restart, then changes just one
+search setting. It checks what each mailbox can do through MCP, including
+which provider received a fictional draft. This checks the form submission
+and the service response. It cannot check layout or browser interaction.
+
+The last check waits just over ten minutes
 with the reader stopped. After restart it checks the expired tokens,
 renewal without a new sign-in and remembered choices. Its optional
 `--previous` accepts a prior stage that supports interactive sign-in and

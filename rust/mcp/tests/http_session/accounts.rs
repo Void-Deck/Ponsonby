@@ -14,6 +14,8 @@ use super::browser::{
 use super::browser_fixture::{BrowserFixture, ISSUER, REDIRECT};
 use super::client::{Response, call, discover, receive, rpc, tool_names};
 
+#[path = "journeys.rs"]
+mod journeys;
 #[path = "migration.rs"]
 mod migration;
 
