@@ -168,8 +168,17 @@ repository root on an isolated Linux AMD64 test host, run
 ```sh
 python3 -I -B tests/check_setup_browser.py
 python3 -I -B tests/check_enrollment.py "$PWD/rust/target/release/ponsonby-stage"
+stage="$PWD/rust/target/release/ponsonby-stage"
+python3 -B tests/check_advanced_enrollment.py "$stage"
+python3 -I -B tests/installed_upgrade/mailbox_consent.py --candidate "$stage" --previous "$PREVIOUS_STAGE"
+python3 -I -B tests/installed_upgrade/account_calendar.py --candidate "$stage"
 python3 -I -B tests/check_first_stack.py --docker --image "$(cat ponsonby-image.id)"
 ```
+
+Set `PREVIOUS_STAGE` to the absolute path of the separate rc.3
+`ponsonby-stage` binary before running the checks above. Use a non-root
+account. The native tests exercise synthetic peers and the Docker suite
+checks the extra task mounts on an isolated project.
 
 To repeat the two-mailbox test, run
 `cargo test --locked --release -p ponsonby-mcp --test http_session accounts::`

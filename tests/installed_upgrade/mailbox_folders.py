@@ -3,6 +3,7 @@
 
 import re
 import shlex
+from threading import Event
 
 from mailbox_peers import ALICE, BOB, MailboxPeers
 from protocol import MESSAGE_SEQUENCE, MESSAGE_UID, require
@@ -161,3 +162,21 @@ class FolderPeers(MailboxPeers):
             if keep:
                 lines.append(line + b"\r\n")
         return b"".join(lines) + b"\r\n"
+
+
+class DraftDenialPeers(FolderPeers):
+    """Hold one read-only private-folder identity reply during final consent."""
+
+    def __init__(self, context):
+        super().__init__(context)
+        self.pause_confirmation = False
+        self.confirmation_pending = Event()
+        self.resume_confirmation = Event()
+
+    def select_folder(self, account, verb, mailbox, tag, previous):
+        reply = super().select_folder(account, verb, mailbox, tag, previous)
+        if self.pause_confirmation and account.address == BOB.address and verb == "EXAMINE" and mailbox == FOLDER_PATH:
+            self.pause_confirmation = False
+            self.confirmation_pending.set()
+            require(self.resume_confirmation.wait(6), "Deny did not finish while metadata confirmation was paused")
+        return reply

@@ -59,13 +59,13 @@ impl DraftSource<'_> {
         folders.folder_choices(session, operator_revision)
     }
 
-    pub(crate) fn approve_account_mail(
+    pub(crate) fn validate_account_mail(
         &self,
         mailbox: &str,
         history: &[String],
         offer: &AccountMailOffer,
         permissions: &AccountMailPermissions,
-    ) -> Option<Option<String>> {
+    ) -> Option<()> {
         if !offer.is_valid() || !permissions.is_valid() {
             return None;
         }
@@ -92,21 +92,17 @@ impl DraftSource<'_> {
                 return None;
             }
         }
-        let id = if let Some(draft) = &permissions.draft {
-            if !policy.permits_draft(draft)
+        if let Some(draft) = &permissions.draft
+            && (!policy.permits_draft(draft)
                 || !offer.drafts.iter().any(|option| {
                     option.folder == draft.folder
                         && (!draft.read || option.read)
                         && (!draft.write || option.write)
-                })
-            {
-                return None;
-            }
-            Some(self.settings.prepare_account_enrollment(mailbox, draft)?)
-        } else {
-            None
-        };
-        (self.settings.account_policy()?.1 == version).then_some(id)
+                }))
+        {
+            return None;
+        }
+        (self.settings.account_policy()?.1 == version).then_some(())
     }
 
     fn with_grant<T>(

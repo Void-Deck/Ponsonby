@@ -4,6 +4,10 @@
 //! Only the surrounding adapter can authenticate external evidence or commit
 //! effects. This state owns no provider, database or token issuer.
 
+mod account;
+
+pub(crate) use account::{AccountCalendarGrant, AccountSelection};
+
 use std::{collections::BTreeMap, fmt};
 
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};

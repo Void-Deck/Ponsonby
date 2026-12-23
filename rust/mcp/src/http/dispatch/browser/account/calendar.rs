@@ -18,6 +18,7 @@ pub(super) struct CalendarRequest {
 
 pub(super) fn request(
     fields: &mut BTreeMap<Cow<'_, str>, Cow<'_, str>>,
+    rechecking: bool,
 ) -> Result<CalendarRequest, Failure> {
     let invalid = Failure::Invalid;
     let selected = fields.remove("calendarChoice");
@@ -45,7 +46,10 @@ pub(super) fn request(
         task_write: checked("calendarTaskWrite")?,
         task_delete: checked("calendarTaskDelete")?,
     };
+    // Refreshing metadata discards combinations that are incomplete or
+    // obsolete. Only approval can turn these choices into a grant.
     let selection = match selected.as_deref() {
+        _ if rechecking => None,
         None | Some("off") if permissions == CalendarPermissions::default() => None,
         Some(id) => Some(Selection::new(id.to_owned(), permissions).ok_or(Failure::Invalid)?),
         _ => return Err(Failure::Invalid),

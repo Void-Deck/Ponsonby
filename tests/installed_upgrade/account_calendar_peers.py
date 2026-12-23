@@ -2,6 +2,7 @@
 """Fictional SOGo calendar homes for the installed account-consent test."""
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 from hmac import compare_digest
 import re
 from urllib.parse import quote
@@ -150,12 +151,20 @@ class CalendarPeers(MailboxPeers):
         require(account is not None and account.address in OWN_CALENDAR,
                 "CalDAV did not authenticate with the signed-in mailbox's fixture app password")
         length = int(headers.get("content-length", "0"))
-        require(0 < length <= 8192, "missing or oversized CalDAV request body")
+        require(0 <= length <= 8192, "oversized CalDAV request body")
+        body = stream.read(length)
+        if method in {"GET", "HEAD", "PUT", "DELETE"}:
+            self.respond_member(tls, method, path, headers, body, account.address)
+            return
+        require(length > 0, "missing CalDAV property or report request")
         try:
-            query = ElementTree.fromstring(stream.read(length))
+            query = ElementTree.fromstring(body)
         except ElementTree.ParseError:
             require(False, "CalDAV consent did not send a valid property request")
         self.respond(tls, method, path, headers, query, account.address)
+
+    def respond_member(self, tls, method, path, headers, body, address):
+        require(False, "unexpected member operation at a synthetic calendar without writes")
 
     @staticmethod
     def require_metadata(query):
@@ -218,6 +227,8 @@ class CalendarPeers(MailboxPeers):
 
 class TaskCalendarPeers(CalendarPeers):
     existing_appointments = False
+    managed_address = ALICE.address
+    managed_privileges = READ + BIND
 
     def __init__(self, context):
         super().__init__(context)
@@ -228,7 +239,7 @@ class TaskCalendarPeers(CalendarPeers):
         self.private = False
 
     def respond(self, tls, method, path, headers, query, address):
-        if address != ALICE.address:
+        if address != self.managed_address:
             super().respond(tls, method, path, headers, query, address)
             return
         if self.existing_appointments and path == home(address) + OWN_CALENDAR[address][0] + "/":
@@ -241,7 +252,7 @@ class TaskCalendarPeers(CalendarPeers):
                 require(len(properties) == 1 and properties[0].tag == DAV + "getetag",
                         "task collection inventory requested unexpected data")
                 self.events.append(("dav-task-inventory", address))
-                self.multistatus(tls, (calendar_row(path, address, "Ponsonby", mixed=True, privileges=READ + BIND),))
+                self.multistatus(tls, (self.managed_row(address),))
                 return
             self.probe(tls, path, headers.get("depth"), query, address)
             return
@@ -310,19 +321,22 @@ class TaskCalendarPeers(CalendarPeers):
                 name, title = OWN_CALENDAR[address]
                 rows.append(calendar_row(path + name + "/", address, title, privileges=self.appointment_privileges))
             if self.private:
-                rows.append(calendar_row(self.created, address, "Ponsonby", mixed=True, privileges=READ + BIND))
+                rows.append(self.managed_row(address))
             self.events.append(("dav-home", address))
             self.multistatus(tls, rows)
         elif depth == "0" and self.created == path:
             self.checked_new_child = True
             self.events.append(("dav-choice", address))
-            self.multistatus(tls, (calendar_row(path, address, "Ponsonby", mixed=True, privileges=READ + BIND),))
+            self.multistatus(tls, (self.managed_row(address),))
         else:
             require(depth == "0" and self.created is None and self.is_proposed_child(path, address),
                     "calendar provisioning probed a different account or collection")
             self.proposed = path
             self.events.append(("dav-fresh-child", address))
             self.empty(tls, "404 Not Found")
+
+    def managed_row(self, address):
+        return calendar_row(self.created, address, "Ponsonby", mixed=True, privileges=self.managed_privileges)
 
     @staticmethod
     def empty(tls, status):
@@ -332,3 +346,103 @@ class TaskCalendarPeers(CalendarPeers):
 class AppointmentsAndTasksPeers(TaskCalendarPeers):
     existing_appointments = True
     appointment_privileges = READ + BIND
+
+
+@dataclass(frozen=True)
+class CalendarMember:
+    kind: str
+    uid: str
+    body: bytes
+    etag: str
+
+    def row(self, path, *, with_content):
+        content = f"<c:calendar-data>{escape(self.body.decode('ascii'))}</c:calendar-data>" if with_content else ""
+        return row(path, f"<d:getetag>{escape(self.etag)}</d:getetag>{content}")
+
+
+class CalendarWriterPeers(TaskCalendarPeers):
+    managed_address = BOB.address
+    appointment_privileges = READ + BIND
+    managed_privileges = READ + BIND + "".join(
+        f"<d:privilege><d:{name}/></d:privilege>" for name in ("write", "write-content", "write-properties", "unbind")
+    )
+
+    def __init__(self, context):
+        super().__init__(context)
+        self.members = {}
+        self.deleted = {}
+        self.version = 0
+
+    def respond(self, tls, method, path, headers, query, address):
+        deleted_record = path in self.deleted and path not in self.members
+        if address == self.managed_address and method == "PROPFIND" and headers.get("depth") == "0" and deleted_record:
+            self.require_metadata(query)
+            self.events.append(("dav-absent-" + self.deleted[path], address))
+            self.empty(tls, "404 Not Found")
+            return
+        if not self.private or address != self.managed_address or path != self.created:
+            super().respond(tls, method, path, headers, query, address)
+            return
+        if method == "REPORT" and query.tag == CALDAV + "calendar-query":
+            component = query.find(f"{CALDAV}filter/{CALDAV}comp-filter/{CALDAV}comp-filter")
+            kind = None if component is None else component.get("name")
+            require(kind in {"VEVENT", "VTODO"} and headers.get("depth") == "1", "unexpected mutable calendar query")
+            content = query.find(f"{DAV}prop/{CALDAV}calendar-data") is not None
+            properties = {DAV + "getetag", CALDAV + "calendar-data"} if content else {DAV + "getetag"}
+            self.require_calendar_query(query, kind, properties)
+            match = component.find(f"{CALDAV}prop-filter/{CALDAV}text-match")
+            self.multistatus(tls, [member.row(target, with_content=content) for target, member in self.members.items()
+                                   if member.kind == kind and (match is None or match.text == member.uid)])
+            self.events.append(("dav-report-" + kind, address))
+            return
+        if method == "PROPFIND" and headers.get("depth") == "1":
+            self.require_metadata(query)
+            require(len(query.find(DAV + "prop")) == 1 and query.find(f"{DAV}prop/{DAV}getetag") is not None,
+                    "mutable calendar inventory requested member data")
+            self.multistatus(tls, [self.managed_row(address),
+                                   *(member.row(target, with_content=False) for target, member in self.members.items())])
+            return
+        super().respond(tls, method, path, headers, query, address)
+
+    def respond_member(self, tls, method, path, headers, body, address):
+        require(address == self.managed_address and self.private and path.startswith(self.created) and
+                re.fullmatch(r"[a-zA-Z0-9_-]+\.ics", path.removeprefix(self.created)) is not None,
+                "mutation reached a different account or collection")
+        previous = self.members.get(path)
+        if method in {"GET", "HEAD"}:
+            require(not body, "calendar read had an unexpected body")
+            if previous is None:
+                if path in self.deleted:
+                    self.events.append(("dav-absent-" + self.deleted[path], address))
+                self.empty(tls, "404 Not Found")
+            else:
+                self.member_response(tls, "200 OK", previous.etag, previous.body if method == "GET" else b"")
+            return
+        if method == "DELETE":
+            require(not body and previous is not None and headers.get("if-match") == previous.etag,
+                    "calendar deletion did not use the current exact ETag")
+            del self.members[path]
+            self.deleted[path] = previous.kind
+            self.events.append(("dav-delete-" + previous.kind, address))
+            self.empty(tls, "204 No Content")
+            return
+        require((previous is None and headers.get("if-none-match") == "*") or
+                (previous is not None and headers.get("if-match") == previous.etag),
+                "calendar save was not conditional on the exact resource revision")
+        lines = body.decode("ascii").splitlines()
+        components = [name for name in ("VEVENT", "VTODO") if "BEGIN:" + name in lines]
+        uids = [line.removeprefix("UID:") for line in lines if line.startswith("UID:")]
+        require(len(components) == 1 and len(uids) == 1 and uids[0], "calendar save had no single native member")
+        kind, = components
+        uid, = uids
+        self.version += 1
+        etag = f'"fictional-member-{self.version}"'
+        member = CalendarMember(kind, uid, body, etag)
+        self.members[path] = member
+        self.events.append(("dav-save-" + kind, address))
+        self.member_response(tls, "201 Created" if previous is None else "204 No Content", etag, b"")
+
+    @staticmethod
+    def member_response(tls, status, etag, body):
+        tls.sendall((f"HTTP/1.1 {status}\r\nETag: {etag}\r\nConnection: close\r\n"
+                     f"Content-Type: text/calendar\r\nContent-Length: {len(body)}\r\n\r\n").encode("ascii") + body)

@@ -221,6 +221,7 @@ impl Connection<'_> {
         &self,
         proof: &BrowserProof<'_>,
         decision: Option<(&AccountReviewCheck, AccountApproval<'_>)>,
+        prepare_draft: impl FnOnce(&str, &crate::account_folders::AccountDraftChoice) -> Option<String>,
     ) -> Result<Option<AccountDecision>, LedgerUnavailable> {
         let keys = self.account_keys()?;
         let approving = decision.is_some();
@@ -266,7 +267,6 @@ impl Connection<'_> {
                 if prior
                     .as_ref()
                     .is_some_and(|a| a.credential.draft_history != checked.draft_history)
-                    || approval.draft_id.is_some() != approval.permissions.mail.draft.is_some()
                 {
                     return Ok(None);
                 }
@@ -282,7 +282,10 @@ impl Connection<'_> {
                         prior.subject
                     }
                 };
-                if let Some(id) = approval.draft_id {
+                // No network calls here. Prepare local storage only once the
+                // transaction has consumed this exact unexpired approval.
+                if let Some(choice) = &approval.permissions.mail.draft {
+                    let id = prepare_draft(&checked.mailbox, choice).ok_or(LedgerUnavailable)?;
                     Account::remember_draft(db, &keys, &subject, id)?;
                 }
                 let permissions = approval.permissions;

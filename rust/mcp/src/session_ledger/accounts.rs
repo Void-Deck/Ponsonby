@@ -18,8 +18,8 @@ use super::{LedgerUnavailable, SearchChoice, connection::nonce};
 use crate::authorization::browser::is_canonical_32_byte_base64url;
 use crate::{
     account_folders::{AccountMailOffer, AccountMailPermissions},
-    http::calendar::account::AccountCalendarGrant,
     inbox_grants::{InboxGrants, SearchField},
+    session_ledger::calendar_consent::AccountCalendarGrant,
 };
 
 const NONCE_LENGTH: usize = 12;
@@ -52,7 +52,6 @@ pub(crate) struct PreparedReview {
 }
 
 pub(crate) struct AccountApproval<'a> {
-    pub draft_id: Option<String>,
     pub password: Option<&'a str>,
     pub permissions: Permissions,
 }

@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -18,7 +19,9 @@ from urllib.parse import parse_qs, urlsplit
 SOURCE = Path(__file__).resolve().parent
 sys.path.insert(0, str(SOURCE))
 
-from account_calendar_peers import AppointmentsAndTasksPeers, CalendarPeers, FOREIGN_TITLE, OWN_CALENDAR, TaskCalendarPeers
+from account_calendar_peers import (
+    AppointmentsAndTasksPeers, CalendarPeers, CalendarWriterPeers, FOREIGN_TITLE, OWN_CALENDAR, TaskCalendarPeers,
+)
 from mailbox_consent import LIST, LISTING, MailConsent, binary_path, install_runtime
 from mailbox_peers import ALICE, BOB
 from protocol import RehearsalError, cookie, require
@@ -96,9 +99,14 @@ def checkbox_offered(controls, name):
 def prepare(reader, account, *, first=False, password=None):
     review = reader.review(account, first=first)
     require(not selectable(review.controls), "initial review offered an unverified collection")
-    start = len(reader.peers.events)
     credentials = {} if password is None else {"password": password}
-    status, headers, page = reader.submit(review, credentials, decision="checkAccess")
+    prepared, page = check_access(reader, account, review, credentials)
+    return review, prepared, page
+
+
+def check_access(reader, account, review, fields):
+    start = len(reader.peers.events)
+    status, headers, page = reader.submit(review, fields, decision="checkAccess")
     require(status == 200 and account.address.encode("ascii") in page,
             "Check access did not redisplay the signed-in mailbox review")
     controls = CalendarConsent(page)
@@ -112,7 +120,7 @@ def prepare(reader, account, *, first=False, password=None):
     require(all(address == account.address for _, address in events),
             "Check access used a different mailbox's provider credentials")
     require(("dav-home", account.address) in events, "Check access did not discover the signed-in calendar home")
-    return review, prepared, page
+    return prepared, page
 
 
 def prepare_read_only(reader, account, **credentials):
@@ -240,28 +248,30 @@ def exercise_disabled(stage, work):
     print("PASS disabled operator calendar profile preserves separately approved inbox access", flush=True)
 
 
-def install_tasks(stage, work, peer_type):
+def install_tasks(stage, work, peer_type, *, task_writes=False):
     runtime, reader = install_runtime(work, stage, peer_type=peer_type)
     for name in STORAGE_DIRECTORIES:
         (runtime.install.data / name).mkdir(mode=0o700)
     receipt = runtime.installed(stage, INITIALIZE)
     configure(runtime, {**PROFILE, "write": True, "allowCreation": True, "taskRead": True,
+                        "taskWrite": task_writes, "taskDelete": task_writes,
                         "storeId": receipt["storeId"]})
     return runtime, reader
 
 
-def create_task_calendar(reader, review):
+def create_task_calendar(reader, review, *, account=ALICE, task_writes=False):
     creation = review.controls.hidden("calendarCreation")
     start = len(reader.peers.events)
     status, headers, page = reader.submit(review, {"calendarCreation": creation}, decision="createCalendar")
-    require(status == 200 and ALICE.address.encode("ascii") in page,
+    require(status == 200 and account.address.encode("ascii") in page,
             "explicit creation did not return to the signed-in calendar review")
-    verbs = {verb for verb, address in reader.peers.checked_events(start) if address == ALICE.address}
+    verbs = {verb for verb, address in reader.peers.checked_events(start) if address == account.address}
     require({"dav-fresh-child", "dav-create", "dav-acl", "dav-settings"} <= verbs and reader.peers.private,
             "explicit creation did not establish private settings on a new exact collection")
     controls = CalendarConsent(page)
-    require(checkbox_offered(controls, "calendarTaskRead") and not checkbox_offered(controls, "calendarTaskWrite") and
-            not checkbox_offered(controls, "calendarTaskDelete"),
+    require(checkbox_offered(controls, "calendarTaskRead") and
+            checkbox_offered(controls, "calendarTaskWrite") == task_writes and
+            checkbox_offered(controls, "calendarTaskDelete") == task_writes,
             "provisioned task list did not offer exactly the applicable task ceiling")
     return replace(review, cookie=cookie(headers), state=controls.hidden("state"), csrf=controls.hidden("csrf"),
                    controls=controls)
@@ -269,6 +279,13 @@ def create_task_calendar(reader, review):
 
 def read_native_task_list(reader, session):
     reader.check_tools(session.access, LIST | TASKS)
+    list_ref = native_task_list_ref(reader, session)
+    require(reader.call_json(session, "list_tasks", {"listRef": list_ref}) == {"status": "listed", "tasks": []},
+            "authorized task bearer did not read the known empty native task list")
+    return list_ref
+
+
+def native_task_list_ref(reader, session):
     result = reader.call_json(session, "list_task_lists", {})
     rows = result.get("lists")
     require(result.get("status") == "listed" and isinstance(rows, list) and len(rows) == 1 and
@@ -276,8 +293,6 @@ def read_native_task_list(reader, session):
     list_ref = rows[0].get("listRef")
     require(isinstance(list_ref, str) and list_ref and list_ref != reader.peers.created,
             "task list did not use an opaque session reference")
-    require(reader.call_json(session, "list_tasks", {"listRef": list_ref}) == {"status": "listed", "tasks": []},
-            "authorized task bearer did not read the known empty native task list")
     return list_ref
 
 
@@ -333,6 +348,130 @@ def exercise_tasks_with_appointments(stage, work):
         reader.check_tools(alice.access, LIST | TASKS)
     print("PASS an existing ordinary calendar does not block creating and independently granting a managed task list",
           flush=True)
+
+
+def exercise_partial_task_choice(stage, work):
+    runtime, reader = install_tasks(stage, work, TaskCalendarPeers)
+    with reader.peers.serve(runtime.relay), runtime.listening(stage):
+        _, review, _ = prepare(reader, ALICE, first=True, password=ALICE.password)
+        managed_review = create_task_calendar(reader, review)
+        managed_review.controls.choice_for("Ponsonby")
+        start = len(reader.peers.events)
+        refreshed, _ = check_access(reader, ALICE, managed_review, {"calendarTaskRead": "on"})
+        refreshed.controls.choice_for("Ponsonby")
+        require(refreshed.controls.defaults_off("calendarChoice"),
+                "rechecking with only a task flag selected a calendar without consent")
+        require(not any(verb in {"dav-fresh-child", "dav-create", "dav-acl", "dav-settings", "dav-task-membership"}
+                        for verb, _ in reader.peers.checked_events(start)),
+                "rechecking with a partial choice attempted provisioning or read task members")
+        reader.check_tools(reader.finish(refreshed, LISTING).access, LIST)
+    print("PASS rechecking incomplete task choices refreshes the review without granting calendar access", flush=True)
+
+
+def exercise_replaced_task_storage(stage, work):
+    runtime, reader = install_tasks(stage, work, TaskCalendarPeers)
+    saved = work / "stopped-recovery"
+    saved.mkdir(mode=0o700)
+    with reader.peers.serve(runtime.relay):
+        with runtime.listening(stage):
+            _, review, _ = prepare(reader, ALICE, first=True, password=ALICE.password)
+            review = create_task_calendar(reader, review)
+            alice = grant(reader, ALICE, review, review.controls.choice_for("Ponsonby"), {"calendarTaskRead": "on"})
+            list_ref = read_native_task_list(reader, alice)
+            for name in STORAGE_DIRECTORIES:
+                live = runtime.install.data / name
+                original = live.rename(saved / name)
+                shutil.copytree(original, live)
+                before = {path.relative_to(original): entry for path, entry in storage_snapshot((original,)).items()}
+                copied = {path.relative_to(live): entry for path, entry in storage_snapshot((live,)).items()}
+                require(before == copied and not os.path.samestat(original.stat(), live.stat()),
+                        "fixture did not substitute a distinct byte-identical storage directory")
+            start = len(reader.peers.events)
+            connections = reader.peers.imap_connections
+            for tool, arguments in (("list_task_lists", {}), ("list_tasks", {"listRef": list_ref})):
+                reply = reader.call_envelope(alice, tool, arguments)
+                result = reply.get("result", {})
+                require(result.get("isError") is True and reader.tool_json(result) == {"status": "unavailable"},
+                        f"{tool} did not fail closed after live task storage replacement")
+            require(reader.peers.checked_events(start) == [] and reader.peers.imap_connections == connections,
+                    "a live task grant used a provider after its storage was replaced")
+        for name in STORAGE_DIRECTORIES:
+            live = runtime.install.data / name
+            live.rename(saved / (name + "-copy"))
+            (saved / name).rename(live)
+        with runtime.listening(stage):
+            require(read_native_task_list(reader, alice) == list_ref,
+                    "stopped recovery did not preserve the original task list reference")
+    print("PASS replacing live task stores fails closed until stopped recovery restores the original pair", flush=True)
+
+
+def item_revision(item, title):
+    require(isinstance(item, dict) and item.get("title") == title and
+            all(isinstance(item.get(key), str) and item[key] for key in ("reference", "revision")),
+            "calendar operation did not return the projected saved member and its opaque revision")
+    return {key: item[key] for key in ("reference", "revision")}
+
+
+def exercise_calendar_writes(stage, work):
+    runtime, reader = install_tasks(stage, work, CalendarWriterPeers, task_writes=True)
+    writer_tools = LIST | DETAILS | TASKS | {"create_task", "update_task", "save_calendar_event"}
+    delete_tools = {"delete_task", "delete_calendar_event"}
+    write_flags = {name: "on" for name in ("calendarDetails", "calendarWrite", "calendarTaskRead", "calendarTaskWrite")}
+    times = {"start": "2030-07-02T14:00:00Z", "end": "2030-07-02T15:00:00Z"}
+    task_title = "Fictional telescope battery check"
+    event_title = "Fictional observatory appointment"
+    with reader.peers.serve(runtime.relay), runtime.listening(stage):
+        _, review, _ = prepare(reader, ALICE, first=True, password=ALICE.password)
+        choice = review.controls.choice_for(OWN_CALENDAR[ALICE.address][1])
+        alice = grant(reader, ALICE, review, choice, {"calendarAvailability": "on"})
+
+        _, review, _ = prepare(reader, BOB, first=True, password=BOB.password)
+        review = create_task_calendar(reader, review, account=BOB, task_writes=True)
+        require(checkbox_offered(review.controls, "calendarWrite") and checkbox_offered(review.controls, "calendarDelete"),
+                "managed calendar did not offer appointment writing and its separate deletion choice")
+        bob = grant(reader, BOB, review, review.controls.choice_for("Ponsonby"), write_flags)
+        reader.check_tools(bob.access, writer_tools)
+
+        list_ref = native_task_list_ref(reader, bob)
+        task = reader.call_json(bob, "create_task", {"listRef": list_ref, "title": task_title, "due": "2030-07-02",
+                                                     "requestId": "ecf2f20b-aebc-45c5-9c69-d6bab4da0ec0"})
+        appointment = reader.call_json(bob, "save_calendar_event", {**times, "title": event_title,
+                                                                    "requestId": "8065c29a-33b5-485a-be01-02add6505f00"})
+        require(task.get("status") == appointment.get("status") == "saved", "authorized DAV saves did not complete")
+        task_args = {"listRef": list_ref, **item_revision(task.get("task"), task_title)}
+        event_args = item_revision(appointment.get("event"), event_title)
+        reader.denied_call(bob, "delete_task", task_args, unavailable_status=True)
+        reader.denied_call(bob, "delete_calendar_event", event_args, unavailable_status=True)
+        reader.denied_call(alice, "delete_task", task_args, unavailable_status=True)
+        reader.denied_call(alice, "delete_calendar_event", event_args, unavailable_status=True)
+
+        _, review, _ = prepare(reader, BOB)
+        deleter = grant(reader, BOB, review, review.controls.choice_for("Ponsonby"),
+                        {**write_flags, "calendarDelete": "on", "calendarTaskDelete": "on"})
+        deleter = reader.refresh(deleter)
+        reader.check_tools(deleter.access, writer_tools | delete_tools)
+        reader.check_tools(bob.access, writer_tools)
+        list_ref = native_task_list_ref(reader, deleter)
+        tasks = reader.call_json(deleter, "list_tasks", {"listRef": list_ref})
+        events = reader.call_json(deleter, LIST_EVENTS, times)
+        require(tasks.get("status") == events.get("status") == "listed" and
+                len(tasks.get("tasks", [])) == len(events.get("events", [])) == 1,
+                "the refreshed mailbox did not read both of its saved native members")
+        task_args = {"listRef": list_ref, **item_revision(tasks["tasks"][0], task_title)}
+        event_args = item_revision(events["events"][0], event_title)
+        require(reader.call_json(deleter, "delete_task", task_args) == {"status": "deleted"} and
+                reader.call_json(deleter, "delete_calendar_event", event_args) == {"status": "deleted"},
+                "the explicitly granted conditional deletions did not complete")
+        mutations = [(verb, address) for verb, address in reader.peers.checked_events(0)
+                     if verb.startswith(("dav-save-", "dav-delete-"))]
+        require(mutations == [(verb, BOB.address) for verb in ("dav-save-VTODO", "dav-save-VEVENT",
+                                                              "dav-delete-VTODO", "dav-delete-VEVENT")] and
+                not reader.peers.members, "DAV mutations did not exclusively use Bob's credential and native collection")
+        reader.revoke(deleter)
+        reader.expect_revoked(deleter)
+        reader.check_tools(alice.access, LIST | {AVAILABILITY})
+        read_empty_calendar(reader, alice, ALICE, AVAILABILITY, {"status": "known", "busy": []})
+    print("PASS the second mailbox can save and separately authorize task and appointment deletion", flush=True)
 
 
 def storage_snapshot(directories):
@@ -391,8 +530,11 @@ def exercise_storage(stage, work):
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", required=True, help="absolute candidate native ponsonby-stage")
-    parser.add_argument("--case", action="append",
-                        choices=("consent", "disabled", "storage", "tasks", "tasks-with-appointments"))
+    cases = {"consent": exercise_consent, "disabled": exercise_disabled, "storage": exercise_storage,
+             "tasks": exercise_tasks, "tasks-with-appointments": exercise_tasks_with_appointments,
+             "partial-task-choice": exercise_partial_task_choice, "replaced-task-storage": exercise_replaced_task_storage,
+             "calendar-writes": exercise_calendar_writes}
+    parser.add_argument("--case", action="append", choices=tuple(cases))
     parser.add_argument("--scratch-root", type=Path, default=Path("/tmp"), help="short private Unix socket root")
     options = parser.parse_args()
     os.umask(0o077)
@@ -401,8 +543,6 @@ def main():
     sys.path.insert(0, str(SOURCE.parent))
     with TemporaryDirectory(prefix="pon-calendar-", dir=options.scratch_root) as temporary:
         root = Path(temporary)
-        cases = {"consent": exercise_consent, "disabled": exercise_disabled, "storage": exercise_storage,
-                 "tasks": exercise_tasks, "tasks-with-appointments": exercise_tasks_with_appointments}
         for name in options.case or cases:
             work = root / name
             require(len(os.fsencode(work / "relay" / "https.sock")) < 104,

@@ -33,7 +33,9 @@ Creating a calendar is a separate action in the browser. Read the warning
 before confirming it. Server defaults can expose a new empty calendar or
 send an advisory. Leave it empty until privacy checks pass. Use a calendar
 created by Ponsonby for tasks and keep **Show tasks** enabled there.
-A separate appointment calendar can remain in use.
+Each connection can select **one calendar**. To use a task calendar and a
+different appointment calendar, connect the same mailbox twice. Select
+one calendar on each connection and grant only the permissions needed there.
 
 ## Existing installations
 

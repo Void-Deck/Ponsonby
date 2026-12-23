@@ -7,8 +7,8 @@ use std::collections::BTreeSet;
 use tokio::runtime::Handle;
 
 use super::{
-    Account, AccountCalendarGrant, AccountSetup, AttemptState, CalendarPermissions,
-    DiscoveryPolicy, MANAGED_SETUP, Target, authenticated, opaque_id,
+    Account, AccountCalendarGrant, AccountSelection, AccountSetup, AttemptState,
+    CalendarPermissions, DiscoveryPolicy, MANAGED_SETUP, authenticated, opaque_id,
 };
 use crate::caldav::{CalendarChoice, CalendarIssue};
 
@@ -125,7 +125,7 @@ impl AccountSetup {
             ))?;
         }
         current().then_some(AccountCalendarGrant {
-            selected: Some(Target {
+            selected: Some(AccountSelection {
                 enrollment: offer.enrollment,
                 collection: offer.native.collection,
                 combined: offer.native.combined,

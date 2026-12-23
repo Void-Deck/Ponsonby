@@ -60,7 +60,12 @@ jobs:
         run: |
           stage="$PWD/target/release/ponsonby-stage"
           python3 -B ../tests/check_advanced_enrollment.py "$stage"
-          python3 -I -B ../tests/installed_upgrade/mailbox_consent.py --candidate "$stage" --case fresh --case limits --case folders
+          previous=ghcr.io/void-deck/ponsonby-server@sha256:9d4217aa0527396a2753504859aed7eaea51af7c2372c5847dffcc5c65ae6eeb
+          scratch="$(mktemp -d)"
+          container="$(docker create --platform linux/amd64 --network none "$previous")"
+          trap 'docker rm "$container" >/dev/null; rm -f "$scratch/previous"; rmdir "$scratch"' EXIT
+          docker cp "$container:/opt/ponsonby/ponsonby-stage" "$scratch/previous"
+          python3 -I -B ../tests/installed_upgrade/mailbox_consent.py --candidate "$stage" --previous "$scratch/previous"
           python3 -I -B ../tests/installed_upgrade/account_calendar.py --candidate "$stage"
       - name: Test the workspace
         run: cargo test --frozen --release --workspace --all-targets --all-features

@@ -45,28 +45,26 @@ impl Settings<'_> {
         let Some(history) = self.account_history(mailbox, false)? else {
             return expected.is_empty().then_some(exclusions);
         };
-        let mut pending: std::collections::BTreeSet<_> = expected.iter().collect();
-        for (index, entry) in fs::read_dir(&history.path).ok()?.enumerate() {
-            if index >= super::exclusions::HISTORY_LIMIT {
+        // The sealed account record is the commit point. Staged folders left
+        // behind by an interrupted approval confer no rights or exclusions.
+        for name in expected {
+            if !super::valid_enrollment(name) {
                 return None;
             }
-            let entry = entry.ok()?;
-            let name = entry.file_name().into_string().ok()?;
-            let storage = PrivateDirectory::open(&entry.path(), self.uid).ok()?;
+            let storage = PrivateDirectory::open(&history.path.join(name), self.uid).ok()?;
             let saved = storage.read_bounded(RECORD, 4096).ok()??;
             let folder: AccountFolder = serde_json::from_slice(&saved).ok()?;
             if history
                 .enrollment(&folder, self.connection_id)?
                 .enrollment_id
-                != name
+                != *name
             {
                 return None;
             }
-            pending.remove(&name);
             exclusions.exclude_account_folder(&folder);
         }
         history.storage.verify().ok()?;
-        pending.is_empty().then_some(exclusions)
+        Some(exclusions)
     }
 
     pub(crate) fn account_enrollment(

@@ -12,17 +12,19 @@ use std::{
 
 use ring::hmac;
 use rustls::RootCertStore;
-use serde::{Deserialize, Serialize};
 
 use super::{mac, setup::authenticated};
 use crate::{
-    caldav::{CalDavAccount, DiscoveryPolicy, encoded_principal, selectable_collection},
+    caldav::{CalDavAccount, DiscoveryPolicy, encoded_principal},
     calendar_claim::{
         CalendarClaim,
         attempts::Record,
         setup::{AttemptState, ExistingAuthority, ExistingPolicy, Files, SetupStore},
     },
-    session_ledger::{CalendarChoice, calendar_consent::CalendarPermissions, opaque_id},
+    session_ledger::{
+        calendar_consent::{AccountCalendarGrant, AccountSelection, CalendarPermissions},
+        opaque_id,
+    },
     stored_session::{CalendarAuthority, CalendarSource, TaskIdentity},
 };
 
@@ -30,59 +32,6 @@ pub use installation::initialize_account_calendar_storage;
 pub(in crate::http) use review::{AccountCalendarReview, Selection};
 
 pub(super) const POLICY_NAME: &str = "account-calendars.json";
-
-#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct AccountCalendarGrant {
-    selected: Option<Target>,
-}
-
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Target {
-    enrollment: String,
-    collection: String,
-    combined: bool,
-    permissions: CalendarPermissions,
-}
-
-impl AccountCalendarGrant {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.selected.is_none()
-    }
-
-    pub(crate) fn is_valid(&self) -> bool {
-        self.selected.as_ref().is_none_or(Target::is_valid)
-    }
-
-    pub(crate) fn choice(&self) -> Option<CalendarChoice<'_>> {
-        let target = self.selected.as_ref().filter(|target| target.is_valid())?;
-        let rights = target.permissions;
-        Some(CalendarChoice {
-            enrollment: &target.enrollment,
-            collection: &target.collection,
-            combined: target.combined,
-            availability: rights.availability,
-            details: rights.details,
-            location: rights.location,
-            write: rights.write,
-            delete: rights.delete,
-            task_categories: rights.task_read.then_some(rights.task_categories),
-            task_write: rights.task_write,
-            task_delete: rights.task_delete,
-        })
-    }
-}
-
-impl Target {
-    fn is_valid(&self) -> bool {
-        self.enrollment.len() == 43
-            && opaque_id(&self.enrollment)
-            && selectable_collection(&self.collection)
-            && self.permissions != CalendarPermissions::default()
-            && self.permissions.valid(self.combined)
-    }
-}
 
 pub(super) struct PolicyValues {
     pub(super) current: Arc<dyn ExistingPolicy + Send + Sync>,
@@ -102,7 +51,7 @@ pub(in crate::http) struct AccountSetup {
     zone: String,
     limits: CalendarPermissions,
     allows_creation: bool,
-    files: Option<Files>,
+    storage: Option<SetupStore>,
     // Concurrent sessions for one managed collection must share its observation gate.
     claims: Mutex<BTreeMap<String, Weak<CalendarClaim>>>,
 }
@@ -118,7 +67,7 @@ struct Account<'a> {
 
 pub(in crate::http) struct AccountCalendarAccess<'a> {
     account: Account<'a>,
-    target: &'a Target,
+    target: &'a AccountSelection,
     claim: Option<Arc<CalendarClaim>>,
     tasks: Option<TaskIdentity>,
 }
@@ -141,8 +90,8 @@ impl AccountSetup {
         let key = hmac::Key::new(hmac::HMAC_SHA256, reference_key);
         let identity = serde_json::to_vec(&(MANAGED_SETUP, &self.origin, &principal)).ok()?;
         let key: [u8; 32] = hmac::sign(&key, &identity).as_ref().try_into().ok()?;
-        let store = match &self.files {
-            Some(files) => Some(SetupStore::open(files.clone(), self.uid, &key, mailbox)?),
+        let store = match &self.storage {
+            Some(storage) => Some(storage.for_mailbox(&key, mailbox)?),
             None => None,
         };
         Some(Account {
@@ -237,6 +186,9 @@ impl Account<'_> {
             self.mailbox,
             Arc::new(move || policy.is_current()),
         )?);
+        if !store.is_current() {
+            return None;
+        }
         claims.insert(record.reference.clone(), Arc::downgrade(&claim));
         Some(claim)
     }
@@ -269,7 +221,11 @@ impl Account<'_> {
         }
     }
 
-    fn task_identity(&self, claim: &CalendarClaim, target: &Target) -> Option<TaskIdentity> {
+    fn task_identity(
+        &self,
+        claim: &CalendarClaim,
+        target: &AccountSelection,
+    ) -> Option<TaskIdentity> {
         let key = hmac::Key::new(hmac::HMAC_SHA256, &self.key);
         let list_ref = mac(
             &key,

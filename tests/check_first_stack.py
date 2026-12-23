@@ -3,21 +3,30 @@
 from argparse import ArgumentParser
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import FrozenInstanceError, replace
+from http.client import HTTPConnection
 import io
 import json
 from pathlib import Path
 import re
+import secrets
 import stat
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import unittest
+from unittest.mock import patch
+from urllib.parse import urlencode
 from uuid import uuid4
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
+SOURCE = Path(__file__).resolve().parent
+sys.path.insert(0, str(SOURCE))
+sys.path.insert(0, str(SOURCE.parent / "deploy"))
 
+from check_setup_browser import Page, REGISTRATION_FIELDS
 from first_install.enrollment import MailcowRegistration, Registration
 from first_install.stack import Host, SetupError, Stack
+from first_install.wizard import open_wizard
 
 
 PREVIOUS_RELEASE_IMAGE = (
@@ -41,6 +50,7 @@ VOLUMES = {
     "sign-in-socket": "62070:62072:2750",
     "mail-link-sockets": "62073:62070:2750",
 }
+TASK_VOLUMES = {"task-state": "62070:62070:700", "task-anchor": "62070:62070:700"}
 
 
 def host_choices(directory, project, image):
@@ -150,6 +160,20 @@ done
 """
 
 
+def post_wizard(address, path, form, *, cookie=None):
+    hostname, port = address
+    connection = HTTPConnection(hostname, port, timeout=180)
+    headers = {"Origin": f"http://{hostname}:{port}", "Content-Type": "application/x-www-form-urlencoded"}
+    if cookie is not None:
+        headers["Cookie"] = cookie
+    try:
+        connection.request("POST", path, body=urlencode(form).encode("ascii"), headers=headers)
+        response = connection.getresponse()
+        return response.status, response.headers, response.read().decode("utf-8")
+    finally:
+        connection.close()
+
+
 class DockerStackTests(unittest.TestCase):
     def setUp(self):
         if DOCKER_IMAGE is None:
@@ -162,7 +186,7 @@ class DockerStackTests(unittest.TestCase):
         directory = self.enterContext(tempfile.TemporaryDirectory(prefix="ponsonby-first-install-"))
         project = f"ponsonby-fi-{uuid4().hex}"
         self.host = host_choices(Path(directory) / "install", project, DOCKER_IMAGE)
-        self.volume_names = {suffix: f"{project}_{suffix}" for suffix in VOLUMES}
+        self.volume_names = {suffix: f"{project}_{suffix}" for suffix in (*VOLUMES, *TASK_VOLUMES)}
 
         self.assertEqual(self.project_containers(), [])
         self.assertFalse(set(self.volume_names.values()) & self.docker_volume_names())
@@ -288,20 +312,22 @@ class DockerStackTests(unittest.TestCase):
                 running[service] = container
         return running
 
-    def assert_volume_permissions(self):
+    def assert_volume_permissions(self, expected=VOLUMES):
         existing = self.docker_volume_names()
+        self.assertEqual(existing & set(self.volume_names.values()),
+                         {self.volume_names[suffix] for suffix in expected})
         mounts = []
-        for suffix, name in self.volume_names.items():
-            self.assertIn(name, existing)
+        for suffix in expected:
+            name = self.volume_names[suffix]
             mounts.extend(("--mount", f"type=volume,src={name},dst=/inspect/{suffix},readonly"))
         script = 'for mount in "$@"; do stat -c "%u:%g:%a" "$mount" || exit; done'
         permissions = docker(
             "run", "--rm", "--network", "none", "--read-only", "--user", "0:0",
             "--label", f"{PROJECT_LABEL}={self.host.project}", *mounts,
             "--entrypoint", "/bin/sh", self.host.image, "-c", script, "inspect-volumes",
-            *(f"/inspect/{suffix}" for suffix in VOLUMES),
+            *(f"/inspect/{suffix}" for suffix in expected),
         ).decode().splitlines()
-        self.assertEqual(dict(zip(VOLUMES, permissions, strict=True)), VOLUMES)
+        self.assertEqual(dict(zip(expected, permissions, strict=True)), expected)
 
     def assert_private_container_boundary(self, stack):
         payload = b"fictional enrollment input\nsecond line\0"
@@ -364,6 +390,95 @@ class DockerStackTests(unittest.TestCase):
         after_stop = self.running_services()
         self.assertEqual({name: item["Id"] for name, item in after_stop.items()},
                          {name: item["Id"] for name, item in running.items()})
+
+    def enroll_advanced_wizard(self):
+        code = secrets.token_urlsafe(24)
+        captured = io.StringIO()
+        failures = []
+
+        # The native enrollment test verifies provider TLS. Bypass only that check here so the
+        # actual browser, installation and Compose startup can run on isolated Docker networks.
+        with redirect_stdout(captured), redirect_stderr(captured), patch.object(
+            Registration, "check", autospec=True,
+        ) as provider_check, open_wizard(self.host, code, port=0, lifetime=60) as server:
+            self.assertEqual(server.server_address[0], "127.0.0.1")
+
+            def serve():
+                try:
+                    server.serve()
+                except Exception as error:
+                    failures.append(type(error).__name__)
+
+            worker = Thread(target=serve, daemon=True)
+            worker.start()
+            try:
+                status, headers, body = post_wizard(server.server_address, "/unlock", {"code": code})
+                self.assertEqual(status, 200)
+                fields = Page(body).fields("token")
+                self.assertEqual(len(fields), 1)
+                self.assertTrue(fields[0].get("value"))
+                cookie = headers.get("Set-Cookie", "").split(";", 1)[0] or None
+                form = {
+                    **REGISTRATION_FIELDS, "token": fields[0]["value"], "mailcow": self.host.mailcow,
+                    "listing": "on", "preview": "on", "search": "on", "create_calendar": "on",
+                    "task_read": "on", "task_write": "on", "history_unlimited": "on",
+                }
+                status, _, _ = post_wizard(server.server_address, "/install", form, cookie=cookie)
+                self.assertLess(status, 400)
+                worker.join(timeout=10)
+                self.assertTrue(server.completed, "the advanced wizard did not install and start the stack")
+                provider_check.assert_called_once()
+            finally:
+                worker.join(timeout=65)
+                self.assertFalse(worker.is_alive(), "the advanced Docker wizard did not stop")
+                self.assertEqual(failures, [])
+
+    def test_advanced_wizard_installs_task_storage_on_docker(self):
+        self.enroll_advanced_wizard()
+        self.assert_compose_topology()
+        self.assert_volume_permissions({**VOLUMES, **TASK_VOLUMES})
+        compose = json.loads(self.compose("--profile", "*", "config", "--format", "json"))
+        running = self.running_services()
+        self.assertEqual(set(running), {"ponsonby", "mcp", "sign-in", "mail-link"})
+        for name, container in running.items():
+            with self.subTest(service=name):
+                self.assertEqual(container["State"]["Health"]["Status"], "healthy")
+        for suffix in TASK_VOLUMES:
+            target = f"/var/lib/ponsonby/{suffix}"
+            expected_name = self.volume_names[suffix]
+            for service, definition in compose["services"].items():
+                with self.subTest(volume=suffix, service=service):
+                    mounts = [mount for mount in definition.get("volumes", []) if mount["target"] == target]
+                    if service not in {"owner", "ponsonby"}:
+                        self.assertEqual(mounts, [])
+                        continue
+                    self.assertEqual(len(mounts), 1)
+                    self.assertEqual(mounts[0]["type"], "volume")
+                    self.assertEqual(compose["volumes"][mounts[0]["source"]]["name"], expected_name)
+                    self.assertIs(mounts[0].get("read_only", False), service == "owner")
+            actual = [mount for mount in running["ponsonby"]["Mounts"] if mount["Destination"] == target]
+            self.assertEqual(len(actual), 1)
+            self.assertEqual(actual[0]["Name"], expected_name)
+            self.assertIs(actual[0]["RW"], True)
+
+        command = r"""
+set -eu
+for path in /var/lib/ponsonby/task-state /var/lib/ponsonby/task-anchor; do
+    awk -v path="$path" '$5 == path && $6 ~ /(^|,)ro(,|$)/ {found=1} END {exit !found}' /proc/self/mountinfo
+    test -n "$(ls -A "$path")"
+done
+cat /var/lib/ponsonby/config/account-calendars.json
+"""
+        policy = json.loads(self.compose("run", "--rm", "--no-deps", "--entrypoint", "/bin/sh", "owner", "-c", command))
+        self.assertIs(policy["allowCreation"], True)
+        self.assertIs(policy["taskRead"], True)
+        self.assertIs(policy["taskWrite"], True)
+        self.assertEqual(policy["davHistoryDays"], 0)
+        self.assertTrue(policy["storeId"])
+        for name in ("availability", "details", "location", "write", "taskDelete"):
+            self.assertIs(policy[name], False, name)
+        self.assertEqual(json.loads(self.compose("run", "--rm", "--no-deps", "owner", "doctor-local")),
+                         {"listEnabled": True, "plainTextBody": False})
 
     def test_abort_before_activation_stops_only_the_owned_relay(self):
         outsider = docker(

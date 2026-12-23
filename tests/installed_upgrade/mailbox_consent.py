@@ -3,7 +3,8 @@
 """Exercise mailbox-specific consent through a native installed stage and fictional peers."""
 
 from argparse import ArgumentParser
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from http.client import HTTPException
 import importlib
@@ -11,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -20,7 +22,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 SOURCE = Path(__file__).resolve().parent
 sys.path.insert(0, str(SOURCE))
 
-from mailbox_folders import ALICE_PROJECT, BOB_PROJECT, DRAFT, FOLDER_KEY, MAIL_POLICY, FolderPeers
+from mailbox_folders import ALICE_PROJECT, BOB_PROJECT, DRAFT, FOLDER_KEY, MAIL_POLICY, DraftDenialPeers, FolderPeers
 from mailbox_peers import ALICE, BOB, REPLACEMENT, MailboxPeers
 from protocol import (
     Consent, HOLDER, ISSUER, MAILCOW, REDIRECT, RESOURCE, SCOPE, UPSTREAM_ID, Reader,
@@ -628,8 +630,88 @@ def exercise_folders(stage, work):
     print("PASS isolated private folders, drafts, and refusal when authenticated draft history is missing", flush=True)
 
 
+def exercise_draft_denial(stage, work):
+    runtime, reader = install_runtime(work, stage, private_mail=True, peer_type=DraftDenialPeers)
+    snapshot = importlib.import_module("check_migration").snapshot
+    history = runtime.install.data / "sessions" / "account-outboxes"
+    retained_choices = {**LISTING, "account-folder-0": "read"}
+    attempt_choices = {**retained_choices, "account-drafts": "0-both"}
+    replacement = BOB._replace(password="fictional-unapproved-bob-app-password")
+    peers = reader.peers
+    with peers.serve(runtime.relay):
+        with runtime.listening(stage):
+            _, prepared_bob = reader.prepare(BOB, password=BOB.password)
+            retained_bob = reader.finish_prepared(BOB, prepared_bob, retained_choices)
+            reader.check_tools(retained_bob.access, LIST_AND_BODY)
+            reference = reader.private_reference(retained_bob, BOB_PROJECT)
+            reader.private_body(retained_bob, BOB_PROJECT, reference)
+        before = snapshot(history) if history.exists() else None
+
+        with runtime.listening(stage):
+            peers.accounts[BOB.address] = replacement
+            _, pending_review = reader.prepare(BOB, password=replacement.password)
+            require(pending_review.controls.offers("account-drafts", "0-both"),
+                    "prepared replacement review did not offer the eligible draft approval")
+            peers.pause_confirmation = True
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                pending = worker.submit(reader.submit, pending_review, attempt_choices)
+                try:
+                    require(peers.confirmation_pending.wait(4),
+                            "draft Allow did not reach the final read-only provider check")
+                    reader.decline(pending_review)
+                    require(not pending.done(), "Allow finished before Deny consumed the review")
+                finally:
+                    peers.resume_confirmation.set()
+                status, headers, _ = pending.result(timeout=8)
+
+            if status == 302:
+                query = redirect(status, headers, REDIRECT)
+                require("code" not in parse_qs(query) and form_query(query, "state") == pending_review.client_state and
+                        form_query(query, "error") == "access_denied",
+                        "withdrawn draft approval redirected with something other than an OAuth denial")
+            else:
+                require(400 <= status < 500 and headers.get("Location") is None,
+                        "withdrawn draft approval was not refused")
+            reader.refuse(pending_review, attempt_choices, "reused withdrawn draft review", stale=True)
+            require(peers.drafts == {}, "a refused draft approval wrote a provider draft")
+
+        after = snapshot(history) if history.exists() else None
+        require(after == before, "a refused draft approval initialized or changed live draft history")
+        peers.accounts[BOB.address] = BOB
+        with runtime.listening(stage):
+            reader.check_tools(retained_bob.access, LIST_AND_BODY)
+            reader.private_body(retained_bob, BOB_PROJECT, reference)
+            refreshed = reader.refresh(retained_bob)
+            reader.check_tools(refreshed.access, LIST_AND_BODY)
+            reader.private_reference(refreshed, BOB_PROJECT)
+            reader.private_body(refreshed, BOB_PROJECT, reference)
+            reader.denied_call(refreshed, "save_draft",
+                               {"requestId": "fictional-withdrawn-draft", "draft": DRAFT}, unavailable_status=True)
+    print("PASS Deny during draft consent preserved the old credential and private-folder rights", flush=True)
+
+
+def installed_approval_sizes(runtime):
+    ledger = runtime.install.data / "sessions" / "sign-in.sqlite"
+    require(ledger.is_file(), "stopped installation does not have its sign-in ledger")
+    with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True, timeout=2)) as database:
+        version, = database.execute("PRAGMA user_version").fetchone()
+        count, largest = database.execute(
+            "SELECT count(*), coalesce(max(length(approval)), 0) FROM account_session"
+        ).fetchone()
+    return version, count, largest
+
+
+def retained_upgrade_access(reader, holder, holder_reference, bob, bob_reference):
+    reader.check_tools(holder.access, LIST_AND_BODY)
+    reader.message_body(holder.access, holder_reference, HOLDER)
+    reader.check_tools(bob.access, LIST)
+    reader.list_message(bob.access, BOB)
+    reader.denied_body(bob.access, bob_reference)
+    reader.denied_body(holder.access, bob_reference)
+
+
 def exercise_upgrade(previous, candidate, work):
-    runtime, reader = install_runtime(work, previous, legacy=True)
+    runtime, reader = install_runtime(work, previous, legacy=True, peer_type=FolderPeers)
     enabled = {"status": "multi-mailbox-enabled"}
     with reader.peers.serve(runtime.relay):
         with runtime.listening(previous):
@@ -642,24 +724,63 @@ def exercise_upgrade(previous, candidate, work):
             reader.check_tools(old_bob.access, LIST)
             bob_reference = reader.list_message(old_bob.access, BOB)
             reader.denied_body(old_bob.access, bob_reference)
+        version, count, largest = installed_approval_sizes(runtime)
+        require(version == 5 and count > 0 and 0 < largest <= 128,
+                "predecessor did not store a schema 5 account approval within the historical limit")
 
         require(runtime.installed(candidate, "enable-multi-mailbox") == enabled,
                 "candidate could not reopen the already-activated installation")
         with runtime.listening(candidate):
-            original = reader.refresh(holder)
-            reader.check_tools(original.access, LIST_AND_BODY)
-            reader.message_body(original.access, holder_reference, HOLDER)
-            bob = reader.refresh(old_bob)
-            reader.check_tools(bob.access, LIST)
-            reader.list_message(bob.access, BOB)
-            reader.denied_body(bob.access, bob_reference)
-            reader.denied_body(original.access, bob_reference)
+            retained_upgrade_access(reader, holder, holder_reference, old_bob, bob_reference)
             reconnected = reader.connect_mailbox(BOB, {**LISTING, **BODY})
             reader.check_tools(reconnected.access, LIST_AND_BODY)
             reader.message_body(reconnected.access, bob_reference, BOB)
             reader.denied_body(reconnected.access, holder_reference)
-            reader.check_tools(bob.access, LIST)
-            reader.denied_body(bob.access, bob_reference)
+            reader.check_tools(old_bob.access, LIST)
+            reader.denied_body(old_bob.access, bob_reference)
+
+        # Widen the available folder and draft choices without changing the INBOX ceiling.
+        fixture = importlib.import_module("check_migration")
+        policy = {**MAIL_POLICY, "folders": [{**MAIL_POLICY["folders"][0], "fullTextSearch": True}]}
+        fixture.write_settings(runtime.install.data / "config" / "account-mail-policy.json", policy, mode=0o400)
+        with runtime.listening(candidate):
+            _, prepared_bob = reader.prepare(BOB)
+            require(prepared_bob.controls.offers("account-folder-0", "full") and
+                    prepared_bob.controls.offers("account-drafts", "0-both"),
+                    "upgraded mailbox was not offered the approved folder and draft choices")
+            expanded_bob = reader.finish_prepared(
+                BOB, prepared_bob, {**LISTING, "account-folder-0": "full", "account-drafts": "0-both"},
+            )
+            reader.check_tools(expanded_bob.access, FULL | {"get_draft", "save_draft"})
+            project_reference = reader.private_reference(expanded_bob, BOB_PROJECT)
+            reader.private_body(expanded_bob, BOB_PROJECT, project_reference)
+            saved = reader.call_json(expanded_bob, "save_draft",
+                                     {"requestId": "fictional-upgrade-draft", "draft": DRAFT})
+            require(saved.get("status") == "saved" and isinstance(saved.get("reference"), str) and
+                    saved["reference"] and isinstance(saved.get("revision"), str) and saved["revision"],
+                    "upgraded mailbox did not get a usable draft receipt")
+            retained_upgrade_access(reader, holder, holder_reference, old_bob, bob_reference)
+            reader.denied_call(old_bob, "list_messages", {"folder": FOLDER_KEY, "limit": 1})
+            reader.denied_body(holder.access, project_reference)
+
+        version, count, largest = installed_approval_sizes(runtime)
+        require(version == 7 and count > 0 and largest > 128,
+                "expanded account approval did not cross the historical limit on schema 7")
+        with runtime.listening(candidate):
+            retained_upgrade_access(reader, holder, holder_reference, old_bob, bob_reference)
+            holder_successor = reader.refresh(holder)
+            old_bob_successor = reader.refresh(old_bob)
+            retained_upgrade_access(reader, holder_successor, holder_reference, old_bob_successor, bob_reference)
+            reader.denied_call(old_bob_successor, "list_messages", {"folder": FOLDER_KEY, "limit": 1})
+            expanded_successor = reader.refresh(expanded_bob)
+            reader.check_tools(expanded_successor.access, FULL | {"get_draft", "save_draft"})
+            reader.private_body(expanded_successor, BOB_PROJECT, project_reference)
+            reader.denied_body(expanded_successor.access, holder_reference)
+            reopened = reader.call_json(expanded_successor, "get_draft", {"reference": saved["reference"]})
+            require(reopened.get("status") == "found" and reopened.get("draft") == DRAFT and
+                    reopened.get("revision") == saved["revision"],
+                    "refreshed expanded session did not reopen its isolated draft")
+        print("PASS schema 5 holder and account sessions survived a schema 7 approval beyond 128 bytes", flush=True)
 
         configure_ceiling(runtime, candidate, {}, search=True, read_state=True)
         with runtime.listening(candidate):
@@ -678,6 +799,44 @@ def exercise_upgrade(previous, candidate, work):
     print("PASS upgraded installed mailbox preserves predecessor access and supports isolated choices", flush=True)
 
 
+def exercise_calendar_upgrade(previous, candidate, work):
+    from account_calendar import AVAILABILITY, PROFILE, configure, grant, prepare_read_only, read_empty_calendar
+    from account_calendar_peers import CalendarPeers
+
+    runtime, reader = install_runtime(work, previous, legacy=True, peer_type=CalendarPeers)
+    enabled = {"status": "multi-mailbox-enabled"}
+    with reader.peers.serve(runtime.relay):
+        with runtime.listening(previous):
+            holder = reader.connect(HOLDER)
+            holder_reference = reader.list_message(holder.access, HOLDER)
+        require(runtime.installed(previous, "enable-multi-mailbox") == enabled,
+                "predecessor refused account activation for the calendar upgrade")
+        with runtime.listening(previous):
+            old_bob = reader.connect_mailbox(BOB, LISTING, password=BOB.password)
+            bob_reference = reader.list_message(old_bob.access, BOB)
+        version, _, _ = installed_approval_sizes(runtime)
+        require(version == 5, "calendar upgrade did not start with the released schema")
+
+        require(runtime.installed(candidate, "enable-multi-mailbox") == enabled,
+                "candidate could not reopen the already-activated calendar upgrade installation")
+        configure(runtime, PROFILE)
+        available = {"status": "known", "busy": []}
+        with runtime.listening(candidate):
+            _, prepared_bob, calendar_choice = prepare_read_only(reader, BOB)
+            bob_calendar = grant(reader, BOB, prepared_bob, calendar_choice, {"calendarAvailability": "on"})
+            read_empty_calendar(reader, bob_calendar, BOB, AVAILABILITY, available)
+            retained_upgrade_access(reader, holder, holder_reference, old_bob, bob_reference)
+        version, _, _ = installed_approval_sizes(runtime)
+        require(version == 7, "upgraded calendar consent did not retain the current schema")
+
+        with runtime.listening(candidate):
+            retained_upgrade_access(reader, holder, holder_reference, old_bob, bob_reference)
+            retained_upgrade_access(reader, reader.refresh(holder), holder_reference,
+                                    reader.refresh(old_bob), bob_reference)
+            read_empty_calendar(reader, reader.refresh(bob_calendar), BOB, AVAILABILITY, available)
+    print("PASS migrated calendar consent preserved the holder and historical account access", flush=True)
+
+
 def binary_path(value):
     path = Path(value)
     require(path.is_absolute() and path.is_file() and os.access(path, os.X_OK),
@@ -689,7 +848,8 @@ def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", required=True, help="absolute candidate native ponsonby-stage")
     parser.add_argument("--previous", help="absolute rc.3-compatible native ponsonby-stage for upgrade coverage")
-    parser.add_argument("--case", action="append", choices=("fresh", "limits", "folders", "upgrade"),
+    parser.add_argument("--case", action="append",
+                        choices=("fresh", "limits", "folders", "draft-denial", "upgrade", "upgrade-calendar"),
                         help="run only the named case; repeat to select several")
     parser.add_argument("--scratch-root", type=Path, default=Path("/tmp"), help="short path for private Unix sockets")
     options = parser.parse_args()
@@ -698,15 +858,17 @@ def main():
     stage = binary_path(options.candidate)
     previous = binary_path(options.previous) if options.previous else None
     require(stage != previous, "upgrade requires two distinct executable files")
-    require(previous is not None or not options.case or "upgrade" not in options.case,
-            "the upgrade case requires --previous")
+    upgrade_cases = {"upgrade", "upgrade-calendar"}
+    require(previous is not None or not upgrade_cases.intersection(options.case or ()),
+            "upgrade cases require --previous")
     sys.path.insert(0, str(SOURCE.parent))
     with TemporaryDirectory(prefix="pon-consent-", dir=options.scratch_root) as temporary:
         root = Path(temporary)
         cases = (("fresh", exercise_fresh, (stage,)), ("limits", exercise_ceiling, (stage,)),
-                 ("folders", exercise_folders, (stage,)))
+                 ("folders", exercise_folders, (stage,)), ("draft-denial", exercise_draft_denial, (stage,)))
         if previous is not None:
-            cases += (("upgrade", exercise_upgrade, (previous, stage)),)
+            cases += (("upgrade", exercise_upgrade, (previous, stage)),
+                      ("upgrade-calendar", exercise_calendar_upgrade, (previous, stage)))
         for name, scenario, stages in cases:
             if options.case and name not in options.case:
                 continue
@@ -723,6 +885,6 @@ if __name__ == "__main__":
     try:
         main()
     except (RehearsalError, OSError, HTTPException, ValueError, AttributeError, TypeError, KeyError, ImportError,
-            subprocess.SubprocessError) as error:
+            sqlite3.Error, subprocess.SubprocessError) as error:
         reason = str(error) if isinstance(error, RehearsalError) else type(error).__name__
         raise SystemExit(f"FAIL: {reason}") from None

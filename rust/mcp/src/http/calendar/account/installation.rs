@@ -201,9 +201,12 @@ impl AccountSetup {
             zone: policy.zone,
             limits: policy.limits,
             allows_creation: policy.allows_creation,
-            files: policy
+            storage: policy
                 .store_id
-                .map(|id| files(root, settings.uid, id))
+                .map(|id| {
+                    let files = files(root, settings.uid, id)?;
+                    SetupStore::open(files, settings.uid, &[0; 32], "@server").ok_or(Unavailable)
+                })
                 .transpose()?,
             claims: Mutex::default(),
         };
@@ -214,18 +217,14 @@ impl AccountSetup {
     }
 
     pub(in crate::http) fn installation_current(&self) -> bool {
-        self.policy.is_current()
-            && self
-                .files
-                .as_ref()
-                .is_none_or(|files| validate_storage(files, self.uid))
+        self.policy.is_current() && self.storage.as_ref().is_none_or(SetupStore::is_current)
     }
 
     pub(in crate::http) fn same_installation(&self, prepared: &Self) -> bool {
         self.origin == prepared.origin
             && self.revision == prepared.revision
-            && self.files.as_ref().map(|files| &files.store_id)
-                == prepared.files.as_ref().map(|files| &files.store_id)
+            && self.storage.as_ref().map(SetupStore::store_id)
+                == prepared.storage.as_ref().map(SetupStore::store_id)
             && self.installation_current()
             && prepared.installation_current()
     }

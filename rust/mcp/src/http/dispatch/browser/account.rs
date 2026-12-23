@@ -115,7 +115,7 @@ impl Endpoint {
             return Err(Invalid);
         }
         let password = entered.as_deref().or_else(|| prepared?.password.as_deref());
-        let calendar = calendar::request(&mut fields)?;
+        let calendar = calendar::request(&mut fields, decision == "checkAccess")?;
         let offer = prepared.and_then(|p| p.mail.as_ref());
         let mail = match offer {
             Some(offer) => folders::select(offer, &mut fields).ok_or(Invalid)?,
@@ -268,7 +268,6 @@ impl Endpoint {
             Some((
                 &review,
                 AccountApproval {
-                    draft_id: None,
                     password,
                     permissions: rights,
                 },
@@ -281,7 +280,7 @@ impl Endpoint {
         &self,
         reg: &Registration,
         proof: &BrowserProof<'_>,
-        mut approval: Option<(&AccountReviewCheck, AccountApproval<'_>)>,
+        approval: Option<(&AccountReviewCheck, AccountApproval<'_>)>,
         send: &Sender<Reply>,
     ) -> Result<Reply, Failure> {
         let issuer = self.issuer();
@@ -292,17 +291,16 @@ impl Endpoint {
         let result = self
             .grants
             .with_current_record(|snapshot, drafts| {
-                if let Some((review, selected)) = &mut approval {
+                if let Some((review, selected)) = &approval {
                     if !selected.permissions.mail.is_empty() {
                         let offer = review
                             .prepared
                             .as_ref()
                             .and_then(|p| p.mail.as_ref())
                             .ok_or(Invalid)?;
-                        selected.draft_id = self
-                            .drafts()
+                        self.drafts()
                             .ok_or(Invalid)?
-                            .approve_account_mail(
+                            .validate_account_mail(
                                 &review.mailbox,
                                 &review.draft_history,
                                 offer,
@@ -320,7 +318,11 @@ impl Endpoint {
                     }
                 }
                 reg.connection(self, reg.client(&issuer), &snapshot, drafts)
-                    .decide_account(proof, approval)
+                    .decide_account(proof, approval, |mailbox, choice| {
+                        self.drafts()?
+                            .settings
+                            .prepare_account_enrollment(mailbox, choice)
+                    })
                     .map_err(|_| Unavailable)?
                     .ok_or(Invalid)
             })
