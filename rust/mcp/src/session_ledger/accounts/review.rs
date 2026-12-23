@@ -6,7 +6,8 @@ use serde_json::json;
 
 use super::{
     Account, AccountApproval, AccountDecision, AccountKeys, AccountReview, AccountReviewCheck,
-    PreparedReview, valid_mailbox, valid_password,
+    PreparedReview, suggestions::ApprovalEvidence, tokens::CodeApproval, valid_mailbox,
+    valid_password,
 };
 use crate::{
     authorization::AuthorizationRequest,
@@ -59,8 +60,11 @@ impl Connection<'_> {
                 return Ok(None);
             }
             keys.verify_installation(db)?;
-            let subject = Account::by_mailbox(db, &keys, mailbox)?.map(|account| account.subject);
+            let account = Account::by_mailbox(db, &keys, mailbox)?;
+            let subject = account.as_ref().map(|account| account.subject.clone());
             let has_credential = subject.is_some();
+            let binding = self.suggestion_binding()?;
+            let suggestions = account.and_then(|account| account.take_suggestions(&binding));
             let proof = BrowserProof {
                 state: login.state,
                 token: &cookie,
@@ -97,6 +101,7 @@ impl Connection<'_> {
                 csrf,
                 remaining: expires - now,
                 has_credential,
+                suggestions,
             }))
         })
     }
@@ -163,7 +168,7 @@ impl Connection<'_> {
         &self,
         proof: &BrowserProof<'_>,
         checked: &AccountReviewCheck,
-        prepared: PreparedReview,
+        prepared: &PreparedReview,
     ) -> Result<Option<AccountReview>, LedgerUnavailable> {
         let keys = self.account_keys()?;
         let holder = &self.ledger.holder;
@@ -175,9 +180,10 @@ impl Connection<'_> {
                 return Ok(None);
             };
             keys.verify_installation(db)?;
+            let account = Account::by_mailbox(db, &keys, &offer.mailbox)?;
             if hash != checked.review_hash
                 || offer.request.revision != self.revision
-                || !offer.matches_account(Account::by_mailbox(db, &keys, &offer.mailbox)?.as_ref())
+                || !offer.matches_account(account.as_ref())
                 || prepared
                     .password
                     .as_deref()
@@ -191,7 +197,15 @@ impl Connection<'_> {
                 token: &cookie,
             };
             let csrf = next.csrf()?;
-            offer.prepared = Some(prepared);
+            let suggestions = if prepared.password.is_none() {
+                let binding = self.suggestion_binding()?;
+                account
+                    .filter(|account| account.credential.draft_history == checked.draft_history)
+                    .and_then(|account| account.take_suggestions(&binding))
+            } else {
+                None
+            };
+            offer.prepared = Some(prepared.clone());
             let sealed = next.seal_fields(holder, PHASE, vec![json!(offer)])?;
             let remaining = expiry - self.clock()?;
             if remaining <= 0 {
@@ -213,6 +227,7 @@ impl Connection<'_> {
                 csrf,
                 remaining,
                 has_credential: true,
+                suggestions,
             }))
         })
     }
@@ -289,8 +304,29 @@ impl Connection<'_> {
                     Account::remember_draft(db, &keys, &subject, id)?;
                 }
                 let permissions = approval.permissions;
-                let code =
-                    self.issue_account_code(db, &keys, now, &offer.request, subject, permissions)?;
+                let prepared = offer.prepared.as_ref();
+                let evidence = ApprovalEvidence {
+                    mail_policy: if permissions.mail.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            prepared
+                                .and_then(|p| p.mail.as_ref())
+                                .ok_or(LedgerUnavailable)?
+                                .policy
+                                .clone(),
+                        )
+                    },
+                    calendar_offer: approval.calendar_offer.map(str::to_owned),
+                };
+                let code = self.issue_account_code(
+                    db,
+                    &keys,
+                    now,
+                    &offer.request,
+                    subject,
+                    CodeApproval::new(permissions, evidence),
+                )?;
                 Ok(Some(AccountDecision {
                     code: Some(code),
                     state: offer.request.downstream,

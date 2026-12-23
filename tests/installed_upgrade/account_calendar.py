@@ -123,21 +123,28 @@ def check_access(reader, account, review, fields):
     return prepared, page
 
 
-def prepare_read_only(reader, account, **credentials):
+def prepare_read_only(reader, account, *, remembered_permissions=(), **credentials):
     review, prepared, page = prepare(reader, account, **credentials)
     controls = prepared.controls
-    choice = selectable(controls)
-    require(len(choice) == 1 and OWN_CALENDAR[account.address][1].encode("ascii") in page and
+    choices = selectable(controls)
+    require(len(choices) == 1 and OWN_CALENDAR[account.address][1].encode("ascii") in page and
             FOREIGN_TITLE.encode("ascii") not in page,
             "Check access did not offer exactly the verified account's eligible calendar")
     require(checkbox_offered(controls, "calendarAvailability") and checkbox_offered(controls, "calendarDetails"),
             "eligible controls did not offer the operator's read permissions")
     require(not any(checkbox_offered(controls, flag) for flag in CALENDAR_FLAGS[2:]),
             "prepared review offered a permission above the operator's ceiling")
-    require(not any(field.get("name") in CALENDAR_FLAGS and "checked" in field for field in controls.fields) and
-            not any(option.get("name") == "calendarChoice" and option.get("value") != "off" and
-                    "selected" in option for option in controls.options), "calendar consent was selected by default")
-    return review, prepared, next(iter(choice))
+    choice = next(iter(choices))
+    selected = [option.get("value") for option in controls.options
+                if option.get("name") == "calendarChoice" and "selected" in option]
+    checked = {field.get("name") for field in controls.fields
+               if field.get("name") in CALENDAR_FLAGS and "checked" in field}
+    if remembered_permissions:
+        require(selected == [choice], "prepared review did not select the previously approved calendar")
+    else:
+        require(selected in ([], ["off"]), "calendar consent was selected by default")
+    require(checked == set(remembered_permissions), "prepared review did not match the approved calendar permissions")
+    return review, prepared, choice
 
 
 def refuse(reader, review, choices, rule):
@@ -186,9 +193,10 @@ def exercise_consent(stage, work):
     with reader.peers.serve(runtime.relay):
         with runtime.listening(stage):
             original, review, alice_choice = prepare_read_only(reader, ALICE, first=True, password=ALICE.password)
-            alice_form = {"calendarChoice": alice_choice, "calendarAvailability": "on"}
+            alice_permissions = {"calendarAvailability": "on"}
+            alice_form = {"calendarChoice": alice_choice, **alice_permissions}
             refuse(reader, original, alice_form, "unrotated browser proof")
-            alice = grant(reader, ALICE, review, alice_choice, {"calendarAvailability": "on"})
+            alice = grant(reader, ALICE, review, alice_choice, alice_permissions)
             start = len(reader.peers.events)
             reader.check_tools(alice.access, LIST | {AVAILABILITY})
             reader.denied_call(alice, LIST_EVENTS, APPOINTMENT_WINDOW, unavailable_status=True)
@@ -206,11 +214,12 @@ def exercise_consent(stage, work):
             refuse(reader, review, {"calendarChoice": bob_choice, "calendarTaskWrite": "on"},
                    "task write without a task grant")
             _, review, bob_choice = prepare_read_only(reader, BOB, first=True, password=BOB.password)
-            bob = grant(reader, BOB, review, bob_choice, {"calendarAvailability": "on", "calendarDetails": "on"})
+            bob_permissions = {"calendarAvailability": "on", "calendarDetails": "on"}
+            bob = grant(reader, BOB, review, bob_choice, bob_permissions)
             reader.check_tools(bob.access, LIST | DETAILS | {AVAILABILITY})
             read_empty_calendar(reader, bob, BOB, LIST_EVENTS, {"status": "listed", "events": []})
 
-            _, review, _ = prepare_read_only(reader, ALICE)
+            _, review, _ = prepare_read_only(reader, ALICE, remembered_permissions=alice_permissions)
             start = len(reader.peers.events)
             alice_off = reader.finish(review, {**LISTING, "calendarChoice": "off"})
             require(not any(verb == "dav-choice" for verb, _ in reader.peers.checked_events(start)),
@@ -223,6 +232,8 @@ def exercise_consent(stage, work):
             reader.check_tools(reader.refresh(alice).access, LIST | {AVAILABILITY})
             reader.check_tools(reader.refresh(alice_off).access, LIST)
             reader.check_tools(reader.refresh(bob).access, LIST | DETAILS | {AVAILABILITY})
+            prepare_read_only(reader, ALICE)
+            prepare_read_only(reader, BOB, remembered_permissions=bob_permissions)
     print("PASS installed calendar consent isolates discovery, operator caps and each OAuth grant", flush=True)
 
 

@@ -457,6 +457,13 @@ impl Endpoint {
                         )
                         .map_err(|_| Unavailable)?
                         .ok_or(Invalid)?;
+                    let options = account::Options::suggested(
+                        self,
+                        review
+                            .suggestions
+                            .as_ref()
+                            .and_then(|last| last.inbox(&connection.grants)),
+                    );
                     page::account(
                         &self.config,
                         &connection.grants,
@@ -464,7 +471,7 @@ impl Endpoint {
                         review,
                         &mailbox,
                         callback.request.scope() == crate::session_ledger::OFFLINE,
-                        account::Options::initial(self),
+                        options,
                     )
                 })
                 .map_err(|_| Unavailable)?;

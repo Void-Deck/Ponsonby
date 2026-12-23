@@ -487,6 +487,38 @@ impl BrowserMail {
         })
     }
 
+    // Use the enrolled holder's authenticated record for the initial page
+    // even after session expiry. The POST path calls review() afresh and
+    // must only retain rights backed by a live link.
+    pub(in crate::session_ledger) fn suggest_previous_choices(
+        &self,
+        review: &mut MailReview,
+        revision: &str,
+        grants: &InboxGrants,
+    ) {
+        let Some((session, scope)) = self.session_binding() else {
+            return;
+        };
+        if scope != revision || self.blocks_mail(session) || self.epoch.is_empty() {
+            return;
+        }
+        review.selected = self
+            .selected
+            .iter()
+            .filter(|item| {
+                review.offer.eligible.contains(&item.key)
+                    && (item.key != "INBOX"
+                        || inbox_search_choices(grants)
+                            .into_iter()
+                            .flatten()
+                            .any(|choice| choice.value() == item.choice))
+            })
+            .cloned()
+            .collect();
+        review.has_mark_permission =
+            grants.can_change_read_state() && self.has_mark_permission == Some(true);
+    }
+
     pub(in crate::session_ledger) fn add_calendar_review(
         &self,
         db: &Transaction<'_>,
@@ -502,8 +534,8 @@ impl BrowserMail {
                     .calendar
                     .as_ref()
                     .filter(|grant| {
-                        review.has_live_prior_link
-                            && self.scope.as_deref() == Some(revision)
+                        self.session_binding()
+                            .is_some_and(|(_, scope)| scope == revision)
                             && grant.is_for(
                                 &evidence.enrollment,
                                 &evidence.collection,
@@ -517,12 +549,12 @@ impl BrowserMail {
                     id: id.clone(),
                     name: evidence.name.clone(),
                     ceiling: evidence.ceiling,
-                    selected: if evidence.combined {
-                        selected
-                    } else {
-                        CalendarPermissions::default()
+                    selected: CalendarPermissions {
+                        delete: false,
+                        task_delete: false,
+                        ..selected
                     },
-                    preselected: !evidence.combined && selected != CalendarPermissions::default(),
+                    preselected: false,
                 }
             })
             .collect();

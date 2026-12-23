@@ -286,7 +286,7 @@ impl SessionLedger {
                 return Err(LedgerUnavailable);
             }
             if self.accepts_accounts() {
-                accounts::verify(transaction, &self.holder, mail_key)?;
+                accounts::clear_suggestions(transaction, &self.holder, mail_key)?;
             }
             if !self.is_server() {
                 mail_consent::revoke(transaction, mail_key)?;
