@@ -16,9 +16,11 @@ Choose the connection carefully when giving instructions.
    can expose previews even when opening a full message is off. Field
    search uses the offered fields. Searching bodies also requires text
    access. Opening a message leaves its read status alone.
-3. Choose **Check folders and calendars** to discover eligible resources.
+3. If you see **Check folders and calendars**, use it to discover eligible
+   resources.
    This checks metadata and keeps an encrypted pending review until it
-   expires or completes. Rechecking resets the additional choices.
+   expires or completes. Each check restores eligible saved choices and
+   replaces unsaved edits to folders, drafts, calendars and tasks.
 4. Choose private folder access, a draft destination and calendar or
    task permissions as needed. A private archive and a drafts folder must
    be distinct. Saving drafts never sends mail. Only Ponsonby-managed
@@ -37,6 +39,45 @@ Each connection can select **one calendar**. To use a task calendar and a
 different appointment calendar, connect the same mailbox twice. Select
 one calendar on each connection and grant only the permissions needed there.
 
+## Reconnect a mailbox
+
+Check the mailbox name and the connection duration on **Allow access**.
+After a successful connection, Ponsonby can suggest the same choices
+again, even after the access token expires. You still decide what to allow.
+Permanent deletion of tasks and appointments always starts unchecked.
+
+For a new installation or an additional mailbox, **Check folders and
+calendars** loads saved choices for resources the server can still verify.
+If you skip this step, the new connection gets only the inbox permissions
+you select. The original mailbox of a migrated installation shows eligible
+folders, draft destinations and calendar choices directly on **Allow access**.
+Review all choices before approving. A changed policy, a replacement
+app password or an unavailable resource can leave a choice blank.
+
+Ponsonby saves suggestions with the encrypted account record when the
+client exchanges the authorization code. It uses the most recent successful
+exchange for this mailbox, client and policy. A refresh never changes those
+choices. Revoking the associated session clears its suggestions without
+choosing an older session. For the migrated original mailbox, clearing a
+permission and approving the change can withdraw access immediately.
+Revocations made before this upgrade may be indistinguishable from expired
+sessions in the original mailbox’s record. Check suggestions carefully on
+its first reconnect. A suggestion alone never restores access.
+
+### How long a connection lasts
+
+Access tokens last **10 minutes**. The MCP challenge and protected resource
+metadata advertise `ponsonby.inbox.interactive` and `offline_access` for
+browser sign-in. When the app requests both and you approve, it can renew
+access for up to **30 days** from that approval. Each renewal replaces the
+refresh token. Reusing an old one can end the connection.
+
+An app that only requests interactive access needs another sign-in after
+10 minutes. Updating Ponsonby cannot add renewal to an existing session.
+Refresh the app’s discovery settings and reconnect each mailbox once.
+If **Allow access** still says **10 minutes**, the app did not request
+renewal. Check its OAuth scope settings before signing in again.
+
 ## Existing installations
 
 Keep the existing enrollment. Do not repeat the first-install wizard.
@@ -45,6 +86,11 @@ complete installation, including sessions, credentials, grants, configuration
 and both task volumes. Keep the previous image and Compose files. Restore
 a consistent set for offline rollback. A stale backup can revive old grants
 and sessions. Review access before reconnecting clients.
+
+Older additional accounts have no saved suggestions. Select their choices
+on the first reconnect after upgrading. Ponsonby does not infer a preference
+from old sessions or the operator’s limits. If the encrypted record reaches
+its size limit, the credential and draft history take priority over suggestions.
 
 The operator’s inbox limits apply to all accounts. An image upgrade keeps
 these limits. Check `owner inbox-access --status` for `searchFields` and

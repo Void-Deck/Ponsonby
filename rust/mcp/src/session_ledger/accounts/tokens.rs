@@ -5,9 +5,10 @@ use std::cell::Cell;
 use base64::{Engine as _, prelude::BASE64_URL_SAFE_NO_PAD as URL};
 use ring::digest::{SHA256, digest};
 use rusqlite::{OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
-use super::{Account, AccountAccess, AccountKeys, Permissions};
+use super::{Account, AccountAccess, AccountKeys, Permissions, suggestions::ApprovalEvidence};
 use crate::{
     authorization::{browser::is_canonical_32_byte_base64url, canonical_scope},
     session_ledger::{
@@ -52,6 +53,40 @@ struct Code {
     spent: Option<String>,
     subject: String,
     approval: Vec<u8>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+pub(super) enum CodeApproval {
+    WithEvidence(ApprovalWithEvidence),
+    Permissions(Permissions),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ApprovalWithEvidence {
+    permissions: Permissions,
+    evidence: ApprovalEvidence,
+}
+
+impl CodeApproval {
+    pub(super) fn new(permissions: Permissions, evidence: ApprovalEvidence) -> Self {
+        if evidence.mail_policy.is_none() && evidence.calendar_offer.is_none() {
+            Self::Permissions(permissions)
+        } else {
+            Self::WithEvidence(ApprovalWithEvidence {
+                permissions,
+                evidence,
+            })
+        }
+    }
+
+    fn parts(&self) -> (&Permissions, Option<&ApprovalEvidence>) {
+        match self {
+            Self::WithEvidence(approval) => (&approval.permissions, Some(&approval.evidence)),
+            Self::Permissions(permissions) => (permissions, None),
+        }
+    }
 }
 
 impl Code {
@@ -277,7 +312,7 @@ impl Connection<'_> {
         now: i64,
         offer: &Offer,
         subject: String,
-        permissions: Permissions,
+        approval: CodeApproval,
     ) -> Result<String, LedgerUnavailable> {
         self.reserve_code(db, now)?;
         let token = nonce()?;
@@ -293,7 +328,7 @@ impl Connection<'_> {
             subject,
             approval: Vec::new(),
         };
-        let approval = keys.seal(code.authentication_fields(&hash), permissions)?;
+        let approval = keys.seal(code.authentication_fields(&hash), approval)?;
         if approval.len() > 128 {
             crate::session_ledger::storage::ensure_account_capacity(db)?;
         }
@@ -340,12 +375,14 @@ impl Connection<'_> {
             {
                 return Ok(None);
             }
-            let permissions: Permissions =
+            let approval: CodeApproval =
                 keys.open(code.authentication_fields(&hash), code.approval.clone())?;
-            let account = Account::by_subject(db, &keys, code.subject.clone())?;
+            let (permissions, evidence) = approval.parts();
+            let mut account = Account::by_subject(db, &keys, code.subject.clone())?;
             if let Some(spent) = &code.spent {
                 require_active_request()?;
                 db.execute("DELETE FROM session WHERE session_id=?", [spent])?;
+                Account::clear_session_suggestions(db, &keys, &code.subject, spent)?;
                 accepted_replay.set(true);
                 return Ok(None);
             }
@@ -360,21 +397,21 @@ impl Connection<'_> {
                 grant,
                 scope: scope.to_owned(),
                 expires: lifetime.family,
-                subject: account.subject,
+                subject: account.subject.clone(),
                 approval: Vec::new(),
             };
             let access = sign(&session.subject, scope, now, lifetime.access).ok_or(LedgerUnavailable)?;
             require_active_request()?;
-            session.install(db, &keys, &permissions)?;
+            session.install(db, &keys, permissions)?;
             code.spent = Some(session.id.clone());
-            let approval = keys.seal(code.authentication_fields(&hash), permissions)?;
+            let spent_approval = keys.seal(code.authentication_fields(&hash), &approval)?;
             if db.execute(
                 "UPDATE authorization_code SET session_id=? WHERE code_hash=? AND session_id IS NULL",
                 params![session.id, hash],
             )? != 1
                 || db.execute(
                     "UPDATE account_authorization SET approval=? WHERE code_hash=?",
-                    params![approval, hash],
+                    params![spent_approval, hash],
                 )? != 1
             {
                 return Err(LedgerUnavailable);
@@ -388,6 +425,9 @@ impl Connection<'_> {
             } else {
                 None
             };
+            account.remember_suggestions(
+                db, &keys, self.suggestion_binding()?, &session.id, permissions, evidence,
+            )?;
             Ok(Some(Issuance {
                 scope,
                 start: now,
@@ -547,7 +587,8 @@ impl SessionLedger {
                 let account = Account::by_subject(db, &keys, session.subject)?;
                 if refresh.used {
                     require_active_request()?;
-                    db.execute("DELETE FROM session WHERE session_id=?", [session.id])?;
+                    db.execute("DELETE FROM session WHERE session_id=?", [&session.id])?;
+                    Account::clear_session_suggestions(db, &keys, &account.subject, &session.id)?;
                     accepted_replay.set(true);
                     return Ok(None);
                 }
@@ -593,6 +634,7 @@ impl SessionLedger {
             session.permissions(&keys)?;
             if session.subject == subject {
                 db.execute("DELETE FROM access_token WHERE jti_hash=?", [hash])?;
+                Account::clear_session_suggestions(db, &keys, subject, &session.id)?;
             }
             Ok(())
         })
@@ -615,7 +657,8 @@ impl SessionLedger {
             if session.scope != OFFLINE {
                 return Err(LedgerUnavailable);
             }
-            db.execute("DELETE FROM session WHERE session_id=?", [session.id])?;
+            db.execute("DELETE FROM session WHERE session_id=?", [&session.id])?;
+            Account::clear_session_suggestions(db, &keys, &session.subject, &session.id)?;
             Ok(())
         })
     }

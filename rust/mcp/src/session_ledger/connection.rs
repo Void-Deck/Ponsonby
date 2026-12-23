@@ -500,6 +500,7 @@ impl Connection<'_> {
                             };
                             let mut review =
                                 mail.review(db, now, self.revision, &self.grants, &verified)?;
+                            mail.suggest_previous_choices(&mut review, self.revision, &self.grants);
                             if self.requires_calendar_review {
                                 let choices = self.reviewable_calendars(&calendar)?;
                                 mail.add_calendar_review(

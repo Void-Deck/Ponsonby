@@ -73,6 +73,14 @@ pub(super) fn search_fields(grants: &InboxGrants) -> String {
     .join(", ")
 }
 
+fn connection_duration(offline: bool) -> &'static str {
+    if offline {
+        "The app can renew this connection for up to 30 days, including while you’re away."
+    } else {
+        "This connection lasts 10 minutes. The app will need you to sign in again."
+    }
+}
+
 fn choice_option(choice: MailChoice, label: &str, current: &str) -> String {
     let value = choice.value();
     let selected = if current == value { " selected" } else { "" };
@@ -551,11 +559,7 @@ pub(super) fn render(
         ""
     };
     let read_state = read_state_choice(grants, marking);
-    let offline = if review.scope == OFFLINE {
-        "<li>Stay connected for up to 30 days, including while you are away.</li>"
-    } else {
-        ""
-    };
+    let duration = connection_duration(review.scope == OFFLINE);
     let drafts = draft_folder(
         review.draft.as_ref(),
         draft_permissions,
@@ -569,11 +573,7 @@ pub(super) fn render(
             review.mail_is_off,
             Some("calendar-only-hint"),
         );
-        let summary = if offline.is_empty() {
-            String::new()
-        } else {
-            format!("<ul>{offline}</ul>")
-        };
+        let summary = format!("<p>{duration}</p>");
         let section = format!(
             r#"<fieldset class="mail-choice mail-access"><legend>Mail access</legend>
 {choice}<p id="calendar-only-hint">To enable mail, clear this box and choose “Allow access with mail”.</p>
@@ -589,7 +589,7 @@ pub(super) fn render(
     } else {
         let summary = format!(
             r#"<h2>Access to INBOX</h2>
-<ul>{permissions}{offline}</ul>
+<ul>{permissions}<li>{duration}</li></ul>
 {opening}
 <p>The app can use the mail permissions shown here. It cannot send messages or open attachments.</p>"#
         );
@@ -654,11 +654,7 @@ pub(super) fn account(
         options.body,
         None,
     );
-    let duration = if offline {
-        "The app can renew this connection while you’re away."
-    } else {
-        "Access ends when this connection expires."
-    };
+    let duration = connection_duration(offline);
     let options = if listing.is_empty() && body.is_empty() && !options.can_check {
         "<p>The administrator has disabled inbox access. Contact them before connecting.</p>"
             .to_owned()
@@ -686,10 +682,23 @@ pub(super) fn account(
             )
         };
         let check = if options.can_check {
-            r#"<p>Check your private folders, drafts and calendars to see more choices. This grants no access. Rechecking resets those choices.</p>
+            let hint = if options.prepared {
+                "Checking again replaces unsaved folder and calendar choices with eligible saved choices."
+            } else if review
+                .suggestions
+                .as_ref()
+                .is_some_and(|saved| saved.mail.is_some() || saved.calendar.is_some())
+            {
+                "Check folders and calendars to restore your saved choices. If you skip this step, this connection gets inbox access only."
+            } else {
+                "Check for private folders, drafts, calendars and tasks. Checking grants no access."
+            };
+            format!(
+                r#"<p>{hint}</p>
 <button type="submit" name="decision" value="checkAccess">Check folders and calendars</button>"#
+            )
         } else {
-            ""
+            String::new()
         };
         let extra = options.extra;
         let inbox = if grants.can_list() || grants.can_open_body() {

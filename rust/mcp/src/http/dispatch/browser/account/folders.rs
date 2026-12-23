@@ -13,6 +13,7 @@ use crate::{
     imap::ImapAccount,
     inbox_grants::SearchField,
     outbox::Access,
+    session_ledger::accounts::MailSuggestions,
     stored_session::DraftSource,
 };
 
@@ -216,7 +217,8 @@ pub(super) fn select(
     result.is_valid().then_some(result)
 }
 
-pub(super) fn render(offer: &AccountMailOffer) -> String {
+pub(super) fn render(offer: &AccountMailOffer, saved: Option<&MailSuggestions>) -> String {
+    let saved = saved.filter(|saved| saved.policy == offer.policy);
     let mut html = String::new();
     if !offer.folders.is_empty() {
         html.push_str(r#"<fieldset class="mail-choice"><legend>Private mail folders</legend>"#);
@@ -266,8 +268,18 @@ pub(super) fn render(offer: &AccountMailOffer) -> String {
                     "List, search including message bodies and open messages",
                 ),
             ] {
-                if option.rights.selected(value).is_some() {
-                    let _ = write!(html, r#"<option value="{value}">{label}</option>"#);
+                if let Some(rights) = option.rights.selected(value) {
+                    let selected = saved.is_some_and(|saved| {
+                        saved.selects_folder(&AccountFolderChoice {
+                            rights,
+                            ..option.clone()
+                        })
+                    });
+                    let selected = if selected { " selected" } else { "" };
+                    let _ = write!(
+                        html,
+                        r#"<option value="{value}"{selected}>{label}</option>"#
+                    );
                 }
             }
             html.push_str("</select></div>");
@@ -282,15 +294,23 @@ pub(super) fn render(offer: &AccountMailOffer) -> String {
         );
         for (index, option) in offer.drafts.iter().enumerate() {
             let path = text(&option.folder.path);
-            for (available, mode, label) in [
-                (option.read, "read", "Open drafts"),
-                (option.write, "write", "Save drafts"),
-                (option.read && option.write, "both", "Open and save drafts"),
+            for (read, write, mode, label) in [
+                (true, false, "read", "Open drafts"),
+                (false, true, "write", "Save drafts"),
+                (true, true, "both", "Open and save drafts"),
             ] {
-                if available {
+                if (!read || option.read) && (!write || option.write) {
+                    let selected = saved.is_some_and(|saved| {
+                        saved.selects_draft(&AccountDraftChoice {
+                            folder: option.folder.clone(),
+                            read,
+                            write,
+                        })
+                    });
+                    let selected = if selected { " selected" } else { "" };
                     let _ = write!(
                         html,
-                        r#"<option value="{index}-{mode}">{label} in {path}</option>"#,
+                        r#"<option value="{index}-{mode}"{selected}>{label} in {path}</option>"#,
                     );
                 }
             }

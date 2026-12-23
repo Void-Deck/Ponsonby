@@ -52,7 +52,7 @@ impl Issuer<'_> {
         use crate::stored_session::Principal;
         let outcome = if is_refresh(&token) {
             match sessions.uses_account_refresh(&token) {
-                Ok(false) => sessions.revoke_refresh(&token),
+                Ok(false) => sessions.revoke_refresh(&token, account_key),
                 Ok(true) => {
                     let Some(key) = account_key else {
                         return RevocationReply::Unavailable;
@@ -74,7 +74,9 @@ impl Issuer<'_> {
                     let key = account_key.ok_or(crate::session_ledger::LedgerUnavailable)?;
                     sessions.revoke_account_access(&access.id, snapshot.revision, &subject, key)
                 }
-                Principal::Holder => sessions.revoke_access(&access.id, snapshot.revision),
+                Principal::Holder => {
+                    sessions.revoke_access(&access.id, snapshot.revision, account_key)
+                }
             }) else {
                 return RevocationReply::Unavailable;
             };

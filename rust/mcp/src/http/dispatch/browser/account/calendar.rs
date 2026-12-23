@@ -8,7 +8,9 @@ use super::Failure;
 use crate::{
     caldav::CalendarIssue,
     http::calendar::account::{AccountCalendarReview, Selection},
-    session_ledger::{calendar_consent::CalendarPermissions, opaque_id},
+    session_ledger::{
+        accounts::CalendarSuggestion, calendar_consent::CalendarPermissions, opaque_id,
+    },
 };
 
 pub(super) struct CalendarRequest {
@@ -60,7 +62,10 @@ pub(super) fn request(
     })
 }
 
-pub(super) fn controls(review: &AccountCalendarReview) -> String {
+pub(super) fn controls(
+    review: &AccountCalendarReview,
+    saved: Option<&CalendarSuggestion>,
+) -> String {
     let mut html = String::from(
         r#"<fieldset class="mail-choice calendar-choice"><legend>Private calendar and tasks</legend>"#,
     );
@@ -70,8 +75,18 @@ pub(super) fn controls(review: &AccountCalendarReview) -> String {
     if review.calendars.is_empty() {
         html.push_str("<p>No eligible private calendar was found for this account.</p>");
     } else {
-        html.push_str(r#"<label for="calendar-choice">Calendar access</label>
-<select id="calendar-choice" name="calendarChoice"><option value="off" selected>No calendar access</option>"#);
+        let saved = saved.filter(|saved| {
+            saved.permissions != CalendarPermissions::default()
+                && review.calendars.iter().any(|choice| {
+                    choice.id == saved.offer && choice.ceiling.permits(saved.permissions)
+                })
+        });
+        let off = if saved.is_none() { " selected" } else { "" };
+        let _ = write!(
+            html,
+            r#"<label for="calendar-choice">Calendar access</label>
+<select id="calendar-choice" name="calendarChoice"><option value="off"{off}>No calendar access</option>"#
+        );
         for choice in &review.calendars {
             let name = choice
                 .name
@@ -79,7 +94,15 @@ pub(super) fn controls(review: &AccountCalendarReview) -> String {
                 .replace('<', "&lt;")
                 .replace('>', "&gt;");
             let id = &choice.id;
-            let _ = write!(html, r#"<option dir="auto" value="{id}">{name}</option>"#);
+            let selected = if saved.is_some_and(|saved| saved.offer == *id) {
+                " selected"
+            } else {
+                ""
+            };
+            let _ = write!(
+                html,
+                r#"<option dir="auto" value="{id}"{selected}>{name}</option>"#
+            );
         }
         html.push_str("</select>");
         let offered = |allowed: fn(CalendarPermissions) -> bool| {
@@ -133,9 +156,14 @@ pub(super) fn controls(review: &AccountCalendarReview) -> String {
         ];
         for (name, label, allowed) in choices {
             if offered(allowed) {
+                let checked = if saved.is_some_and(|saved| allowed(saved.permissions)) {
+                    " checked"
+                } else {
+                    ""
+                };
                 let _ = write!(
                     html,
-                    r#"<div><label><input type="checkbox" name="{name}" value="on">{label}</label></div>"#
+                    r#"<div><label><input type="checkbox" name="{name}" value="on"{checked}>{label}</label></div>"#
                 );
             }
         }

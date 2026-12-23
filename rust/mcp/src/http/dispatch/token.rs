@@ -162,10 +162,12 @@ impl Endpoint {
                             sign,
                         )
                     } else {
-                        self.sessions
-                            .rotate(rotation, self.now, |start, expiry, next| {
-                                sign(issuer.subject, start, expiry, next)
-                            })
+                        self.sessions.rotate(
+                            rotation,
+                            &self.config.mail_key,
+                            self.now,
+                            |start, expiry, next| sign(issuer.subject, start, expiry, next),
+                        )
                     }
                     .map_err(|_| Unavailable)
                 };

@@ -3,7 +3,12 @@
 //! Credentials and interactive connections for the configured Mailcow server.
 
 mod review;
+mod suggestions;
 mod tokens;
+
+use suggestions::PermissionSuggestions;
+pub(super) use suggestions::clear_suggestions;
+pub(crate) use suggestions::{CalendarSuggestion, InboxSuggestions, MailSuggestions};
 
 use ring::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
@@ -25,12 +30,14 @@ use crate::{
 const NONCE_LENGTH: usize = 12;
 const PASSWORD_LIMIT: usize = 1024;
 const ACCOUNT_LIMIT: i64 = 4096;
+const CREDENTIAL_LIMIT: usize = 8192;
 
 pub(crate) struct AccountReview {
     pub cookie: String,
     pub csrf: String,
     pub remaining: i64,
     pub has_credential: bool,
+    pub(crate) suggestions: Option<PermissionSuggestions>,
 }
 
 pub(crate) struct AccountReviewCheck {
@@ -42,7 +49,7 @@ pub(crate) struct AccountReviewCheck {
     pub(crate) review_hash: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PreparedReview {
     pub(crate) password: Option<String>,
@@ -54,6 +61,7 @@ pub(crate) struct PreparedReview {
 pub(crate) struct AccountApproval<'a> {
     pub password: Option<&'a str>,
     pub permissions: Permissions,
+    pub calendar_offer: Option<&'a str>,
 }
 
 pub(crate) struct AccountDecision {
@@ -239,6 +247,8 @@ struct Credential {
     draft_history: Vec<String>,
     mailbox: String,
     password: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    suggestions: Vec<PermissionSuggestions>,
 }
 
 struct Account {
@@ -269,12 +279,19 @@ impl Account {
         keys: &AccountKeys,
         subject: String,
     ) -> Result<Self, LedgerUnavailable> {
-        let (key, record): (Vec<u8>, Vec<u8>) = db.query_row(
-            "SELECT mailbox_key, credential FROM account WHERE subject=?",
-            [&subject],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+        let (key, record) = Self::stored_by_subject(db, &subject)?;
         Self::open(keys, subject, &key, record)
+    }
+
+    fn stored_by_subject(
+        db: &Transaction<'_>,
+        subject: &str,
+    ) -> Result<(Vec<u8>, Vec<u8>), LedgerUnavailable> {
+        Ok(db.query_row(
+            "SELECT mailbox_key, credential FROM account WHERE subject=?",
+            [subject],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
     }
 
     fn open(
@@ -303,20 +320,34 @@ impl Account {
         subject: &str,
         draft_id: String,
     ) -> Result<(), LedgerUnavailable> {
-        let mut credential = Self::by_subject(db, keys, subject.to_owned())?.credential;
-        if credential.draft_history.contains(&draft_id) {
+        let mut account = Self::by_subject(db, keys, subject.to_owned())?;
+        if account.credential.draft_history.contains(&draft_id) {
             return Ok(());
         }
         // Leave space for the maximum credential when a password is replaced.
-        if credential.draft_history.len() >= 128 {
+        if account.credential.draft_history.len() >= 128 {
             return Err(LedgerUnavailable);
         }
-        credential.draft_history.push(draft_id);
-        let key = keys.mailbox_key(&credential.mailbox)?;
-        let record = keys.seal(("credential", subject, key.as_ref()), credential)?;
+        account.credential.draft_history.push(draft_id);
+        account.save_credential(db, keys)
+    }
+
+    fn save_credential(
+        &mut self,
+        db: &Transaction<'_>,
+        keys: &AccountKeys,
+    ) -> Result<(), LedgerUnavailable> {
+        let key = keys.mailbox_key(&self.credential.mailbox)?;
+        let fields = ("credential", &self.subject, key.as_ref());
+        let mut record = keys.seal(fields, &self.credential)?;
+        // Draft history and the credential take precedence over suggestions.
+        if record.len() > CREDENTIAL_LIMIT && !self.credential.suggestions.is_empty() {
+            self.credential.suggestions.clear();
+            record = keys.seal(fields, &self.credential)?;
+        }
         if db.execute(
             "UPDATE account SET credential=? WHERE subject=?",
-            params![record, subject],
+            params![record, self.subject],
         )? != 1
         {
             return Err(LedgerUnavailable);
@@ -363,6 +394,7 @@ impl Account {
             draft_history,
             mailbox,
             password: password.to_owned(),
+            suggestions: Vec::new(),
         };
         let record = keys.seal(("credential", &subject, key.as_ref()), credential)?;
         db.execute(

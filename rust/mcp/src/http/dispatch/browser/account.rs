@@ -15,7 +15,9 @@ use crate::{
     authorization::{browser::is_canonical_32_byte_base64url, form_fields},
     session_ledger::{
         SearchChoice,
-        accounts::{AccountApproval, AccountReviewCheck, Permissions, PreparedReview},
+        accounts::{
+            AccountApproval, AccountReviewCheck, InboxSuggestions, Permissions, PreparedReview,
+        },
     },
 };
 use std::time::{Duration, Instant};
@@ -201,36 +203,56 @@ impl Endpoint {
             );
             let calendars =
                 setup.map(|setup| setup.review(key, imap.username, imap.password, &current));
-            let mut extra = mail.as_ref().map(folders::render).unwrap_or_default();
-            let mut next = PreparedReview {
+            let next = PreparedReview {
                 password: password.map(str::to_owned),
                 mail,
-                calendars: Vec::new(),
-                creation: None,
+                calendars: calendars
+                    .iter()
+                    .flat_map(|review| &review.calendars)
+                    .map(|c| c.id.clone())
+                    .collect(),
+                creation: calendars
+                    .as_ref()
+                    .and_then(|review| review.creation.clone()),
             };
-            if let Some(calendars) = calendars {
-                extra.push_str(&calendar::controls(&calendars));
-                next.calendars = calendars.calendars.into_iter().map(|c| c.id).collect();
-                next.creation = calendars.creation;
-            }
-            if extra.is_empty() {
-                extra.push_str(
-                    "<p>No eligible private folders or calendars were found for this mailbox.</p>",
-                );
-            }
-            let options = Options::prepared(&rights, extra);
             let _writer = self.issuer_writer.lock().map_err(|_| Unavailable)?;
             if !reply_open(send) {
                 return Err(Unavailable);
             }
             return self
                 .grants
-                .with_current_record(|snapshot, drafts| {
-                    let connection = reg.connection(self, reg.client(&issuer), &snapshot, drafts);
+                .with_current_record(|snapshot, draft_grant| {
+                    let connection = reg.connection(self, reg.client(&issuer), &snapshot, draft_grant);
                     let updated = connection
-                        .prepare_account_review(&proof, &review, next)
+                        .prepare_account_review(&proof, &review, &next)
                         .map_err(|_| Unavailable)?
                         .ok_or(Invalid)?;
+                    let suggestions = updated
+                        .suggestions
+                        .as_ref()
+                        .filter(|_| decision == "checkAccess");
+                    let mut extra = String::new();
+                    if let Some(mail) = &next.mail {
+                        let saved = suggestions
+                            .and_then(|choices| choices.mail.as_ref())
+                            .filter(|_| {
+                                drafts
+                                    .as_ref()
+                                    .and_then(|drafts| drafts.settings.account_policy())
+                                    .is_some_and(|(_, revision)| revision == mail.policy)
+                            });
+                        extra = folders::render(mail, saved);
+                    }
+                    if let Some(calendars) = &calendars {
+                        let saved = suggestions
+                            .and_then(|choices| choices.calendar.as_ref())
+                            .filter(|_| setup.is_some_and(|setup| setup.is_enabled()));
+                        extra.push_str(&calendar::controls(calendars, saved));
+                    }
+                    if extra.is_empty() {
+                        extra.push_str("<p>No eligible private folders or calendars were found for this mailbox.</p>");
+                    }
+                    let options = Options::prepared(&rights, extra);
                     super::page::account(
                         &self.config,
                         &connection.grants,
@@ -244,10 +266,10 @@ impl Endpoint {
                 .map_err(|_| Unavailable)?;
         }
 
-        if let Some(selection) = calendar.selection {
+        if let Some(selection) = &calendar.selection {
             rights.calendar = setup
                 .ok_or(Invalid)?
-                .approve(key, imap.username, imap.password, &selection, &current)
+                .approve(key, imap.username, imap.password, selection, &current)
                 .ok_or(Invalid)?;
         }
         if !rights.mail.is_empty()
@@ -270,6 +292,7 @@ impl Endpoint {
                 AccountApproval {
                     password,
                     permissions: rights,
+                    calendar_offer: calendar.selection.as_ref().map(|choice| choice.id()),
                 },
             )),
             send,
@@ -368,6 +391,17 @@ impl Options {
         }
     }
 
+    pub(super) fn suggested(endpoint: &Endpoint, inbox: Option<&InboxSuggestions>) -> Self {
+        let mut options = Self::initial(endpoint);
+        if let Some(inbox) = inbox {
+            options.list = inbox.list;
+            options.body = inbox.body;
+            options.read_state = inbox.read_state;
+            options.search = search_mode(inbox.search);
+        }
+        options
+    }
+
     fn prepared(permissions: &Permissions, extra: String) -> Self {
         Self {
             can_check: true,
@@ -376,11 +410,15 @@ impl Options {
             list: permissions.list,
             body: permissions.body,
             read_state: permissions.read_state,
-            search: match permissions.search {
-                SearchChoice::Off => "off",
-                SearchChoice::Fields => "search",
-                SearchChoice::Full => "full",
-            },
+            search: search_mode(permissions.search),
         }
+    }
+}
+
+fn search_mode(choice: SearchChoice) -> &'static str {
+    match choice {
+        SearchChoice::Off => "off",
+        SearchChoice::Fields => "search",
+        SearchChoice::Full => "full",
     }
 }

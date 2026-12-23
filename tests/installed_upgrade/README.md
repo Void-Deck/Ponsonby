@@ -45,3 +45,26 @@ For supplementary native evidence, use `--native` and pass the absolute
 paths of the compiled stage executables as `--previous` and `--candidate`.
 Keep `--public-source` on the same rc.3 checkout. Native mode exercises
 the same protocol and storage assertions without testing the containers.
+
+## Reconnect and renew access on the installed service
+
+From the repository root, run these checks with a release build and
+Python 3.12 as a non-root user. They use disposable data and local peers.
+Use a short, absolute scratch path without symlinks. On macOS, use
+`/private/tmp` in place of `/tmp`.
+
+```sh
+stage="$PWD/rust/target/release/ponsonby-stage"
+python3 -I -B tests/installed_upgrade/remember_choices.py --candidate "$stage" --scratch-root /tmp
+python3 -I -B tests/installed_upgrade/renewable_access.py --candidate "$stage" --scratch-root /tmp
+python3 -I -B tests/installed_upgrade/expiry_choices.py --candidate "$stage" --scratch-root /tmp
+```
+
+The first two checks run in CI. They exercise separate mailbox approvals,
+declined and unfinished reviews, provider eligibility, revocation, discovery
+and refresh token rotation. The last check waits just over ten minutes
+with the reader stopped. After restart it checks the expired tokens,
+renewal without a new sign-in and remembered choices. Its optional
+`--previous` accepts a prior stage that supports interactive sign-in and
+inbox field search for the original holder.
+These local clients cannot establish which scopes a hosted app requests.

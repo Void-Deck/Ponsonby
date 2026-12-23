@@ -141,6 +141,16 @@ fn trust_anchor<'de, D: serde::Deserializer<'de>>(input: D) -> Result<RootCertSt
 }
 
 impl Settings {
+    // The browser issuer can offer renewal. An interactive-only request
+    // remains interactive-only even when discovery advertises both scopes.
+    fn requested_scope(&self) -> &'static str {
+        if self.browser.is_some() {
+            crate::session_ledger::OFFLINE
+        } else {
+            INTERACTIVE
+        }
+    }
+
     fn validate_direct(&self) -> Option<Uri> {
         if let Some(browser) = &self.browser {
             browser.validate(self)?;
@@ -181,8 +191,9 @@ impl Endpoint {
             return None;
         }
         let challenge = HeaderValue::from_str(&format!(
-            "Bearer resource_metadata=\"https://{}/.well-known/oauth-protected-resource/mcp\", scope=\"{INTERACTIVE}\"",
-            resource.authority()?
+            "Bearer resource_metadata=\"https://{}/.well-known/oauth-protected-resource/mcp\", scope=\"{}\"",
+            resource.authority()?,
+            c.requested_scope()
         )).ok()?;
         let calendar_picker = c
             .calendar

@@ -205,9 +205,15 @@ session layout. Its upgrade and rollback still need a separate rehearsal.
    search and read status require those permissions to be enabled already.
    Folder, draft and calendar choices also depend on the installed policies
    and eligible resources. Record missing options separately from the image test.
+   For [renewable access](../../deploy/first_install/permissions.md#how-long-a-connection-lasts),
+   confirm the challenge and protected resource metadata offer `offline_access`.
+   Check each consent page for the 30-day duration, then repeat a permitted
+   read after the first ten minutes without signing in again.
 
 **Rollback requires the stopped backup.** A larger approval can upgrade the
-session database beyond what rc.3 can read. Stop the services, isolate client
+session database beyond what rc.3 can read. Earlier builds can also reject
+encrypted account records with saved permission suggestions even when the
+database schema version stays the same. Stop the services, isolate client
 access and restore the matching files and volume contents in place, preserving
 ownership and modes. Restore the old image references. Verify the baseline
 again before reopening access. Reconcile later revocations and approvals first.

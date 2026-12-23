@@ -18,7 +18,7 @@ use super::{
     transport::{Reply, collect},
 };
 use crate::{
-    authorization::{INTERACTIVE, IssuerRequest, RevocationReply},
+    authorization::{IssuerRequest, RevocationReply},
     discovery::{DiscoveryReply, discover},
     request_budget,
     stored_session::{StoredSearch, is_task_mutation, is_task_tool},
@@ -205,7 +205,8 @@ impl Endpoint {
             ) => json_bytes(
                 json!({"resource":self.config.resource,
                     "authorization_servers":[self.config.issuer],
-                    "scopes_supported":[INTERACTIVE],"bearer_methods_supported":["header"]})
+                    "scopes_supported":self.config.requested_scope().split_ascii_whitespace().collect::<Vec<_>>(),
+                    "bearer_methods_supported":["header"]})
                 .to_string()
                 .into_bytes(),
             ),

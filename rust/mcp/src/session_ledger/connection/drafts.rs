@@ -440,7 +440,9 @@ impl Connection<'_> {
                 }
                 options.push(DraftOption::existing(id, observed.destination));
             }
-            let selected_id = if review.managed && review.previous.is_some() {
+            let selected_id = if mail.suggestions_withdrawn() {
+                None
+            } else if review.managed && review.previous.is_some() {
                 existing
             } else {
                 existing.or_else(|| {
@@ -454,7 +456,7 @@ impl Connection<'_> {
                 revision: review.revision.clone(),
                 options,
                 selected_id,
-                show_drafts_off: false,
+                show_drafts_off: mail.suggestions_withdrawn(),
             })
         })
     }

@@ -88,7 +88,12 @@ impl Connection<'_> {
                 }
                 if let Some(session) = row.spent {
                     require_active_request()?;
-                    db.execute("DELETE FROM session WHERE session_id = ?", [session])?;
+                    db.execute("DELETE FROM session WHERE session_id = ?", [&session])?;
+                    crate::session_ledger::mail_consent::withdraw_suggestions(
+                        db,
+                        self.mail_key,
+                        &session,
+                    )?;
                     accepted_replay.set(true);
                     return Ok(None);
                 }
