@@ -19,7 +19,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
 
-from first_install.enrollment import MailcowRegistration, Registration
+from first_install.enrollment import MailcowRegistration, Registration, RegistrationRefused
 from first_install.stack import Host, SetupError
 
 
@@ -200,14 +200,13 @@ def tls_listener(path):
 
 
 def observe_tls(listener, context, finished):
-    while not finished.is_set():
+    while True:
         try:
             connection, _address = listener.accept()
+            break
         except socket.timeout:
-            continue
-        break
-    else:
-        return "no connection"
+            if finished.is_set():
+                return "no connection"
 
     with connection:
         connection.settimeout(5)
@@ -307,6 +306,21 @@ class EnrollmentTests(unittest.TestCase):
         with relay_peers(self.stack.relay, https=context, imaps=context) as peers:
             registration.check(self.stack)
         self.assertEqual([peer.result() for peer in peers], ["handshake only", "handshake only"])
+        self.assertEqual(self.stack.snapshot(), {})
+
+    def test_owner_refuses_noncanonical_callback_before_contacting_either_relay(self):
+        self.assertTrue(issubclass(RegistrationRefused, SetupError))
+        context = tls_context(self.root / "valid-tls", self.stack.ca_file, self.host.mailcow,
+                              create_authority=True)
+        mailcow = MailcowRegistration(client_id="upstream", client_secret="fictional-secret",
+                                      listing=True, body=True, redirect="https://0x7f000001/callback")
+        registration = Registration.generate(self.host, mailcow)
+
+        with relay_peers(self.stack.relay, https=context, imaps=context) as peers:
+            with self.assertRaises(RegistrationRefused):
+                registration.check(self.stack)
+
+        self.assertEqual([peer.result() for peer in peers], ["no connection", "no connection"])
         self.assertEqual(self.stack.snapshot(), {})
 
     def test_verify_server_install_authenticates_each_relay_and_reports_exact_success(self):

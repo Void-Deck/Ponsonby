@@ -13,7 +13,7 @@ import time
 from urllib.parse import parse_qsl
 
 from . import pages
-from .enrollment import Client, MailcowRegistration, Registration
+from .enrollment import Client, MailcowRegistration, Registration, RegistrationRefused
 from .stack import SetupError, Stack
 
 _REQUIRED = {"token", "mailcow", "client_id", "client_secret", "redirect", "saved"}
@@ -119,6 +119,9 @@ class _Wizard(HTTPServer):
             self.stack.prepare()
         try:
             registration.check(self.stack)
+        except RegistrationRefused:
+            return 400, self.form("Ponsonby could not initialize this registration. "
+                                  "Check the exact HTTPS callback, client settings and image version.")
         except SetupError:
             self.checks -= 1
             if not self.checks:

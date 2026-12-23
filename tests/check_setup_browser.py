@@ -18,6 +18,7 @@ from urllib.parse import urlencode, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
 
+from first_install.enrollment import RegistrationRefused
 from first_install.stack import Host, SetupError
 from first_install.wizard import open_wizard
 
@@ -30,6 +31,7 @@ REJECTED_MAILBOX_PASSWORD = "fictional-imap-password+123"
 REJECTED_MAILBOX_ADDRESS = "owner@example.test"
 LOCAL_IMAGE = "sha256:" + "a" * 64
 MAILCOW_CLIENT_SECRET = "fictional-mailcow-secret&456"
+REGISTRATION_DIAGNOSTIC = "Fictional owner validation diagnostic"
 PROVIDER_DIAGNOSTIC = "Fictional provider failure"
 STARTUP_DIAGNOSTIC = "The local service could not start."
 REGISTRATION_FIELDS = {
@@ -47,6 +49,7 @@ class Page(HTMLParser):
         self.inputs = []
         self.forms = []
         self.resources = []
+        self.text = []
         self.feed(body)
 
     def handle_starttag(self, tag, attrs):
@@ -62,6 +65,10 @@ class Page(HTMLParser):
             if tag == element and attributes.get(name):
                 self.resources.append(attributes[name])
 
+    def handle_data(self, data):
+        if data.strip():
+            self.text.append(data.strip())
+
     def fields(self, name):
         return [field for field in self.inputs if field.get("name") == name]
 
@@ -72,6 +79,7 @@ class StackProbe:
         self.registrations = []
         self.calls = []
         self.failed_checks = 0
+        self.refuse_registration = False
         self.start_failure = None
 
     def stack(self, host):
@@ -89,6 +97,9 @@ class StackProbe:
         if stack is not self:
             raise AssertionError("Provider check received a different stack")
         self.calls.append("check")
+        if self.refuse_registration:
+            self.refuse_registration = False
+            raise RegistrationRefused(f"{REGISTRATION_DIAGNOSTIC} containing {MAILCOW_CLIENT_SECRET}")
         if self.failed_checks:
             self.failed_checks -= 1
             raise SetupError(f"{PROVIDER_DIAGNOSTIC} containing {MAILCOW_CLIENT_SECRET}")
@@ -481,6 +492,51 @@ class BrowserContract(unittest.TestCase):
             self.assertEqual(provider.calls.count("start"), 1)
             self.assert_secrets_omitted(str(response[1]) + response[2],
                                         code, corrected_token, corrected_secret)
+
+    def test_callback_refusal_leaves_all_provider_attempts_available(self):
+        with self.wizard() as (server, browser, code, provider, worker):
+            provider.refuse_registration = True
+            provider.failed_checks = 2
+            token, original_page = self.unlock(browser, code)
+            refused = browser.request("POST", "/install", {
+                **REGISTRATION_FIELDS, "token": token, "redirect": "https://assistant.example.test/InitialCallback",
+            })
+            self.assertEqual(refused[0], 400)
+            self.assertFalse(server.completed)
+            self.assertEqual(provider.calls.count("check"), 1)
+            self.assertNotIn("install", provider.calls)
+            self.assertNotIn("start", provider.calls)
+            self.assertNotIn(REGISTRATION_DIAGNOSTIC, str(refused[1]) + refused[2])
+
+            page = self.protected_page(refused, code)
+            original_text = set(Page(original_page).text)
+            feedback = " ".join(text for text in page.text if text not in original_text)
+            self.assertRegex(feedback, r"(?i)\bcallback\b")
+            self.assertEqual(len(page.fields("redirect")), 1)
+            next_token = self.install_token(page)
+            self.assertNotEqual(next_token, token)
+
+            form = {**REGISTRATION_FIELDS, "redirect": "https://assistant.example.test/RegisteredCallback"}
+            for expected_checks in (2, 3):
+                with self.subTest(checks=expected_checks):
+                    failed = browser.request("POST", "/install", {**form, "token": next_token})
+                    self.assertFalse(server.completed)
+                    self.assertEqual(provider.calls.count("check"), expected_checks)
+                    self.assertNotIn("install", provider.calls)
+                    self.assertNotIn("start", provider.calls)
+                    self.assertNotIn(PROVIDER_DIAGNOSTIC, str(failed[1]) + failed[2])
+                    retry_token = self.install_token(self.protected_page(failed, code))
+                    self.assertNotEqual(retry_token, next_token)
+                    next_token = retry_token
+
+            successful = browser.request("POST", "/install", {**form, "token": next_token})
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive(), "Successful retry did not stop the wizard")
+            self.assertTrue(server.completed)
+            self.assertEqual(provider.calls.count("check"), 4)
+            self.assertEqual(provider.calls[-2:], ["install", "start"])
+            self.assertEqual(provider.calls.count("start"), 1)
+            self.assert_secrets_omitted(str(successful[1]) + successful[2], code, next_token)
 
     def test_expiry_after_provider_failure_stops_prepared_link_once(self):
         with self.wizard(lifetime=1.5) as (server, browser, code, provider, worker):

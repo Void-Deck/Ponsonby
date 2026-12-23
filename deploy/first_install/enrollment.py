@@ -4,14 +4,13 @@
 from dataclasses import dataclass, field
 import hashlib
 import io
-from ipaddress import ip_address
 import json
 import secrets
 import subprocess
 import tarfile
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import unquote, urlsplit
 
-from .stack import Host, SetupError, Stack, _is_dns_name
+from .stack import Host, SetupError, Stack
 
 ROOT = "/var/lib/ponsonby"
 CALLBACK = "https://chatgpt.com/connector_platform_oauth_redirect"
@@ -41,23 +40,21 @@ class MailcowRegistration:
 
 
 def _check_callback(value: str) -> None:
-    """Reject spellings that would change during URL parsing. Never rewrite the callback."""
+    """Catch common form mistakes. The Rust owner validates the exact URL."""
     url = urlsplit(value)
-    host = url.hostname
-    if not host or not value.isascii() or not url.path.startswith("/") or url.port == 0:
+    if not value.startswith("https://") or not url.hostname or url.username is not None:
         raise ValueError
-    if host == "chatgpt.com" and value != CALLBACK:
+    if url.hostname == "chatgpt.com" and value != CALLBACK:
         raise ValueError
-    if not _is_dns_name(host):
-        address = ip_address(host)
-        host = f"[{address}]" if address.version == 6 else str(address)
-    port = f":{url.port}" if url.port and url.port != 443 else ""
-    if value != f"https://{host}{port}{url.path}":
-        raise ValueError
-    if (quote(url.path, safe="/:!$&'()*+,;=@%[]|") != url.path
+    if (url.netloc != url.netloc.lower() or url.port in (0, 443)
+            or any(c in value for c in (" ", "\\", "?", "#"))
+            or not url.path.startswith("/")
             or any(unquote(segment) in (".", "..") for segment in url.path.split("/"))):
         raise ValueError
 
+
+class RegistrationRefused(SetupError):
+    """The owner rejected the registration before any provider check."""
 
 
 @dataclass(frozen=True)
@@ -145,6 +142,8 @@ class Registration:
     def check(self, stack: Stack):
         # Prove TLS on both routes in disposable storage before saving the registration.
         receipt = stack.run_private(_STAGE + _BOOTSTRAP + _PROVIDERS, self.payload, temporary=True)
+        if receipt == b'{"status":"registration-refused"}\n':
+            raise RegistrationRefused("The registration could not be initialized.")
         if receipt != b'{"status":"providers-verified"}\n':
             raise SetupError("Mailcow verification was incomplete.")
 
@@ -162,6 +161,7 @@ class Registration:
 _STAGE = """umask 077
 cd /var/lib/ponsonby
 mkdir config key reader grants anchor sessions
+disposable=yes
 """
 _BOOTSTRAP = r"""
 set -C
@@ -180,7 +180,11 @@ for file in issuer.pem issuer-private.pem client-secret mailcow-client-secret; d
     cat "/work/$file" > "reader/$file"
 done
 stage=/opt/ponsonby/ponsonby-stage
-"$stage" owner /work/owner.json initialize > /dev/null
+if ! "$stage" owner /work/owner.json initialize > /dev/null; then
+    test "${disposable:-no}" = yes || exit 1
+    printf '%s\n' '{"status":"registration-refused"}'
+    exit 0
+fi
 status=$("$stage" owner-installed "$PWD" inbox-access --status)
 revision=$(printf '%s\n' "$status" | sed -n 's/^.*"revision":"\([a-f0-9]\{32\}\)".*$/\1/p')
 test "${#revision}" = 32

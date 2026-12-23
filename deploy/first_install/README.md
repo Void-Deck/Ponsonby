@@ -138,7 +138,10 @@ reader has no Docker network. A separate relay forwards the two Mailcow
 connections. Secret files live in private Docker volumes. Protect those
 volumes, the host, swap and backups as you protect the mailbox.
 
-A failed provider check lets you correct the form within the session.
+Ponsonby checks the registration in temporary storage before it contacts
+Mailcow. If initialization fails, check the exact OAuth callback, client
+settings and image version. This leaves all remaining connection attempts
+available. A failed provider check lets you correct the form within the session.
 If the browser disconnects, check the installer terminal for the outcome.
 After three failed checks, expiry, interruption or a startup failure,
 inspect the project with `docker compose ps --all` if the directory exists.
