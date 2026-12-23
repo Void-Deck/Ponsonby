@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Publish one tested platform manifest from a GitHub release on upstream main."""
+"""Publish one tested platform manifest for verified main or a GitHub release."""
 
 import hashlib
 import json
@@ -22,20 +22,17 @@ def require(condition, message):
         raise SystemExit(message)
 
 
-def check_source(source, ref):
-    main = "refs/heads/main"
-    peeled = ref + "^{}"
+def upstream_refs(*names):
     result = subprocess.run(
-        ["git", "ls-remote", f"https://github.com/{REPOSITORY}.git", main, ref, peeled],
+        ["git", "ls-remote", f"https://github.com/{REPOSITORY}.git", *names],
         capture_output=True, timeout=30, check=True,
     )
     refs = {}
     for row in result.stdout.decode("ascii").splitlines():
         sha, name = row.split("\t")
-        require(name in (main, ref, peeled) and name not in refs, "Unexpected release refs.")
+        require(name in names and name not in refs, "Unexpected upstream refs.")
         refs[name] = sha
-    require(ref in refs and refs.get(peeled, refs[ref]) == source and refs.get(main) == source,
-            "The release tag and current main must both match the tested commit.")
+    return refs
 
 
 def registry(step, *args, password=None, missing_ok=False):
@@ -52,7 +49,7 @@ def registry(step, *args, password=None, missing_ok=False):
     raise SystemExit(f"GHCR {step} failed. Check registry state before trying again.")
 
 
-def release_version(source):
+def publication_tag(source):
     require(os.environ["GITHUB_REPOSITORY"] == REPOSITORY
             and os.environ["GITHUB_REPOSITORY_ID"] == "1507871327"
             and os.environ["GITHUB_EVENT_NAME"] == "workflow_run"
@@ -60,29 +57,42 @@ def release_version(source):
             and re.fullmatch("[0-9a-f]{40}", source), "Invalid publisher identity.")
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
     run = event["workflow_run"]
-    version = run["display_title"]
     require(event["action"] == "completed" and run["conclusion"] == "success"
-            and run["event"] == "release" and run["path"] == ".github/workflows/image.yml"
-            and run["head_repository"]["id"] == 1507871327 and run["head_sha"] == source
+            and run["head_repository"]["id"] == 1507871327 and run["head_sha"] == source,
+            "Invalid upstream run.")
+    if run["event"] == "push":
+        require(run["path"] == ".github/workflows/verify.yml" and run["status"] == "completed"
+                and run["head_branch"] == "main", "Invalid development run.")
+        return f"dev-{source}"
+    version = run["display_title"]
+    require(run["event"] == "release" and run["path"] == ".github/workflows/image.yml"
             and len(version) <= 128 and VERSION.fullmatch(version), "Invalid release run.")
     return version
 
 
-def check_release(source, version, token):
-    check_source(source, f"refs/tags/{version}")
+def check_publication(source, tag_name, token):
+    main = "refs/heads/main"
+    if tag_name == f"dev-{source}":
+        require(upstream_refs(main).get(main) == source, "Development commit is no longer current main.")
+        return
+    ref = f"refs/tags/{tag_name}"
+    peeled = ref + "^{}"
+    refs = upstream_refs(main, ref, peeled)
+    require(ref in refs and refs.get(peeled, refs[ref]) == source and refs.get(main) == source,
+            "The release tag and current main must both match the tested commit.")
     result = subprocess.run(
-        ["gh", "api", f"repos/{REPOSITORY}/releases/tags/{version}"],
+        ["gh", "api", f"repos/{REPOSITORY}/releases/tags/{tag_name}"],
         env={**os.environ, "GH_TOKEN": token},
         capture_output=True, timeout=30, check=True,
     )
     release = json.loads(result.stdout)
-    require(release["tag_name"] == version and release["draft"] is False
+    require(release["tag_name"] == tag_name and release["draft"] is False
             and release["published_at"], "The GitHub release is no longer published.")
 
 
 def publish(stage):
     source = os.environ["GITHUB_SHA"]
-    version = release_version(source)
+    tag_name = publication_tag(source)
     token = os.environ.pop("GH_TOKEN")
     require(token, "Missing registry credential.")
     image_id = (stage.parent / "image-id").read_text(encoding="ascii").strip()
@@ -92,26 +102,26 @@ def publish(stage):
             and manifest["schemaVersion"] == 2 and manifest["config"]["digest"] == image_id,
             "Staged image differs from the tested image.")
     digest = "sha256:" + hashlib.sha256(raw).hexdigest()
-    tag = f"docker://{PACKAGE}:{version}"
+    tag_ref = f"docker://{PACKAGE}:{tag_name}"
     by_digest = f"docker://{PACKAGE}@{digest}"
 
-    check_release(source, version, token)
+    check_publication(source, tag_name, token)
     with tempfile.TemporaryDirectory(prefix="ponsonby-registry-") as workspace:
         authfile = str(Path(workspace) / "auth.json")
         registry("login", "login", "--authfile", authfile, "--username",
                  os.environ["GITHUB_ACTOR"], "--password-stdin", "ghcr.io",
                  password=token.encode())
         inspect = ["inspect", "--raw", "--authfile", authfile]
-        current = registry("tag lookup", *inspect, tag, missing_ok=True)
+        current = registry("tag lookup", *inspect, tag_ref, missing_ok=True)
         if current is None:
-            check_release(source, version, token)
+            check_publication(source, tag_name, token)
             registry("upload", "copy", "--preserve-digests", "--dest-authfile",
-                     authfile, f"dir:{stage}", tag)
-            current = registry("tag readback", *inspect, tag)
-        require(current == raw, "The version tag does not match the tested manifest.")
+                     authfile, f"dir:{stage}", tag_ref)
+            current = registry("tag readback", *inspect, tag_ref)
+        require(current == raw, "The image tag does not match the tested manifest.")
         require(registry("digest readback", *inspect, by_digest) == raw,
                 "The digest does not match the tested manifest.")
-    print(f"Verified {PACKAGE}:{version} at {source}")
+    print(f"Verified {PACKAGE}:{tag_name} at {source}")
     print(f"{PACKAGE}@{digest}")
 
 
@@ -120,4 +130,4 @@ if __name__ == "__main__":
     try:
         publish(Path(sys.argv[1]))
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
-        sys.exit("Release verification failed. Check the source, manifest and registry state.")
+        sys.exit("Image verification failed. Check the source, manifest and registry state.")

@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+set -euo pipefail
+
+[[ $# == 1 && $1 =~ ^sha256:[0-9a-f]{64}$ ]] || {
+    echo 'Usage: bash Scripts/check-image-upgrade IMAGE_ID' >&2
+    exit 2
+}
+candidate=$1
+previous=ghcr.io/void-deck/ponsonby-server@sha256:9d4217aa0527396a2753504859aed7eaea51af7c2372c5847dffcc5c65ae6eeb
+scratch=$(mktemp -d)
+container=
+cleanup() {
+    if [[ -n $container ]]; then
+        docker rm "$container" >/dev/null || :
+    fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+# Run both packaged programs as the unprivileged runner with the same
+# disposable provider fixtures. Neither extraction container starts.
+extract_stage() {
+    container=$(docker create --pull=never --platform linux/amd64 --network none "$1")
+    docker cp "$container:/opt/ponsonby/ponsonby-stage" "$2"
+    docker rm "$container" >/dev/null
+    container=
+}
+
+export DOCKER_CONFIG="$scratch/anonymous"
+mkdir -m 700 "$DOCKER_CONFIG"
+docker pull --platform linux/amd64 "$previous"
+extract_stage "$previous" "$scratch/previous"
+extract_stage "$candidate" "$scratch/candidate"
+python3 -I -B tests/installed_upgrade/mailbox_consent.py \
+    --previous "$scratch/previous" --candidate "$scratch/candidate"
+python3 -I -B tests/installed_upgrade/account_calendar.py --candidate "$scratch/candidate"

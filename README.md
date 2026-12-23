@@ -14,8 +14,8 @@ Ponsonby enforces permissions. The test programs use local servers. Keep real
 mailbox credentials out of the tests.
 
 This is a **source preview**. You can also [download the Docker image](#docker-image).
-For a new direct HTTPS installation, build the image from this checkout
-and follow the [first-time setup guide](deploy/first_install/README.md).
+For a new direct HTTPS installation, use a verified development image or
+build this checkout. Follow the [first-time setup guide](deploy/first_install/README.md).
 The earlier `v0.1.0-rc.1` image predates this setup flow.
 One installation can connect several Mailcow accounts. Each holder signs in
 through Mailcow and chooses permissions on **Allow access**. The current
@@ -59,15 +59,20 @@ and tests. You do not need a mail server, Docker or a model API key.
 
 ## Docker image
 
-Pull the public Linux AMD64 preview without signing in to GitHub.
+To test the latest mailbox permissions, choose a successful **Publish
+Docker image** run for the intended `main` commit. Use the digest in its
+summary. [Development builds and rollback](rust/packaging/README.md#development-images)
+cover rc.3 servers migrated from a single mailbox. Development builds
+do not create releases.
+
+For the earlier Linux AMD64 preview, pull rc.3 without signing in to GitHub.
 
 ```sh
-docker pull --platform linux/amd64 ghcr.io/void-deck/ponsonby-server:v0.1.0-rc.2
+docker pull --platform linux/amd64 ghcr.io/void-deck/ponsonby-server:v0.1.0-rc.3
 ```
 
-[rc.2](https://github.com/Void-Deck/Ponsonby/releases/tag/v0.1.0-rc.2)
-supports new multi-mailbox installations. For an **in-place upgrade**,
-use a build of this checkout or a release that includes the migration command.
+[rc.3](https://github.com/Void-Deck/Ponsonby/releases/tag/v0.1.0-rc.3)
+supports new multi-mailbox installations and the rc.1 migration.
 
 On Linux x86-64, follow the [image build guide](rust/packaging/README.md)
 to build and test the application container locally. The image checks run

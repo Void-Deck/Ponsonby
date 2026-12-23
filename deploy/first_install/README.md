@@ -3,7 +3,9 @@
 This preview sets up a **new** Ponsonby Docker project on Linux AMD64.
 The operator sets the permissions mailbox holders can offer their apps.
 Each holder chooses access for a single mailbox on **Allow access**.
-Use a build of this checkout for the [expanded permissions](permissions.md).
+For the [expanded permissions](permissions.md), use a
+[development image](../../rust/packaging/README.md#development-images)
+with its matching source checkout or build this checkout locally.
 The published rc.3 image offers fewer choices. Sending mail stays disabled.
 
 ## Before you start
