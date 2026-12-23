@@ -4,7 +4,7 @@ Ponsonby connects an AI assistant to mail, tasks and appointments through the
 Model Context Protocol (MCP). It uses IMAP for mail and CalDAV for tasks and
 appointments. The mailbox holder chooses which tools and fields to share.
 
-[Preview the project site](site/README.md) to explore fictional examples of
+[Visit the project site](https://void-deck.github.io/Ponsonby/) to explore fictional examples of
 mail, task and calendar permissions without connecting an account.
 
 ## What you can try
@@ -13,10 +13,9 @@ Build the Rust workspace, run the tests with fictional data and inspect how
 Ponsonby enforces permissions. The test programs use local servers. Keep real
 mailbox credentials out of the tests.
 
-This is a **source preview**. The container and upgrade launcher source is
-included. The launcher upgrades an existing, enrolled project using the
-private Ponsonby image. A first-time setup flow and public container images
-are still pending.
+This is a **source preview**. You can also [download the Docker image](#docker-image).
+First-time setup is still in development. Running the service requires an
+enrolled installation. The existing upgrade launcher uses the private image.
 
 ## Build and test
 
@@ -44,6 +43,15 @@ cargo test --frozen --release --workspace --doc --all-features
 and tests. You do not need a mail server, Docker or a model API key.
 
 ## Docker image
+
+Pull the public Linux AMD64 preview without signing in to GitHub.
+
+```sh
+docker pull --platform linux/amd64 ghcr.io/void-deck/ponsonby-server:v0.1.0-rc.1
+```
+
+The [release notes](https://github.com/Void-Deck/Ponsonby/releases/tag/v0.1.0-rc.1)
+include the verified digest for pinning this exact image.
 
 On Linux x86-64, follow the [image build guide](rust/packaging/README.md)
 to build and test the application container locally. The image checks run
