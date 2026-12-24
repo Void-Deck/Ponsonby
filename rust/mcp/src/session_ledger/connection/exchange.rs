@@ -438,7 +438,7 @@ impl Connection<'_> {
     ) -> Result<Option<Issuance>, LedgerUnavailable> {
         let hash = row.hash;
         let session = nonce()?;
-        let lifetime = renewal::new_session(db, now, &session, scope)?;
+        let lifetime = renewal::new_session(db, now, &session, scope, row.expires_at)?;
         let expiry = lifetime.access;
         let until = lifetime.family;
         let offline = scope == OFFLINE;

@@ -10,6 +10,24 @@ For a short first run after fetching dependencies, use
 `cargo test --frozen --release --test task_reader` from this directory.
 The test exercises saved-task visibility and field comparisons.
 
+## Replay consent and renewal
+
+From this directory, run the mailbox journeys in isolation with
+
+```sh
+cargo test --frozen --release --test http_session journey -- --test-threads=1
+```
+
+The tests advance a clock through the ten-minute access and 30-day renewal
+boundaries. They exercise the HTTP handlers and SQLite with fictional
+identities and local peers. The same-time cases run a fixed sequence of
+refresh, reuse and revocation requests, then replay it with fresh storage.
+This controls request order and time. It does not simulate every possible
+thread interleaving. Ports and credentials can differ between runs.
+
+Use the [installed service checks](../tests/installed_upgrade/README.md#reconnect-and-renew-access-on-the-installed-service)
+to test the submitted permissions and the resulting MCP calls.
+
 ## Dependency review
 
 Keep the reviewed toolchain, dependency versions and lockfile together.

@@ -323,7 +323,7 @@ impl Connection<'_> {
             grant: self.ledger.account_grant(&self.grant(self.revision)?)?,
             exchange: self.exchange_hash(&offer.challenge)?,
             scope: offer.scope.clone(),
-            expires: now.checked_add(60).ok_or(LedgerUnavailable)?,
+            expires: renewal::code_expiry(now)?,
             spent: None,
             subject,
             approval: Vec::new(),
@@ -391,7 +391,7 @@ impl Connection<'_> {
                 return Ok(None);
             }
             let id = nonce()?;
-            let lifetime = renewal::new_session(db, now, &id, scope)?;
+            let lifetime = renewal::new_session(db, now, &id, scope, code.expires)?;
             let session = AccountSession {
                 id,
                 grant,

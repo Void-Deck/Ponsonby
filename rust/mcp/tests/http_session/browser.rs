@@ -17,6 +17,8 @@ use super::client::{Response, discover, receive, rpc, send, tool_names};
 use super::relay::Exchange;
 use super::tls;
 
+#[path = "holder_journey.rs"]
+mod holder_journey;
 #[path = "imap_boundary.rs"]
 mod imap_boundary;
 

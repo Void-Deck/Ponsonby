@@ -22,7 +22,7 @@ use super::{
         VerifiedMail,
     },
     pending::{self, BrowserProof, ConsentPayload},
-    sha256_hex,
+    renewal, sha256_hex,
     storage::require_active_request,
 };
 use crate::authorization::browser::{is_canonical_32_byte_base64url, login::valid_client_state};
@@ -1063,7 +1063,7 @@ impl Connection<'_> {
             params![
                 sha256_hex(code.as_bytes())?, draft_grant.unwrap_or(self.declined(self.revision)?),
                 self.exchange_hash(&review.challenge)?, review.scope,
-                now.checked_add(60).ok_or(LedgerUnavailable)?
+                renewal::code_expiry(now)?
             ],
         )?;
         Ok(code)

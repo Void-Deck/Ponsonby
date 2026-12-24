@@ -26,6 +26,8 @@ mod enrollment;
     reason = "the sign-in relay also supplies separate transport failure cases"
 )]
 mod relay;
+#[path = "simulation/scheduler/queue.rs"]
+mod scheduler;
 #[path = "http_session/task_delete.rs"]
 mod task_delete;
 #[path = "http_session/tls.rs"]
