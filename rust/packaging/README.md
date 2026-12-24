@@ -207,8 +207,10 @@ session layout. Its upgrade and rollback still need a separate rehearsal.
    and eligible resources. Record missing options separately from the image test.
    For [renewable access](../../deploy/first_install/permissions.md#how-long-a-connection-lasts),
    confirm the challenge and protected resource metadata offer `offline_access`.
-   Check each consent page for the 30-day duration, then repeat a permitted
-   read after the first ten minutes without signing in again.
+   If **Allow access** offers a 30-day checkbox, select it on the final
+   review for each test mailbox. Check for refresh token issuance with
+   the private watch, then repeat a permitted read after ten minutes
+   without signing in again. Confirm a rotation occurred.
 
 **Rollback requires the stopped backup.** A larger approval can upgrade the
 session database beyond what rc.3 can read. Earlier builds can also reject

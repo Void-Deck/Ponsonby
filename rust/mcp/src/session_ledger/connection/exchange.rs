@@ -8,7 +8,7 @@ use super::{
     sha256_hex,
 };
 use crate::{
-    authorization::canonical_scope,
+    authorization::{INTERACTIVE, canonical_scope},
     session_ledger::{OFFLINE, renewal, storage::require_active_request},
 };
 use base64::{Engine as _, prelude::BASE64_URL_SAFE_NO_PAD as URL};
@@ -23,7 +23,71 @@ pub(crate) struct Redemption<'a> {
     pub access_id: &'a str,
 }
 
+pub(in crate::session_ledger) struct ApprovedCode {
+    pub(in crate::session_ledger) value: String,
+    pub(in crate::session_ledger) exchange: String,
+    pub(in crate::session_ledger) scope: &'static str,
+}
+
+// Preserve the legacy PKCE binding for ordinary interactive and explicit
+// offline requests. Only a fresh opt-in creates this distinct binding. Include
+// the random code itself so two approvals cannot exchange their durations
+// even if the client reuses a challenge. The stored OAuth scope never changes.
+fn renewed_binding(binding: &str, code: &str) -> Result<String, LedgerUnavailable> {
+    super::hash_fields(&["ponsonby/interactive-renewal/v1", binding, code])
+}
+
+impl Connection<'_> {
+    pub(in crate::session_ledger) fn approve_code(
+        &self,
+        offer: &super::Offer,
+        renew: bool,
+    ) -> Result<ApprovedCode, LedgerUnavailable> {
+        let scope = canonical_scope(&offer.scope).ok_or(LedgerUnavailable)?;
+        let value = nonce()?;
+        let binding = self.exchange_hash(&offer.challenge)?;
+        let exchange = if renew {
+            if scope != INTERACTIVE {
+                return Err(LedgerUnavailable);
+            }
+            renewed_binding(&binding, &value)?
+        } else {
+            binding
+        };
+        Ok(ApprovedCode {
+            value,
+            exchange,
+            scope,
+        })
+    }
+}
+
+impl Redemption<'_> {
+    pub(in crate::session_ledger) fn authorize(
+        &self,
+        connection: &Connection<'_>,
+        scope: &str,
+        exchange: &str,
+    ) -> Result<Option<renewal::Grant>, LedgerUnavailable> {
+        if self.scope.is_some_and(|requested| requested != scope) {
+            return Ok(None);
+        }
+        let challenge = URL.encode(digest(&SHA256, self.verifier.as_bytes()));
+        let binding = connection.exchange_hash(&challenge)?;
+        let matches = |expected: &str| bool::from(expected.as_bytes().ct_eq(exchange.as_bytes()));
+        Ok(match scope {
+            INTERACTIVE if matches(&renewed_binding(&binding, self.code)?) => {
+                Some(renewal::Grant::RenewableInteractive)
+            }
+            INTERACTIVE if matches(&binding) => Some(renewal::Grant::Interactive),
+            OFFLINE if matches(&binding) => Some(renewal::Grant::Offline),
+            _ => None,
+        })
+    }
+}
+
 struct VerifiedExchange<'a> {
+    grant: renewal::Grant,
     mail: &'a VerifiedMail,
     draft: Option<&'a DraftCandidate>,
     calendar: &'a [CalendarEvidence],
@@ -56,8 +120,6 @@ impl Connection<'_> {
         evidence: ConsentEvidence,
         sign: impl FnOnce(&str, i64, i64) -> Option<String>,
     ) -> Result<Option<Issuance>, LedgerUnavailable> {
-        let challenge = URL.encode(digest(&SHA256, input.verifier.as_bytes()));
-        let expected = self.exchange_hash(&challenge)?;
         let hash = sha256_hex(input.code.as_bytes())?;
         let [access_hash, _] = self.ledger.access_keys(input.access_id, self.revision)?;
         let ConsentEvidence {
@@ -81,11 +143,9 @@ impl Connection<'_> {
                 let Some(row) = Code::find(db, &hash, now)? else {
                     return Ok(None);
                 };
-                if !bool::from(expected.as_bytes().ct_eq(row.exchange.as_bytes()))
-                    || input.scope.is_some_and(|s| s != row.scope)
-                {
+                let Some(approved) = input.authorize(self, &row.scope, &row.exchange)? else {
                     return Ok(None);
-                }
+                };
                 if let Some(session) = row.spent {
                     require_active_request()?;
                     db.execute("DELETE FROM session WHERE session_id = ?", [&session])?;
@@ -99,6 +159,7 @@ impl Connection<'_> {
                 }
                 if row.grant == self.declined(self.revision)? {
                     let exchange = VerifiedExchange {
+                        grant: approved,
                         mail: verified,
                         draft: None,
                         calendar,
@@ -124,6 +185,7 @@ impl Connection<'_> {
                         return Ok(None);
                     }
                     let exchange = VerifiedExchange {
+                        grant: approved,
                         mail: verified,
                         draft: Some(&current),
                         calendar,
@@ -160,19 +222,13 @@ impl Connection<'_> {
         input: &Redemption<'_>,
         folder_key: Option<&str>,
     ) -> Result<Option<MailProbe>, LedgerUnavailable> {
-        let challenge = URL.encode(digest(&SHA256, input.verifier.as_bytes()));
-        let expected = self.exchange_hash(&challenge)?;
         let hash = sha256_hex(input.code.as_bytes())?;
         self.with_mail_probe(folder_key, |db| {
             let now = self.clock()?;
             let Some(row) = Code::find(db, &hash, now)? else {
                 return Ok(None);
             };
-            if row.spent.is_some()
-                || canonical_scope(&row.scope) != Some(row.scope.as_str())
-                || !bool::from(expected.as_bytes().ct_eq(row.exchange.as_bytes()))
-                || input.scope.is_some_and(|s| s != row.scope)
-            {
+            if row.spent.is_some() || input.authorize(self, &row.scope, &row.exchange)?.is_none() {
                 return Ok(None);
             }
             let MailLedger::Supported(mail) = self.mail_for_code(db, now, Some(&hash))? else {
@@ -192,19 +248,13 @@ impl Connection<'_> {
         &self,
         input: &Redemption<'_>,
     ) -> Result<Option<CalendarTarget>, LedgerUnavailable> {
-        let challenge = URL.encode(digest(&SHA256, input.verifier.as_bytes()));
-        let expected = self.exchange_hash(&challenge)?;
         let hash = sha256_hex(input.code.as_bytes())?;
         self.ledger.file.read(&self.ledger.holder, |db| {
             let now = self.clock()?;
             let Some(row) = Code::find(db, &hash, now)? else {
                 return Ok(None);
             };
-            if row.spent.is_some()
-                || canonical_scope(&row.scope) != Some(row.scope.as_str())
-                || !bool::from(expected.as_bytes().ct_eq(row.exchange.as_bytes()))
-                || input.scope.is_some_and(|s| s != row.scope)
-            {
+            if row.spent.is_some() || input.authorize(self, &row.scope, &row.exchange)?.is_none() {
                 return Ok(None);
             }
             let MailLedger::Supported(mail) = self.mail_for_code(db, now, Some(&hash))? else {
@@ -233,8 +283,6 @@ impl Connection<'_> {
         &self,
         input: &Redemption<'_>,
     ) -> Result<Option<DraftCandidate>, LedgerUnavailable> {
-        let challenge = URL.encode(digest(&SHA256, input.verifier.as_bytes()));
-        let expected = self.exchange_hash(&challenge)?;
         let hash = sha256_hex(input.code.as_bytes())?;
         self.ledger.file.read(&self.ledger.holder, |db| {
             let now = self.clock()?;
@@ -242,9 +290,7 @@ impl Connection<'_> {
                 return Ok(None);
             };
             if row.spent.is_some()
-                || canonical_scope(&row.scope) != Some(row.scope.as_str())
-                || !bool::from(expected.as_bytes().ct_eq(row.exchange.as_bytes()))
-                || input.scope.is_some_and(|s| s != row.scope)
+                || input.authorize(self, &row.scope, &row.exchange)?.is_none()
                 || row.grant == self.declined(self.revision)?
             {
                 return Ok(None);
@@ -320,9 +366,6 @@ impl Connection<'_> {
         calendar_hold: &mut Option<CurrentCalendar<'a>>,
     ) -> Result<Option<Issuance>, LedgerUnavailable> {
         let hash = row.hash;
-        let scope = canonical_scope(&row.scope)
-            .filter(|s| *s == row.scope)
-            .ok_or(LedgerUnavailable)?;
         // Separate-task codes require their own consent boundary.
         if has_separate_task_code(db, hash)? {
             db.execute("DELETE FROM authorization_code WHERE code_hash=?", [hash])?;
@@ -392,7 +435,7 @@ impl Connection<'_> {
                         access_hash,
                         row,
                         now,
-                        scope,
+                        exchange.grant,
                         promotion,
                         exchange.draft.is_some(),
                         sign,
@@ -414,7 +457,7 @@ impl Connection<'_> {
             access_hash,
             row,
             current,
-            scope,
+            exchange.grant,
             promotion,
             exchange.draft.is_some(),
             sign,
@@ -431,17 +474,17 @@ impl Connection<'_> {
         access_hash: &str,
         row: Code<'_>,
         now: i64,
-        scope: &'static str,
+        grant: renewal::Grant,
         promotion: Option<Box<BrowserMail>>,
         has_drafts: bool,
         sign: impl FnOnce(&str, i64, i64) -> Option<String>,
     ) -> Result<Option<Issuance>, LedgerUnavailable> {
         let hash = row.hash;
         let session = nonce()?;
-        let lifetime = renewal::new_session(db, now, &session, scope, row.expires_at)?;
+        let scope = grant.scope();
+        let lifetime = renewal::new_session(db, now, &session, grant, row.expires_at)?;
         let expiry = lifetime.access;
         let until = lifetime.family;
-        let offline = scope == OFFLINE;
         let access = sign(scope, now, expiry).ok_or(LedgerUnavailable)?;
         require_active_request()?;
         db.execute(
@@ -459,7 +502,7 @@ impl Connection<'_> {
             "INSERT INTO access_token (jti_hash,session_id,expires_at) VALUES(?,?,?)",
             params![access_hash, session, expiry],
         )?;
-        let refresh = if offline {
+        let refresh = if grant.renewable() {
             let mut value = nonce()?;
             if has_drafts {
                 let binding = super::hash_fields(&[

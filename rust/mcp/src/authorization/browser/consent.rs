@@ -27,6 +27,7 @@ pub struct Submission {
     state: String,
     action: Action,
     has_draft_choice: bool,
+    pub(crate) renew: bool,
 }
 
 impl Submission {
@@ -147,12 +148,18 @@ impl ConsentPost<'_> {
             return None;
         }
         let decision = fields.remove("decision")?;
+        let renew = match fields.remove("renew").as_deref() {
+            Some("on") => true,
+            None => false,
+            _ => return None,
+        };
         let has_draft_choice = fields.contains_key("draftFolder");
         let action = choices::action(&decision, fields, |id| needs_review(&proof, id))?;
         Some(Submission {
             state: state.into_owned(),
             action,
             has_draft_choice,
+            renew,
         })
     }
 }

@@ -81,7 +81,10 @@ including the tools available after each approval.
 
 `oauth_diagnostics.py` starts a [private OAuth watch](../../deploy/first_install/permissions.md#diagnose-renewal)
 and exercises sign-in, denial, token exchange, rotation and replay for a
-migrated installation. It checks the allowed fields, rejects malformed
+migrated installation. For both mailbox paths it submits the rendered
+interactive consent form with renewal selected and then unchecked.
+It verifies the returned scope, rotation and the distinct watch outcomes.
+It checks the allowed fields, rejects malformed
 local input and verifies that competing observers cannot displace each
 other. It checks the socket after a signal, the deadline and the event limit.
 It verifies that a failed installation check reports an anonymous refusal
@@ -92,7 +95,9 @@ It keeps the requested scope separate from the credential issued,
 even when the two differ. That fixture does not issue a credential.
 
 The last check waits just over ten minutes
-with the reader stopped. After restart it checks the expired tokens,
+with the reader stopped. After restart it distinguishes a signed expired
+bearer from an anonymous request in the challenge and private watch.
+It also checks the expired tokens,
 renewal without a new sign-in and remembered choices. Its optional
 `--previous` accepts a prior stage that supports interactive sign-in and
 inbox field search for the original holder.

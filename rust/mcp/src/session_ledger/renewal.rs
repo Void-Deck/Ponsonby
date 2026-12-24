@@ -12,6 +12,34 @@ use rusqlite::{OptionalExtension, Transaction, params};
 
 pub(crate) const OFFLINE: &str = "ponsonby.inbox.interactive offline_access";
 
+/// Scope on the wire and consent to renew are distinct. An interactive
+/// connection has a refresh family only after a separate holder opt-in.
+#[derive(Clone, Copy)]
+pub(super) enum Grant {
+    Interactive,
+    RenewableInteractive,
+    Offline,
+}
+
+impl Grant {
+    pub(super) fn scope(self) -> &'static str {
+        match self {
+            Self::Interactive | Self::RenewableInteractive => crate::authorization::INTERACTIVE,
+            Self::Offline => OFFLINE,
+        }
+    }
+
+    pub(super) fn renewable(self) -> bool {
+        !matches!(self, Self::Interactive)
+    }
+}
+
+// Only call after looking up a matching refresh credential. The presence
+// of an interactive session alone never authorizes rotation.
+pub(super) fn refresh_scope(stored: &str) -> Option<&'static str> {
+    crate::authorization::canonical_scope(stored).filter(|scope| *scope == stored)
+}
+
 pub(crate) struct Rotation<'a> {
     pub client: &'a str,
     pub resource: &'a str,
@@ -46,7 +74,7 @@ impl SessionLedger {
         request: Rotation<'_>,
         mail_key: &[u8; 32],
         clock: fn() -> Option<i64>,
-        issue: impl FnOnce(i64, i64, String) -> Option<T>,
+        issue: impl FnOnce(&'static str, i64, i64, String) -> Option<T>,
     ) -> Result<RotationOutcome<T>, LedgerUnavailable> {
         use RotationOutcome::*;
         if self.is_server() {
@@ -76,11 +104,10 @@ impl SessionLedger {
             let Some(family) = family else {
                 return Ok(Rejected);
             };
-            if family.expires <= now
-                || family.scope != OFFLINE
-                || family.id.len() != 43
-                || !opaque_id(&family.id)
-            {
+            let Some(scope) = refresh_scope(&family.scope) else {
+                return Ok(Rejected);
+            };
+            if family.expires <= now || family.id.len() != 43 || !opaque_id(&family.id) {
                 return Ok(Rejected);
             }
             let Some(next) = request.successor(&self.holder, &family.grant)? else {
@@ -95,14 +122,14 @@ impl SessionLedger {
             }
             if request
                 .requested_scope
-                .is_some_and(|scope| scope != family.scope)
+                .is_some_and(|requested| requested != scope)
             {
                 return Ok(Rejected);
             }
             check_capacity(db, now, &family.id)?;
             let expiry = access_expiry(now)?.min(family.expires);
             let hash = sha256_hex(next.as_bytes())?;
-            let response = issue(now, expiry, next).ok_or(LedgerUnavailable)?;
+            let response = issue(scope, now, expiry, next).ok_or(LedgerUnavailable)?;
             require_active_request()?;
             if db.execute(
                 "UPDATE refresh_token SET used = 1 WHERE token_hash = ? AND used = 0",
@@ -180,7 +207,7 @@ pub(super) fn new_session(
     db: &Transaction<'_>,
     now: i64,
     id: &str,
-    scope: &str,
+    grant: Grant,
     code_expires_at: i64,
 ) -> Result<Lifetime, LedgerUnavailable> {
     check_capacity(db, now, id)?;
@@ -188,7 +215,7 @@ pub(super) fn new_session(
         return Err(LedgerUnavailable);
     }
     let access = access_expiry(now)?;
-    let family = if scope == OFFLINE {
+    let family = if grant.renewable() {
         let approved_at = code_expires_at
             .checked_sub(CODE_SECONDS)
             .ok_or(LedgerUnavailable)?

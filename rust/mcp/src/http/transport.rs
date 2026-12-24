@@ -120,6 +120,9 @@ async fn respond(
     if is_token {
         state.observer.token(token, result.as_ref().err());
     }
+    if matches!(&result, Err(Failure::Expired)) {
+        state.observer.expired();
+    }
     let mut reply = result.unwrap_or_else(|problem| state.endpoint.failure(problem));
     if let Some(step) = reply.extensions_mut().remove::<BrowserStep>() {
         state.observer.browser(step, reply.status().as_u16());

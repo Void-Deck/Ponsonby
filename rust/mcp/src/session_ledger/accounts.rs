@@ -61,6 +61,7 @@ pub(crate) struct PreparedReview {
 }
 
 pub(crate) struct AccountApproval<'a> {
+    pub renew: bool,
     pub password: Option<&'a str>,
     pub permissions: Permissions,
     pub calendar_offer: Option<&'a str>,

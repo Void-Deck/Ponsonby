@@ -69,6 +69,23 @@ pub(super) async fn with_imap<T>(
     response
 }
 
+pub(super) async fn with_optional_imap<T>(
+    fixture: &BrowserFixture,
+    account: Account,
+    exchange: Exchange,
+    request: impl Future<Output = T>,
+) -> T {
+    // Make valid credentials usable even when an earlier form check can reject the request.
+    let listener = fixture.imap_listener();
+    tokio::pin!(request);
+    let response = tokio::select! {
+        response = &mut request => response,
+        () = serve(&listener, account, exchange) => request.await,
+    };
+    fixture.assert_no_imap();
+    response
+}
+
 async fn serve(listener: &TcpListener, account: Account, exchange: Exchange) {
     let (socket, _) = listener
         .accept()

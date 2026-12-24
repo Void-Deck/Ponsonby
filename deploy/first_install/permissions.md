@@ -79,17 +79,28 @@ its first reconnect. A suggestion alone never restores access.
 
 ### How long a connection lasts
 
-Access tokens last **10 minutes**. The MCP challenge and protected resource
-metadata advertise `ponsonby.inbox.interactive` and `offline_access` for
-browser sign-in. When the app requests both and you approve, it can renew
-access for up to **30 days** from that approval. Each renewal replaces the
-refresh token. Reusing an old one can end the connection.
+Access tokens last **10 minutes** at most. Check the connection length
+on **Allow access** for each mailbox.
 
-An app that only requests interactive access needs another sign-in after
-10 minutes. Updating Ponsonby cannot add renewal to an existing session.
-Refresh the app’s discovery settings and reconnect each mailbox once.
-If **Allow access** still says **10 minutes**, the app did not request
-renewal. Check its OAuth scope settings before signing in again.
+- If the app asks for `ponsonby.inbox.interactive` alone, leave **Keep this
+  mailbox connected for up to 30 days** unchecked for a single ten-minute
+  connection. Select it to let the app renew the same access while you’re
+  away. This choice starts unchecked on every review, including after a
+  folder or calendar check. Make your choice on the final review.
+- If the app also asks for `offline_access`, **Allow access** already
+  includes renewal for up to 30 days. Choose **Deny** if you do not want
+  that connection.
+
+The 30 days start when you approve. Each renewal replaces the refresh
+token and keeps the original deadline, mailbox, OAuth scope and permission
+limits. Reusing an old refresh token can end the connection. Renewal
+depends on the app storing and using its refresh token. You may still
+need to sign in again if it does not.
+
+Upgrading cannot add renewal to an existing session. Reconnect each
+mailbox once to make a new choice. A new ten-minute approval does not
+cancel a previous renewable session. Revoke the previous refresh token
+to end that session.
 
 ### Diagnose renewal
 
@@ -103,7 +114,7 @@ docker compose exec -T ponsonby /opt/ponsonby/ponsonby-stage watch-oauth /var/li
 ```
 
 1. Wait for `{"watch":"ready"}`. Reconnect **one mailbox at a time**.
-   Note the duration on **Allow access** and the time of approval.
+   Note the renewal choice on the final **Allow access** page and the time of approval.
 2. Use a permitted tool once, then use it again after the first ten
    minutes without reconnecting. A client may also refresh earlier.
 3. Check the JSON lines in order. Each `utc` value is the local
@@ -116,9 +127,10 @@ docker compose exec -T ponsonby /opt/ponsonby/ponsonby-stage watch-oauth /var/li
 | Stage | What to check |
 | --- | --- |
 | `authorize` | `scope` is the validated scope the client requested at sign-in. |
-| `consent` | `scope` describes the first permission page prepared for that role. `offline_access` offers renewal. `interactive` lasts ten minutes. |
+| `consent` | `scope` describes the first permission page prepared for that role. With `interactive`, check the token event to see whether the holder opted in. |
 | `decision` | `approved` means Ponsonby prepared a code. `denied` means it withheld one. The code still needs an exchange. |
-| `token` with `grant=authorization_code` | Read `issued`. A client may omit `scope` here and still receive renewable access. Only `issued=offline_access` means the response included a refresh token. |
+| `token` with `grant=authorization_code` | Read `issued`. A client may omit `scope` here and still receive renewable access. `issued=interactive` means access only. Both `issued=interactive_renewable` and `issued=offline_access` include a refresh token. The former keeps the interactive scope alone. |
+| `mcp` | `expired` means a signed access token presented to MCP had expired. The HTTP 401 Bearer challenge includes `error="invalid_token"`. The watch leaves the mailbox role unknown. An anonymous challenge does not count. |
 | `token` with `grant=refresh_token` | `rotated` means Ponsonby prepared a replacement. `replay_rejected` means reuse of a spent refresh token revoked that session. Other refusals use the OAuth error name. |
 
 The watch reports the requested scope and issued credential independently.
@@ -126,8 +138,9 @@ If they differ, keep both categories. A failed client check leaves the
 grant and scope unknown. The reader
 does not inspect unauthenticated token bodies to classify them. A status
 describes the server’s result. It cannot prove delivery or client storage.
-Only successful browser transitions and handled token requests are
-reported. Missing events are inconclusive if a request never reached
+The watch covers successful browser transitions, handled token requests
+and authenticated expiry challenges. A client can refresh before expiry,
+so a rotation can appear without an expiry challenge. Missing events are inconclusive if a request never reached
 the handler, the watch ended or the observer was busy. Ponsonby skips
 observations when it cannot send them immediately. An event in flight
 can arrive just after a watch starts. Wait for the ready line before

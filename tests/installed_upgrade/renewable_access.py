@@ -63,6 +63,16 @@ def required_metadata_values(metadata, field, expected):
     require(expected <= set(values), f"Discovery {field} does not advertise required values")
 
 
+def mcp_challenge(headers):
+    scheme, _, parameters = header(headers, "www-authenticate").partition(" ")
+    require(scheme.lower() == "bearer", "MCP response omitted the Bearer challenge")
+    challenge = parse_keqv_list(parse_http_list(parameters))
+    origin = protocol.RESOURCE.removesuffix("/mcp")
+    metadata_urls = {origin + path for path in PROTECTED_RESOURCE_PATHS}
+    require(challenge.get("resource_metadata") in metadata_urls, "Challenge metadata URL changed")
+    return challenge
+
+
 def discover_scope(reader):
     for path in PROTECTED_RESOURCE_PATHS:
         status, _, body = mc.request(reader.mcp, "GET", path)
@@ -88,12 +98,7 @@ def discover_scope(reader):
         body=b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
     )
     require(status == 401, "Unauthenticated MCP POST did not return 401")
-    scheme, _, parameters = header(headers, "www-authenticate").partition(" ")
-    require(scheme.lower() == "bearer", "MCP response omitted the Bearer challenge")
-    challenge = parse_keqv_list(parse_http_list(parameters))
-    origin = protocol.RESOURCE.removesuffix("/mcp")
-    metadata_urls = {origin + path for path in PROTECTED_RESOURCE_PATHS}
-    require(challenge.get("resource_metadata") in metadata_urls, "Challenge metadata URL changed")
+    challenge = mcp_challenge(headers)
     scope = challenge.get("scope", "")
     require(set(scope.split()) == {INTERACTIVE, OFFLINE}, "Challenge scope does not request renewable access")
     return scope
@@ -141,7 +146,10 @@ def review_scope(reader, scope, *, first):
     if OFFLINE in scope.split():
         require(shows_family_lifetime, "Renewable consent omitted the 30-day disclosure")
     else:
-        require(not shows_family_lifetime, "Interactive-only consent disclosed renewal")
+        require(
+            "keep this mailbox connected for up to 30 days" in " ".join(text.split()),
+            "Interactive consent omitted the optional 30-day disclosure",
+        )
         require(re.search(r"\b10[\s-]+minutes?\b", text), "Interactive consent omitted the 10-minute disclosure")
     return review
 

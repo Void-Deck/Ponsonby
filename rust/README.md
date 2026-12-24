@@ -22,6 +22,9 @@ The tests advance a clock through the ten-minute access and 30-day renewal
 boundaries. They exercise the HTTP handlers and SQLite with fictional
 identities and local peers. The same-time cases run a fixed sequence of
 refresh, reuse and revocation requests, then replay it with fresh storage.
+The interactive journeys also check opt-in and unchecked approvals on
+both mailbox paths, including the expiry challenge, renewal with the
+original scope, and rejection of cross-mailbox references after rotation.
 This controls request order and time. It does not simulate every possible
 thread interleaving. Ports and credentials can differ between runs.
 

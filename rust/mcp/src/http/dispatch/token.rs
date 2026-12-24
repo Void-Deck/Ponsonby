@@ -10,7 +10,7 @@ use crate::{
     authorization::{IssuerRequest, SigningKey, canonical_scope, fresh_id, is_refresh},
     http::diagnostics::{Role, TokenAttempt, TokenResponse},
     session_ledger::{
-        OFFLINE, Rotation, RotationOutcome,
+        Rotation, RotationOutcome,
         connection::{ConsentEvidence, Issuance, Redemption},
     },
 };
@@ -148,17 +148,17 @@ impl Endpoint {
                         access_id: &access_id,
                         nonce: &nonce,
                     };
-                    let sign = |subject: &str, start, expiry, next| {
+                    let sign = |subject: &str, scope: &'static str, start, expiry, next| {
                         if account_token && self.sessions.is_migrated() && subject == issuer.subject
                         {
                             return None;
                         }
                         let user = crate::authorization::Issuer { subject, ..issuer };
-                        let access = key.access(&user, OFFLINE, &access_id, start, expiry)?;
+                        let access = key.access(&user, scope, &access_id, start, expiry)?;
                         Some(Issuance {
                             start,
                             expiry,
-                            scope: OFFLINE,
+                            scope,
                             access,
                             refresh: Some(next),
                         })
@@ -175,7 +175,9 @@ impl Endpoint {
                             rotation,
                             &self.config.mail_key,
                             self.now,
-                            |start, expiry, next| sign(issuer.subject, start, expiry, next),
+                            |scope, start, expiry, next| {
+                                sign(issuer.subject, scope, start, expiry, next)
+                            },
                         )
                     }
                     .map_err(|_| Unavailable)?;
@@ -217,7 +219,7 @@ impl Endpoint {
                     }
                     send.try_send(json_bytes(response.to_string().into_bytes()))
                         .map_err(|_| Unavailable)?;
-                    Ok(TokenResponse { role, renewable })
+                    Ok(TokenResponse::new(role, scope, renewable))
                 };
                 let time = || (self.now)().unwrap_or(0);
                 if account_token {

@@ -25,6 +25,7 @@ sys.path.insert(0, str(SOURCE))
 
 import mailbox_consent as mc
 from protocol import RehearsalError, require
+import reconnect_forms as forms
 import renewable_access as ra
 
 WATCH_SOCKET = "oauth-watch.sock"
@@ -139,6 +140,71 @@ def exchange_code(reader, review, choices, *, scope=None):
     if scope is not None:
         form["scope"] = scope
     return ra.token_request(reader, form)
+
+
+def interactive_renewal_review(reader, account):
+    with patch.object(mc, "SCOPE", ra.INTERACTIVE):
+        review = forms.open_review(reader, account)
+    renewal = review.controls.form.control("renew", "checkbox")
+    require(renewal.attrs.get("value") == "on", "consent renewal checkbox must submit on")
+    require(renewal.default() is None, "consent renewal checkbox must start unchecked")
+    return review
+
+
+def exchange_rendered_approval(reader, review, edits):
+    query = forms.review_result(reader, review, "allow", edits)
+    status, tokens = ra.token_request(reader, {
+        "grant_type": "authorization_code",
+        "code": mc.form_query(query, "code"),
+        "redirect_uri": mc.REDIRECT,
+        "code_verifier": review.verifier,
+    })
+    require(status == 200, "could not exchange the interactive code without a scope parameter")
+    return tokens
+
+
+def expect_interactive_renewal(stage, work, root, reader):
+    expected = []
+    output = work / "watch-interactive-renewal.jsonl"
+    began_at = int(time())
+    with watch(stage, root, output, "120") as process:
+        for role, account in (("original", mc.HOLDER), ("account", mc.BOB)):
+            review = interactive_renewal_review(reader, account)
+            tokens = exchange_rendered_approval(reader, review, {"listing": True, "renew": True})
+            require(tokens.get("scope") == ra.INTERACTIVE, "renewable approval changed the interactive scope")
+            session = ra.require_renewable(tokens, "interactive renewal approval")
+
+            status, rotated = ra.request_refresh(reader, session.refresh)
+            require(status == 200, "could not renew access after interactive approval")
+            require(rotated.get("scope") == ra.INTERACTIVE, "rotation changed the interactive scope")
+            successor = ra.require_renewable(rotated, "interactive renewal rotation")
+            require(successor.refresh != session.refresh, "interactive refresh returned the spent token")
+
+            review = interactive_renewal_review(reader, account)
+            unchecked = exchange_rendered_approval(reader, review, {})
+            ra.require_access(unchecked, "unchecked interactive approval")
+            require("refresh_token" not in unchecked, "unchecked approval issued a refresh token")
+
+            expected.extend((
+                outcome("authorize", 302, "started", scope="interactive"),
+                outcome("consent", 200, "shown", role=role, scope="interactive"),
+                outcome("decision", 302, "approved", role=role),
+                outcome("token", 200, "issued", role=role, grant="authorization_code",
+                        scope="omitted", issued="interactive_renewable"),
+                outcome("token", 200, "rotated", role=role, grant="refresh_token",
+                        scope="omitted", issued="interactive_renewable"),
+                outcome("authorize", 302, "started", scope="interactive"),
+                outcome("consent", 200, "shown", role=role, scope="interactive"),
+                outcome("decision", 302, "approved", role=role),
+                outcome("token", 200, "issued", role=role, grant="authorization_code",
+                        scope="omitted", issued="interactive"),
+            ))
+
+        wait_for_lines(output, len(expected) + 1)
+        process.send_signal(signal.SIGTERM)
+        assert_events(finish_watch(process, output, "stopped"), expected, began_at)
+    require(not os.path.lexists(root / "sessions" / WATCH_SOCKET),
+            "interactive renewal observation left the OAuth watch socket")
 
 
 def sign_in_twice(reader):
@@ -534,6 +600,7 @@ def exercise(stage, work):
     root = runtime.install.data
     with reader.peers.serve(runtime.relay), runtime.listening(stage):
         expect_oauth_journeys(stage, work, root, reader)
+        expect_interactive_renewal(stage, work, root, reader)
         expect_independent_scope_observation(stage, work, root)
         expect_original_renewal_and_token_denials(stage, work, root, reader)
         expect_installation_verification_outage(stage, work, root, reader)
@@ -555,7 +622,7 @@ def main():
     try:
         with TemporaryDirectory(prefix="ow-", dir=scratch) as directory:
             exercise(options.candidate, Path(directory))
-    except (RehearsalError, ra.CheckFailed) as error:
+    except (RehearsalError, forms.JourneyFailure, ra.CheckFailed) as error:
         parser.exit(1, f"{error}\n")
     print("Installed OAuth diagnostic journeys passed")
 

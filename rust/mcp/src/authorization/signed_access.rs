@@ -5,13 +5,16 @@ use rustls::pki_types::{SubjectPublicKeyInfoDer, pem::PemObject};
 use serde::{Deserialize, de::DeserializeOwned};
 use webpki::{RawPublicKeyEntity, ring::RSA_PKCS1_2048_8192_SHA256};
 
-use super::{Access, Issuer, opaque_id};
-
-const INTERACTIVE: &str = "ponsonby.inbox.interactive";
+use super::{Access, INTERACTIVE, Issuer, opaque_id};
 
 pub(super) enum Purpose {
     Read,
     Revoke,
+}
+
+pub(crate) enum AccessValidity {
+    Current(Access),
+    Expired,
 }
 
 // This issuer has exactly one protected header profile. In particular,
@@ -70,6 +73,20 @@ impl Issuer<'_> {
         now: i64,
         purpose: Purpose,
     ) -> Option<(String, Access)> {
+        let (subject, validity) = self.authenticated_claims(token, now, purpose)?;
+        match validity {
+            AccessValidity::Current(access) => Some((subject, access)),
+            AccessValidity::Expired => None,
+        }
+    }
+
+    /// Authenticate the enrolled JWT profile before reporting expiry.
+    pub(super) fn authenticated_claims(
+        &self,
+        token: &str,
+        now: i64,
+        purpose: Purpose,
+    ) -> Option<(String, AccessValidity)> {
         if now <= 0
             || self.issuer.is_empty()
             || self.subject.is_empty()
@@ -112,7 +129,7 @@ impl Claims {
         issuer: &Issuer<'_>,
         now: i64,
         purpose: Purpose,
-    ) -> Option<(String, Access)> {
+    ) -> Option<(String, AccessValidity)> {
         if self.iss != issuer.issuer || self.sub.is_empty() || self.client_id != issuer.client_id {
             return None;
         }
@@ -132,7 +149,7 @@ impl Claims {
             Purpose::Read => (16..=128).contains(&self.jti.len()),
             Purpose::Revoke => self.jti.len() == 43,
         };
-        if !valid_id_length || self.nbf.is_some_and(|start| start > now) || now >= self.exp {
+        if !valid_id_length || self.nbf.is_some_and(|start| start > now) {
             return None;
         }
         // A backward clock adjustment blocks reads. The credential can
@@ -141,13 +158,17 @@ impl Claims {
             return None;
         }
         let starts = self.iat.max(self.nbf.unwrap_or(self.iat));
+        if now >= self.exp {
+            return (self.exp > 0 && starts < self.exp)
+                .then_some((self.sub, AccessValidity::Expired));
+        }
         Some((
             self.sub,
-            Access {
+            AccessValidity::Current(Access {
                 id: self.jti,
                 starts,
                 expires: self.exp,
-            },
+            }),
         ))
     }
 }

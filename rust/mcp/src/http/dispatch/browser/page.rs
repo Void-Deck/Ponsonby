@@ -77,9 +77,13 @@ pub(super) fn search_fields(grants: &InboxGrants) -> String {
 
 fn connection_duration(offline: bool) -> &'static str {
     if offline {
-        "The app can renew this connection for up to 30 days, including while you’re away."
+        r#"<p class="duration">The app can renew this connection for up to 30 days, including while you’re away.</p>"#
     } else {
-        "This connection lasts 10 minutes. The app will need you to sign in again."
+        r#"<fieldset class="mail-choice calendar-choice">
+<legend>Connection length</legend>
+<div class="flag-choice"><label><input type="checkbox" name="renew" value="on" autocomplete="off" aria-describedby="renew-hint"> Keep this mailbox connected for up to 30 days</label></div>
+<p id="renew-hint">The app can renew the access you choose here while you’re away. Leave this unchecked to end access after 10 minutes.</p>
+</fieldset>"#
     }
 }
 
@@ -743,7 +747,11 @@ impl ConsentPage<'_> {
         let mailbox = text(self.mailbox);
         let client = text(&self.settings.client_id);
         let resource = text(&self.settings.resource);
-        let duration = connection_duration(self.offline);
+        let duration = if can_allow {
+            connection_duration(self.offline)
+        } else {
+            ""
+        };
         let (csrf, state) = (self.csrf, self.state);
         let allow = if can_allow {
             r#"<button type="submit" name="decision" value="allow">Allow access</button>"#
@@ -757,12 +765,12 @@ impl ConsentPage<'_> {
 <main><header>Ponsonby</header><h1>Allow access</h1>
 <p>Connect <strong><bdi>{mailbox}</bdi></strong> to the app below.</p>
 <dl><dt>Client ID</dt><dd><bdi>{client}</bdi></dd><dt>MCP server</dt><dd><bdi>{resource}</bdi></dd></dl>
-<p class="duration">{duration}</p>
 <p>Choose what the app can do with this mailbox. It cannot send email or open attachments.</p>
 <form method="post" action="/authorize">
 <input type="hidden" name="state" value="{state}">
 <input type="hidden" name="csrf" value="{csrf}">
 {options}
+{duration}
 {allow}
 <button type="submit" name="decision" value="deny" formnovalidate>Deny</button>
 </form></main></body></html>"#

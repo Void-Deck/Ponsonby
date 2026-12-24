@@ -134,6 +134,7 @@ impl Endpoint {
             None => Ok(false),
             _ => Err(Invalid),
         };
+        let renew = checked("renew")?;
         let mut rights = Permissions {
             list: checked("listing")?,
             body: checked("body")?,
@@ -299,6 +300,7 @@ impl Endpoint {
             Some((
                 &review,
                 AccountApproval {
+                    renew,
                     password,
                     permissions: rights,
                     calendar_offer: calendar.selection.as_ref().map(|choice| choice.id()),

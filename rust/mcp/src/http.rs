@@ -95,6 +95,7 @@ struct Endpoint {
     sessions: SessionLedger,
     issuer_writer: std::sync::Mutex<()>,
     challenge: HeaderValue,
+    expired_challenge: HeaderValue,
     now: fn() -> Option<i64>,
 }
 
@@ -191,11 +192,14 @@ impl Endpoint {
         {
             return None;
         }
-        let challenge = HeaderValue::from_str(&format!(
+        let bearer = format!(
             "Bearer resource_metadata=\"https://{}/.well-known/oauth-protected-resource/mcp\", scope=\"{}\"",
             resource.authority()?,
             c.requested_scope()
-        )).ok()?;
+        );
+        let challenge = HeaderValue::from_str(&bearer).ok()?;
+        let expired_challenge =
+            HeaderValue::from_str(&format!("{bearer}, error=\"invalid_token\"")).ok()?;
         let calendar_picker = c
             .calendar
             .as_ref()
@@ -223,6 +227,7 @@ impl Endpoint {
             sessions,
             issuer_writer: std::sync::Mutex::new(()),
             challenge,
+            expired_challenge,
             now,
         };
         if let Some(key) = &endpoint.config.signing_key_pem {

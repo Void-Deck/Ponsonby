@@ -31,7 +31,7 @@ async fn browser_consent_and_exchange_scope_tools_to_the_new_session() {
     LocalSet::new()
         .run_until(async {
             let mut fixture = BrowserFixture::launch().await;
-            let unbound = begin(fixture.issuer, &URL_SAFE_NO_PAD.encode([13; 32])).await;
+            let unbound = begin(fixture.issuer, &URL_SAFE_NO_PAD.encode([13; 32]), SCOPE).await;
             let refused = get(
                 fixture.issuer,
                 &format!(
@@ -210,14 +210,14 @@ pub(super) struct Review {
     pub(super) verifier: String,
 }
 
-async fn begin(issuer: u16, verifier: &str) -> Pending {
+async fn begin(issuer: u16, verifier: &str, scope: &str) -> Pending {
     let downstream = challenge(verifier);
     let query = form(&[
         ("response_type", "code"),
         ("client_id", CLIENT),
         ("redirect_uri", REDIRECT),
         ("resource", RESOURCE),
-        ("scope", SCOPE),
+        ("scope", scope),
         ("code_challenge", &downstream),
         ("code_challenge_method", "S256"),
         ("state", STATE),
@@ -279,8 +279,17 @@ pub(super) async fn callback_with_profile(
     proof_byte: u8,
     principal: Value,
 ) -> ProviderCallback {
+    callback_with_scope(fixture, proof_byte, principal, SCOPE).await
+}
+
+async fn callback_with_scope(
+    fixture: &BrowserFixture,
+    proof_byte: u8,
+    principal: Value,
+    scope: &str,
+) -> ProviderCallback {
     let verifier = URL_SAFE_NO_PAD.encode([proof_byte; 32]);
-    let pending = begin(fixture.issuer, &verifier).await;
+    let pending = begin(fixture.issuer, &verifier, scope).await;
     let presented_challenge = pending.challenge.clone();
     let upstream_code = format!("fictional-upstream-code-{proof_byte}");
     let expected_code = upstream_code.clone();
@@ -346,8 +355,19 @@ pub(super) async fn verified_profile(
     proof_byte: u8,
     mailbox: &str,
 ) -> (Review, Html) {
-    verified_profile_matching_display(fixture, proof_byte, mailbox, |html| html.contains(mailbox))
-        .await
+    verified_profile_with_scope(fixture, proof_byte, mailbox, SCOPE).await
+}
+
+pub(super) async fn verified_profile_with_scope(
+    fixture: &BrowserFixture,
+    proof_byte: u8,
+    mailbox: &str,
+    scope: &str,
+) -> (Review, Html) {
+    verified_profile_review(fixture, proof_byte, mailbox, scope, |html| {
+        html.contains(mailbox)
+    })
+    .await
 }
 
 pub(super) async fn verified_profile_matching_display(
@@ -356,16 +376,27 @@ pub(super) async fn verified_profile_matching_display(
     mailbox: &str,
     mailbox_is_visible: impl FnOnce(&str) -> bool,
 ) -> (Review, Html) {
+    verified_profile_review(fixture, proof_byte, mailbox, SCOPE, mailbox_is_visible).await
+}
+
+async fn verified_profile_review(
+    fixture: &BrowserFixture,
+    proof_byte: u8,
+    mailbox: &str,
+    scope: &str,
+    mailbox_is_visible: impl FnOnce(&str) -> bool,
+) -> (Review, Html) {
     let ProviderCallback {
         reply,
         pending,
         verifier,
         upstream_code,
         upstream_token,
-    } = callback_with_profile(
+    } = callback_with_scope(
         fixture,
         proof_byte,
         serde_json::json!({"success": true, "active": true, "username": mailbox, "email": mailbox}),
+        scope,
     )
     .await;
     assert_eq!(reply.status, 200, "verified holder receives a consent form");

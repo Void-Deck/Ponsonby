@@ -19,7 +19,7 @@ use super::{
     transport::{Reply, collect},
 };
 use crate::{
-    authorization::{IssuerRequest, RevocationReply},
+    authorization::{AccessValidity, IssuerRequest, RevocationReply},
     discovery::{DiscoveryReply, discover},
     request_budget,
     stored_session::{StoredSearch, is_task_mutation, is_task_tool},
@@ -34,6 +34,7 @@ pub(super) enum Failure {
     InvalidScope,
     UnsupportedGrant,
     Unauthorized,
+    Expired,
     Forbidden,
     NotFound,
     Method,
@@ -121,7 +122,7 @@ impl Failure {
             InvalidGrant => (Status::BAD_REQUEST, "invalid_grant"),
             InvalidScope => (Status::BAD_REQUEST, "invalid_scope"),
             UnsupportedGrant => (Status::BAD_REQUEST, "unsupported_grant_type"),
-            Unauthorized => (Status::UNAUTHORIZED, "unauthorized"),
+            Unauthorized | Expired => (Status::UNAUTHORIZED, "unauthorized"),
             Forbidden => (Status::FORBIDDEN, "forbidden"),
             NotFound => (Status::NOT_FOUND, "not_found"),
             Method => (Status::METHOD_NOT_ALLOWED, "method_not_allowed"),
@@ -143,6 +144,9 @@ impl Endpoint {
             Unauthorized => reply
                 .headers_mut()
                 .insert(header::WWW_AUTHENTICATE, self.challenge.clone()),
+            Expired => reply
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, self.expired_challenge.clone()),
             InvalidClient => reply.headers_mut().insert(
                 header::WWW_AUTHENTICATE,
                 HeaderValue::from_static("Basic realm=\"Ponsonby\""),
@@ -150,7 +154,8 @@ impl Endpoint {
             Method => reply
                 .headers_mut()
                 .insert(header::ALLOW, HeaderValue::from_static("POST")),
-            _ => None,
+            Invalid | InvalidTarget | InvalidGrant | InvalidScope | UnsupportedGrant
+            | Forbidden | NotFound | NotAcceptable | Unsupported | TooLarge | Unavailable => None,
         };
         reply
     }
@@ -314,12 +319,16 @@ impl Endpoint {
         let instant = now().ok_or(Failure::Unauthorized)?;
         use crate::stored_session::Principal;
         let issuer = self.issuer();
-        let (subject, access) = issuer
+        let (subject, validity) = issuer
             .verify_account(&[token], instant)
             .ok_or(Failure::Unauthorized)?;
         let principal = issuer
             .principal(&self.sessions, &subject)
             .ok_or(Failure::Unauthorized)?;
+        let access = match validity {
+            AccessValidity::Current(access) => access,
+            AccessValidity::Expired => return Err(Failure::Expired),
+        };
         let account = if principal == Principal::Account {
             Some(
                 self.grants

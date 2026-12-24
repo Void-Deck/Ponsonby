@@ -17,6 +17,7 @@ pub use browser::{
 pub use issuer_request::IssuerRequest as RevocationRequest;
 pub(crate) use issuer_request::{IssuerRequest, form_fields, is_refresh};
 pub use revocation::RevocationReply;
+pub(crate) use signed_access::AccessValidity;
 pub(crate) use signing::{SigningKey, fresh_id};
 
 use crate::session_ledger::{
@@ -99,9 +100,9 @@ impl Issuer<'_> {
         &self,
         authorization: &[&str],
         now: i64,
-    ) -> Option<(String, Access)> {
+    ) -> Option<(String, AccessValidity)> {
         let token = credential(authorization, "Bearer")?;
-        self.verified_claims(token, now, signed_access::Purpose::Read)
+        self.authenticated_claims(token, now, signed_access::Purpose::Read)
     }
 
     /// Seed an isolated decision from the authenticated live session and its

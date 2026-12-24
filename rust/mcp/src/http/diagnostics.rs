@@ -31,6 +31,7 @@ enum Stage {
     Consent,
     Decision,
     Token,
+    Mcp,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -76,6 +77,7 @@ impl Scope {
 enum IssuedKind {
     None,
     Interactive,
+    InteractiveRenewable,
     OfflineAccess,
 }
 
@@ -96,6 +98,7 @@ enum Outcome {
     InvalidTarget,
     UnsupportedGrantType,
     TemporarilyUnavailable,
+    Expired,
 }
 
 #[derive(Serialize)]
@@ -123,18 +126,23 @@ impl Observation {
     fn status(&self) -> Option<u16> {
         use Outcome::*;
         let verified = matches!(self.role, Role::Original | Role::Account);
-        let browser =
+        let no_token =
             matches!(self.grant, Grant::Unknown) && matches!(self.issued, IssuedKind::None);
         let offered = matches!(self.scope, Scope::Interactive | Scope::OfflineAccess);
         match (self.stage, self.outcome) {
-            (Stage::Authorize, Started) if browser && offered && !verified => Some(302),
-            (Stage::Consent, Shown) if browser && offered && verified => Some(200),
+            (Stage::Authorize, Started) if no_token && offered && !verified => Some(302),
+            (Stage::Consent, Shown) if no_token && offered && verified => Some(200),
             (Stage::Decision, Approved | Denied)
-                if browser && verified && matches!(self.scope, Scope::Unknown) =>
+                if no_token && verified && matches!(self.scope, Scope::Unknown) =>
             {
                 Some(302)
             }
             (Stage::Token, _) => self.token_status(verified),
+            (Stage::Mcp, Expired)
+                if no_token && !verified && matches!(self.scope, Scope::Unknown) =>
+            {
+                Some(401)
+            }
             _ => None,
         }
     }
@@ -143,6 +151,12 @@ impl Observation {
         use Outcome::*;
         let refused = !verified && matches!(self.issued, IssuedKind::None);
         match (self.outcome, self.grant, self.issued) {
+            (Issued, Grant::AuthorizationCode, IssuedKind::InteractiveRenewable)
+            | (Rotated, Grant::RefreshToken, IssuedKind::InteractiveRenewable)
+                if verified && matches!(self.scope, Scope::Omitted | Scope::Interactive) =>
+            {
+                Some(200)
+            }
             (
                 Issued,
                 Grant::AuthorizationCode,
@@ -273,6 +287,7 @@ impl TokenAttempt {
             Failure::UnsupportedGrant => Outcome::UnsupportedGrantType,
             Failure::Unavailable => Outcome::TemporarilyUnavailable,
             Failure::Unauthorized
+            | Failure::Expired
             | Failure::Forbidden
             | Failure::NotFound
             | Failure::Method
@@ -294,8 +309,21 @@ impl TokenAttempt {
 
 #[derive(Clone, Copy)]
 pub(super) struct TokenResponse {
-    pub(super) role: Role,
-    pub(super) renewable: bool,
+    role: Role,
+    issued: IssuedKind,
+}
+
+impl TokenResponse {
+    pub(super) fn new(role: Role, scope: &str, renewable: bool) -> Self {
+        use crate::authorization::INTERACTIVE;
+        let issued = match (scope, renewable) {
+            (INTERACTIVE, true) => IssuedKind::InteractiveRenewable,
+            (OFFLINE, true) => IssuedKind::OfflineAccess,
+            (INTERACTIVE | OFFLINE, false) => IssuedKind::Interactive,
+            _ => IssuedKind::None,
+        };
+        Self { role, issued }
+    }
 }
 
 // A rendezvous channel gives the reporter no backlog. Busy or unavailable
@@ -339,23 +367,32 @@ impl Observer {
         );
     }
 
+    pub(super) fn expired(&self) {
+        self.offer(
+            401,
+            Observation {
+                stage: Stage::Mcp,
+                role: Role::Unknown,
+                grant: Grant::Unknown,
+                scope: Scope::Unknown,
+                issued: IssuedKind::None,
+                outcome: Outcome::Expired,
+            },
+        );
+    }
+
     pub(super) fn token(&self, request: TokenAttempt, failure: Option<&Failure>) {
         let (role, status, issued, outcome) = match failure {
             None => {
                 let Some(response) = request.response else {
                     return;
                 };
-                let issued = if response.renewable {
-                    IssuedKind::OfflineAccess
-                } else {
-                    IssuedKind::Interactive
-                };
                 let outcome = match request.grant {
                     Grant::RefreshToken => Outcome::Rotated,
                     Grant::AuthorizationCode => Outcome::Issued,
                     Grant::Unknown => return,
                 };
-                (response.role, 200, issued, outcome)
+                (response.role, 200, response.issued, outcome)
             }
             Some(problem) => {
                 let Some((role, outcome)) = request.refusal(problem) else {
