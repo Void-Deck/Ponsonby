@@ -142,6 +142,15 @@ impl Endpoint {
             mail,
             calendar: Default::default(),
         };
+        let reads = crate::inbox_grants::InboxReads {
+            list: rights.list,
+            body: rights.body,
+        };
+        if let Some(reason) =
+            super::page::inbox_correction(reads, search_mode(rights.search), rights.read_state)
+        {
+            return super::page::account_error(reason);
+        }
         if !fields.is_empty() || rights.inbox(&grants).is_none() {
             return Err(Invalid);
         }

@@ -20,6 +20,7 @@ import account_calendar as calendar
 import mailbox_consent as mail
 import reconnect_forms as forms
 from protocol import form_query
+from renewable_access import header
 
 INBOX_SEARCH = 'mail-INBOX'
 INBOX_BOXES = ('listing', 'body', 'inboxReadState')
@@ -78,6 +79,7 @@ class ConsentPage(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.elements = []
         self.open_elements = []
+        self.top_level_text = []
         self.feed(page.decode('utf-8') if isinstance(page, bytes) else page)
         self.close()
 
@@ -103,6 +105,12 @@ class ConsentPage(HTMLParser):
     def handle_data(self, text):
         if self.open_elements:
             self.open_elements[-1].children.append(text)
+        else:
+            self.top_level_text.append(text)
+
+    def text(self):
+        roots = (element.text() for element in self.elements if element.parent is None)
+        return normalized(' '.join((*self.top_level_text, *roots)))
 
     def checkbox(self, name):
         boxes = [element for element in self.elements if element.tag == 'input'
@@ -166,10 +174,9 @@ class ConsentPage(HTMLParser):
             require(has_history == (name in previously_granted), f'{name} history must match its last grant')
             if has_history:
                 require('confirm again' in description, f'{name} must ask the holder to confirm again')
-        roots = [element for element in self.elements if element.parent is None]
-        history = normalized(' '.join(element.text() for element in roots)).casefold()
         if not previously_granted:
-            require('previously granted' not in history, 'omitted deletion grants must not leave history')
+            require('previously granted' not in self.text().casefold(),
+                    'omitted deletion grants must not leave history')
 
 
 def open_inbox_review(reader, account, *, first=False):
@@ -195,6 +202,14 @@ def require_saved_inbox(review, expected):
                 f'{name} must restore this account’s own choice')
     require(form.control(INBOX_SEARCH, 'select').default() == expected[INBOX_SEARCH],
             'INBOX search must restore this account’s own choice')
+
+
+def reject_inbox_selection(reader, review, edits, correction):
+    status, headers, body = forms.post_review(reader, review, 'allow', edits)
+    require(status == 400, 'incompatible inbox choices must return HTTP 400')
+    require(not header(headers, 'location'), 'incompatible choices must not redirect the client')
+    require(correction in ConsentPage(body).text().casefold(),
+            f'the response must tell the holder to correct {correction}')
 
 
 def check_list_only(reader, session):
@@ -225,13 +240,23 @@ def exercise_inbox(stage, work):
             with phase('Withdraw body, search and read-state access for the holder'):
                 review = open_inbox_review(reader, mail.HOLDER)
                 require_saved_inbox(review, FULL_INBOX)
+                reject_inbox_selection(
+                    reader, review, {**LIST_ONLY, 'listing': False, INBOX_SEARCH: 'search'}, 'listing',
+                )
+                check_full_inbox(reader, original, mail.HOLDER)
+                reject_inbox_selection(
+                    reader, review, {**LIST_ONLY, 'listing': False, 'inboxReadState': True}, 'listing',
+                )
+                check_full_inbox(reader, original, mail.HOLDER)
                 narrow = forms.approve(reader, review, LIST_ONLY)
                 check_list_only(reader, original)
                 check_list_only(reader, narrow)
 
             with phase('Approve different rights for an additional mailbox'):
                 review = open_inbox_review(reader, mail.BOB, first=True)
-                additional = forms.approve(reader, review, {**FULL_INBOX, 'password': mail.BOB.password})
+                approval = {**FULL_INBOX, 'password': mail.BOB.password}
+                reject_inbox_selection(reader, review, {**approval, 'body': False}, 'message text')
+                additional = forms.approve(reader, review, approval)
                 check_full_inbox(reader, additional, mail.BOB)
                 check_list_only(reader, narrow)
 

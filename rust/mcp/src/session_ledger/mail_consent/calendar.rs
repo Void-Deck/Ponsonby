@@ -120,7 +120,6 @@ pub(in crate::session_ledger) struct CalendarOption {
 
 pub(crate) struct CalendarReview {
     pub(crate) calendars: Vec<ReviewedCalendar>,
-    pub(crate) mail_is_off: bool,
 }
 
 pub(crate) struct ReviewedCalendar {

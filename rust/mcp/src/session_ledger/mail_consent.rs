@@ -88,6 +88,13 @@ pub(super) struct SavedMail {
         skip_serializing_if = "Option::is_none"
     )]
     calendar: Option<Object<CalendarGrant>>,
+    // Display history only. Never consult this copy to authorize an operation.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    prior_calendar: Option<Object<CalendarGrant>>,
     revision: String,
     folders: Vec<Object<MailFolder>>,
     epoch: String,
@@ -269,6 +276,7 @@ impl SavedMail {
             && valid_folders(&self.folders)
             && valid_selections(&self.selected)
             && valid_calendar(&self.calendar)
+            && valid_calendar(&self.prior_calendar)
             && self.pending.as_ref().is_none_or(|pending| {
                 valid_selections(&pending.0.selected) && valid_calendar(&pending.0.calendar)
             })

@@ -241,6 +241,20 @@ impl Endpoint {
                     state,
                     token: matching_cookie(state, &cookies).ok_or(Invalid)?,
                 };
+                if let Action::Allow(edits)
+                | Action::RecheckCalendar(edits)
+                | Action::CreateCalendar(edits) = submission.action()
+                    && let Some(inbox) = edits.inbox
+                    && let Some(reason) = page::inbox_correction(
+                        inbox,
+                        edits.folders.get("INBOX").map_or("off", |s| s.value()),
+                        edits.read_state,
+                    )
+                {
+                    return send
+                        .try_send(page::account_error(reason)?)
+                        .map_err(|_| Unavailable);
+                }
                 if let Action::CreateCalendar(edits) | Action::RecheckCalendar(edits) =
                     submission.action()
                 {

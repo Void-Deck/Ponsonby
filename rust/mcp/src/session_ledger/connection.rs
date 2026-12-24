@@ -505,13 +505,7 @@ impl Connection<'_> {
                             mail.suggest_previous_choices(&mut review, self.revision, &self.grants);
                             if self.requires_calendar_review {
                                 let choices = self.reviewable_calendars(&calendar)?;
-                                mail.add_calendar_review(
-                                    db,
-                                    now,
-                                    self.revision,
-                                    &mut review,
-                                    &choices,
-                                )?;
+                                mail.add_calendar_review(self.revision, &mut review, &choices);
                                 if !review.offer.has_calendar_choices() {
                                     review.offer.calendar_creation = calendar_setup.offer.clone();
                                 }
@@ -639,19 +633,6 @@ impl Connection<'_> {
                         {
                             return Ok(None);
                         }
-                        // The migrated mailbox must never fall back to the entire
-                        // operator grant when a form omits the inbox controls.
-                        // A legacy search choice includes the reads it requires.
-                        let inbox = inbox.or_else(|| {
-                            self.ledger.is_migrated().then(|| {
-                                let search =
-                                    choices.get("INBOX").copied().unwrap_or(MailChoice::Off);
-                                crate::inbox_grants::InboxReads {
-                                    list: requests_mark_permission || search != MailChoice::Off,
-                                    body: search == MailChoice::Full,
-                                }
-                            })
-                        });
                         let needs_draft_choice = !has_draft_choice
                             && draft_offer
                                 .as_ref()
@@ -712,6 +693,17 @@ impl Connection<'_> {
                             (MailLedger::Supported(mut mail), Some(mail_offer)) => {
                                 let current =
                                     mail.review(db, now, self.revision, &self.grants, verified)?;
+                                let inbox = inbox.or_else(|| {
+                                    (self.ledger.is_migrated() && calendar.is_none()).then(|| {
+                                        mail.legacy_inbox(
+                                            &current,
+                                            self.revision,
+                                            &self.grants,
+                                            choices,
+                                            requests_mark_permission,
+                                        )
+                                    })
+                                });
                                 if !mail.accepts_inbox(
                                     inbox,
                                     &self.grants,

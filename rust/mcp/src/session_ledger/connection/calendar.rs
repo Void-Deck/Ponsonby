@@ -411,7 +411,7 @@ impl Connection<'_> {
                         choices.iter().find(|(seen, _)| seen.same_choice(option))
                     })
                 });
-                mail.add_calendar_review(db, now, self.revision, &mut next, &choices)?;
+                mail.add_calendar_review(self.revision, &mut next, &choices);
                 next.offer.created_enrollment = created
                     .map(|(evidence, _)| evidence.enrollment.clone())
                     .or(offer.created_enrollment);
@@ -419,7 +419,6 @@ impl Connection<'_> {
                     next.offer.calendar_creation = setup.offer.clone();
                 }
                 let calendar = next.calendar.as_mut().ok_or(LedgerUnavailable)?;
-                calendar.mail_is_off = edits.mail == MailIntent::KeepOff;
                 for option in &mut calendar.calendars {
                     option.selected = CalendarPermissions::default();
                     option.preselected = selected.is_some_and(|(_, id)| id == &option.id);

@@ -205,6 +205,8 @@ pub(in crate::session_ledger) struct BrowserMail {
     #[serde(skip_serializing_if = "Option::is_none")]
     calendar: Option<CalendarGrant>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    prior_calendar: Option<CalendarGrant>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     scope: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     session: Option<String>,
@@ -321,6 +323,7 @@ impl SavedMail {
         };
         Some(BrowserMail {
             inbox_limits: self.inbox_limits,
+            prior_calendar: self.prior_calendar.map(|Object(calendar)| calendar),
             revision: self.revision,
             folders,
             review_id: self.review_id.unwrap_or_else(|| self.epoch.clone()),
@@ -554,35 +557,37 @@ impl BrowserMail {
 
     pub(in crate::session_ledger) fn add_calendar_review(
         &self,
-        db: &Transaction<'_>,
-        now: i64,
         revision: &str,
         review: &mut MailReview,
         evidence: &[(&CalendarEvidence, String)],
-    ) -> Result<(), LedgerUnavailable> {
+    ) {
+        let can_suggest = !self.suggestions_withdrawn()
+            && !self.epoch.is_empty()
+            && self
+                .session_binding()
+                .is_some_and(|(_, scope)| scope == revision);
         let calendars = evidence
             .iter()
             .map(|(evidence, id)| {
-                let selected = self
-                    .calendar
-                    .as_ref()
-                    .filter(|grant| {
-                        !self.suggestions_withdrawn()
-                            && !self.epoch.is_empty()
-                            && self
-                                .session_binding()
-                                .is_some_and(|(_, scope)| scope == revision)
-                            && grant.is_for(
-                                &evidence.enrollment,
-                                &evidence.collection,
-                                evidence.combined,
-                            )
-                    })
-                    .map_or_else(CalendarPermissions::default, |grant| {
-                        grant.permissions().retained(evidence.ceiling)
-                    });
-                let (selected, previously_approved_deletion) =
-                    CalendarDeletionHistory::separate_from(selected);
+                let retained = |candidate: Option<&CalendarGrant>| {
+                    candidate
+                        .filter(|grant| {
+                            can_suggest
+                                && grant.is_for(
+                                    &evidence.enrollment,
+                                    &evidence.collection,
+                                    evidence.combined,
+                                )
+                        })
+                        .map_or_else(CalendarPermissions::default, |grant| {
+                            grant.permissions().retained(evidence.ceiling)
+                        })
+                };
+                let (selected, _) =
+                    CalendarDeletionHistory::separate_from(retained(self.calendar.as_ref()));
+                let (_, previously_approved_deletion) = CalendarDeletionHistory::separate_from(
+                    retained(self.prior_calendar.as_ref().or(self.calendar.as_ref())),
+                );
                 ReviewedCalendar {
                     id: id.clone(),
                     name: evidence.name.clone(),
@@ -593,10 +598,7 @@ impl BrowserMail {
                 }
             })
             .collect();
-        review.calendar = Some(CalendarReview {
-            calendars,
-            mail_is_off: self.suggestions_withdrawn() || self.mail_starts_off(db, now)?,
-        });
+        review.calendar = Some(CalendarReview { calendars });
         review.offer.calendar_only = Some(True);
         let selected = review
             .calendar
@@ -614,7 +616,6 @@ impl BrowserMail {
                 .map(|(evidence, id)| Object(evidence.offer(id.clone())))
                 .collect(),
         );
-        Ok(())
     }
 
     pub(in crate::session_ledger) fn mail_starts_off(
@@ -696,6 +697,21 @@ impl BrowserMail {
             .and_then(|(existing, requested)| existing.retained(requested));
         if self.calendar != retained || mail_is_off {
             self.epoch = nonce()?;
+        }
+        // Approval can withdraw a right immediately. Keep the last exchanged
+        // deletion history separate until the replacement code is redeemed.
+        if self.prior_calendar.is_none()
+            && !self.suggestions_withdrawn()
+            && self.calendar != retained
+        {
+            self.prior_calendar = self
+                .calendar
+                .as_ref()
+                .filter(|grant| {
+                    let rights = grant.permissions();
+                    rights.delete || rights.task_delete
+                })
+                .cloned();
         }
         self.calendar = retained;
         if mail_is_off {
@@ -893,6 +909,32 @@ impl BrowserMail {
         Ok(())
     }
 
+    // Older holder forms bundled the operator's reads. Preserve that bundle
+    // only for a live, still eligible legacy approval. Otherwise the old
+    // fields can request only the reads required for their selected actions.
+    pub(in crate::session_ledger) fn legacy_inbox(
+        &self,
+        current: &MailReview,
+        revision: &str,
+        grants: &InboxGrants,
+        choices: &BTreeMap<String, MailChoice>,
+        mark: bool,
+    ) -> InboxReads {
+        if self.inbox_limits.is_empty()
+            && current.has_live_prior_link
+            && self
+                .session_binding()
+                .is_some_and(|(id, scope)| scope == revision && !self.blocks_mail(id))
+        {
+            return InboxReads::offered(grants);
+        }
+        let search = choices.get("INBOX").copied().unwrap_or(MailChoice::Off);
+        InboxReads {
+            list: mark || search != MailChoice::Off,
+            body: search == MailChoice::Full,
+        }
+    }
+
     pub(in crate::session_ledger) fn accepts_inbox(
         &self,
         reads: Option<InboxReads>,
@@ -969,6 +1011,7 @@ impl BrowserMail {
             }));
         }
         self.is_calendar_only = pending.calendar_only.or(self.is_calendar_only);
+        self.prior_calendar = None;
         self.calendar = pending.calendar;
         self.session = Some(session.to_owned());
         self.suggestions_withdrawn = None;
@@ -1056,6 +1099,7 @@ pub(in crate::session_ledger) fn withdraw_suggestions(
     };
     if saved.session.as_deref() == Some(session) && saved.suggestions_withdrawn.is_none() {
         saved.suggestions_withdrawn = Some(True);
+        saved.prior_calendar = None;
         saved.review_id = Some(nonce()?);
         save_record(db, mail_key, &saved)?;
     }

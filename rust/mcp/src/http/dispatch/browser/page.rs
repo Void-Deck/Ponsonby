@@ -479,7 +479,13 @@ fn calendar_review(
         .calendars
         .iter()
         .find(|choice| choice.preselected || choice.selected != Default::default());
-    let controls = selected.or_else(|| review.calendars.first());
+    let previous = selected.or_else(|| {
+        review.calendars.iter().find(|c| {
+            let history = c.previously_approved_deletion;
+            history.appointments || history.tasks
+        })
+    });
+    let controls = previous.or_else(|| review.calendars.first());
     let Some(controls) = controls else {
         return format!(
             r#"<fieldset class="mail-choice calendar-choice"><legend>Private calendar</legend>
@@ -506,7 +512,7 @@ fn calendar_review(
     let ceiling = controls.ceiling;
     let current = controls.selected;
     let history =
-        selected.map(|choice| (choice.name.as_str(), choice.previously_approved_deletion));
+        previous.map(|choice| (choice.name.as_str(), choice.previously_approved_deletion));
     let events = event_choices(ceiling, current, history);
     let task_choices = selected.or_else(|| {
         review
@@ -587,6 +593,26 @@ pub(super) fn render(
     .respond(format!("{inbox}{folders}{drafts}{calendar}"), true)
 }
 
+// Explain dependent choices before spending the browser review. The grant
+// transaction still checks the complete submission against its signed offer.
+pub(super) fn inbox_correction(
+    reads: InboxReads,
+    search: &str,
+    mark: bool,
+) -> Option<&'static str> {
+    if !reads.list && (mark || search != "off") {
+        return Some(
+            "Search and read status changes require inbox listing. Select List inbox messages, or choose No search and clear Mark INBOX messages as read or unread.",
+        );
+    }
+    if !reads.body && search == "full" {
+        return Some(
+            "To search message bodies, select Open message text or choose a search option that excludes bodies.",
+        );
+    }
+    None
+}
+
 fn inbox_controls(grants: &InboxGrants, reads: InboxReads, search: &str, mark: bool) -> String {
     if !grants.can_list() && !grants.can_open_body() {
         return "<p>Inbox reading is disabled for this installation.</p>".to_owned();
@@ -612,7 +638,7 @@ fn inbox_controls(grants: &InboxGrants, reads: InboxReads, search: &str, mark: b
         (grants.can_list() && grants.can_change_read_state()).then_some(mark),
     );
     let hint = if grants.can_change_read_state() || !search.is_empty() {
-        "<p>Listing is required for search and read status changes. Body search also needs access to message text.</p>"
+        "<p>Listing is required for search and read status changes. Body search also needs access to message text.</p><p class=\"listing-needed\" role=\"status\">Select List inbox messages or turn off search and read status changes.</p><p class=\"text-needed\" role=\"status\">Select Open message text or turn off body search.</p>"
     } else {
         ""
     };
