@@ -4,9 +4,11 @@ use super::{Failure, Reply, Settings, set_cookie};
 use crate::{
     authorization::consent::MailChoice,
     http::calendar::CalendarIssues,
-    inbox_grants::{InboxGrants, ListField, SearchField},
+    inbox_grants::{InboxGrants, InboxReads, ListField, SearchField},
     session_ledger::{
         OFFLINE,
+        accounts::CalendarDeletionHistory,
+        calendar_consent::CalendarPermissions,
         connection::{CalendarSetupReview, DraftOffer, Review},
         mail_consent::{CalendarReview, MailReview, inbox_search_choices},
     },
@@ -138,8 +140,8 @@ fn private_folders(mail: &MailReview) -> String {
         let mut options = choice_option(MailChoice::Off, "No access", current);
         for (choice, label) in [
             (MailChoice::List, "List messages"),
-            (MailChoice::Read, "List and read"),
-            (MailChoice::Search, "List and search fields"),
+            (MailChoice::Read, "List and open messages"),
+            (MailChoice::Search, "List and search messages"),
             (MailChoice::Full, "List, read and search"),
         ] {
             if folder.permissions(choice.value()).is_some() {
@@ -167,12 +169,12 @@ fn private_folders(mail: &MailReview) -> String {
         } else {
             ""
         };
-        sections.push_str(&format!(r#"<fieldset class="mail-choice"><legend><bdi>{path}</bdi></legend>
+        sections.push_str(&format!(r#"<div class="mail-choice"><h2><bdi>{path}</bdi></h2>
 <ul>{list}</ul>{plain_text}{field_search}{body_search}
 <p id="folder-hint-{key}">This choice covers current and future messages in this folder.</p>
 <label for="folder-choice-{key}">App access to <bdi>{path}</bdi></label>
 <select id="folder-choice-{key}" name="mail-{key}" aria-describedby="folder-hint-{key}">{options}</select>
-</fieldset>"#));
+</div>"#));
     }
     if mail.unavailable_folders != 0 {
         sections.push_str(
@@ -183,7 +185,7 @@ fn private_folders(mail: &MailReview) -> String {
         return sections;
     }
     format!(
-        "<h2>Private mail folders</h2><p>To withdraw access to a folder, choose “No access” and then “Allow access”. The change takes effect immediately. The app may keep results it already received.</p>{sections}"
+        r#"<fieldset class="mail-choice"><legend>Private mail folders</legend><p>To withdraw access to a folder, choose “No access” and then “Allow access”. The change takes effect immediately. The app may keep results it already received.</p>{sections}</fieldset>"#
     )
 }
 
@@ -249,12 +251,12 @@ fn draft_folder(
         })
         .collect();
     format!(
-        r#"<div class="mail-choice"><label for="draft-folder">Draft folder</label>
+        r#"<fieldset class="mail-choice"><legend>Drafts</legend><label for="draft-folder">Draft access and folder</label>
 <p id="draft-folder-hint">{permission} Saving edits keeps earlier versions visible in this folder. Other drafts remain private. The app cannot send drafts. If you switch folders, earlier versions stay in Mailcow and their Ponsonby references expire, even if you switch back. To withdraw access to this folder, choose “Continue without draft access” and then “Allow access”.</p>
 <select id="draft-folder" name="draftFolder" aria-describedby="draft-folder-hint">
 {unselected}<option value=""{off_selected}>Continue without draft access</option>
 {choices}
-</select></div>"#
+</select></fieldset>"#
     )
 }
 
@@ -335,6 +337,117 @@ fn calendar_help(issues: &CalendarIssues, empty: bool) -> String {
     html
 }
 
+/// History is display-only. Even a verified previous grant needs a fresh check.
+type History<'a> = Option<(&'a str, CalendarDeletionHistory)>;
+
+fn deletion(name: &str, label: &str, warning: &str, previous: Option<&str>) -> String {
+    let label = match previous {
+        Some(calendar) => format!(
+            r#"<span>{label}<span class="history">Previously granted for <bdi>{}</bdi> — confirm again</span></span>"#,
+            text(calendar)
+        ),
+        None => label.to_owned(),
+    };
+    checkbox(name, &label, true, false, Some(warning))
+}
+
+pub(super) fn event_choices(
+    ceiling: CalendarPermissions,
+    current: CalendarPermissions,
+    history: History<'_>,
+) -> String {
+    let mut fields = [
+        checkbox(
+            "calendarAvailability",
+            "Check busy times in this calendar",
+            ceiling.availability,
+            current.availability,
+            None,
+        ),
+        checkbox(
+            "calendarDetails",
+            "Read existing and new appointments",
+            ceiling.details,
+            current.details,
+            None,
+        ),
+        checkbox(
+            "calendarLocation",
+            "Read locations (requires appointment access)",
+            ceiling.location,
+            current.location,
+            None,
+        ),
+        checkbox(
+            "calendarWrite",
+            "Save and edit appointments (requires appointment access)",
+            ceiling.write,
+            current.write,
+            None,
+        ),
+    ]
+    .concat();
+    if ceiling.write || ceiling.task_write {
+        fields.push_str("<p>Ponsonby checks each item before saving. A change made just after that check could be overwritten.</p>");
+    }
+    if ceiling.delete {
+        fields.push_str(&deletion(
+            "calendarDelete",
+            "Permanently delete appointments",
+            "appointment-delete-warning",
+            history.and_then(|(name, flags)| flags.appointments.then_some(name)),
+        ));
+        fields.push_str(r#"<p id="appointment-delete-warning">Requires reading and editing appointments. This can delete appointments you created or a replacement made just before deletion.</p>"#);
+    }
+    fields
+}
+
+pub(super) fn task_controls(
+    ceiling: CalendarPermissions,
+    current: CalendarPermissions,
+    history: History<'_>,
+    migrated: bool,
+) -> String {
+    if !ceiling.task_read {
+        return String::new();
+    }
+    let mut html = String::from(
+        r#"<fieldset class="mail-choice calendar-choice"><legend>Tasks</legend>
+<p>The app sees only tasks saved through Ponsonby in the calendar created for this mailbox.</p>"#,
+    );
+    if migrated {
+        html.push_str("<p>Older lists stay in SOGo. Approving this review ends this client’s separate-list access for this mailbox, including earlier sessions.</p>");
+    }
+    html.push_str(&checkbox(
+        "calendarTaskRead",
+        "Read and search tasks and categories",
+        true,
+        current.task_read,
+        None,
+    ));
+    if ceiling.task_write {
+        html.push_str(&checkbox(
+            "calendarTaskWrite",
+            "Save, edit and complete tasks",
+            true,
+            current.task_write,
+            Some("task-write-hint"),
+        ));
+        html.push_str(r#"<p id="task-write-hint">Editing includes category changes and requires reading tasks.</p>"#);
+    }
+    if ceiling.task_delete {
+        html.push_str(&deletion(
+            "calendarTaskDelete",
+            "Permanently delete tasks",
+            "task-delete-warning",
+            history.and_then(|(name, flags)| flags.tasks.then_some(name)),
+        ));
+        html.push_str(r#"<p id="task-delete-warning">Requires reading and editing tasks. If a task changes or is replaced just after the final check, SOGo could delete the changed task or the replacement, including an appointment. Leave this off to keep completed tasks.</p>"#);
+    }
+    html.push_str("</fieldset>");
+    html
+}
+
 fn calendar_review(
     review: &CalendarReview,
     setup: &CalendarSetupReview,
@@ -366,7 +479,13 @@ fn calendar_review(
         .calendars
         .iter()
         .find(|choice| choice.preselected || choice.selected != Default::default());
-    let controls = selected.or_else(|| review.calendars.first());
+    let previous = selected.or_else(|| {
+        review.calendars.iter().find(|c| {
+            let history = c.previously_approved_deletion;
+            history.appointments || history.tasks
+        })
+    });
+    let controls = previous.or_else(|| review.calendars.first());
     let Some(controls) = controls else {
         return format!(
             r#"<fieldset class="mail-choice calendar-choice"><legend>Private calendar</legend>
@@ -392,110 +511,20 @@ fn calendar_review(
         .collect::<String>();
     let ceiling = controls.ceiling;
     let current = controls.selected;
-    let event_choices = [
-        checkbox(
-            "calendarAvailability",
-            "Check busy times",
-            ceiling.availability,
-            current.availability,
-            Some("busy-hint"),
-        ),
-        checkbox(
-            "calendarDetails",
-            "Read existing and new appointments",
-            ceiling.details,
-            current.details,
-            None,
-        ),
-        checkbox(
-            "calendarLocation",
-            "Read locations (requires appointment access)",
-            ceiling.location,
-            current.location,
-            None,
-        ),
-        checkbox(
-            "calendarWrite",
-            "Save and edit appointments (requires appointment access)",
-            ceiling.write,
-            current.write,
-            None,
-        ),
-        checkbox(
-            "calendarDelete",
-            "Permanently delete appointments",
-            ceiling.delete,
-            false,
-            Some("appointment-delete-warning"),
-        ),
-    ]
-    .concat();
-    let busy = if ceiling.availability {
-        r#"<p id="busy-hint">Busy times cover this calendar only.</p>"#
-    } else {
-        ""
-    };
-    let appointment_warning = if ceiling.delete {
-        r#"<p id="appointment-delete-warning">Requires reading and editing appointments. This can delete appointments you created or a replacement made just before deletion.</p>"#
-    } else {
-        ""
-    };
-    let write_warning = if ceiling.write || ceiling.task_write {
-        "<p>Bob checks items again before saving. If someone replaces an appointment or task in that short gap, SOGo could overwrite the replacement.</p>"
-    } else {
-        ""
-    };
-    let mut tasks = String::new();
-    if let Some(task_choices) = selected.map_or_else(
-        || {
-            review
-                .calendars
-                .iter()
-                .find(|choice| choice.ceiling.task_read)
-        },
-        |choice| choice.ceiling.task_read.then_some(choice),
-    ) {
-        let ceiling = task_choices.ceiling;
-        let current = task_choices.selected;
-        let read = checkbox(
-            "calendarTaskRead",
-            "Read and search Bob’s tasks and categories",
-            true,
-            current.task_read,
-            None,
-        );
-        let write = checkbox(
-            "calendarTaskWrite",
-            "Save, edit and complete tasks",
-            ceiling.task_write,
-            current.task_write,
-            Some("task-write-hint"),
-        );
-        let write_hint = if ceiling.task_write {
-            r#"<p id="task-write-hint">Editing includes category changes and requires reading tasks.</p>"#
-        } else {
-            ""
-        };
-        let delete = checkbox(
-            "calendarTaskDelete",
-            "Permanently delete Bob’s tasks",
-            ceiling.task_delete,
-            false,
-            Some("task-delete-warning"),
-        );
-        let warning = if ceiling.task_delete {
-            r#"<p id="task-delete-warning">Requires reading and editing tasks. Bob checks the task just before deleting it. If someone changes it or replaces it with an appointment in that gap, SOGo could delete the changed task or the appointment. Leave this off to keep completed tasks.</p>"#
-        } else {
-            ""
-        };
-        tasks = format!(
-            r#"<fieldset class="mail-choice calendar-choice"><legend>Tasks</legend>
-<p>Bob sees only tasks saved through this connection. Older lists stay in SOGo. Approving this Tasks review ends this client’s separate-list access for this mailbox and connection, including earlier sessions.</p>
-{read}{write}{write_hint}{delete}{warning}</fieldset>"#
-        );
-    }
+    let history =
+        previous.map(|choice| (choice.name.as_str(), choice.previously_approved_deletion));
+    let events = event_choices(ceiling, current, history);
+    let task_choices = selected.or_else(|| {
+        review
+            .calendars
+            .iter()
+            .find(|choice| choice.ceiling.task_read)
+    });
+    let tasks = task_choices.map_or_else(String::new, |choice| {
+        task_controls(choice.ceiling, choice.selected, history, true)
+    });
     let verified = if setup.verified {
-        "<p>Ponsonby created the calendar and verified its settings. Choose the permissions Bob needs, then select Allow access.</p>"
+        "<p>Ponsonby created the calendar and verified its settings. Choose the permissions you want, then select Allow access.</p>"
     } else {
         ""
     };
@@ -507,13 +536,13 @@ fn calendar_review(
     format!(
         r#"<fieldset class="mail-choice calendar-choice"><legend>Private calendar</legend>
 {verified}{warning}
-<label for="calendar-choice">Choose one calendar for Bob</label>
+<label for="calendar-choice">Choose a calendar</label>
 <select id="calendar-choice" name="calendarChoice" aria-describedby="calendar-hint">
 <option value="off"{off}>No calendar access</option>{options}
 </select>
-<p id="calendar-hint">Choose the calendar and the permissions Bob needs. To turn off calendar access, reset the choices and then choose “Allow access”. Ponsonby enforces your choices even if the service credential has broader access.</p>
+<p id="calendar-hint">Choose the calendar and the permissions you want. To turn off calendar access, reset the choices and then choose “Allow access”. Ponsonby enforces your choices even if the service credential has broader access.</p>
 <button type="submit" name="decision" value="resetCalendar">Reset calendar choices</button>
-{switch_hint}{help}{recheck}{event_choices}{busy}{appointment_warning}{write_warning}</fieldset>{tasks}"#
+{switch_hint}{help}{recheck}{events}</fieldset>{tasks}"#
     )
 }
 
@@ -526,105 +555,98 @@ pub(super) fn render(
     issues: &CalendarIssues,
 ) -> Result<Reply, Failure> {
     let combined = review.mail.as_ref().and_then(|mail| mail.calendar.as_ref());
-    let title = if combined.is_some() {
-        "Allow access?"
-    } else {
-        "Allow inbox access?"
-    };
     let calendar = match combined {
         Some(combined) => calendar_review(combined, &review.calendar_setup, issues),
         None if review.calendar_setup.inspect => "<p>Calendar setup needs attention. Keep the calendar empty and check Sharing in SOGo before adding events.</p>".into(),
         None => String::new(),
     };
-    let permissions = rights(grants, true);
-    let marking = review
-        .mail
-        .as_ref()
-        .filter(|_| grants.can_change_read_state())
-        .map(|mail| mail.has_mark_permission);
-    let inbox_search = review.mail.as_ref().map_or_else(String::new, |mail| {
-        inbox_search(grants, mail.choice("INBOX"))
-    });
-    let private_folders = review
+    let inbox = match &review.mail {
+        Some(mail) => {
+            let choices = inbox_controls(
+                grants,
+                mail.inbox,
+                mail.choice("INBOX"),
+                mail.has_mark_permission,
+            );
+            format!(r#"<input type="hidden" name="inboxChoices" value="explicit">{choices}"#)
+        }
+        None => format!("<h2>Access to INBOX</h2><ul>{}</ul>", rights(grants, true)),
+    };
+    let folders = review
         .mail
         .as_ref()
         .map_or_else(String::new, private_folders);
-    let opening = if marking == Some(true) {
-        r#"<p id="read-state-hint">Opening a message leaves its read status unchanged. If you clear the checkbox and choose Allow access, the current connection loses permission to mark messages immediately.</p>"#
-    } else if marking.is_some() {
-        r#"<p id="read-state-hint">Opening a message leaves its read status unchanged. Marking applies to individual messages.</p>"#
-    } else if grants.can_open_body() {
-        r#"<p id="read-state-hint">Opening a message leaves its read status unchanged.</p>"#
-    } else {
-        ""
-    };
-    let read_state = read_state_choice(grants, marking);
-    let duration = connection_duration(review.scope == OFFLINE);
     let drafts = draft_folder(
         review.draft.as_ref(),
         draft_permissions,
         review.draft_declined,
     );
-    let (mail_summary, mail_section, allow_mail) = if let Some(review) = combined {
-        let choice = checkbox(
-            "calendarOnly",
-            "Keep mail off",
-            true,
-            review.mail_is_off,
-            Some("calendar-only-hint"),
+    ConsentPage {
+        settings,
+        mailbox: &settings.mailbox,
+        offline: review.scope == OFFLINE,
+        csrf: &review.csrf,
+        state,
+        cookie: &review.cookie,
+        remaining: review.remaining,
+    }
+    .respond(format!("{inbox}{folders}{drafts}{calendar}"), true)
+}
+
+// Explain dependent choices before spending the browser review. The grant
+// transaction still checks the complete submission against its signed offer.
+pub(super) fn inbox_correction(
+    reads: InboxReads,
+    search: &str,
+    mark: bool,
+) -> Option<&'static str> {
+    if !reads.list && (mark || search != "off") {
+        return Some(
+            "Search and read status changes require inbox listing. Select List inbox messages, or choose No search and clear Mark INBOX messages as read or unread.",
         );
-        let summary = format!("<p>{duration}</p>");
-        let section = format!(
-            r#"<fieldset class="mail-choice mail-access"><legend>Mail access</legend>
-{choice}<p id="calendar-only-hint">To enable mail, clear this box and choose “Allow access with mail”.</p>
-<h2>INBOX permissions if enabled</h2>
-<ul>{permissions}</ul>
-{opening}
-<p>The app can use these mail permissions if you enable them. Sending and opening attachments are unavailable.</p>
-{inbox_search}{read_state}{private_folders}{drafts}
-</fieldset>"#
+    }
+    if !reads.body && search == "full" {
+        return Some(
+            "To search message bodies, select Open message text or choose a search option that excludes bodies.",
         );
-        let allow = r#"<button type="submit" name="decision" value="allowMail">Allow access with mail</button>"#;
-        (summary, section, allow)
-    } else {
-        let summary = format!(
-            r#"<h2>Access to INBOX</h2>
-<ul>{permissions}<li>{duration}</li></ul>
-{opening}
-<p>The app can use the mail permissions shown here. It cannot send messages or open attachments.</p>"#
-        );
-        let section = format!("{inbox_search}{read_state}{private_folders}{drafts}");
-        (summary, section, "")
-    };
-    let mailbox = text(&settings.mailbox);
-    let client = text(&settings.client_id);
-    let resource = text(&settings.resource);
-    let csrf = review.csrf;
-    let document = format!(
-        r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title} · Ponsonby</title><style>{STYLE}</style></head><body>
-<main><header>Ponsonby</header>
-<h1>{title}</h1>
-<p>Connect <strong><bdi>{mailbox}</bdi></strong> to the app below.</p>
-<dl><dt>Client ID</dt><dd><bdi>{client}</bdi></dd><dt>MCP server</dt><dd><bdi>{resource}</bdi></dd></dl>
-{mail_summary}
-<form method="post" action="/authorize">
-<input type="hidden" name="state" value="{state}">
-<input type="hidden" name="csrf" value="{csrf}">
-{calendar}{mail_section}
-<button type="submit" name="decision" value="allow">Allow access</button>{allow_mail}
-<button type="submit" name="decision" value="deny">Deny</button>
-</form></main></body></html>"#
+    }
+    None
+}
+
+fn inbox_controls(grants: &InboxGrants, reads: InboxReads, search: &str, mark: bool) -> String {
+    if !grants.can_list() && !grants.can_open_body() {
+        return "<p>Inbox reading is disabled for this installation.</p>".to_owned();
+    }
+    let listing = checkbox(
+        "listing",
+        "List inbox messages",
+        grants.can_list(),
+        reads.list,
+        None,
     );
-    let hash = BASE64_STANDARD.encode(digest(&SHA256, STYLE.as_bytes()));
-    Response::builder()
-        .header(header::SET_COOKIE,set_cookie(state,&review.cookie,review.remaining))
-        .header(header::CONTENT_TYPE,"text/html; charset=utf-8")
-        // Keep the callback query private without turning the form's POST Origin into null.
-        .header(header::REFERRER_POLICY, "strict-origin")
-        .header(header::CONTENT_SECURITY_POLICY,format!("default-src 'none'; frame-ancestors 'none'; base-uri 'none'; style-src 'sha256-{hash}'"))
-        .body(Full::from(document)).map_err(|_|Failure::Unavailable)
+    let body = checkbox(
+        "body",
+        "Open message text",
+        grants.can_open_body(),
+        reads.body,
+        None,
+    );
+    let allowed = rights(grants, false);
+    let search = inbox_search(grants, search);
+    let marking = read_state_choice(
+        grants,
+        (grants.can_list() && grants.can_change_read_state()).then_some(mark),
+    );
+    let hint = if grants.can_change_read_state() || !search.is_empty() {
+        "<p>Listing is required for search and read status changes. Body search also needs access to message text.</p><p class=\"listing-needed\" role=\"status\">Select List inbox messages or turn off search and read status changes.</p><p class=\"text-needed\" role=\"status\">Select Open message text or turn off body search.</p>"
+    } else {
+        ""
+    };
+    format!(
+        r#"<fieldset class="mail-choice mail-access"><legend>Choose access to INBOX</legend>
+{listing}{body}<details><summary>What these choices include</summary><ul>{allowed}</ul></details>
+{search}{marking}<p id="read-state-hint">Opening a message leaves its read status unchanged.</p>{hint}</fieldset>"#
+    )
 }
 
 pub(super) fn account(
@@ -636,26 +658,8 @@ pub(super) fn account(
     offline: bool,
     options: super::account::Options,
 ) -> Result<Reply, Failure> {
-    let mailbox = text(mailbox);
-    let client = text(&settings.client_id);
-    let resource = text(&settings.resource);
-    let csrf = review.csrf;
-    let listing = checkbox(
-        "listing",
-        "List inbox messages",
-        grants.can_list(),
-        options.list,
-        None,
-    );
-    let body = checkbox(
-        "body",
-        "Open message text",
-        grants.can_open_body(),
-        options.body,
-        None,
-    );
-    let duration = connection_duration(offline);
-    let options = if listing.is_empty() && body.is_empty() && !options.can_check {
+    let can_allow = grants.can_list() || grants.can_open_body() || options.can_check;
+    let options = if !can_allow {
         "<p>The administrator has disabled inbox access. Contact them before connecting.</p>"
             .to_owned()
     } else {
@@ -701,56 +705,77 @@ pub(super) fn account(
             String::new()
         };
         let extra = options.extra;
-        let inbox = if grants.can_list() || grants.can_open_body() {
-            let allowed = rights(grants, false);
-            let search = inbox_search(grants, options.search);
-            let marking = checkbox(
-                "inboxReadState",
-                "Mark INBOX messages as read or unread",
-                grants.can_list() && grants.can_change_read_state(),
-                options.read_state,
-                None,
-            );
-            let hint = if !marking.is_empty() || !search.is_empty() {
-                "<p>Listing is required for search and read status changes. Body search also needs access to message text.</p>"
-            } else {
-                ""
-            };
-            format!(
-                r#"<fieldset class="mail-choice"><legend>Choose access to INBOX</legend>
-{listing}{body}<ul>{allowed}</ul>{search}{marking}{hint}</fieldset>"#
-            )
-        } else {
-            String::new()
-        };
-        format!(
-            r#"{password}{check}{inbox}{extra}
-<button type="submit" name="decision" value="allow">Allow access</button>"#
-        )
+        let inbox = inbox_controls(
+            grants,
+            InboxReads {
+                list: options.list,
+                body: options.body,
+            },
+            options.search,
+            options.read_state,
+        );
+        format!(r#"{password}{check}{inbox}{extra}"#)
     };
-    let document = format!(
-        r#"<!doctype html>
+    ConsentPage {
+        settings,
+        mailbox,
+        offline,
+        csrf: &review.csrf,
+        state,
+        cookie: &review.cookie,
+        remaining: review.remaining,
+    }
+    .respond(options, can_allow)
+}
+
+struct ConsentPage<'a> {
+    settings: &'a Settings,
+    mailbox: &'a str,
+    offline: bool,
+    csrf: &'a str,
+    state: &'a str,
+    cookie: &'a str,
+    remaining: i64,
+}
+
+impl ConsentPage<'_> {
+    fn respond(&self, options: String, can_allow: bool) -> Result<Reply, Failure> {
+        let mailbox = text(self.mailbox);
+        let client = text(&self.settings.client_id);
+        let resource = text(&self.settings.resource);
+        let duration = connection_duration(self.offline);
+        let (csrf, state) = (self.csrf, self.state);
+        let allow = if can_allow {
+            r#"<button type="submit" name="decision" value="allow">Allow access</button>"#
+        } else {
+            ""
+        };
+        let document = format!(
+            r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Allow access · Ponsonby</title><style>{STYLE}</style></head><body>
 <main><header>Ponsonby</header><h1>Allow access</h1>
 <p>Connect <strong><bdi>{mailbox}</bdi></strong> to the app below.</p>
 <dl><dt>Client ID</dt><dd><bdi>{client}</bdi></dd><dt>MCP server</dt><dd><bdi>{resource}</bdi></dd></dl>
-<p>{duration} Choose what this connection can do with this mailbox. It cannot send email.</p>
+<p class="duration">{duration}</p>
+<p>Choose what the app can do with this mailbox. It cannot send email or open attachments.</p>
 <form method="post" action="/authorize">
 <input type="hidden" name="state" value="{state}">
 <input type="hidden" name="csrf" value="{csrf}">
 {options}
+{allow}
 <button type="submit" name="decision" value="deny" formnovalidate>Deny</button>
 </form></main></body></html>"#
-    );
-    let hash = BASE64_STANDARD.encode(digest(&SHA256, STYLE.as_bytes()));
-    Response::builder()
-        .header(header::SET_COOKIE, set_cookie(state, &review.cookie, review.remaining))
+        );
+        let hash = BASE64_STANDARD.encode(digest(&SHA256, STYLE.as_bytes()));
+        Response::builder()
+        .header(header::SET_COOKIE, set_cookie(state, self.cookie, self.remaining))
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::REFERRER_POLICY, "strict-origin")
         .header(header::CONTENT_SECURITY_POLICY,format!("default-src 'none'; frame-ancestors 'none'; base-uri 'none'; style-src 'sha256-{hash}'"))
         .body(Full::from(document)).map_err(|_|Failure::Unavailable)
+    }
 }
 
 pub(super) fn account_error(reason: &'static str) -> Result<Reply, Failure> {

@@ -10,7 +10,8 @@ use super::{
     valid_calendar_enrollment,
 };
 use crate::session_ledger::{
-    calendar_consent::CalendarPermissions, connection::CalendarTarget, sha256_hex,
+    accounts::CalendarDeletionHistory, calendar_consent::CalendarPermissions,
+    connection::CalendarTarget, sha256_hex,
 };
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -119,7 +120,6 @@ pub(in crate::session_ledger) struct CalendarOption {
 
 pub(crate) struct CalendarReview {
     pub(crate) calendars: Vec<ReviewedCalendar>,
-    pub(crate) mail_is_off: bool,
 }
 
 pub(crate) struct ReviewedCalendar {
@@ -127,6 +127,7 @@ pub(crate) struct ReviewedCalendar {
     pub(crate) name: String,
     pub(crate) ceiling: CalendarPermissions,
     pub(crate) selected: CalendarPermissions,
+    pub(crate) previously_approved_deletion: CalendarDeletionHistory,
     pub(crate) preselected: bool,
 }
 

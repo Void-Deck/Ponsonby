@@ -5,6 +5,30 @@
 
 use std::fmt;
 
+/// Independent choices for reading the inbox, bounded by the operator's grant.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InboxReads {
+    pub list: bool,
+    pub body: bool,
+}
+
+impl InboxReads {
+    pub(crate) fn offered(grants: &InboxGrants) -> Self {
+        Self {
+            list: grants.can_list(),
+            body: grants.can_open_body(),
+        }
+    }
+
+    pub(crate) fn intersect(self, other: Self) -> Self {
+        Self {
+            list: self.list && other.list,
+            body: self.body && other.body,
+        }
+    }
+}
+
 // These are persisted bit values. Search and listing use different layouts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u64)]

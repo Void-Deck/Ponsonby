@@ -44,7 +44,18 @@ one calendar on each connection and grant only the permissions needed there.
 Check the mailbox name and the connection duration on **Allow access**.
 After a successful connection, Ponsonby can suggest the same choices
 again, even after the access token expires. You still decide what to allow.
-Permanent deletion of tasks and appointments always starts unchecked.
+All mailboxes on a multi-mailbox installation use the same inbox controls.
+You can grant listing and opening message text independently. Clearing
+listing also requires turning off search and read status changes. Turn off
+body search before clearing access to message text.
+
+**Permanent deletion** always starts unchecked. Look for **Previously
+granted** beside each separate permission for tasks or appointments.
+The reminder names the verified calendar. Check the box again only if
+you want that permission on this connection. The reminder describes an
+earlier approval. It does not tell you which older sessions are still active.
+Some older records lack deletion history. Ponsonby omits the reminder
+when it cannot verify that approval.
 
 For a new installation or an additional mailbox, **Check folders and
 calendars** loads saved choices for resources the server can still verify.
@@ -60,6 +71,8 @@ exchange for this mailbox, client and policy. A refresh never changes those
 choices. Revoking the associated session clears its suggestions without
 choosing an older session. For the migrated original mailbox, clearing a
 permission and approving the change can withdraw access immediately.
+If you turn listing or message text back on, only the new connection
+receives the restored access. Renewing an older token keeps its limits.
 Revocations made before this upgrade may be indistinguishable from expired
 sessions in the original mailbox’s record. Check suggestions carefully on
 its first reconnect. A suggestion alone never restores access.
@@ -83,7 +96,8 @@ renewal. Check its OAuth scope settings before signing in again.
 Keep the existing enrollment. Do not repeat the first-install wizard.
 Before changing versions, stop the stack and take an offline backup of the
 complete installation, including sessions, credentials, grants, configuration
-and both task volumes. Keep the previous image and Compose files. Restore
+and both task volumes. Keep the previous image and Compose files.
+Older builds may reject the updated encrypted consent records. Restore
 a consistent set for offline rollback. A stale backup can revive old grants
 and sessions. Review access before reconnecting clients.
 

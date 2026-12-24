@@ -4,6 +4,8 @@ use std::collections::HashSet;
 
 mod calendar;
 mod folders;
+#[cfg(test)]
+mod history_tests;
 mod review;
 pub(in crate::session_ledger) use calendar::CalendarOption;
 pub(crate) use calendar::{CalendarEvidence, CalendarReview, StockOffer};
@@ -11,7 +13,7 @@ pub(crate) use folders::FolderChoice;
 pub(super) use review::{BrowserMail, MailOffer, initial_record, revoke, withdraw_suggestions};
 pub(crate) use review::{MailProbe, MailReview, VerifiedMail, inbox_search_choices};
 
-use crate::mail_read::valid_private_folder_path;
+use crate::{inbox_grants::InboxReads, mail_read::valid_private_folder_path};
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use rusqlite::Transaction;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -68,6 +70,8 @@ pub(super) fn read(
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct SavedMail {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    inbox_limits: Vec<Object<SessionReads>>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -86,6 +90,13 @@ pub(super) struct SavedMail {
         skip_serializing_if = "Option::is_none"
     )]
     calendar: Option<Object<CalendarGrant>>,
+    // Display history only. Never consult this copy to authorize an operation.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    prior_calendar: Option<Object<CalendarGrant>>,
     revision: String,
     folders: Vec<Object<MailFolder>>,
     epoch: String,
@@ -126,6 +137,14 @@ pub(super) struct SavedMail {
         skip_serializing_if = "Option::is_none"
     )]
     suggestions_withdrawn: Option<True>,
+}
+
+/// A later approval may narrow an older session, but cannot expand it.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionReads {
+    session: String,
+    reads: Object<InboxReads>,
 }
 
 impl SavedMail {
@@ -201,6 +220,11 @@ impl SavedMail {
             );
         }
 
+        let inbox = self
+            .inbox_limits
+            .iter()
+            .find(|limit| limit.0.session == session)
+            .map(|limit| limit.0.reads.0);
         let reviewed_read_state = operator_read_state && self.read_state == Some(true);
         let has_decision =
             !self.selected.is_empty() || reviewed_read_state || self.calendar.is_some();
@@ -209,6 +233,7 @@ impl SavedMail {
                 InboxConsent::Reviewed { epoch: &self.epoch },
                 HolderChoices {
                     is_exchanged: exchanged,
+                    inbox,
                     calendar,
                     search: self.inbox_search(),
                     folders: self.folder_choices(session, revision),
@@ -220,6 +245,7 @@ impl SavedMail {
             InboxConsent::Baseline,
             HolderChoices {
                 is_exchanged: exchanged,
+                inbox,
                 ..HolderChoices::NONE
             },
         )
@@ -241,9 +267,18 @@ impl SavedMail {
     }
 
     fn is_supported(&self) -> bool {
-        valid_folders(&self.folders)
+        self.inbox_limits.len() <= 257
+            && self.inbox_limits.iter().enumerate().all(|(index, limit)| {
+                (1..=255).contains(&limit.0.session.len())
+                    && opaque_id(&limit.0.session)
+                    && !self.inbox_limits[..index]
+                        .iter()
+                        .any(|other| other.0.session == limit.0.session)
+            })
+            && valid_folders(&self.folders)
             && valid_selections(&self.selected)
             && valid_calendar(&self.calendar)
+            && valid_calendar(&self.prior_calendar)
             && self.pending.as_ref().is_none_or(|pending| {
                 valid_selections(&pending.0.selected) && valid_calendar(&pending.0.calendar)
             })
@@ -253,6 +288,12 @@ impl SavedMail {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PendingMail {
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    inbox: Option<Object<InboxReads>>,
     #[serde(
         default,
         deserialize_with = "present",

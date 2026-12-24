@@ -56,6 +56,7 @@ pub enum Action {
 
 /// All identifiers are untrusted form handles, never provider paths.
 pub struct Choices {
+    pub inbox: Option<crate::inbox_grants::InboxReads>,
     pub mail: MailIntent,
     pub folders: BTreeMap<String, MailChoice>,
     pub read_state: bool,

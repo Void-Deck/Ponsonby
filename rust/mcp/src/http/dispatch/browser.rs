@@ -241,6 +241,20 @@ impl Endpoint {
                     state,
                     token: matching_cookie(state, &cookies).ok_or(Invalid)?,
                 };
+                if let Action::Allow(edits)
+                | Action::RecheckCalendar(edits)
+                | Action::CreateCalendar(edits) = submission.action()
+                    && let Some(inbox) = edits.inbox
+                    && let Some(reason) = page::inbox_correction(
+                        inbox,
+                        edits.folders.get("INBOX").map_or("off", |s| s.value()),
+                        edits.read_state,
+                    )
+                {
+                    return send
+                        .try_send(page::account_error(reason)?)
+                        .map_err(|_| Unavailable);
+                }
                 if let Action::CreateCalendar(edits) | Action::RecheckCalendar(edits) =
                     submission.action()
                 {
@@ -258,6 +272,7 @@ impl Endpoint {
                     Action::Deny => Decision::Deny,
                     Action::Allow(c) if self.calendar_picker && c.tasks == TaskIntent::None => {
                         Decision::Allow {
+                            inbox: c.inbox,
                             requests_mark_permission: c.read_state,
                             choices: &c.folders,
                             draft: c.draft_folder.as_deref(),
@@ -277,6 +292,7 @@ impl Endpoint {
                             && c.rights == Default::default() =>
                     {
                         Decision::Allow {
+                            inbox: c.inbox,
                             requests_mark_permission: c.read_state,
                             choices: &c.folders,
                             draft: c.draft_folder.as_deref(),
@@ -319,6 +335,7 @@ impl Endpoint {
                 let draft = match &decision {
                     Decision::Allow {
                         draft: Some(id),
+                        inbox,
                         calendar: selection,
                         choices,
                         requests_mark_permission,
@@ -329,7 +346,7 @@ impl Endpoint {
                             id,
                             *selection,
                             &calendar,
-                            asks_for_mail(choices, *requests_mark_permission),
+                            inbox.is_some() || asks_for_mail(choices, *requests_mark_permission),
                         )
                     })?,
                     _ => None,

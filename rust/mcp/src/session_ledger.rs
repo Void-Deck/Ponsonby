@@ -84,6 +84,7 @@ pub(crate) struct CalendarChoice<'a> {
 
 /// Only completed choices for this session can expand access.
 pub(crate) struct HolderChoices<'a> {
+    pub inbox: Option<crate::inbox_grants::InboxReads>,
     pub is_exchanged: bool,
     pub calendar: Option<CalendarChoice<'a>>,
     pub search: SearchChoice,
@@ -93,6 +94,7 @@ pub(crate) struct HolderChoices<'a> {
 
 impl HolderChoices<'_> {
     const NONE: Self = Self {
+        inbox: None,
         is_exchanged: false,
         calendar: None,
         search: SearchChoice::Off,

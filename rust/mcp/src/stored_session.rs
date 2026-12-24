@@ -312,10 +312,17 @@ impl Request<'_> {
             InboxConsent::Blocked { epoch } => ("blocked", *epoch, false),
             InboxConsent::Reviewed { epoch } => ("reviewed", *epoch, true),
         };
-        let body = allowed && snapshot.permissions.can_open_body();
-        let listing = allowed.then(|| snapshot.permissions.masks().0);
-        let ceiling = if self.inbox.scope.has_search_identity() {
-            snapshot.permissions.masks().1
+        let offered = crate::inbox_grants::InboxReads::offered(&snapshot.permissions);
+        let reads = choices.inbox.unwrap_or(offered).intersect(offered);
+        let body = allowed && reads.body;
+        let listing = (allowed && reads.list).then(|| snapshot.permissions.masks().0);
+        let ceiling = if listing.is_some() && self.inbox.scope.has_search_identity() {
+            let fields = snapshot.permissions.masks().1;
+            if body {
+                fields
+            } else {
+                fields & !(SearchField::Body as u64)
+            }
         } else {
             0
         };
@@ -330,6 +337,7 @@ impl Request<'_> {
         };
         let read_state = matches!(consent, InboxConsent::Reviewed { .. })
             && choices.read_state
+            && reads.list
             && snapshot.permissions.can_change_read_state();
         let permissions =
             InboxGrants::decode(body, listing, Some(search), Some(read_state)).ok()?;
@@ -374,6 +382,16 @@ impl Request<'_> {
             hash_fields(&[&authorization_revision, "event-only"]).ok()?
         } else {
             authorization_revision
+        };
+        let authorization_revision = if reads == offered {
+            authorization_revision
+        } else {
+            hash_fields(&[
+                &authorization_revision,
+                if reads.list { "list" } else { "no-list" },
+                if reads.body { "body" } else { "no-body" },
+            ])
+            .ok()?
         };
         Some((authorization_revision, permissions))
     }

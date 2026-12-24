@@ -193,6 +193,7 @@ impl RecordedReview {
 pub(crate) enum Decision<'a> {
     Deny,
     Allow {
+        inbox: Option<crate::inbox_grants::InboxReads>,
         requests_mark_permission: bool,
         choices: &'a BTreeMap<String, MailChoice>,
         calendar: Option<CalendarSubmission<'a>>,
@@ -485,7 +486,8 @@ impl Connection<'_> {
                         }
                         self.retire_stale_pending(db, now, &mut mail)?;
                         self.retire_replaced_draft_pending(db, &mut mail)?;
-                        if !self.requires_calendar_review
+                        if !self.ledger.is_migrated()
+                            && !self.requires_calendar_review
                             && self.draft_permissions().is_none()
                             && !self.grants.can_change_read_state()
                             && mail.permits_baseline_sign_in(&self.grants)
@@ -503,13 +505,7 @@ impl Connection<'_> {
                             mail.suggest_previous_choices(&mut review, self.revision, &self.grants);
                             if self.requires_calendar_review {
                                 let choices = self.reviewable_calendars(&calendar)?;
-                                mail.add_calendar_review(
-                                    db,
-                                    now,
-                                    self.revision,
-                                    &mut review,
-                                    &choices,
-                                )?;
+                                mail.add_calendar_review(self.revision, &mut review, &choices);
                                 if !review.offer.has_calendar_choices() {
                                     review.offer.calendar_creation = calendar_setup.offer.clone();
                                 }
@@ -620,6 +616,7 @@ impl Connection<'_> {
                     Decision::Deny => None,
                     Decision::Unavailable => return Ok(None),
                     Decision::Allow {
+                        inbox,
                         requests_mark_permission,
                         choices,
                         calendar,
@@ -627,6 +624,7 @@ impl Connection<'_> {
                         has_draft_choice,
                     } => {
                         if offer.revision != self.revision
+                            || (inbox.is_some() && mail_offer.is_none())
                             || self.requires_calendar_review != calendar.is_some()
                             || mail_offer
                                 .as_ref()
@@ -695,7 +693,23 @@ impl Connection<'_> {
                             (MailLedger::Supported(mut mail), Some(mail_offer)) => {
                                 let current =
                                     mail.review(db, now, self.revision, &self.grants, verified)?;
-                                if !mail.approve(
+                                let inbox = inbox.or_else(|| {
+                                    (self.ledger.is_migrated() && calendar.is_none()).then(|| {
+                                        mail.legacy_inbox(
+                                            &current,
+                                            self.revision,
+                                            &self.grants,
+                                            choices,
+                                            requests_mark_permission,
+                                        )
+                                    })
+                                });
+                                if !mail.accepts_inbox(
+                                    inbox,
+                                    &self.grants,
+                                    choices,
+                                    requests_mark_permission,
+                                ) || !mail.approve(
                                     &mail_offer,
                                     &current,
                                     &self.grants,
@@ -722,14 +736,20 @@ impl Connection<'_> {
                                 } else {
                                     None
                                 };
-                                let mail_is_off = match calendar {
-                                    Some(calendar) => calendar.mail_is_off(
+                                let mail_is_off = match (calendar, inbox) {
+                                    (Some(_), Some(reads)) => {
+                                        !reads.list
+                                            && !reads.body
+                                            && draft.is_none()
+                                            && !asks_for_mail(choices, requests_mark_permission)
+                                    }
+                                    (Some(calendar), None) => calendar.mail_is_off(
                                         &mail,
                                         db,
                                         now,
                                         asks_for_mail(choices, requests_mark_permission),
                                     )?,
-                                    None => false,
+                                    (None, _) => false,
                                 };
                                 if !mail_is_off && needs_draft_choice {
                                     return Ok(Some((
@@ -789,6 +809,9 @@ impl Connection<'_> {
                                             sha256_hex(code.as_bytes())?,
                                             destination,
                                         )?;
+                                        if let Some(reads) = inbox {
+                                            mail.confirm_inbox(db, now, reads)?;
+                                        }
                                         if calendar.is_some() {
                                             mail.confirm_calendar(
                                                 db,

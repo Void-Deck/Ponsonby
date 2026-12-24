@@ -4,7 +4,7 @@
 
 use std::{borrow::Cow, collections::BTreeMap, fmt::Write};
 
-use super::Failure;
+use super::{super::page, Failure};
 use crate::{
     caldav::CalendarIssue,
     http::calendar::account::{AccountCalendarReview, Selection},
@@ -66,8 +66,9 @@ pub(super) fn controls(
     review: &AccountCalendarReview,
     saved: Option<&CalendarSuggestion>,
 ) -> String {
+    let mut tasks = String::new();
     let mut html = String::from(
-        r#"<fieldset class="mail-choice calendar-choice"><legend>Private calendar and tasks</legend>"#,
+        r#"<fieldset class="mail-choice calendar-choice"><legend>Private calendar</legend>"#,
     );
     if review.creation_interrupted {
         html.push_str("<p>An earlier calendar setup needs attention. Keep that calendar empty and check Sharing in SOGo before adding events.</p>");
@@ -84,7 +85,7 @@ pub(super) fn controls(
         let off = if saved.is_none() { " selected" } else { "" };
         let _ = write!(
             html,
-            r#"<label for="calendar-choice">Calendar access</label>
+            r#"<label for="calendar-choice">Choose a calendar</label>
 <select id="calendar-choice" name="calendarChoice"><option value="off"{off}>No calendar access</option>"#
         );
         for choice in &review.calendars {
@@ -111,73 +112,27 @@ pub(super) fn controls(
                 .iter()
                 .any(|choice| allowed(choice.ceiling))
         };
-        type PermissionControl = (&'static str, &'static str, fn(CalendarPermissions) -> bool);
-        let choices: [PermissionControl; 8] = [
-            (
-                "calendarAvailability",
-                "Check busy times in the selected calendar",
-                |p| p.availability,
-            ),
-            (
-                "calendarDetails",
-                "Read existing and new appointments",
-                |p| p.details,
-            ),
-            (
-                "calendarLocation",
-                "Read locations (requires appointment access)",
-                |p| p.location,
-            ),
-            (
-                "calendarWrite",
-                "Save and edit appointments (requires appointment access)",
-                |p| p.write,
-            ),
-            (
-                "calendarDelete",
-                "Permanently delete appointments (requires editing access)",
-                |p| p.delete,
-            ),
-            (
-                "calendarTaskRead",
-                "Read tasks and categories saved through Ponsonby",
-                |p| p.task_read,
-            ),
-            (
-                "calendarTaskWrite",
-                "Save and edit tasks (requires task access)",
-                |p| p.task_write,
-            ),
-            (
-                "calendarTaskDelete",
-                "Permanently delete tasks (requires editing access)",
-                |p| p.task_delete,
-            ),
-        ];
-        for (name, label, allowed) in choices {
-            if offered(allowed) {
-                let checked = if saved.is_some_and(|saved| allowed(saved.permissions)) {
-                    " checked"
-                } else {
-                    ""
-                };
-                let _ = write!(
-                    html,
-                    r#"<div><label><input type="checkbox" name="{name}" value="on"{checked}>{label}</label></div>"#
-                );
-            }
-        }
-        if offered(|p| p.task_read) {
-            html.push_str(
-                "<p>Task access requires the calendar Ponsonby created for this account.</p>",
-            );
-        }
-        if offered(|p| p.write || p.task_write) {
-            html.push_str("<p>Ponsonby checks items again before saving. SOGo could overwrite a replacement made in that short gap.</p>");
-        }
-        if offered(|p| p.delete || p.task_delete) {
-            html.push_str("<p>A deletion could remove a replacement made just before the delete operation.</p>");
-        }
+        let ceiling = CalendarPermissions {
+            availability: offered(|p| p.availability),
+            details: offered(|p| p.details),
+            location: offered(|p| p.location),
+            write: offered(|p| p.write),
+            delete: offered(|p| p.delete),
+            task_read: offered(|p| p.task_read),
+            task_write: offered(|p| p.task_write),
+            task_delete: offered(|p| p.task_delete),
+            task_categories: offered(|p| p.task_categories),
+        };
+        let current = saved.map(|s| s.permissions).unwrap_or_default();
+        let history = saved.and_then(|s| {
+            let previous = review
+                .calendars
+                .iter()
+                .find(|choice| choice.id == s.offer)?;
+            Some((previous.name.as_str(), s.previously_approved_deletion))
+        });
+        html.push_str(&page::event_choices(ceiling, current, history));
+        tasks = page::task_controls(ceiling, current, history, false);
     }
     if let Some(binding) = review.creation.as_ref() {
         let _ = write!(
@@ -217,5 +172,6 @@ pub(super) fn controls(
         html.push_str("</ul></details>");
     }
     html.push_str("</fieldset>");
+    html.push_str(&tasks);
     html
 }

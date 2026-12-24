@@ -20,6 +20,16 @@ pub(super) fn action(
         (false, "allowMail") => MailIntent::Include,
         (false, _) => MailIntent::Review,
     };
+    // An explicit marker distinguishes two unchecked boxes from older
+    // reviews whose only choice was the entire enrolled inbox grant.
+    let inbox = match fields.remove("inboxChoices").as_deref() {
+        Some("explicit") => Some(crate::inbox_grants::InboxReads {
+            list: checked(&mut fields, "listing")?,
+            body: checked(&mut fields, "body")?,
+        }),
+        None => None,
+        _ => return None,
+    };
     let read_state = checked(&mut fields, "inboxReadState")?;
     let draft_folder = fields.remove("draftFolder").map(Cow::into_owned);
     if let Some(id) = &draft_folder
@@ -40,6 +50,7 @@ pub(super) fn action(
     let tasks = separate_tasks(&mut fields)?;
     let rights = calendar_rights(&mut fields)?;
     let mut edits = Choices {
+        inbox,
         mail,
         read_state,
         draft_folder,
@@ -77,6 +88,9 @@ pub(super) fn action(
                 edits.draft_folder = None;
             }
             if edits.mail == MailIntent::KeepOff {
+                if let Some(reads) = &mut edits.inbox {
+                    *reads = Default::default();
+                }
                 edits.read_state = false;
                 edits.folders.clear();
                 edits.draft_folder = None;
