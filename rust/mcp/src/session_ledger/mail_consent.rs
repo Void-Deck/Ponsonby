@@ -4,6 +4,8 @@ use std::collections::HashSet;
 
 mod calendar;
 mod folders;
+#[cfg(test)]
+mod history_tests;
 mod review;
 pub(in crate::session_ledger) use calendar::CalendarOption;
 pub(crate) use calendar::{CalendarEvidence, CalendarReview, StockOffer};
