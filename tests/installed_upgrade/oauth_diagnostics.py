@@ -4,7 +4,7 @@
 
 from argparse import ArgumentParser
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import errno
 import json
 import os
@@ -458,23 +458,32 @@ def expect_timeout_and_refusals(stage, work, root):
     require(not os.path.lexists(socket_path), "timeout left the OAuth watch socket")
 
 
-def datagram_queue_full(sender, address):
+def try_send_test_datagram(sender, address):
     try:
         sent = sender.sendto(b"x", address)
     except OSError as error:
         if error.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS):
-            return True
+            return False
         raise
     require(sent == 1, "could not send a complete backpressure test datagram")
-    return False
+    return True
 
 
-def fill_datagram_queue(sender, address):
-    for sent_count in range(4096):
-        if datagram_queue_full(sender, address):
-            require(sent_count > 0, "the diagnostic test socket accepted no datagrams")
+def fill_datagram_queue(address, fillers):
+    datagram_limit = 8192
+    sent = 0
+    for _ in range(32):
+        sender = fillers.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
+        sender.setblocking(False)
+        sent_before = sent
+        while sent < datagram_limit and try_send_test_datagram(sender, address):
+            sent += 1
+        if sent == datagram_limit:
+            break
+        if sent == sent_before:
+            require(sent > 0, "the diagnostic test socket accepted no datagrams")
             return
-    raise RehearsalError("the diagnostic test socket queue did not fill")
+    raise RehearsalError("the diagnostic test receive queue did not fill within the test bounds")
 
 
 def expect_token_refresh_with_full_watch_queue(root, reader):
@@ -489,17 +498,16 @@ def expect_token_refresh_with_full_watch_queue(root, reader):
     address = os.fspath(socket_path)
     with (
         socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sink,
-        socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as filler,
         socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as probe,
+        ExitStack() as fillers,
     ):
         sink.bind(address)
         try:
             socket_path.chmod(0o600)
-            filler.setblocking(False)
             probe.setblocking(False)
-            fill_datagram_queue(filler, address)
+            fill_datagram_queue(address, fillers)
             # A fresh sender distinguishes a full receive queue from the filler's own buffer.
-            require(datagram_queue_full(probe, address),
+            require(not try_send_test_datagram(probe, address),
                     "the diagnostic test socket queue still accepted a fresh sender")
 
             original = session["refresh_token"]
@@ -513,7 +521,7 @@ def expect_token_refresh_with_full_watch_queue(root, reader):
             ra.require_renewable(rotated, "original mailbox access under watch backpressure")
             require(rotated["refresh_token"] != original,
                     "refresh under watch backpressure returned the spent token")
-            require(datagram_queue_full(probe, address),
+            require(not try_send_test_datagram(probe, address),
                     "the diagnostic test socket queue did not stay full during OAuth refresh")
         finally:
             socket_path.unlink()
