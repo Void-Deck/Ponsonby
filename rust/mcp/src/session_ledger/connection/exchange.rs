@@ -29,7 +29,7 @@ pub(in crate::session_ledger) struct ApprovedCode {
     pub(in crate::session_ledger) scope: &'static str,
 }
 
-// A renewable code must come from the current inactivity disclosure.
+// Only codes from the current disclosure can start a rolling lifetime.
 // Bind the approval to this exact code and OAuth scope, even when two
 // authorizations use the same challenge.
 fn renewed_binding(binding: &str, code: &str, scope: &str) -> Result<String, LedgerUnavailable> {
@@ -82,6 +82,9 @@ impl Redemption<'_> {
             OFFLINE if matches(&renewed_binding(&binding, self.code, scope)?) => {
                 Some(renewal::Grant::Offline)
             }
+            // A previously approved offline code keeps its fixed deadline.
+            // This binding must also authenticate a replay after an upgrade.
+            OFFLINE if matches(&binding) => Some(renewal::Grant::FixedOffline),
             _ => None,
         })
     }

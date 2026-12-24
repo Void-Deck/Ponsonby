@@ -90,7 +90,7 @@ async fn rolling_inactivity(
 ) {
     let at = |tick| time.store(EPOCH + tick, Ordering::SeqCst);
     at(0);
-    let mut fixture = super::upgraded_installation(clock).await;
+    let mut fixture = super::migrated_multi_mailbox(clock).await;
     let idle = approval.issue(&fixture, Mailbox::Enrolled, 140).await;
     assert_tools(&fixture, &idle, HOLDER_TOOLS).await;
     // Marking transfers to the latest enrolled-holder approval. Both retain read access.

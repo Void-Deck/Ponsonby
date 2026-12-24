@@ -104,3 +104,22 @@ renewal without a new sign-in and remembered choices. Its optional
 `--previous` accepts a prior stage that supports interactive sign-in and
 inbox field search for the original holder.
 These local clients cannot establish which scopes a hosted app requests.
+
+## Check renewal across an upgrade
+
+Build the previous default branch and the candidate in separate directories.
+Use a previous version with multi-mailbox support and fixed offline renewal.
+Keep both native executables available. With absolute paths, run
+
+```sh
+python3 -I -B tests/installed_upgrade/renewal_upgrade.py \
+  --previous "$previous_stage" --candidate "$stage" --scratch-root /tmp
+```
+
+This optional check creates fictional approvals with the previous reader.
+It stops that reader and starts the candidate on the same local installation.
+For both mailbox roles, it checks interactive access, renewal, exchange of
+an approved but unused code and replay of a spent code. The correct verifier
+must revoke just the associated session, including a rotated credential.
+The check must finish the code exchanges before the original codes expire.
+It does not advance the installed reader’s clock or measure a 30-day lifetime.

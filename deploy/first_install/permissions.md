@@ -103,7 +103,8 @@ Revocation, reuse of a spent token or reaching the server’s credential
 limits can require an earlier sign-in.
 
 An upgrade preserves existing sessions and their original deadlines.
-Restart an unfinished sign-in after upgrading. Reconnect each mailbox
+A code approved before the upgrade keeps the lifetime you saw. If an
+old consent page is still open, restart sign-in. Reconnect each mailbox
 once to choose the new lifetime. A new ten-minute approval does not
 cancel a previous renewable session. Revoke the previous refresh token
 to end that session.

@@ -2,6 +2,9 @@
 
 //! Rotate credentials and enforce the lifetime approved for each connection.
 
+#[cfg(test)]
+mod activity_tests;
+
 use std::cell::Cell;
 
 use super::{
@@ -19,13 +22,14 @@ pub(super) enum Grant {
     Interactive,
     RenewableInteractive,
     Offline,
+    FixedOffline,
 }
 
 impl Grant {
     pub(super) fn scope(self) -> &'static str {
         match self {
             Self::Interactive | Self::RenewableInteractive => crate::authorization::INTERACTIVE,
-            Self::Offline => OFFLINE,
+            Self::Offline | Self::FixedOffline => OFFLINE,
         }
     }
 
@@ -33,7 +37,7 @@ impl Grant {
     // the fixed deadline displayed by older consent screens.
     pub(super) fn stored_scope(self) -> &'static str {
         match self {
-            Self::Interactive => self.scope(),
+            Self::Interactive | Self::FixedOffline => self.scope(),
             Self::RenewableInteractive => IDLE_INTERACTIVE,
             Self::Offline => IDLE_OFFLINE,
         }
@@ -63,34 +67,39 @@ pub(super) fn refresh_scope(stored: &str) -> Option<&'static str> {
         .or_else(|| crate::authorization::canonical_scope(stored).filter(|scope| *scope == stored))
 }
 
-/// A successful tool result was accepted by the transport. Recheck the
-/// same bearer and family under the writer lock before moving its deadline.
+/// A successful response was enqueued under the final authorization locks.
+/// The bearer must cover that instant. Its row may already have been retired
+/// by rotation when the writer rechecks the original session.
 pub(crate) struct ToolActivity<'a> {
     pub session_id: &'a str,
-    pub access_id: &'a str,
-    pub revision: &'a str,
+    pub bearer_expires_at: i64,
     pub completed_at: i64,
 }
 
 impl ToolActivity<'_> {
+    // Use the authorized completion instant, even if recording the result
+    // crosses a deadline. Never recreate a family that has been removed.
+    fn next_deadline(&self, current_deadline: i64, recorded_at: Option<i64>) -> Option<i64> {
+        let now = recorded_at?;
+        if self.completed_at <= 0
+            || self.completed_at >= current_deadline.min(self.bearer_expires_at)
+            || now < self.completed_at
+        {
+            return None;
+        }
+        let next = self.completed_at.checked_add(IDLE_SECONDS)?;
+        (next > current_deadline && now < next).then_some(next)
+    }
+
     pub(super) fn advance(
         &self,
         db: &Transaction<'_>,
         deadline: i64,
-        access_expiry: i64,
         now: Option<i64>,
     ) -> Result<Option<i64>, LedgerUnavailable> {
-        let Some(now) = now else { return Ok(None) };
-        if self.completed_at <= 0 || now < self.completed_at || now >= deadline.min(access_expiry) {
+        let Some(next) = self.next_deadline(deadline, now) else {
             return Ok(None);
-        }
-        let next = self
-            .completed_at
-            .checked_add(IDLE_SECONDS)
-            .ok_or(LedgerUnavailable)?;
-        if next <= deadline {
-            return Ok(None);
-        }
+        };
         let changed = db.execute(
             "UPDATE session SET expires_at=?1 WHERE session_id=?2 AND expires_at=?3
              AND EXISTS (SELECT 1 FROM refresh_token WHERE session_id=?2 AND used=0)",
@@ -106,13 +115,18 @@ impl SessionLedger {
         activity: ToolActivity<'_>,
         now: impl FnOnce() -> Option<i64>,
     ) -> Result<(), LedgerUnavailable> {
-        let [current, earlier] = self.access_keys(activity.access_id, activity.revision)?;
         self.file.write_request(&self.holder, |db| {
-            if let Some(session) = super::lookup(db, &current, &earlier)?
-                && session.rolling
-                && session.id == activity.session_id
+            let row = db
+                .query_row(
+                    "SELECT scope, expires_at FROM session WHERE session_id=?",
+                    [activity.session_id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .optional()?;
+            if let Some((scope, expires)) = row
+                && rolling_scope(&scope).is_some()
             {
-                activity.advance(db, session.session_expires_at, session.expires_at, now())?;
+                activity.advance(db, expires, now())?;
             }
             Ok(())
         })

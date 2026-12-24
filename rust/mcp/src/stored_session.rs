@@ -425,19 +425,18 @@ impl StoredSession<'_> {
             }
             let activity = crate::session_ledger::ToolActivity {
                 session_id: &self.session_id,
-                access_id: request.access.access_id,
-                revision: snapshot.revision,
+                bearer_expires_at: request.access.expires,
                 completed_at,
             };
             match request.principal {
                 Principal::Holder => inbox
                     .sessions
-                    .record_holder_call(activity, || request.now()),
+                    .record_holder_call(activity, request.current_time),
                 Principal::Account => inbox.sessions.record_account_call(
                     activity,
                     inbox.mail_key,
                     inbox.scope.owner_id,
-                    || request.now(),
+                    request.current_time,
                 ),
             }
         });

@@ -587,23 +587,18 @@ impl SessionLedger {
         now: impl FnOnce() -> Option<i64>,
     ) -> Result<(), LedgerUnavailable> {
         let keys = self.account_keys(mail_key)?;
-        let hash = self.account_access_hash(activity.access_id, activity.revision)?;
         self.file.write_request(&self.holder, |db| {
             keys.verify_installation(db)?;
-            let Some(access) = AccessRow::load(db, &keys, &hash)? else {
-                return Ok(());
-            };
-            if access.session != activity.session_id {
-                return Ok(());
-            }
-            let mut session = AccountSession::load(db, access.session)?;
+            // A simultaneous rotation replaces the access row. Authenticate
+            // the exact family that released the result, never a new login.
+            let mut session = AccountSession::load(db, activity.session_id.to_owned())?;
             if session.subject != subject || renewal::rolling_scope(&session.scope).is_none() {
                 return Ok(());
             }
             // The old deadline authenticates the grant. Reseal exactly those
             // permissions with the new deadline in the same transaction.
             let permissions = session.permissions(&keys)?;
-            if let Some(next) = activity.advance(db, session.expires, access.expires, now())? {
+            if let Some(next) = activity.advance(db, session.expires, now())? {
                 session.expires = next;
                 let approval = keys.seal(session.authentication_fields(), &permissions)?;
                 if db.execute(

@@ -427,7 +427,7 @@ impl Endpoint {
             }
             // Calendar tools can return unavailable or uncertain outcomes
             // without isError. They report success explicitly at release.
-            let mut delivered = None;
+            let mut enqueued = None;
             let mut deliver = |bytes: Vec<u8>, eligible: bool| {
                 let bytes = Bytes::from(bytes);
                 if request_budget::is_active()
@@ -435,7 +435,7 @@ impl Endpoint {
                     && eligible
                     && session.uses_inactivity_timeout()
                 {
-                    delivered = now().map(|at| (at, bytes));
+                    enqueued = now().map(|at| (at, bytes));
                 }
             };
             let enqueue = |bytes| deliver(bytes, true);
@@ -510,7 +510,7 @@ impl Endpoint {
             }?;
             // Inspect the shared bytes and update the ledger only after the
             // handler has released its grant and session read transactions.
-            if let Some((at, bytes)) = delivered
+            if let Some((at, bytes)) = enqueued
                 && successful_tool_result(&bytes)
             {
                 session.record_tool_call(at);

@@ -68,7 +68,7 @@ async fn journey_interactive_renewal_keeps_migrated_and_added_mailboxes_isolated
     static TIME: AtomicI64 = AtomicI64::new(EPOCH);
     LocalSet::new()
         .run_until(async {
-            let mut fixture = upgraded_installation(|| Some(TIME.load(Ordering::SeqCst))).await;
+            let mut fixture = migrated_multi_mailbox(|| Some(TIME.load(Ordering::SeqCst))).await;
             let holder_review = interactive_review(&fixture, Mailbox::Enrolled, 120).await;
             let holder_code = approve(&fixture, Mailbox::Enrolled, &holder_review, true).await;
             let holder = exchange_renewable(&fixture, &holder_review, &holder_code).await;
@@ -167,7 +167,7 @@ async fn journey_interactive_renewal_is_opt_in_and_idle_sessions_expire_from_con
     static TIME: AtomicI64 = AtomicI64::new(EPOCH);
     LocalSet::new()
         .run_until(async {
-            let mut fixture = upgraded_installation(|| Some(TIME.load(Ordering::SeqCst))).await;
+            let mut fixture = migrated_multi_mailbox(|| Some(TIME.load(Ordering::SeqCst))).await;
             let holder_review = interactive_review(&fixture, Mailbox::Enrolled, 130).await;
             let holder_code = approve(&fixture, Mailbox::Enrolled, &holder_review, true).await;
             TIME.store(EPOCH + EXCHANGE_DELAY, Ordering::SeqCst);
@@ -233,18 +233,19 @@ async fn journey_interactive_renewal_is_opt_in_and_idle_sessions_expire_from_con
         .await;
 }
 
-async fn upgraded_installation(clock: fn() -> Option<i64>) -> BrowserFixture {
+async fn migrated_multi_mailbox(clock: fn() -> Option<i64>) -> BrowserFixture {
     let mut fixture = BrowserFixture::launch_with_clock(clock).await;
     let (review, _) = verified_profile(&fixture, 119, MAILBOX).await;
     let code = approve_holder(fixture.issuer, &review, true).await;
-    let legacy = Session::issued(exchange(fixture.issuer, &code, &review.verifier).await);
+    let single_mailbox_session =
+        Session::issued(exchange(fixture.issuer, &code, &review.verifier).await);
     fixture
         .enable_multi_mailbox(MAILBOX)
         .await
         .expect("migrate the enrolled mailbox and existing dual-scope session");
-    let legacy_renewed = Session::issued(refresh(&fixture, &legacy).await);
-    assert!(legacy_renewed.refresh != legacy.refresh);
-    assert_tools(&fixture, &legacy_renewed, HOLDER_TOOLS).await;
+    let renewed_after_migration = Session::issued(refresh(&fixture, &single_mailbox_session).await);
+    assert!(renewed_after_migration.refresh != single_mailbox_session.refresh);
+    assert_tools(&fixture, &renewed_after_migration, HOLDER_TOOLS).await;
     fixture.assert_no_imap();
     fixture
 }
