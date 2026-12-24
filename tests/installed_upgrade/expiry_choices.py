@@ -7,13 +7,14 @@ import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
-from time import sleep
+from time import sleep, time
 from unittest.mock import patch
 
 SOURCE = Path(__file__).resolve().parent
 sys.path[:0] = [str(SOURCE), str(SOURCE.parent)]
 
 import mailbox_consent as mail
+import oauth_diagnostics as diagnostics
 from remember_choices import (
     BROAD_INBOX,
     BROAD_TOOLS,
@@ -30,6 +31,7 @@ from renewable_access import (
     OFFLINE,
     CheckFailed,
     authorize,
+    mcp_challenge,
     require,
     require_access,
     require_renewable,
@@ -56,6 +58,30 @@ def authorize_interactive(reader, account, choices, *, first):
         "Interactive authorization returned a different scope",
     )
     return require_access(tokens, "Interactive authorization")
+
+
+def expect_expired_bearer(stage, work, root, reader, access):
+    output = work / "watch-expired-bearer.jsonl"
+    began_at = int(time())
+    request_headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+                       "MCP-Protocol-Version": "2025-11-25"}
+    body = b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+    with diagnostics.watch(stage, root, output, "4") as process:
+        status, headers, _ = mail.request(reader.mcp, "POST", "/mcp", headers=request_headers, body=body)
+        require(status == 401, "anonymous MCP request did not return 401")
+        anonymous = mcp_challenge(headers)
+
+        status, headers, _ = mail.request(
+            reader.mcp, "POST", "/mcp", headers={**request_headers, "Authorization": "Bearer " + access}, body=body,
+        )
+        require(status == 401, "expired bearer did not return 401")
+        expired = mcp_challenge(headers)
+        require(expired.get("error") == "invalid_token", "expired bearer challenge omitted invalid_token")
+        require(expired.get("resource_metadata") == anonymous.get("resource_metadata"),
+                "expired bearer challenge changed the protected-resource metadata URL")
+
+        records = diagnostics.finish_watch(process, output, "timeout")
+        diagnostics.assert_events(records, [diagnostics.outcome("mcp", 401, "expired")], began_at)
 
 
 def exercise(stage, previous, work):
@@ -91,7 +117,7 @@ def exercise(stage, previous, work):
         sleep(delay)
 
         with runtime.listening(stage):
-            reader.rpc(renewable.access, "tools/list", status=401)
+            expect_expired_bearer(stage, work, runtime.install.data, reader, renewable.access)
             renewed = rotate(reader, renewable)
             reader.list_message(renewed.access, other)
             reader.denied_call(renewed, "search_messages", SEARCH_CALL)

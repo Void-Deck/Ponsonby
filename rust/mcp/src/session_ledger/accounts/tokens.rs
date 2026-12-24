@@ -2,22 +2,19 @@
 
 use std::cell::Cell;
 
-use base64::{Engine as _, prelude::BASE64_URL_SAFE_NO_PAD as URL};
-use ring::digest::{SHA256, digest};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
-use subtle::ConstantTimeEq;
 
 use super::{
     Account, AccountAccess, AccountKeys, CalendarDeletionHistory, Permissions,
     suggestions::ApprovalEvidence,
 };
 use crate::{
-    authorization::{browser::is_canonical_32_byte_base64url, canonical_scope},
+    authorization::browser::is_canonical_32_byte_base64url,
     session_ledger::{
-        LedgerUnavailable, OFFLINE, Rotation, RotationOutcome, SessionLedger,
+        LedgerUnavailable, Rotation, RotationOutcome, SessionLedger,
         calendar_consent::CalendarPermissions,
-        connection::{Connection, Issuance, Offer, Redemption, nonce},
+        connection::{ApprovedCode, Connection, Issuance, Redemption, nonce},
         hash_fields, renewal, sha256_hex,
         storage::require_active_request,
         validate_access_key_inputs,
@@ -179,7 +176,7 @@ impl AccountSession {
 
     fn permissions(&self, keys: &AccountKeys) -> Result<Permissions, LedgerUnavailable> {
         if !is_canonical_32_byte_base64url(&self.id)
-            || canonical_scope(&self.scope) != Some(self.scope.as_str())
+            || renewal::refresh_scope(&self.scope).is_none()
         {
             return Err(LedgerUnavailable);
         }
@@ -339,19 +336,19 @@ impl Connection<'_> {
         db: &Transaction<'_>,
         keys: &AccountKeys,
         now: i64,
-        offer: &Offer,
+        authorized: ApprovedCode,
         subject: String,
         approval: CodeApproval,
     ) -> Result<String, LedgerUnavailable> {
         self.reserve_code(db, now)?;
-        let token = nonce()?;
+        let token = authorized.value;
         let hash = self
             .ledger
             .account_credential_hash(AccountCredential::Code, &token)?;
         let code = Code {
             grant: self.ledger.account_grant(&self.grant(self.revision)?)?,
-            exchange: self.exchange_hash(&offer.challenge)?,
-            scope: offer.scope.clone(),
+            exchange: authorized.exchange,
+            scope: authorized.scope.to_owned(),
             expires: renewal::code_expiry(now)?,
             spent: None,
             subject,
@@ -378,8 +375,6 @@ impl Connection<'_> {
         sign: impl FnOnce(&str, &str, i64, i64) -> Option<String>,
     ) -> Result<Option<Issuance>, LedgerUnavailable> {
         let keys = self.account_keys()?;
-        let challenge = URL.encode(digest(&SHA256, input.verifier.as_bytes()));
-        let expected = self.exchange_hash(&challenge)?;
         let hash = self
             .ledger
             .account_credential_hash(AccountCredential::Code, input.code)?;
@@ -395,13 +390,11 @@ impl Connection<'_> {
             let Some(mut code) = Code::load(db, &hash, now)? else {
                 return Ok(None);
             };
-            let scope = canonical_scope(&code.scope)
-                .filter(|scope| *scope == code.scope)
-                .ok_or(LedgerUnavailable)?;
-            if code.grant != grant
-                || !bool::from(expected.as_bytes().ct_eq(code.exchange.as_bytes()))
-                || input.scope.is_some_and(|s| s != scope)
-            {
+            let Some(approved) = input.authorize(self, &code.scope, &code.exchange)? else {
+                return Ok(None);
+            };
+            let scope = approved.scope();
+            if code.grant != grant {
                 return Ok(None);
             }
             let approval: CodeApproval =
@@ -420,11 +413,11 @@ impl Connection<'_> {
                 return Ok(None);
             }
             let id = nonce()?;
-            let lifetime = renewal::new_session(db, now, &id, scope, code.expires)?;
+            let lifetime = renewal::new_session(db, now, &id, approved, code.expires)?;
             let session = AccountSession {
                 id,
                 grant,
-                scope: scope.to_owned(),
+                scope: approved.stored_scope().to_owned(),
                 expires: lifetime.family,
                 subject: account.subject.clone(),
                 approval: Vec::new(),
@@ -446,7 +439,7 @@ impl Connection<'_> {
                 return Err(LedgerUnavailable);
             }
             AccessRow::install(db, &keys, &access_hash, &session.id, lifetime.access)?;
-            let refresh = if scope == OFFLINE {
+            let refresh = if approved.renewable() {
                 let value = nonce()?;
                 let hash = self.ledger.account_credential_hash(AccountCredential::Refresh, &value)?;
                 RefreshRow::install(db, &keys, &hash, &session.id)?;
@@ -575,6 +568,7 @@ impl SessionLedger {
             }
             self.file.verify_connection(db)?;
             Ok(Some(use_access(AccountAccess {
+                rolling: renewal::rolling_scope(&session.scope).is_some(),
                 subject: account.subject,
                 session_id: session.id,
                 mailbox: account.credential.mailbox,
@@ -585,12 +579,46 @@ impl SessionLedger {
         })
     }
 
+    pub(crate) fn record_account_call(
+        &self,
+        activity: renewal::ToolActivity<'_>,
+        mail_key: &[u8; 32],
+        subject: &str,
+        now: impl FnOnce() -> Option<i64>,
+    ) -> Result<(), LedgerUnavailable> {
+        let keys = self.account_keys(mail_key)?;
+        self.file.write_request(&self.holder, |db| {
+            keys.verify_installation(db)?;
+            // A simultaneous rotation replaces the access row. Authenticate
+            // the exact family that released the result, never a new login.
+            let mut session = AccountSession::load(db, activity.session_id.to_owned())?;
+            if session.subject != subject || renewal::rolling_scope(&session.scope).is_none() {
+                return Ok(());
+            }
+            // The old deadline authenticates the grant. Reseal exactly those
+            // permissions with the new deadline in the same transaction.
+            let permissions = session.permissions(&keys)?;
+            if let Some(next) = activity.advance(db, session.expires, now())? {
+                session.expires = next;
+                let approval = keys.seal(session.authentication_fields(), &permissions)?;
+                if db.execute(
+                    "UPDATE account_session SET approval=? WHERE session_id=?",
+                    params![approval, session.id],
+                )? != 1
+                {
+                    return Err(LedgerUnavailable);
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub(crate) fn rotate_account<T>(
         &self,
         request: Rotation<'_>,
         mail_key: &[u8; 32],
         clock: fn() -> Option<i64>,
-        issue: impl FnOnce(&str, i64, i64, String) -> Option<T>,
+        issue: impl FnOnce(&str, &'static str, i64, i64, String) -> Option<T>,
     ) -> Result<RotationOutcome<T>, LedgerUnavailable> {
         use RotationOutcome::*;
         let keys = self.account_keys(mail_key)?;
@@ -607,8 +635,10 @@ impl SessionLedger {
                     return Ok(Rejected);
                 };
                 let session = AccountSession::load(db, refresh.session.clone())?;
+                let Some(scope) = renewal::refresh_scope(&session.scope) else {
+                    return Ok(Rejected);
+                };
                 if session.expires <= now
-                    || session.scope != OFFLINE
                     || session.grant != self.account_grant(&request.inbox_grant(&self.holder)?)?
                 {
                     return Ok(Rejected);
@@ -622,7 +652,7 @@ impl SessionLedger {
                     accepted_replay.set(true);
                     return Ok(ReplayRejected);
                 }
-                if request.requested_scope.is_some_and(|s| s != OFFLINE)
+                if request.requested_scope.is_some_and(|s| s != scope)
                     || !is_canonical_32_byte_base64url(request.nonce)
                 {
                     return Ok(Rejected);
@@ -631,8 +661,8 @@ impl SessionLedger {
                 renewal::check_capacity(db, now, &session.id)?;
                 let expiry = renewal::access_expiry(now)?.min(session.expires);
                 let next = request.nonce.to_owned();
-                let response =
-                    issue(&account.subject, now, expiry, next.clone()).ok_or(LedgerUnavailable)?;
+                let response = issue(&account.subject, scope, now, expiry, next.clone())
+                    .ok_or(LedgerUnavailable)?;
                 require_active_request()?;
                 refresh.spend(db, &keys, &hash)?;
                 // Rotate both tokens together. Other sessions, including any
@@ -684,9 +714,6 @@ impl SessionLedger {
             };
             let session = AccountSession::load(db, refresh.session)?;
             session.permissions(&keys)?;
-            if session.scope != OFFLINE {
-                return Err(LedgerUnavailable);
-            }
             db.execute("DELETE FROM session WHERE session_id=?", [&session.id])?;
             Account::clear_session_suggestions(db, &keys, &session.subject, &session.id)?;
             Ok(())

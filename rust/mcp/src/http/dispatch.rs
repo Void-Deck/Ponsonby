@@ -7,7 +7,7 @@ pub(super) use browser::Registration;
 use http_body_util::Full;
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode as Status,
-    body::Incoming,
+    body::{Bytes, Incoming},
     header::{self, HeaderName, HeaderValue},
 };
 use serde_json::json;
@@ -19,7 +19,7 @@ use super::{
     transport::{Reply, collect},
 };
 use crate::{
-    authorization::{IssuerRequest, RevocationReply},
+    authorization::{AccessValidity, IssuerRequest, RevocationReply},
     discovery::{DiscoveryReply, discover},
     request_budget,
     stored_session::{StoredSearch, is_task_mutation, is_task_tool},
@@ -34,6 +34,7 @@ pub(super) enum Failure {
     InvalidScope,
     UnsupportedGrant,
     Unauthorized,
+    Expired,
     Forbidden,
     NotFound,
     Method,
@@ -47,8 +48,25 @@ fn reply_open(send: &Sender<Reply>) -> bool {
     !send.is_closed() && request_budget::is_active()
 }
 
-fn json_bytes(bytes: Vec<u8>) -> Reply {
-    let mut reply = Response::new(Full::from(bytes));
+// Inspect only the server-generated result envelope. Ignore all content,
+// including any fields in mailbox data that resemble protocol errors.
+fn successful_tool_result(bytes: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Response {
+        result: ToolResult,
+    }
+    #[derive(serde::Deserialize)]
+    struct ToolResult {
+        content: Vec<serde::de::IgnoredAny>,
+        #[serde(default, rename = "isError")]
+        is_error: bool,
+    }
+    serde_json::from_slice::<Response>(bytes)
+        .is_ok_and(|response| !response.result.is_error && !response.result.content.is_empty())
+}
+
+fn json_bytes(bytes: impl Into<Bytes>) -> Reply {
+    let mut reply = Response::new(Full::new(bytes.into()));
     reply.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
@@ -121,7 +139,7 @@ impl Failure {
             InvalidGrant => (Status::BAD_REQUEST, "invalid_grant"),
             InvalidScope => (Status::BAD_REQUEST, "invalid_scope"),
             UnsupportedGrant => (Status::BAD_REQUEST, "unsupported_grant_type"),
-            Unauthorized => (Status::UNAUTHORIZED, "unauthorized"),
+            Unauthorized | Expired => (Status::UNAUTHORIZED, "unauthorized"),
             Forbidden => (Status::FORBIDDEN, "forbidden"),
             NotFound => (Status::NOT_FOUND, "not_found"),
             Method => (Status::METHOD_NOT_ALLOWED, "method_not_allowed"),
@@ -143,6 +161,9 @@ impl Endpoint {
             Unauthorized => reply
                 .headers_mut()
                 .insert(header::WWW_AUTHENTICATE, self.challenge.clone()),
+            Expired => reply
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, self.expired_challenge.clone()),
             InvalidClient => reply.headers_mut().insert(
                 header::WWW_AUTHENTICATE,
                 HeaderValue::from_static("Basic realm=\"Ponsonby\""),
@@ -150,7 +171,8 @@ impl Endpoint {
             Method => reply
                 .headers_mut()
                 .insert(header::ALLOW, HeaderValue::from_static("POST")),
-            _ => None,
+            Invalid | InvalidTarget | InvalidGrant | InvalidScope | UnsupportedGrant
+            | Forbidden | NotFound | NotAcceptable | Unsupported | TooLarge | Unavailable => None,
         };
         reply
     }
@@ -314,12 +336,16 @@ impl Endpoint {
         let instant = now().ok_or(Failure::Unauthorized)?;
         use crate::stored_session::Principal;
         let issuer = self.issuer();
-        let (subject, access) = issuer
+        let (subject, validity) = issuer
             .verify_account(&[token], instant)
             .ok_or(Failure::Unauthorized)?;
         let principal = issuer
             .principal(&self.sessions, &subject)
             .ok_or(Failure::Unauthorized)?;
+        let access = match validity {
+            AccessValidity::Current(access) => access,
+            AccessValidity::Expired => return Err(Failure::Expired),
+        };
         let account = if principal == Principal::Account {
             Some(
                 self.grants
@@ -385,25 +411,43 @@ impl Endpoint {
                 }
             }
         };
+        // The low-level tool handler accepts transport extensions. The
+        // direct HTTP profile checks the closed envelope before dispatch.
+        let route: serde_json::Value =
+            serde_json::from_slice(&body.0).map_err(|_| Failure::Invalid)?;
+        let tool_call = route["method"] == "tools/call";
+        let enqueued = std::cell::Cell::new(None::<(i64, Bytes)>);
+        let take_success = || {
+            let (at, bytes) = enqueued.take()?;
+            successful_tool_result(&bytes).then_some(at)
+        };
+        let session = if tool_call {
+            session.track_tool_calls(&self.issuer_writer, &take_success)
+        } else {
+            session
+        };
         let search = StoredSearch {
             session: &session,
             imap: &provider,
             calendar,
             drafts: drafts.as_ref(),
         };
-        // The low-level tool handler accepts transport extensions. The
-        // direct HTTP profile checks the closed envelope before dispatch.
-        let route: serde_json::Value =
-            serde_json::from_slice(&body.0).map_err(|_| Failure::Invalid)?;
-        if route["method"] == "tools/call" {
+        if tool_call {
             if !crate::protocol::valid_envelope(&route) {
                 return Err(Failure::Invalid);
             }
-            let enqueue = |bytes| {
+            // Calendar tools can return unavailable or uncertain outcomes
+            // without isError. They report success explicitly at release.
+            let deliver = |bytes: Vec<u8>, eligible: bool| {
                 if request_budget::is_active() {
-                    let _ = send.try_send(json_bytes(bytes));
+                    let bytes = Bytes::from(bytes);
+                    let at = now();
+                    if send.try_send(json_bytes(bytes.clone())).is_ok() && eligible {
+                        enqueued.set(at.map(|at| (at, bytes)));
+                    }
                 }
             };
+            let enqueue = |bytes| deliver(bytes, true);
             match route["params"]["name"].as_str() {
                 Some(
                     name @ ("check_calendar_availability"
@@ -411,7 +455,7 @@ impl Endpoint {
                     | "search_calendar_events"
                     | "get_calendar_event"),
                 ) => tokio::runtime::Handle::current()
-                    .block_on(search.read_calendar(name, version, &route, enqueue))
+                    .block_on(search.read_calendar(name, version, &route, deliver))
                     .ok_or(Failure::Invalid),
                 Some(name) if is_task_mutation(name) => tokio::runtime::Handle::current()
                     .block_on(request_budget::track_mutation(
@@ -424,7 +468,7 @@ impl Endpoint {
                 Some(name @ ("save_calendar_event" | "delete_calendar_event")) => {
                     tokio::runtime::Handle::current()
                         .block_on(request_budget::track_mutation(
-                            search.change_calendar(name, version, &route, enqueue),
+                            search.change_calendar(name, version, &route, deliver),
                         ))
                         .ok_or(Failure::Invalid)
                 }

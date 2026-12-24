@@ -13,6 +13,7 @@ pub(crate) use calendar::{
 pub(crate) use drafts::{
     DraftCandidate, DraftOffer, DraftReviewProbe, ReviewedDraft, VerifiedDraft,
 };
+pub(super) use exchange::ApprovedCode;
 pub(crate) use exchange::{Issuance, Redemption};
 
 use super::{
@@ -193,6 +194,7 @@ impl RecordedReview {
 pub(crate) enum Decision<'a> {
     Deny,
     Allow {
+        renew: bool,
         inbox: Option<crate::inbox_grants::InboxReads>,
         requests_mark_permission: bool,
         choices: &'a BTreeMap<String, MailChoice>,
@@ -433,7 +435,7 @@ impl Connection<'_> {
     }
 
     pub(super) fn cookie(&self, token: &str) -> Result<String, LedgerUnavailable> {
-        hash_fields(&[&self.ledger.holder, "consent-cookie", token])
+        hash_fields(&[&self.ledger.holder, "consent-cookie/idle-v1", token])
     }
 
     pub(crate) fn review(
@@ -616,6 +618,7 @@ impl Connection<'_> {
                     Decision::Deny => None,
                     Decision::Unavailable => return Ok(None),
                     Decision::Allow {
+                        renew,
                         inbox,
                         requests_mark_permission,
                         choices,
@@ -623,7 +626,8 @@ impl Connection<'_> {
                         draft,
                         has_draft_choice,
                     } => {
-                        if offer.revision != self.revision
+                        if (renew && offer.scope != crate::authorization::INTERACTIVE)
+                            || offer.revision != self.revision
                             || (inbox.is_some() && mail_offer.is_none())
                             || self.requires_calendar_review != calendar.is_some()
                             || mail_offer
@@ -647,7 +651,7 @@ impl Connection<'_> {
                                     && !requests_mark_permission
                                     && choices.is_empty() =>
                             {
-                                Some(self.issue(db, now, &offer, None)?)
+                                Some(self.issue(db, now, self.approve_code(&offer, renew)?, None)?)
                             }
                             (MailLedger::Supported(mut mail), None)
                                 if draft.is_none()
@@ -659,7 +663,7 @@ impl Connection<'_> {
                                 if !mail.permits_baseline_sign_in(&self.grants) {
                                     return Ok(None);
                                 }
-                                Some(self.issue(db, now, &offer, None)?)
+                                Some(self.issue(db, now, self.approve_code(&offer, renew)?, None)?)
                             }
                             (MailLedger::Supported(mail), None)
                                 if draft_offer.is_some()
@@ -686,7 +690,7 @@ impl Connection<'_> {
                                         let grant = accepted
                                             .apply(db, self.declined(self.revision)?, &mut switch)?
                                             .map(|(grant, _)| grant);
-                                        self.issue(db, now, &offer, grant).map(Some)
+                                        self.issue(db, now, self.approve_code(&offer, renew)?, grant).map(Some)
                                     },
                                 )?
                             }
@@ -800,7 +804,7 @@ impl Connection<'_> {
                                             None => (None, None),
                                         };
                                         mail.retire_pending(db)?;
-                                        let code = self.issue(db, now, &offer, grant)?;
+                                        let code = self.issue(db, now, self.approve_code(&offer, renew)?, grant)?;
                                         mail.confirm(
                                             current,
                                             allowed,
@@ -1075,20 +1079,19 @@ impl Connection<'_> {
         &self,
         db: &Transaction<'_>,
         now: i64,
-        review: &Offer,
+        code: ApprovedCode,
         draft_grant: Option<String>,
     ) -> Result<String, LedgerUnavailable> {
         self.reserve_code(db, now)?;
-        let code = nonce()?;
         db.execute(
             "INSERT INTO authorization_code(code_hash, grant_hash, exchange_hash, scope, expires_at)
              VALUES (?, ?, ?, ?, ?)",
             params![
-                sha256_hex(code.as_bytes())?, draft_grant.unwrap_or(self.declined(self.revision)?),
-                self.exchange_hash(&review.challenge)?, review.scope,
+                sha256_hex(code.value.as_bytes())?, draft_grant.unwrap_or(self.declined(self.revision)?),
+                code.exchange, code.scope,
                 renewal::code_expiry(now)?
             ],
         )?;
-        Ok(code)
+        Ok(code.value)
     }
 }

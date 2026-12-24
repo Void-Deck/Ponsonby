@@ -4,6 +4,8 @@
 //! The caller verifies the signed access token and supplies one enrollment.
 
 mod appointments;
+#[cfg(test)]
+mod completion_tests;
 mod drafts;
 mod folders;
 mod listing;
@@ -50,6 +52,8 @@ pub struct VerifiedAccess<'a> {
 /// A comparison point for this request. It cannot authorize a read by itself.
 pub struct StoredSession<'a> {
     request: Request<'a>,
+    rolling: bool,
+    completion: Option<ToolCompletion<'a>>,
     session_id: String,
     request_revision: String,
     authorization_revision: String,
@@ -57,7 +61,28 @@ pub struct StoredSession<'a> {
     folders: Vec<FolderChoice>,
 }
 
+struct ToolCompletion<'a> {
+    writer: &'a std::sync::Mutex<()>,
+    take_success: &'a dyn Fn() -> Option<i64>,
+}
+
+impl ToolCompletion<'_> {
+    // Enter before either grant or sign-in reads. A token exchange or refresh
+    // cannot prune or rotate the family between its final authorization and
+    // recording activity. The provider runs outside these local decisions.
+    fn ordered<T>(&self, authorize: impl FnOnce() -> T, record: impl FnOnce(i64)) -> Option<T> {
+        let _writer = self.writer.lock().ok()?;
+        let result = authorize();
+        // Inspect the response only after the read transactions have closed.
+        if let Some(at) = (self.take_success)() {
+            record(at);
+        }
+        Some(result)
+    }
+}
+
 struct Decision<'a> {
+    rolling: bool,
     grant: SessionGrant<'a>,
     authorization_revision: &'a str,
     operator_revision: &'a str,
@@ -124,18 +149,27 @@ impl<'a> StoredInbox<'a> {
             access,
             current_time,
         };
-        let (session_id, request_revision, authorization_revision, operator_revision, folders) =
-            request.inspect(|decision| {
-                Some((
-                    decision.grant.identity.session_id.to_owned(),
-                    decision.grant.revision.to_owned(),
-                    decision.authorization_revision.to_owned(),
-                    decision.operator_revision.to_owned(),
-                    decision.folders,
-                ))
-            })?;
+        let (
+            session_id,
+            request_revision,
+            authorization_revision,
+            operator_revision,
+            folders,
+            rolling,
+        ) = request.inspect(|decision| {
+            Some((
+                decision.grant.identity.session_id.to_owned(),
+                decision.grant.revision.to_owned(),
+                decision.authorization_revision.to_owned(),
+                decision.operator_revision.to_owned(),
+                decision.folders,
+                decision.rolling,
+            ))
+        })?;
         Some(StoredSession {
             request,
+            rolling,
+            completion: None,
             session_id,
             request_revision,
             authorization_revision,
@@ -221,6 +255,7 @@ impl Request<'_> {
                                     consent_calendar: rights.calendar.choice(),
                                     drafts: None,
                                     session_grant: &authorization,
+                                    rolling: account.rolling,
                                     session_expires_at: self.access.expires,
                                     has_exchanged_consent: true,
                                     is_mail_blocked: false,
@@ -279,6 +314,7 @@ impl Request<'_> {
                                     }
                                 },
                                 session_grant: &session.grant_hash,
+                                rolling: session.rolling,
                                 session_expires_at: session.session_expires_at,
                                 has_exchanged_consent: choices.is_exchanged,
                                 is_mail_blocked: matches!(consent, InboxConsent::Blocked { .. }),
@@ -397,7 +433,49 @@ impl Request<'_> {
     }
 }
 
-impl StoredSession<'_> {
+impl<'a> StoredSession<'a> {
+    pub(crate) fn track_tool_calls(
+        mut self,
+        writer: &'a std::sync::Mutex<()>,
+        take_success: &'a dyn Fn() -> Option<i64>,
+    ) -> Self {
+        if self.rolling {
+            self.completion = Some(ToolCompletion {
+                writer,
+                take_success,
+            });
+        }
+        self
+    }
+
+    /// Called after the tool releases its read locks. A failed update leaves
+    /// the old deadline intact. Never turn a completed mutation into a retry.
+    fn record_tool_call(&self, completed_at: i64) {
+        let request = &self.request;
+        let inbox = &request.inbox;
+        let _ = inbox.grants.with_current_record(|snapshot, _| {
+            if !self.rolling || snapshot.revision != self.operator_revision {
+                return Ok(());
+            }
+            let activity = crate::session_ledger::ToolActivity {
+                session_id: &self.session_id,
+                bearer_expires_at: request.access.expires,
+                completed_at,
+            };
+            match request.principal {
+                Principal::Holder => inbox
+                    .sessions
+                    .record_holder_call(activity, request.current_time),
+                Principal::Account => inbox.sessions.record_account_call(
+                    activity,
+                    inbox.mail_key,
+                    inbox.scope.owner_id,
+                    request.current_time,
+                ),
+            }
+        });
+    }
+
     pub(crate) fn existing_calendar_target(&self) -> Option<(String, String)> {
         self.with_decision(|decision| {
             let choice = decision?.calendar.filter(|choice| !choice.combined)?;
@@ -444,14 +522,22 @@ impl StoredSession<'_> {
         // Both store callbacks are one-shot. Only take the caller's
         // callback after all fallible work, while both locks are held.
         let mut pending = Some(check);
-        let result = self.request.inspect(|decision| {
-            let grant = &decision.grant;
-            let current = grant.identity.session_id == self.session_id
-                && grant.revision == self.request_revision;
-            pending
-                .take()
-                .map(|check| check(current.then_some(decision)))
-        });
+        let mut authorize = || {
+            self.request.inspect(|decision| {
+                let grant = &decision.grant;
+                let current = grant.identity.session_id == self.session_id
+                    && grant.revision == self.request_revision;
+                pending
+                    .take()
+                    .map(|check| check(current.then_some(decision)))
+            })
+        };
+        let result = match &self.completion {
+            Some(completion) => completion
+                .ordered(authorize, |at| self.record_tool_call(at))
+                .flatten(),
+            None => authorize(),
+        };
         match pending {
             Some(deny) => deny(None),
             None => result.expect("a completed handoff always returns its result"),

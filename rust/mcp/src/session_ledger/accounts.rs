@@ -61,6 +61,7 @@ pub(crate) struct PreparedReview {
 }
 
 pub(crate) struct AccountApproval<'a> {
+    pub renew: bool,
     pub password: Option<&'a str>,
     pub permissions: Permissions,
     pub calendar_offer: Option<&'a str>,
@@ -72,6 +73,7 @@ pub(crate) struct AccountDecision {
 }
 
 pub(crate) struct AccountAccess {
+    pub rolling: bool,
     pub draft_history: Vec<String>,
     pub subject: String,
     pub session_id: String,

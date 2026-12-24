@@ -33,6 +33,7 @@ enum Event {
     Exchange(Holder),
     Restart,
     CheckMailbox(Holder),
+    Discover(Holder),
     DenyBobAliceMessage,
     RejectBearer(Holder),
     Renew(Holder),
@@ -143,6 +144,10 @@ impl Journey {
             Event::Exchange(holder) => self.exchange(holder).await,
             Event::Restart => self.fixture.restart().await,
             Event::CheckMailbox(holder) => self.check_mailbox(holder).await,
+            Event::Discover(holder) => {
+                let (_, _, tools) = holder.consent();
+                assert_tools(&self.fixture, self.session(holder), tools).await;
+            }
             Event::DenyBobAliceMessage => {
                 let reference = self
                     .alice_reference
@@ -230,7 +235,7 @@ async fn access_edges_and_renewal_keep_mailbox_consent() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn refresh_horizon_starts_at_each_approval() {
+async fn inactive_sessions_expire_from_each_approval_despite_refresh_and_discovery() {
     use Event::*;
     use Holder::{Alice, Bob};
 
@@ -249,11 +254,11 @@ async fn refresh_horizon_starts_at_each_approval() {
                 (700, Renew(Alice)),
                 (700, Renew(Bob)),
                 (REFRESH_SECONDS - 1, Renew(Alice)),
-                (REFRESH_SECONDS - 1, CheckMailbox(Alice)),
+                (REFRESH_SECONDS - 1, Discover(Alice)),
                 (REFRESH_SECONDS, Restart),
                 (REFRESH_SECONDS, RejectRefresh(Alice)),
                 (REFRESH_SECONDS + BOB_DELAY - 1, Renew(Bob)),
-                (REFRESH_SECONDS + BOB_DELAY - 1, CheckMailbox(Bob)),
+                (REFRESH_SECONDS + BOB_DELAY - 1, Discover(Bob)),
                 (REFRESH_SECONDS + BOB_DELAY, RejectRefresh(Bob)),
             ],
         ))

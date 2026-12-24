@@ -277,6 +277,7 @@ impl Endpoint {
                     Action::Deny => Decision::Deny,
                     Action::Allow(c) if self.calendar_picker && c.tasks == TaskIntent::None => {
                         Decision::Allow {
+                            renew: submission.renew,
                             inbox: c.inbox,
                             requests_mark_permission: c.read_state,
                             choices: &c.folders,
@@ -297,6 +298,7 @@ impl Endpoint {
                             && c.rights == Default::default() =>
                     {
                         Decision::Allow {
+                            renew: submission.renew,
                             inbox: c.inbox,
                             requests_mark_permission: c.read_state,
                             choices: &c.folders,

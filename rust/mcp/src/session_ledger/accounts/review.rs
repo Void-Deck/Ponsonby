@@ -271,7 +271,10 @@ impl Connection<'_> {
                     checked.review_hash == review_hash && offer.request.revision == self.revision;
                 let allowed = !approval.permissions.is_empty()
                     && approval.permissions.inbox(&self.grants).is_some();
-                if !valid_review || !allowed {
+                if !valid_review
+                    || !allowed
+                    || (approval.renew && offer.request.scope != crate::authorization::INTERACTIVE)
+                {
                     return Ok(None);
                 }
                 let prior = Account::by_mailbox(db, &keys, &offer.mailbox)?;
@@ -323,7 +326,7 @@ impl Connection<'_> {
                     db,
                     &keys,
                     now,
-                    &offer.request,
+                    self.approve_code(&offer.request, approval.renew)?,
                     subject,
                     CodeApproval::new(permissions, evidence),
                 )?;

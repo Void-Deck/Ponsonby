@@ -65,7 +65,9 @@ python3 -I -B tests/installed_upgrade/expiry_choices.py --candidate "$stage" --s
 
 The first five checks run in CI. They exercise separate mailbox approvals,
 declined and unfinished reviews, provider eligibility, revocation, discovery
-and refresh token rotation.
+and refresh token rotation. `renewable_access.py` checks the inactivity
+disclosure on each consent path. The [HTTP journeys](../../rust/README.md#replay-consent-and-renewal)
+exercise the deadlines with a simulated clock.
 
 `reconnect_forms.py` reads the HTML returned by the installed service.
 It submits the displayed choices after a restart, then changes just one
@@ -81,7 +83,10 @@ including the tools available after each approval.
 
 `oauth_diagnostics.py` starts a [private OAuth watch](../../deploy/first_install/permissions.md#diagnose-renewal)
 and exercises sign-in, denial, token exchange, rotation and replay for a
-migrated installation. It checks the allowed fields, rejects malformed
+migrated installation. For both mailbox paths it submits the rendered
+interactive consent form with renewal selected and then unchecked.
+It verifies the returned scope, rotation and the distinct watch outcomes.
+It checks the allowed fields, rejects malformed
 local input and verifies that competing observers cannot displace each
 other. It checks the socket after a signal, the deadline and the event limit.
 It verifies that a failed installation check reports an anonymous refusal
@@ -92,8 +97,29 @@ It keeps the requested scope separate from the credential issued,
 even when the two differ. That fixture does not issue a credential.
 
 The last check waits just over ten minutes
-with the reader stopped. After restart it checks the expired tokens,
+with the reader stopped. After restart it distinguishes a signed expired
+bearer from an anonymous request in the challenge and private watch.
+It also checks the expired tokens,
 renewal without a new sign-in and remembered choices. Its optional
 `--previous` accepts a prior stage that supports interactive sign-in and
 inbox field search for the original holder.
 These local clients cannot establish which scopes a hosted app requests.
+
+## Check renewal across an upgrade
+
+Build the previous default branch and the candidate in separate directories.
+Use a previous version with multi-mailbox support and fixed offline renewal.
+Keep both native executables available. With absolute paths, run
+
+```sh
+python3 -I -B tests/installed_upgrade/renewal_upgrade.py \
+  --previous "$previous_stage" --candidate "$stage" --scratch-root /tmp
+```
+
+This optional check creates fictional approvals with the previous reader.
+It stops that reader and starts the candidate on the same local installation.
+For both mailbox roles, it checks interactive access, renewal, exchange of
+an approved but unused code and replay of a spent code. The correct verifier
+must revoke just the associated session, including a rotated credential.
+The check must finish the code exchanges before the original codes expire.
+It does not advance the installed reader’s clock or measure a 30-day lifetime.

@@ -58,16 +58,18 @@ impl StoredSearch<'_> {
         name: &str,
         protocol: Option<&str>,
         request: &Value,
-        send: impl FnOnce(Vec<u8>),
+        send: impl FnOnce(Vec<u8>, bool),
     ) -> Option<()> {
         Revision::subsequent(protocol).ok()?;
         let call = PageCall::parse(request, name)?;
         let Some(change) = Change::parse(name, call.params) else {
-            send(call.invalid("Invalid calendar arguments."));
+            send(call.invalid("Invalid calendar arguments."), false);
             return Some(());
         };
         let deleting = matches!(change, Change::Delete(_));
-        let result = self.apply_change(change).await.unwrap_or_else(|refusal| {
+        let outcome = self.apply_change(change).await;
+        let succeeded = outcome.is_ok();
+        let result = outcome.unwrap_or_else(|refusal| {
             let status = match refusal {
                 Refusal::Unavailable => "unavailable",
                 Refusal::Conflict => "conflict",
@@ -78,13 +80,11 @@ impl StoredSearch<'_> {
         let denied = call.success(&json!({"status":"unavailable"}))?;
         let bytes = call.success(&result)?;
         self.with_access(|grants, events, _| {
-            send(
-                if grants.is_some() && events.write && (!deleting || events.delete) {
-                    bytes
-                } else {
-                    denied
-                },
-            );
+            if grants.is_some() && events.write && (!deleting || events.delete) {
+                send(bytes, succeeded);
+            } else {
+                send(denied, false);
+            }
         });
         Some(())
     }
