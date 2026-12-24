@@ -20,7 +20,7 @@ use tokio::{
 
 use crate::private_storage::{Identity, PrivateDirectory};
 
-use super::{Event, SOCKET_NAME};
+use super::{Event, Observation, SOCKET_NAME};
 
 const OUTCOME_LIMIT: usize = 128;
 const EVENT_BYTES_LIMIT: usize = 512;
@@ -188,7 +188,9 @@ pub async fn watch_oauth(
         if size == bytes.len() {
             continue;
         }
-        if let Ok(event) = serde_json::from_slice::<Event>(&bytes[..size]) {
+        if let Ok(fields) = serde_json::from_slice::<Observation>(&bytes[..size])
+            && let Some(event) = fields.collected()
+        {
             send(WatchLine::Outcome(event))?;
             outcomes += 1;
             if outcomes == OUTCOME_LIMIT {

@@ -13,10 +13,13 @@ use std::{
         fs::{FileTypeExt, MetadataExt},
         net::UnixDatagram,
     },
-    time::SystemTime,
+    path::Path,
+    sync::mpsc::{self, SyncSender},
+    thread,
+    time::{Duration, Instant, SystemTime},
 };
 
-use super::{Endpoint, dispatch::Failure, transport::Reply};
+use super::{Settings, dispatch::Failure, transport::Reply};
 use crate::{private_storage::PrivateDirectory, session_ledger::OFFLINE};
 
 const SOCKET_NAME: &str = "oauth-watch.sock";
@@ -70,7 +73,7 @@ impl Scope {
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Issued {
+enum IssuedKind {
     None,
     Interactive,
     OfflineAccess,
@@ -95,17 +98,93 @@ enum Outcome {
     TemporarilyUnavailable,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Serialize)]
 struct Event {
     utc: u64,
-    stage: Stage,
     status: u16,
+    #[serde(flatten)]
+    fields: Observation,
+}
+
+// No identifiers, text or user-controlled numbers cross the local socket.
+// Derive time at collection and check combinations before printing anything.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Observation {
+    stage: Stage,
     role: Role,
     grant: Grant,
     scope: Scope,
-    issued: Issued,
+    issued: IssuedKind,
     outcome: Outcome,
+}
+
+impl Observation {
+    fn status(&self) -> Option<u16> {
+        use Outcome::*;
+        let verified = matches!(self.role, Role::Original | Role::Account);
+        let browser =
+            matches!(self.grant, Grant::Unknown) && matches!(self.issued, IssuedKind::None);
+        let offered = matches!(self.scope, Scope::Interactive | Scope::OfflineAccess);
+        match (self.stage, self.outcome) {
+            (Stage::Authorize, Started) if browser && offered && !verified => Some(302),
+            (Stage::Consent, Shown) if browser && offered && verified => Some(200),
+            (Stage::Decision, Approved | Denied)
+                if browser && verified && matches!(self.scope, Scope::Unknown) =>
+            {
+                Some(302)
+            }
+            (Stage::Token, _) => self.token_status(verified),
+            _ => None,
+        }
+    }
+
+    fn token_status(&self, verified: bool) -> Option<u16> {
+        use Outcome::*;
+        let refused = !verified && matches!(self.issued, IssuedKind::None);
+        match (self.outcome, self.grant, self.issued) {
+            (
+                Issued,
+                Grant::AuthorizationCode,
+                IssuedKind::Interactive | IssuedKind::OfflineAccess,
+            )
+            | (Rotated, Grant::RefreshToken, IssuedKind::OfflineAccess)
+                if verified
+                    && matches!(
+                        self.scope,
+                        Scope::Omitted | Scope::Interactive | Scope::OfflineAccess
+                    ) =>
+            {
+                Some(200)
+            }
+            (ReplayRejected, Grant::RefreshToken, IssuedKind::None) if verified => Some(400),
+            (InvalidClient, Grant::Unknown, _)
+                if refused && matches!(self.scope, Scope::Unknown) =>
+            {
+                Some(401)
+            }
+            (TemporarilyUnavailable, _, _) if refused => Some(503),
+            (
+                InvalidRequest | InvalidGrant | InvalidScope | InvalidTarget | UnsupportedGrantType,
+                _,
+                _,
+            ) if refused => Some(400),
+            _ => None,
+        }
+    }
+
+    fn collected(self) -> Option<Event> {
+        let status = self.status()?;
+        let utc = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        Some(Event {
+            utc,
+            status,
+            fields: self,
+        })
+    }
 }
 
 /// Internal response metadata. Leave the body, headers and redirect opaque.
@@ -161,6 +240,7 @@ pub(super) struct TokenAttempt {
     grant: Grant,
     scope: Scope,
     replay: Option<Role>,
+    response: Option<TokenResponse>,
 }
 
 impl TokenAttempt {
@@ -203,6 +283,10 @@ impl TokenAttempt {
         Some((Role::Unknown, outcome))
     }
 
+    pub(super) fn issued(&mut self, response: TokenResponse) {
+        self.response = Some(response);
+    }
+
     pub(super) fn rejected_replay(&mut self, role: Role) {
         self.replay = Some(role);
     }
@@ -214,31 +298,57 @@ pub(super) struct TokenResponse {
     pub(super) renewable: bool,
 }
 
-impl Endpoint {
-    pub(super) fn observe_browser(&self, step: BrowserStep, status: u16) {
-        self.report(|utc| Event {
-            utc,
-            stage: step.stage,
-            status,
-            role: step.role,
-            grant: Grant::Unknown,
-            scope: step.scope,
-            issued: Issued::None,
-            outcome: step.outcome,
-        });
+// A rendezvous channel gives the reporter no backlog. Busy or unavailable
+// collectors cannot hold an HTTP worker or a session lock.
+pub(super) struct Observer(Option<SyncSender<(Instant, Observation)>>);
+
+impl Observer {
+    pub(super) fn start(config: &Settings) -> Self {
+        let directory = config.session_dir.clone();
+        let uid = config.uid;
+        let (sender, receiver) = mpsc::sync_channel(0);
+        let worker = thread::Builder::new()
+            .name("oauth-observer".into())
+            .spawn(move || {
+                while let Ok((start, fields)) = receiver.recv() {
+                    deliver(&directory, uid, start, fields);
+                }
+            });
+        Self(worker.ok().map(|_| sender))
     }
 
-    pub(super) fn observe_token(
-        &self,
-        request: TokenAttempt,
-        result: Result<TokenResponse, &Failure>,
-    ) {
-        let (role, status, issued, outcome) = match result {
-            Ok(response) => {
+    fn offer(&self, status: u16, fields: Observation) {
+        if let Some(sender) = &self.0
+            && fields.status() == Some(status)
+        {
+            let _ = sender.try_send((Instant::now(), fields));
+        }
+    }
+
+    pub(super) fn browser(&self, step: BrowserStep, status: u16) {
+        self.offer(
+            status,
+            Observation {
+                stage: step.stage,
+                role: step.role,
+                grant: Grant::Unknown,
+                scope: step.scope,
+                issued: IssuedKind::None,
+                outcome: step.outcome,
+            },
+        );
+    }
+
+    pub(super) fn token(&self, request: TokenAttempt, failure: Option<&Failure>) {
+        let (role, status, issued, outcome) = match failure {
+            None => {
+                let Some(response) = request.response else {
+                    return;
+                };
                 let issued = if response.renewable {
-                    Issued::OfflineAccess
+                    IssuedKind::OfflineAccess
                 } else {
-                    Issued::Interactive
+                    IssuedKind::Interactive
                 };
                 let outcome = match request.grant {
                     Grant::RefreshToken => Outcome::Rotated,
@@ -247,52 +357,49 @@ impl Endpoint {
                 };
                 (response.role, 200, issued, outcome)
             }
-            Err(problem) => {
+            Some(problem) => {
                 let Some((role, outcome)) = request.refusal(problem) else {
                     return;
                 };
-                (role, problem.wire().0.as_u16(), Issued::None, outcome)
+                (role, problem.wire().0.as_u16(), IssuedKind::None, outcome)
             }
         };
-        self.report(|utc| Event {
-            utc,
-            stage: Stage::Token,
+        self.offer(
             status,
-            role,
-            grant: request.grant,
-            scope: request.scope,
-            issued,
-            outcome,
-        });
+            Observation {
+                stage: Stage::Token,
+                role,
+                grant: request.grant,
+                scope: request.scope,
+                issued,
+                outcome,
+            },
+        );
     }
+}
 
-    // Only a live observer has a socket. There is no disk queue or retry.
-    // This runs on a blocking worker, outside the issuer and ledger locks.
-    fn report(&self, event: impl FnOnce(u64) -> Event) {
-        let directory = &self.config.session_dir;
-        let path = directory.join(SOCKET_NAME);
-        let Ok(info) = fs::symlink_metadata(&path) else {
-            return;
-        };
-        if !info.file_type().is_socket()
-            || info.uid() != self.config.uid
-            || info.nlink() != 1
-            || info.mode() & 0o7777 != 0o600
-            || PrivateDirectory::open(directory, self.config.uid).is_err()
-        {
-            return;
-        }
-        let Ok(now) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) else {
-            return;
-        };
-        let Ok(bytes) = serde_json::to_vec(&event(now.as_secs())) else {
-            return;
-        };
-        let Ok(sender) = UnixDatagram::unbound() else {
-            return;
-        };
-        if sender.set_nonblocking(true).is_ok() {
-            let _ = sender.send_to(&bytes, path);
-        }
+// Only the observer thread touches the filesystem or the datagram socket.
+// Discard stalled observations rather than replaying them to a later watch.
+fn deliver(directory: &Path, uid: u32, start: Instant, fields: Observation) {
+    let path = directory.join(SOCKET_NAME);
+    let Ok(info) = fs::symlink_metadata(&path) else {
+        return;
+    };
+    if !info.file_type().is_socket()
+        || info.uid() != uid
+        || info.nlink() != 1
+        || info.mode() & 0o7777 != 0o600
+        || PrivateDirectory::open(directory, uid).is_err()
+    {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(&fields) else {
+        return;
+    };
+    let Ok(sender) = UnixDatagram::unbound() else {
+        return;
+    };
+    if sender.set_nonblocking(true).is_ok() && start.elapsed() < Duration::from_secs(1) {
+        let _ = sender.send_to(&bytes, path);
     }
 }

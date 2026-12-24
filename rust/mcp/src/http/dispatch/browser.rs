@@ -232,7 +232,7 @@ impl Endpoint {
                 };
                 if self.uses_account_review(reg, &post)? {
                     let reply = self.account_consent(reg, post, send)?;
-                    return self.send_browser(reply, send);
+                    return send.try_send(reply).map_err(|_| Unavailable);
                 }
                 let submission = post
                     .parse_with_calendar_review(&self.config.issuer, |proof, id| {
@@ -400,17 +400,7 @@ impl Endpoint {
             }
             _ => return Err(NotFound),
         };
-        self.send_browser(reply, send)
-    }
-
-    fn send_browser(&self, mut reply: Reply, send: &Sender<Reply>) -> Result<(), Failure> {
-        let step = reply.extensions_mut().remove::<BrowserStep>();
-        let status = reply.status().as_u16();
-        send.try_send(reply).map_err(|_| Unavailable)?;
-        if let Some(step) = step {
-            self.observe_browser(step, status);
-        }
-        Ok(())
+        send.try_send(reply).map_err(|_| Unavailable)
     }
 
     fn callback(

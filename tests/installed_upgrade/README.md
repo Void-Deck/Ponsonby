@@ -84,6 +84,8 @@ and exercises sign-in, denial, token exchange, rotation and replay for a
 migrated installation. It checks the allowed fields, rejects malformed
 local input and verifies that competing observers cannot displace each
 other. It checks the socket after a signal, the deadline and the event limit.
+It verifies that a failed installation check reports an anonymous refusal
+and that refresh succeeds while a local observer’s receive queue is full.
 
 The last check waits just over ten minutes
 with the reader stopped. After restart it checks the expired tokens,

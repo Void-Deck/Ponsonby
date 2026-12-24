@@ -160,6 +160,7 @@ impl Endpoint {
         site: Site,
         request: Request<Incoming>,
         send: &Sender<Reply>,
+        token: &mut TokenAttempt,
     ) -> Result<(), Failure> {
         self.sessions
             .verify_installation()
@@ -187,19 +188,17 @@ impl Endpoint {
             }
             (Site::Issuer, "/token", &Method::POST) => {
                 let key = self.config.signing_key_pem.as_ref().ok_or(Failure::NotFound)?;
-                let mut attempt = TokenAttempt::default();
-                let result = if uri.query().is_some() {
-                    Err(Failure::Invalid)
-                } else {
-                    self.issuer_request(&parts.headers, body, |request| {
-                        if !reply_open(send) {
-                            return Err(Failure::Unavailable);
-                        }
-                        self.issue(request, key, send, &mut attempt)
-                    })
-                };
-                self.observe_token(attempt, result.as_ref().copied());
-                return result.map(|_| ());
+                if uri.query().is_some() {
+                    return Err(Failure::Invalid);
+                }
+                let response = self.issuer_request(&parts.headers, body, |request| {
+                    if !reply_open(send) {
+                        return Err(Failure::Unavailable);
+                    }
+                    self.issue(request, key, send, token)
+                })?;
+                token.issued(response);
+                return Ok(());
             }
             (Site::Issuer, "/revoke", &Method::POST) => {
                 if uri.query().is_some() {

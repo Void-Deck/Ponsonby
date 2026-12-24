@@ -5,6 +5,7 @@
 from argparse import ArgumentParser
 from collections import Counter
 from contextlib import contextmanager
+import errno
 import json
 import os
 from pathlib import Path
@@ -48,13 +49,15 @@ def parse_lines(output):
         raise RehearsalError("OAuth watch stdout contains invalid JSON") from None
 
 
-def wait_for_lines(output, count):
-    deadline = monotonic() + 10
-    while monotonic() < deadline:
+def wait_for_lines(output, count, *, deadline=None):
+    line_deadline = monotonic() + 10
+    if deadline is not None:
+        line_deadline = min(line_deadline, deadline)
+    while monotonic() < line_deadline:
         if output.read_bytes().count(b"\n") >= count:
             return
         sleep(0.02)
-    raise RehearsalError("OAuth watch did not emit the expected number of lines")
+    raise RehearsalError(f"OAuth watch did not emit {count} lines within the wait limit")
 
 
 def watch_command(stage, root, *seconds):
@@ -197,7 +200,7 @@ def deny_access(reader):
 
 
 def send_untrusted_datagrams(socket_path):
-    untrusted = json.dumps({
+    issued = {
         "utc": int(time()),
         "stage": "token",
         "status": 200,
@@ -206,9 +209,15 @@ def send_untrusted_datagrams(socket_path):
         "scope": "offline_access",
         "issued": "offline_access",
         "outcome": "issued",
-        "untrusted": CANARY,
-    }).encode()
-    payloads = (untrusted, b"\x00\xff" + CANARY.encode(), untrusted[:-1])
+    }
+    untrusted = json.dumps({**issued, "untrusted": CANARY}).encode()
+    impossible_events = (
+        {**issued, "utc": 2**62},
+        {**issued, "status": 999},
+        {**issued, "stage": "consent", "grant": "unknown", "issued": "none"},
+    )
+    payloads = [untrusted, b"\x00\xff" + CANARY.encode(), untrusted[:-1]]
+    payloads.extend(json.dumps(record).encode() for record in impossible_events)
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
         sender.settimeout(2)
         for payload in payloads:
@@ -331,16 +340,48 @@ def expect_original_renewal_and_token_denials(stage, work, root, reader):
             "SIGINT exit left the OAuth watch socket")
 
 
+def expect_installation_verification_outage(stage, work, root, reader):
+    config = root / "config"
+    saved_config = work / "config-during-watch-outage"
+    output = work / "watch-installation-outage.jsonl"
+    expected = [outcome("token", 503, "temporarily_unavailable")]
+    began_at = int(time())
+    with watch(stage, root, output, "120") as process:
+        config.rename(saved_config)
+        try:
+            mc.request(reader.issuer, "GET", "/authorize")
+            mc.request(reader.issuer, "GET", "/token")
+            status, error = ra.token_request(reader, {
+                "grant_type": "refresh_token",
+                "refresh_token": CANARY,
+                "scope": RENEWABLE_SCOPE,
+            })
+            require(status == 503 and error.get("error") == "temporarily_unavailable",
+                    "installation verification outage did not return 503 temporarily_unavailable")
+            require(not ({"access_token", "refresh_token"} & error.keys()),
+                    "installation verification outage returned a token")
+        finally:
+            saved_config.rename(config)
+
+        wait_for_lines(output, len(expected) + 1)
+        process.send_signal(signal.SIGTERM)
+        assert_events(finish_watch(process, output, "stopped"), expected, began_at)
+    assert_oauth_error(*unsupported_grant(reader), "unsupported_grant_type")
+
+
 def expect_outcome_limit(stage, work, root, reader):
     output = work / "watch-limit.jsonl"
     expected = outcome("token", 400, "unsupported_grant_type", scope="omitted")
     began_at = int(time())
     with watch(stage, root, output, "120") as process:
-        for _ in range(129):
+        deadline = monotonic() + 60
+        for count in range(1, 129):
             assert_oauth_error(*unsupported_grant(reader), "unsupported_grant_type")
+            wait_for_lines(output, count + 1, deadline=deadline)
         assert_events(finish_watch(process, output, "limit"), [expected] * 128, began_at)
     require(not os.path.lexists(root / "sessions" / WATCH_SOCKET),
             "outcome limit left the OAuth watch socket")
+    assert_oauth_error(*unsupported_grant(reader), "unsupported_grant_type")
 
 
 def expect_timeout_and_refusals(stage, work, root):
@@ -383,6 +424,67 @@ def expect_timeout_and_refusals(stage, work, root):
     require(not os.path.lexists(socket_path), "timeout left the OAuth watch socket")
 
 
+def datagram_queue_full(sender, address):
+    try:
+        sent = sender.sendto(b"x", address)
+    except OSError as error:
+        if error.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS):
+            return True
+        raise
+    require(sent == 1, "could not send a complete backpressure test datagram")
+    return False
+
+
+def fill_datagram_queue(sender, address):
+    for sent_count in range(4096):
+        if datagram_queue_full(sender, address):
+            require(sent_count > 0, "the diagnostic test socket accepted no datagrams")
+            return
+    raise RehearsalError("the diagnostic test socket queue did not fill")
+
+
+def expect_token_refresh_with_full_watch_queue(root, reader):
+    with patch.object(mc, "SCOPE", RENEWABLE_SCOPE):
+        review = reader.review(mc.HOLDER, first=False)
+    status, session = exchange_code(reader, review, mc.FIELD_SEARCH)
+    require(status == 200, "could not establish renewable access for the backpressure test")
+    ra.require_renewable(session, "original mailbox access before backpressure")
+
+    socket_path = root / "sessions" / WATCH_SOCKET
+    require(not os.path.lexists(socket_path), "the OAuth watch socket was already present")
+    address = os.fspath(socket_path)
+    with (
+        socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sink,
+        socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as filler,
+        socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as probe,
+    ):
+        sink.bind(address)
+        try:
+            socket_path.chmod(0o600)
+            filler.setblocking(False)
+            probe.setblocking(False)
+            fill_datagram_queue(filler, address)
+            # A fresh sender distinguishes a full receive queue from the filler's own buffer.
+            require(datagram_queue_full(probe, address),
+                    "the diagnostic test socket queue still accepted a fresh sender")
+
+            original = session["refresh_token"]
+            began_at = monotonic()
+            try:
+                status, rotated = ra.request_refresh(reader, original)
+            except TimeoutError:
+                raise RehearsalError("OAuth refresh timed out with a full watch queue") from None
+            require(monotonic() - began_at < 9, "OAuth refresh exceeded the nine-second HTTP bound")
+            require(status == 200, "a full watch queue prevented ordinary OAuth refresh")
+            ra.require_renewable(rotated, "original mailbox access under watch backpressure")
+            require(rotated["refresh_token"] != original,
+                    "refresh under watch backpressure returned the spent token")
+            require(datagram_queue_full(probe, address),
+                    "the diagnostic test socket queue did not stay full during OAuth refresh")
+        finally:
+            socket_path.unlink()
+
+
 def exercise(stage, work):
     runtime, reader = mc.install_runtime(work, stage, legacy=True, search=True, read_state=True)
     result = runtime.installed(stage, "enable-multi-mailbox")
@@ -391,8 +493,10 @@ def exercise(stage, work):
     with reader.peers.serve(runtime.relay), runtime.listening(stage):
         expect_oauth_journeys(stage, work, root, reader)
         expect_original_renewal_and_token_denials(stage, work, root, reader)
+        expect_installation_verification_outage(stage, work, root, reader)
         expect_outcome_limit(stage, work, root, reader)
         expect_timeout_and_refusals(stage, work, root)
+        expect_token_refresh_with_full_watch_queue(root, reader)
 
 
 def main():

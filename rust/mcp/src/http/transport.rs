@@ -18,7 +18,11 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 
-use super::{Serving, Site, dispatch::Failure};
+use super::{
+    Serving, Site,
+    diagnostics::{BrowserStep, TokenAttempt},
+    dispatch::Failure,
+};
 use crate::{
     RequestBody,
     request_budget::{self, RequestBudget},
@@ -86,22 +90,40 @@ async fn respond(
     // A queued closure must not retain admission after its connection closes.
     let worker_slot = Arc::downgrade(&slot);
     let worker_budget = budget.clone();
+    // Keep early refusals observable without inspecting credentials or the body.
+    let is_token = matches!(site, Site::Issuer)
+        && request.method() == hyper::Method::POST
+        && request.uri().authority().is_none()
+        && request.uri().path() == "/token";
     let work = tokio::task::spawn_blocking(move || {
-        let _slot = worker_slot.upgrade().ok_or(Failure::Unavailable)?;
-        worker_budget.run(|| {
+        let mut token = TokenAttempt::default();
+        let Some(_slot) = worker_slot.upgrade() else {
+            return (Err(Failure::Unavailable), token);
+        };
+        let result = worker_budget.run(|| {
             if !request_budget::is_active() {
                 return Err(Failure::Unavailable);
             }
-            worker.endpoint.dispatch(site, request, &send)
-        })
+            worker.endpoint.dispatch(site, request, &send, &mut token)
+        });
+        (result, token)
     });
     let _abort_queued = AbortQueuedWorker(work.abort_handle());
-    let result = match work.await {
-        Ok(Ok(())) if budget.active() => receive.try_recv().map_err(|_| Failure::Unavailable),
-        Ok(Err(problem)) => Err(problem),
-        Ok(Ok(())) | Err(_) => Err(Failure::Unavailable),
+    let (result, token) = work
+        .await
+        .unwrap_or((Err(Failure::Unavailable), TokenAttempt::default()));
+    let result = match result {
+        Ok(()) if budget.active() => receive.try_recv().map_err(|_| Failure::Unavailable),
+        Err(problem) => Err(problem),
+        Ok(()) => Err(Failure::Unavailable),
     };
+    if is_token {
+        state.observer.token(token, result.as_ref().err());
+    }
     let mut reply = result.unwrap_or_else(|problem| state.endpoint.failure(problem));
+    if let Some(step) = reply.extensions_mut().remove::<BrowserStep>() {
+        state.observer.browser(step, reply.status().as_u16());
+    }
     reply.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),

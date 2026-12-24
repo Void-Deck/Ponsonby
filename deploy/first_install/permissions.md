@@ -106,7 +106,8 @@ docker compose exec -T ponsonby /opt/ponsonby/ponsonby-stage watch-oauth /var/li
    Note the duration on **Allow access** and the time of approval.
 2. Use a permitted tool once, then use it again after the first ten
    minutes without reconnecting. A client may also refresh earlier.
-3. Check the JSON lines in order. Each `utc` value is Unix time in seconds.
+3. Check the JSON lines in order. Each `utc` value is the local
+   observation time in Unix seconds.
    The watch covers the whole installation. `original` means the original
    enrolled mailbox. `account` covers every other mailbox and all mailboxes
    on new multi-mailbox installations. `unknown` means no verified role
@@ -125,7 +126,10 @@ does not inspect unauthenticated token bodies to classify them. A status
 describes the server’s result. It cannot prove delivery or client storage.
 Only successful browser transitions and handled token requests are
 reported. Missing events are inconclusive if a request never reached
-the handler, the watch ended or the local receiver fell behind.
+the handler, the watch ended or the observer was busy. Ponsonby skips
+observations when it cannot send them immediately. The local service
+account is trusted. Processes with that account’s privileges can also
+write to the socket, so use this watch for troubleshooting only.
 
 The watch accepts 1 to 1200 seconds and ends after at most 128 events.
 The final line reports `timeout`, `limit` or `stopped` (SIGINT or SIGTERM).
