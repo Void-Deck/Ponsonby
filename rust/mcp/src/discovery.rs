@@ -165,7 +165,7 @@ pub fn handle_discovery(
     access: &impl DiscoveryAccess,
     send: impl FnOnce(DiscoveryReply),
 ) -> Result<(), InvalidRequest> {
-    discover(body, protocol, access, send)
+    discover(body, protocol, access, false, send)
 }
 
 pub(crate) enum ToolSet<'a> {
@@ -192,6 +192,7 @@ pub(crate) fn discover(
     body: RequestBody,
     protocol: Option<&str>,
     access: &impl InventoryAccess,
+    events: bool,
     send: impl FnOnce(DiscoveryReply),
 ) -> Result<(), InvalidRequest> {
     let request: Value = serde_json::from_slice(&body.into_bytes()).map_err(|_| InvalidRequest)?;
@@ -206,7 +207,11 @@ pub(crate) fn discover(
     match method {
         "initialize" => {
             let id = request_id(&request["id"]).ok_or(InvalidRequest)?;
-            send(reply(id, initialize(params)?));
+            let mut result = initialize(params)?;
+            if events {
+                result["capabilities"]["events"] = json!({});
+            }
+            send(reply(id, result));
         }
         "notifications/initialized" if request.get("id").is_none() => {
             send(DiscoveryReply::Accepted);

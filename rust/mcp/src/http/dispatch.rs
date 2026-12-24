@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod browser;
+mod events;
+pub(super) use events::Trial;
 mod token;
 pub(super) use browser::Registration;
 
@@ -178,7 +180,7 @@ impl Endpoint {
     }
 
     pub(super) fn dispatch(
-        &self,
+        self: &std::sync::Arc<Self>,
         site: Site,
         request: Request<Incoming>,
         send: &Sender<Reply>,
@@ -315,7 +317,7 @@ impl Endpoint {
     }
 
     fn mcp(
-        &self,
+        self: &std::sync::Arc<Self>,
         headers: &HeaderMap,
         body: Incoming,
         send: &Sender<Reply>,
@@ -385,6 +387,15 @@ impl Endpoint {
         }
         let version = validate_media(headers)?;
         let body = collect(body)?;
+        let route: serde_json::Value =
+            serde_json::from_slice(&body.0).map_err(|_| Failure::Invalid)?;
+        if route["method"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("events/"))
+        {
+            let owner = events::Owner::new(access.claims(), principal, &subject, &session);
+            return self.events(&session, owner, route, version, send);
+        }
         let target;
         let account_calendar;
         let calendar = match &account {
@@ -413,8 +424,6 @@ impl Endpoint {
         };
         // The low-level tool handler accepts transport extensions. The
         // direct HTTP profile checks the closed envelope before dispatch.
-        let route: serde_json::Value =
-            serde_json::from_slice(&body.0).map_err(|_| Failure::Invalid)?;
         let tool_call = route["method"] == "tools/call";
         let enqueued = std::cell::Cell::new(None::<(i64, Bytes)>);
         let take_success = || {
@@ -518,20 +527,26 @@ impl Endpoint {
                     .map_err(|_| Failure::Invalid),
             }
         } else {
-            discover(body, version, &search, |result| {
-                let reply = match result {
-                    DiscoveryReply::Json(bytes) => json_bytes(bytes),
-                    DiscoveryReply::Accepted => {
-                        let mut reply = Response::new(Full::default());
-                        *reply.status_mut() = Status::ACCEPTED;
-                        reply
+            discover(
+                body,
+                version,
+                &search,
+                route["method"] == "initialize" && self.trial.available(),
+                |result| {
+                    let reply = match result {
+                        DiscoveryReply::Json(bytes) => json_bytes(bytes),
+                        DiscoveryReply::Accepted => {
+                            let mut reply = Response::new(Full::default());
+                            *reply.status_mut() = Status::ACCEPTED;
+                            reply
+                        }
+                        DiscoveryReply::Unauthorized => self.failure(Failure::Unauthorized),
+                    };
+                    if reply_open(send) {
+                        let _ = send.try_send(reply);
                     }
-                    DiscoveryReply::Unauthorized => self.failure(Failure::Unauthorized),
-                };
-                if reply_open(send) {
-                    let _ = send.try_send(reply);
-                }
-            })
+                },
+            )
             .map_err(|_| Failure::Invalid)
         }
     }

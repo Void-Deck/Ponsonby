@@ -2,6 +2,7 @@
 
 //! Run one role of the private Rust application.
 
+mod event_trial;
 mod mail_link;
 mod owner;
 mod settings;
@@ -199,6 +200,7 @@ enum Service {
     VerifyServerInstall(Vec<OsString>),
     Reader(Launch),
     Provider(PathBuf),
+    EventTrial(PathBuf),
     WatchOAuth { root: PathBuf, duration: Duration },
 }
 
@@ -232,6 +234,15 @@ async fn run_service(service: Service) -> Result<(), &'static str> {
         Service::WatchOAuth { root, duration } => {
             let uid = settings::current_uid().ok_or("Reader identity is unavailable.")?;
             watch_oauth(&root, uid, duration, shutdown()?).await
+        }
+        Service::EventTrial(dir) => {
+            let uid = settings::current_uid().ok_or("Trial identity is unavailable.")?;
+            tokio::select! {
+                biased;
+                _ = shutdown()? => Ok(()),
+                result = timeout(Duration::from_secs(1200), event_trial::run(dir, uid)) =>
+                    result.map_err(|_| "The event trial timed out.")?,
+            }
         }
         Service::Provider(path) => {
             let uid = settings::current_uid().ok_or("Mailcow link identity is unavailable.")?;
@@ -270,6 +281,11 @@ fn run() -> Result<(), &'static str> {
         Some(mode) if mode == "owner-installed" => return owner::installed(args),
         Some(mode) if mode == "owner" => return owner::run(args),
         Some(mode) if mode == "serve" => Launch::read(args).map(Service::Reader),
+        Some(mode) if mode == "event-trial" => args
+            .next()
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute() && args.next().is_none())
+            .map(Service::EventTrial),
         Some(mode) if mode == "watch-oauth" => watch_arguments(args),
         Some(mode) if mode == "mail-link" => {
             ponsonby_mcp::socket_proxy::target_path(args).map(Service::Provider)
@@ -285,7 +301,7 @@ fn run() -> Result<(), &'static str> {
             Service::Upgrade(_) => owner::UPGRADE_REFUSED,
             Service::VerifyServerInstall(_) => owner::SERVER_INSTALL_REFUSED,
             Service::WatchOAuth { .. } => "The private OAuth watch could not start.",
-            Service::Reader(_) | Service::Provider(_) => {
+            Service::Reader(_) | Service::Provider(_) | Service::EventTrial(_) => {
                 "The private service runtime could not start."
             }
         })?;

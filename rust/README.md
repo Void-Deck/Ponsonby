@@ -40,6 +40,24 @@ to a temporary local watch. See `mcp/src/http/diagnostics.rs` for the
 event vocabulary and `mcp/src/http/diagnostics/watch.rs` for the receiver.
 The observer does not read the session database.
 
+## Test event delivery
+
+The [one-event trial](../deploy/event-trial.md) is off by default. The HTTP
+adapter checks the subscription and the installed session. A temporary
+`ponsonby-stage event-trial` process handles the signed callback.
+
+From this directory after the release build, exercise the installed reader
+against a fictional local sender with two disposable accounts.
+
+```sh
+python3 -I -B ../tests/installed_upgrade/event_trial.py \
+  --candidate "$PWD/target/release/ponsonby-stage" --scratch-root "$(cd /tmp && pwd -P)"
+```
+
+Run `cargo test --frozen --release --bin ponsonby-stage` for the sender
+and signature checks. These tests never contact ChatGPT. Only the hosted
+test can establish whether an idle assistant receives a receipt.
+
 ## Dependency review
 
 Keep the reviewed toolchain, dependency versions and lockfile together.

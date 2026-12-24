@@ -8,6 +8,7 @@ pub use calendar::account::initialize_account_calendar_storage;
 pub mod diagnostics;
 mod dispatch;
 mod installed;
+pub mod trial_callback;
 pub use installed::{
     InstalledReader, InstalledRoute, MailcowCheck, enable_multi_mailbox, inspect_installed,
     revoke_installed, verify_mailcow, verify_upgrade,
@@ -93,6 +94,7 @@ struct Endpoint {
     calendar_picker: bool,
     grants: GrantStore,
     sessions: SessionLedger,
+    trial: dispatch::Trial,
     issuer_writer: std::sync::Mutex<()>,
     challenge: HeaderValue,
     expired_challenge: HeaderValue,
@@ -225,6 +227,7 @@ impl Endpoint {
             calendar_picker,
             grants,
             sessions,
+            trial: dispatch::Trial::default(),
             issuer_writer: std::sync::Mutex::new(()),
             challenge,
             expired_challenge,
@@ -313,7 +316,7 @@ pub struct Listeners {
 
 struct Serving {
     observer: diagnostics::Observer,
-    endpoint: Endpoint,
+    endpoint: Arc<Endpoint>,
     // The listener lifetime ends on EOF. Its leases must also cover accepted
     // requests whose blocking workers can outlive their HTTP connections.
     _leases: Option<[Arc<socket::Mount>; 2]>,
@@ -411,7 +414,7 @@ impl Listeners {
     ) -> std::io::Result<()> {
         let state = Arc::new(Serving {
             observer: diagnostics::Observer::start(&self.endpoint.config),
-            endpoint: self.endpoint,
+            endpoint: Arc::new(self.endpoint),
             _active: active,
             _leases: match &self.pair {
                 Pair::Loopback { .. } => None,
