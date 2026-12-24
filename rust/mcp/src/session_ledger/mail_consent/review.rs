@@ -19,8 +19,11 @@ use super::{
 };
 use crate::{
     authorization::consent::MailChoice,
-    inbox_grants::{InboxGrants, SearchField},
-    session_ledger::{calendar_consent::CalendarPermissions, pending, sha256_hex},
+    inbox_grants::{InboxGrants, InboxReads, SearchField},
+    session_ledger::{
+        accounts::CalendarDeletionHistory, calendar_consent::CalendarPermissions, pending,
+        sha256_hex,
+    },
 };
 
 #[derive(Deserialize, Serialize)]
@@ -188,6 +191,8 @@ impl VerifiedMail {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::session_ledger) struct BrowserMail {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    inbox_limits: Vec<Object<super::SessionReads>>,
     revision: String,
     folders: Vec<MailFolder>,
     epoch: String,
@@ -214,6 +219,8 @@ pub(in crate::session_ledger) struct BrowserMail {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::session_ledger) struct PendingMail {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inbox: Option<InboxReads>,
     pub(in crate::session_ledger) code: String,
     pub(in crate::session_ledger) scope: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -230,6 +237,7 @@ pub(in crate::session_ledger) struct PendingMail {
 }
 
 pub(crate) struct MailReview {
+    pub(crate) inbox: InboxReads,
     pub(in crate::session_ledger) offer: MailOffer,
     pub(crate) folders: Vec<MailFolder>,
     pub(crate) unavailable_folders: usize,
@@ -298,6 +306,7 @@ impl SavedMail {
                     return None;
                 }
                 Some(PendingMail {
+                    inbox: pending.inbox.map(|Object(reads)| reads),
                     code: pending.code,
                     scope: pending.scope,
                     draft: pending.draft.map(|Object(draft)| draft),
@@ -311,6 +320,7 @@ impl SavedMail {
             None => None,
         };
         Some(BrowserMail {
+            inbox_limits: self.inbox_limits,
             revision: self.revision,
             folders,
             review_id: self.review_id.unwrap_or_else(|| self.epoch.clone()),
@@ -383,6 +393,7 @@ impl BrowserMail {
 
     pub(in crate::session_ledger) fn permits_baseline_sign_in(&self, grants: &InboxGrants) -> bool {
         !grants.can_search()
+            && self.inbox_limits.is_empty()
             && self.folders.is_empty()
             && self.selected.is_empty()
             && self.pending.is_none()
@@ -464,6 +475,7 @@ impl BrowserMail {
             eligible.push("INBOX".to_owned());
         }
         Ok(MailReview {
+            inbox: InboxReads::default(),
             unavailable_folders: self.folders.len() - folders.len(),
             folders,
             selected: if has_current_rights {
@@ -516,6 +528,13 @@ impl BrowserMail {
         if scope != revision || self.blocks_mail(session) || self.epoch.is_empty() {
             return;
         }
+        review.inbox = self
+            .inbox_limits
+            .iter()
+            .find(|limit| limit.0.session == session)
+            .map_or(InboxReads::offered(grants), |limit| {
+                limit.0.reads.0.intersect(InboxReads::offered(grants))
+            });
         review.selected = self
             .selected
             .iter()
@@ -549,6 +568,7 @@ impl BrowserMail {
                     .as_ref()
                     .filter(|grant| {
                         !self.suggestions_withdrawn()
+                            && !self.epoch.is_empty()
                             && self
                                 .session_binding()
                                 .is_some_and(|(_, scope)| scope == revision)
@@ -561,15 +581,14 @@ impl BrowserMail {
                     .map_or_else(CalendarPermissions::default, |grant| {
                         grant.permissions().retained(evidence.ceiling)
                     });
+                let (selected, previously_approved_deletion) =
+                    CalendarDeletionHistory::separate_from(selected);
                 ReviewedCalendar {
                     id: id.clone(),
                     name: evidence.name.clone(),
                     ceiling: evidence.ceiling,
-                    selected: CalendarPermissions {
-                        delete: false,
-                        task_delete: false,
-                        ..selected
-                    },
+                    selected,
+                    previously_approved_deletion,
                     preselected: false,
                 }
             })
@@ -861,6 +880,7 @@ impl BrowserMail {
         self.has_mark_permission =
             (current.has_mark_permission && requests_mark_permission).then_some(true);
         self.pending = Some(PendingMail {
+            inbox: None,
             code,
             draft,
             scope: revision.to_owned(),
@@ -870,6 +890,56 @@ impl BrowserMail {
             calendar_only: None,
             calendar: None,
         });
+        Ok(())
+    }
+
+    pub(in crate::session_ledger) fn accepts_inbox(
+        &self,
+        reads: Option<InboxReads>,
+        grants: &InboxGrants,
+        choices: &BTreeMap<String, MailChoice>,
+        mark: bool,
+    ) -> bool {
+        // Older reviews bundled listing and body access. Never allow a
+        // legacy submission to undo an explicit per-session restriction.
+        let Some(reads) = reads else {
+            return self.inbox_limits.is_empty();
+        };
+        let search = choices.get("INBOX").copied().unwrap_or(MailChoice::Off);
+        reads == reads.intersect(InboxReads::offered(grants))
+            && (reads.list || (!mark && search == MailChoice::Off))
+            && (reads.body || search != MailChoice::Full)
+    }
+
+    pub(in crate::session_ledger) fn confirm_inbox(
+        &mut self,
+        db: &Transaction<'_>,
+        now: i64,
+        requested: InboxReads,
+    ) -> Result<(), LedgerUnavailable> {
+        // Apply withdrawals when the holder approves. Only the exchanged code
+        // can give the new session more than any of its predecessors.
+        let mut limits = Vec::new();
+        let mut sessions = self.live_sessions(db, now)?;
+        // An expired approval can still supply defaults until the next exchange.
+        if let Some(prior) = &self.session
+            && !sessions.contains(prior)
+        {
+            sessions.push(prior.clone());
+        }
+        for id in sessions {
+            let reads = self
+                .inbox_limits
+                .iter()
+                .find(|limit| limit.0.session == id)
+                .map_or(requested, |limit| limit.0.reads.0.intersect(requested));
+            limits.push(Object(super::SessionReads {
+                session: id,
+                reads: Object(reads),
+            }));
+        }
+        self.inbox_limits = limits;
+        self.pending.as_mut().ok_or(LedgerUnavailable)?.inbox = Some(requested);
         Ok(())
     }
 
@@ -888,6 +958,15 @@ impl BrowserMail {
                 .filter(|prior| prior != session)
                 .collect();
             self.mail_blocked_sessions = (!blocked.is_empty()).then_some(blocked);
+        }
+        if let Some(reads) = pending.inbox {
+            let live = self.live_sessions(db, now)?;
+            self.inbox_limits
+                .retain(|limit| live.contains(&limit.0.session));
+            self.inbox_limits.push(Object(super::SessionReads {
+                session: session.to_owned(),
+                reads: Object(reads),
+            }));
         }
         self.is_calendar_only = pending.calendar_only.or(self.is_calendar_only);
         self.calendar = pending.calendar;

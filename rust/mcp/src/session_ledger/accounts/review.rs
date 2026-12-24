@@ -197,11 +197,11 @@ impl Connection<'_> {
                 token: &cookie,
             };
             let csrf = next.csrf()?;
-            let suggestions = if prepared.password.is_none() {
-                let binding = self.suggestion_binding()?;
-                account
-                    .filter(|account| account.credential.draft_history == checked.draft_history)
-                    .and_then(|account| account.take_suggestions(&binding))
+            let suggestions = if let Some(account) = account.filter(|account| {
+                prepared.password.is_none()
+                    && account.credential.draft_history == checked.draft_history
+            }) {
+                self.account_review_suggestions(db, &keys, account, &prepared.calendars)?
             } else {
                 None
             };

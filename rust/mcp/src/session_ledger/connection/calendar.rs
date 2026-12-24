@@ -427,6 +427,7 @@ impl Connection<'_> {
                 next.offer
                     .review_selection(&choices, selected.map(|(_, id)| id.as_str()));
                 next.show_edits(&edits.folders, edits.read_state);
+                next.inbox = edits.inbox.unwrap_or_default();
                 let Some(cookie) = self.rotate_picker_review(
                     db,
                     proof,

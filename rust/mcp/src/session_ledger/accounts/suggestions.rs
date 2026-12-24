@@ -63,6 +63,37 @@ impl MailSuggestions {
 pub(crate) struct CalendarSuggestion {
     pub(crate) offer: String,
     pub(crate) permissions: CalendarPermissions,
+    #[serde(default, skip_serializing_if = "CalendarDeletionHistory::is_empty")]
+    pub(crate) previously_approved_deletion: CalendarDeletionHistory,
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CalendarDeletionHistory {
+    pub(crate) appointments: bool,
+    pub(crate) tasks: bool,
+}
+
+impl CalendarDeletionHistory {
+    pub(in crate::session_ledger) fn separate_from(
+        permissions: CalendarPermissions,
+    ) -> (CalendarPermissions, Self) {
+        (
+            CalendarPermissions {
+                delete: false,
+                task_delete: false,
+                ..permissions
+            },
+            Self {
+                appointments: permissions.delete,
+                tasks: permissions.task_delete,
+            },
+        )
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.appointments && !self.tasks
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -104,13 +135,14 @@ impl PermissionSuggestions {
         let calendar = evidence
             .and_then(|e| e.calendar_offer.as_ref())
             .zip(permissions.calendar.selected.as_ref())
-            .map(|(offer, selected)| CalendarSuggestion {
-                offer: offer.clone(),
-                permissions: CalendarPermissions {
-                    delete: false,
-                    task_delete: false,
-                    ..selected.permissions
-                },
+            .map(|(offer, selected)| {
+                let (permissions, previously_approved_deletion) =
+                    CalendarDeletionHistory::separate_from(selected.permissions);
+                CalendarSuggestion {
+                    offer: offer.clone(),
+                    permissions,
+                    previously_approved_deletion,
+                }
             });
         Ok(Self {
             binding,
@@ -152,6 +184,35 @@ impl Connection<'_> {
             self.client.issuer.issuer,
             self.client.redirect_uri,
         ])
+    }
+
+    pub(super) fn account_review_suggestions(
+        &self,
+        db: &Transaction<'_>,
+        keys: &AccountKeys,
+        account: Account,
+        offered_calendars: &[String],
+    ) -> Result<Option<PermissionSuggestions>, LedgerUnavailable> {
+        let subject = account.subject.clone();
+        let binding = self.suggestion_binding()?;
+        let Some(mut suggestions) = account.take_suggestions(&binding) else {
+            return Ok(None);
+        };
+        suggestions.calendar = suggestions
+            .calendar
+            .filter(|calendar| offered_calendars.contains(&calendar.offer));
+        if let Some(calendar) = &mut suggestions.calendar
+            && calendar.previously_approved_deletion.is_empty()
+        {
+            calendar.previously_approved_deletion = self.prior_account_calendar_deletion(
+                db,
+                keys,
+                &subject,
+                &suggestions.session,
+                calendar.permissions,
+            )?;
+        }
+        Ok(Some(suggestions))
     }
 }
 

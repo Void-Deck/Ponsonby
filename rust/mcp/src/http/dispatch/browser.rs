@@ -258,6 +258,7 @@ impl Endpoint {
                     Action::Deny => Decision::Deny,
                     Action::Allow(c) if self.calendar_picker && c.tasks == TaskIntent::None => {
                         Decision::Allow {
+                            inbox: c.inbox,
                             requests_mark_permission: c.read_state,
                             choices: &c.folders,
                             draft: c.draft_folder.as_deref(),
@@ -277,6 +278,7 @@ impl Endpoint {
                             && c.rights == Default::default() =>
                     {
                         Decision::Allow {
+                            inbox: c.inbox,
                             requests_mark_permission: c.read_state,
                             choices: &c.folders,
                             draft: c.draft_folder.as_deref(),
@@ -319,6 +321,7 @@ impl Endpoint {
                 let draft = match &decision {
                     Decision::Allow {
                         draft: Some(id),
+                        inbox,
                         calendar: selection,
                         choices,
                         requests_mark_permission,
@@ -329,7 +332,7 @@ impl Endpoint {
                             id,
                             *selection,
                             &calendar,
-                            asks_for_mail(choices, *requests_mark_permission),
+                            inbox.is_some() || asks_for_mail(choices, *requests_mark_permission),
                         )
                     })?,
                     _ => None,

@@ -58,10 +58,11 @@ stage="$PWD/rust/target/release/ponsonby-stage"
 python3 -I -B tests/installed_upgrade/remember_choices.py --candidate "$stage" --scratch-root /tmp
 python3 -I -B tests/installed_upgrade/renewable_access.py --candidate "$stage" --scratch-root /tmp
 python3 -I -B tests/installed_upgrade/reconnect_forms.py --candidate "$stage" --scratch-root /tmp
+python3 -I -B tests/installed_upgrade/unified_consent.py --candidate "$stage" --scratch-root /tmp
 python3 -I -B tests/installed_upgrade/expiry_choices.py --candidate "$stage" --scratch-root /tmp
 ```
 
-The first three checks run in CI. They exercise separate mailbox approvals,
+The first four checks run in CI. They exercise separate mailbox approvals,
 declined and unfinished reviews, provider eligibility, revocation, discovery
 and refresh token rotation.
 
@@ -70,6 +71,12 @@ It submits the displayed choices after a restart, then changes just one
 search setting. It checks what each mailbox can do through MCP, including
 which provider received a fictional draft. This checks the form submission
 and the service response. It cannot check layout or browser interaction.
+
+`unified_consent.py` compares the migrated original mailbox with an
+additional mailbox. It verifies that narrowing and later restoring inbox
+access leaves older sessions restricted through restart and renewal. It
+also checks both permanent deletion reminders on an additional mailbox,
+including the tools available after each approval.
 
 The last check waits just over ten minutes
 with the reader stopped. After restart it checks the expired tokens,
