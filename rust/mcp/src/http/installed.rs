@@ -133,6 +133,7 @@ impl InstalledReader {
         let (settings, files) = configured_reader(root, uid, trust(pem)?, enrollment)?;
         let calendar = calendar_setup(root, &settings)?;
         let mut endpoint = Endpoint::open(settings, now)?;
+        endpoint.trial = super::dispatch::Trial::configured(uid);
         if endpoint.sessions.accepts_accounts() {
             endpoint.account_calendar_setup =
                 AccountSetup::installed(root, &endpoint.config, calendar.as_ref()).ok()?;

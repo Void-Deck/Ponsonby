@@ -434,6 +434,16 @@ impl Request<'_> {
 }
 
 impl<'a> StoredSession<'a> {
+    pub(crate) fn event_identity(&self) -> (&str, &str) {
+        (&self.session_id, &self.request_revision)
+    }
+
+    /// The caller may synchronously enqueue a local decision under the
+    /// grant and session locks. Never wait for a socket under those locks.
+    pub(crate) fn with_event_access<T>(&self, release: impl FnOnce() -> T) -> Option<T> {
+        self.with_decision(|decision| decision.map(|_| release()))
+    }
+
     pub(crate) fn track_tool_calls(
         mut self,
         writer: &'a std::sync::Mutex<()>,

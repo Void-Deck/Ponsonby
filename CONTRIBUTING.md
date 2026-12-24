@@ -9,6 +9,14 @@ Keep personal information out of issues, fixtures and logs. This includes
 addresses, message text, task names, event locations, tokens and authorization
 links. Follow `SECURITY.md` for anything that could expose someone’s data.
 
+## Track changes
+
+Use a GitHub issue for each feature or fix. Describe the expected result
+and how to verify it. Link the implementation PR with `Closes #123` when
+merging it completes the issue. Use `Related to #123` for partial work.
+Leave the broader issue open until its remaining checks pass. Follow the
+private reporting process in `SECURITY.md` for suspected vulnerabilities.
+
 ## Before submitting
 
 Run the build and both test commands in `README.md`. From `rust/`, also run
