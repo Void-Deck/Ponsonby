@@ -109,20 +109,66 @@ class ConsentText(HTMLParser):
         super().__init__()
         self.parts = []
         self.hidden_section = False
+        self.label = None
+        self.labels = []
+        self.wrapping_renewal_label = None
+        self.renewal_id = None
         self.feed(page.decode("utf-8"))
         self.close()
 
     def handle_starttag(self, tag, attributes):
         if tag in {"script", "style"}:
             self.hidden_section = True
+        if tag == "label":
+            self.label = []
+            self.labels.append((dict(attributes).get("for"), self.label))
+        if tag == "input":
+            attrs = dict(attributes)
+            if attrs.get("type") == "checkbox" and attrs.get("name") == "renew":
+                self.renewal_id = attrs.get("id")
+                self.wrapping_renewal_label = self.label
 
     def handle_endtag(self, tag):
         if tag in {"script", "style"}:
             self.hidden_section = False
+        if tag == "label":
+            self.label = None
 
     def handle_data(self, text):
         if not self.hidden_section:
             self.parts.append(text)
+            if self.label is not None:
+                self.label.append(text)
+
+    def renewal_labels(self):
+        for target, parts in self.labels:
+            if ((target is None and parts is self.wrapping_renewal_label)
+                    or (self.renewal_id and target == self.renewal_id)):
+                yield " ".join("".join(parts).split()).casefold()
+
+
+def require_renewal_disclosure(text):
+    successful_call = r"successful (?:mcp )?tool calls?"
+    idle_period = rf"30[ -]days? (?:of inactivity|without (?:a |any )?{successful_call})"
+    require(
+        re.search(rf"\b(?:ends?|expires?|stops?)\b[^.!?]*\b{idle_period}\b", text),
+        "Consent must disclose that renewal ends after 30 days of inactivity",
+    )
+    require(
+        re.search(
+            rf"\b{successful_call} (?:will )?(?:resets?|restarts?|starts? a new)\b",
+            text,
+        ),
+        "Consent must disclose that a successful tool call restarts the inactivity period",
+    )
+    require(
+        re.search(
+            r"\b(?:automatic (?:token )?renewals?|automatically renewing (?:tokens?|access)) "
+            r"(?:alone )?(?:never|does not|do not|doesn['’]t|don['’]t) (?:counts?|resets?|restarts?)\b",
+            text,
+        ),
+        "Consent must disclose that automatic token renewal does not count as activity",
+    )
 
 
 def review_scope(reader, scope, *, first):
@@ -141,14 +187,13 @@ def review_scope(reader, scope, *, first):
         review = reader.review(mc.BOB, first=first)
 
     require(callback_page is not None, "Browser consent page was not observed")
-    text = " ".join(ConsentText(callback_page).parts).casefold()
-    shows_family_lifetime = re.search(r"\b30[\s-]+days?\b", text) is not None
-    if OFFLINE in scope.split():
-        require(shows_family_lifetime, "Renewable consent omitted the 30-day disclosure")
-    else:
+    consent = ConsentText(callback_page)
+    text = " ".join(" ".join(consent.parts).split()).casefold()
+    require_renewal_disclosure(text)
+    if OFFLINE not in scope.split():
         require(
-            "keep this mailbox connected for up to 30 days" in " ".join(text.split()),
-            "Interactive consent omitted the optional 30-day disclosure",
+            "keep this mailbox connected" in consent.renewal_labels(),
+            "Interactive consent omitted the Keep this mailbox connected checkbox label",
         )
         require(re.search(r"\b10[\s-]+minutes?\b", text), "Interactive consent omitted the 10-minute disclosure")
     return review

@@ -83,22 +83,28 @@ Access tokens last **10 minutes** at most. Check the connection length
 on **Allow access** for each mailbox.
 
 - If the app asks for `ponsonby.inbox.interactive` alone, leave **Keep this
-  mailbox connected for up to 30 days** unchecked for a single ten-minute
-  connection. Select it to let the app renew the same access while you’re
-  away. This choice starts unchecked on every review, including after a
-  folder or calendar check. Make your choice on the final review.
-- If the app also asks for `offline_access`, **Allow access** already
-  includes renewal for up to 30 days. Choose **Deny** if you do not want
-  that connection.
+  mailbox connected** unchecked for a single ten-minute connection. Select
+  it to let the app renew the same access while you’re away. This choice
+  starts unchecked on every review, including after a folder or calendar
+  check. Make your choice on the final review.
+- If the app also asks for `offline_access`, **Allow access** includes
+  renewal. Choose **Deny** if you do not want that connection.
 
-The 30 days start when you approve. Each renewal replaces the refresh
-token and keeps the original deadline, mailbox, OAuth scope and permission
-limits. Reusing an old refresh token can end the connection. Renewal
-depends on the app storing and using its refresh token. You may still
-need to sign in again if it does not.
+Renewal ends after **30 days without a successful tool call**. The first
+period starts when you approve. A successful MCP tool call, including one
+the app makes in the background, starts a fresh 30 days for that connection
+alone. For example, a search on day 20 moves the deadline to day 50.
+Listing the available tools, failed calls and automatic token refreshes
+leave the deadline unchanged. At the deadline, sign in and approve again.
 
-Upgrading cannot add renewal to an existing session. Reconnect each
-mailbox once to make a new choice. A new ten-minute approval does not
+Each refresh replaces the refresh token and keeps the mailbox, OAuth
+scope and permissions. The app must store and use the refresh token.
+Revocation, reuse of a spent token or reaching the server’s credential
+limits can require an earlier sign-in.
+
+An upgrade preserves existing sessions and their original deadlines.
+Restart an unfinished sign-in after upgrading. Reconnect each mailbox
+once to choose the new lifetime. A new ten-minute approval does not
 cancel a previous renewable session. Revoke the previous refresh token
 to end that session.
 

@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use scraper::Selector;
+use scraper::{ElementRef, Html, Selector};
 use serde_json::Value;
 use tokio::task::LocalSet;
 
@@ -19,6 +19,9 @@ use super::{
     LISTING_AND_BODY, Session, allow_fields, assert_body, assert_no_code, assert_no_passwords,
     assert_revoked, assert_tools, assert_unavailable, list, open, post_review, refresh, revoke,
 };
+
+#[path = "inactivity.rs"]
+mod inactivity;
 
 const INTERACTIVE: &str = "ponsonby.inbox.interactive";
 const METADATA: &str = "\"https://reader.example.test/.well-known/oauth-protected-resource/mcp\"";
@@ -158,7 +161,7 @@ async fn journey_interactive_renewal_keeps_migrated_and_added_mailboxes_isolated
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn journey_interactive_renewal_is_opt_in_and_ends_at_each_consent_deadline() {
+async fn journey_interactive_renewal_is_opt_in_and_idle_sessions_expire_from_consent() {
     const BOB_APPROVAL: i64 = 10;
     const EXCHANGE_DELAY: i64 = 3;
     static TIME: AtomicI64 = AtomicI64::new(EPOCH);
@@ -249,21 +252,49 @@ async fn upgraded_installation(clock: fn() -> Option<i64>) -> BrowserFixture {
 async fn interactive_review(fixture: &BrowserFixture, mailbox: Mailbox, proof: u8) -> Review {
     let (review, document) =
         verified_profile_with_scope(fixture, proof, mailbox.account().mailbox, INTERACTIVE).await;
-    let controls = Selector::parse("[name=renew]").expect("renewal selector");
-    let mut controls = document.select(&controls);
+    let renewal = Selector::parse("[name=renew]").expect("renewal selector");
+    let mut controls = document.select(&renewal);
     let control = controls.next().expect("interactive review offers renewal");
     assert!(controls.next().is_none(), "one renewal control");
-    let control = control.value();
-    assert_eq!(control.name(), "input");
-    assert_eq!(control.attr("type"), Some("checkbox"));
-    assert_eq!(control.attr("value"), Some("on"));
-    assert!(control.attr("disabled").is_none());
-    assert!(control.attr("checked").is_none());
-    let text = document.root_element().text().collect::<Vec<_>>().join(" ");
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(text.contains("10 minutes"), "disclose the short lifetime");
-    assert!(text.contains("30 days"), "disclose the renewal limit");
+    let field = control.value();
+    assert_eq!(field.name(), "input");
+    assert_eq!(field.attr("type"), Some("checkbox"));
+    assert_eq!(field.attr("value"), Some("on"));
+    assert!(field.attr("disabled").is_none());
+    assert!(field.attr("checked").is_none());
+    let label = Selector::parse("label").expect("label selector");
+    assert!(
+        document.select(&label).any(|label| {
+            let refers_to_field = field
+                .id()
+                .is_some_and(|id| label.value().attr("for") == Some(id));
+            let wraps_field = label.select(&renewal).next().is_some();
+            (refers_to_field || wraps_field)
+                && visible_text(label).contains("Keep this mailbox connected")
+        }),
+        "the checkbox must have the connection label"
+    );
+    assert!(
+        visible_text(document.root_element()).contains("10 minutes"),
+        "disclose the short lifetime"
+    );
+    assert_inactivity_disclosure(&document);
     review
+}
+
+fn assert_inactivity_disclosure(document: &Html) {
+    assert!(
+        visible_text(document.root_element()).contains("30 days without a successful tool call"),
+        "disclose the event and period that determine when renewal ends"
+    );
+}
+
+fn visible_text(element: ElementRef<'_>) -> String {
+    element
+        .text()
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 async fn approve(

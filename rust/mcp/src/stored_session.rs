@@ -50,6 +50,7 @@ pub struct VerifiedAccess<'a> {
 /// A comparison point for this request. It cannot authorize a read by itself.
 pub struct StoredSession<'a> {
     request: Request<'a>,
+    rolling: bool,
     session_id: String,
     request_revision: String,
     authorization_revision: String,
@@ -58,6 +59,7 @@ pub struct StoredSession<'a> {
 }
 
 struct Decision<'a> {
+    rolling: bool,
     grant: SessionGrant<'a>,
     authorization_revision: &'a str,
     operator_revision: &'a str,
@@ -124,18 +126,26 @@ impl<'a> StoredInbox<'a> {
             access,
             current_time,
         };
-        let (session_id, request_revision, authorization_revision, operator_revision, folders) =
-            request.inspect(|decision| {
-                Some((
-                    decision.grant.identity.session_id.to_owned(),
-                    decision.grant.revision.to_owned(),
-                    decision.authorization_revision.to_owned(),
-                    decision.operator_revision.to_owned(),
-                    decision.folders,
-                ))
-            })?;
+        let (
+            session_id,
+            request_revision,
+            authorization_revision,
+            operator_revision,
+            folders,
+            rolling,
+        ) = request.inspect(|decision| {
+            Some((
+                decision.grant.identity.session_id.to_owned(),
+                decision.grant.revision.to_owned(),
+                decision.authorization_revision.to_owned(),
+                decision.operator_revision.to_owned(),
+                decision.folders,
+                decision.rolling,
+            ))
+        })?;
         Some(StoredSession {
             request,
+            rolling,
             session_id,
             request_revision,
             authorization_revision,
@@ -221,6 +231,7 @@ impl Request<'_> {
                                     consent_calendar: rights.calendar.choice(),
                                     drafts: None,
                                     session_grant: &authorization,
+                                    rolling: account.rolling,
                                     session_expires_at: self.access.expires,
                                     has_exchanged_consent: true,
                                     is_mail_blocked: false,
@@ -279,6 +290,7 @@ impl Request<'_> {
                                     }
                                 },
                                 session_grant: &session.grant_hash,
+                                rolling: session.rolling,
                                 session_expires_at: session.session_expires_at,
                                 has_exchanged_consent: choices.is_exchanged,
                                 is_mail_blocked: matches!(consent, InboxConsent::Blocked { .. }),
@@ -398,6 +410,39 @@ impl Request<'_> {
 }
 
 impl StoredSession<'_> {
+    pub(crate) fn uses_inactivity_timeout(&self) -> bool {
+        self.rolling
+    }
+
+    /// Called after the tool releases its read locks. A failed update leaves
+    /// the old deadline intact. Never turn a completed mutation into a retry.
+    pub(crate) fn record_tool_call(&self, completed_at: i64) {
+        let request = &self.request;
+        let inbox = &request.inbox;
+        let _ = inbox.grants.with_current_record(|snapshot, _| {
+            if !self.rolling || snapshot.revision != self.operator_revision {
+                return Ok(());
+            }
+            let activity = crate::session_ledger::ToolActivity {
+                session_id: &self.session_id,
+                access_id: request.access.access_id,
+                revision: snapshot.revision,
+                completed_at,
+            };
+            match request.principal {
+                Principal::Holder => inbox
+                    .sessions
+                    .record_holder_call(activity, || request.now()),
+                Principal::Account => inbox.sessions.record_account_call(
+                    activity,
+                    inbox.mail_key,
+                    inbox.scope.owner_id,
+                    || request.now(),
+                ),
+            }
+        });
+    }
+
     pub(crate) fn existing_calendar_target(&self) -> Option<(String, String)> {
         self.with_decision(|decision| {
             let choice = decision?.calendar.filter(|choice| !choice.combined)?;

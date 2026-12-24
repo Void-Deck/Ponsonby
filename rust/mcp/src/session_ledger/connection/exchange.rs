@@ -29,12 +29,11 @@ pub(in crate::session_ledger) struct ApprovedCode {
     pub(in crate::session_ledger) scope: &'static str,
 }
 
-// Preserve the legacy PKCE binding for ordinary interactive and explicit
-// offline requests. Only a fresh opt-in creates this distinct binding. Include
-// the random code itself so two approvals cannot exchange their durations
-// even if the client reuses a challenge. The stored OAuth scope never changes.
-fn renewed_binding(binding: &str, code: &str) -> Result<String, LedgerUnavailable> {
-    super::hash_fields(&["ponsonby/interactive-renewal/v1", binding, code])
+// A renewable code must come from the current inactivity disclosure.
+// Bind the approval to this exact code and OAuth scope, even when two
+// authorizations use the same challenge.
+fn renewed_binding(binding: &str, code: &str, scope: &str) -> Result<String, LedgerUnavailable> {
+    super::hash_fields(&["ponsonby/idle-renewal/v1", binding, code, scope])
 }
 
 impl Connection<'_> {
@@ -46,11 +45,11 @@ impl Connection<'_> {
         let scope = canonical_scope(&offer.scope).ok_or(LedgerUnavailable)?;
         let value = nonce()?;
         let binding = self.exchange_hash(&offer.challenge)?;
-        let exchange = if renew {
-            if scope != INTERACTIVE {
-                return Err(LedgerUnavailable);
-            }
-            renewed_binding(&binding, &value)?
+        if renew && scope != INTERACTIVE {
+            return Err(LedgerUnavailable);
+        }
+        let exchange = if renew || scope == OFFLINE {
+            renewed_binding(&binding, &value, scope)?
         } else {
             binding
         };
@@ -76,11 +75,13 @@ impl Redemption<'_> {
         let binding = connection.exchange_hash(&challenge)?;
         let matches = |expected: &str| bool::from(expected.as_bytes().ct_eq(exchange.as_bytes()));
         Ok(match scope {
-            INTERACTIVE if matches(&renewed_binding(&binding, self.code)?) => {
+            INTERACTIVE if matches(&renewed_binding(&binding, self.code, scope)?) => {
                 Some(renewal::Grant::RenewableInteractive)
             }
             INTERACTIVE if matches(&binding) => Some(renewal::Grant::Interactive),
-            OFFLINE if matches(&binding) => Some(renewal::Grant::Offline),
+            OFFLINE if matches(&renewed_binding(&binding, self.code, scope)?) => {
+                Some(renewal::Grant::Offline)
+            }
             _ => None,
         })
     }
@@ -489,7 +490,7 @@ impl Connection<'_> {
         require_active_request()?;
         db.execute(
             "INSERT INTO session VALUES(?,?,?,?)",
-            params![session, row.grant, scope, until],
+            params![session, row.grant, grant.stored_scope(), until],
         )?;
         if db.execute(
             "UPDATE authorization_code SET session_id=? WHERE code_hash=? AND session_id IS NULL",

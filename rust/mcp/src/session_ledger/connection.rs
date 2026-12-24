@@ -435,7 +435,7 @@ impl Connection<'_> {
     }
 
     pub(super) fn cookie(&self, token: &str) -> Result<String, LedgerUnavailable> {
-        hash_fields(&[&self.ledger.holder, "consent-cookie", token])
+        hash_fields(&[&self.ledger.holder, "consent-cookie/idle-v1", token])
     }
 
     pub(crate) fn review(

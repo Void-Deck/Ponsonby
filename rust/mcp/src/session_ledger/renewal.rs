@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Consume a refresh credential and persist its successor in one transaction.
+//! Rotate credentials and enforce the lifetime approved for each connection.
 
 use std::cell::Cell;
 
@@ -29,15 +29,94 @@ impl Grant {
         }
     }
 
+    // Only session rows carry this policy marker. Unmarked families keep
+    // the fixed deadline displayed by older consent screens.
+    pub(super) fn stored_scope(self) -> &'static str {
+        match self {
+            Self::Interactive => self.scope(),
+            Self::RenewableInteractive => IDLE_INTERACTIVE,
+            Self::Offline => IDLE_OFFLINE,
+        }
+    }
+
     pub(super) fn renewable(self) -> bool {
         !matches!(self, Self::Interactive)
+    }
+}
+
+const IDLE_INTERACTIVE: &str = "idle-v1:ponsonby.inbox.interactive";
+const IDLE_OFFLINE: &str = "idle-v1:ponsonby.inbox.interactive offline_access";
+const IDLE_SECONDS: i64 = 30 * 86_400;
+
+pub(super) fn rolling_scope(stored: &str) -> Option<&'static str> {
+    match stored {
+        IDLE_INTERACTIVE => Some(crate::authorization::INTERACTIVE),
+        IDLE_OFFLINE => Some(OFFLINE),
+        _ => None,
     }
 }
 
 // Only call after looking up a matching refresh credential. The presence
 // of an interactive session alone never authorizes rotation.
 pub(super) fn refresh_scope(stored: &str) -> Option<&'static str> {
-    crate::authorization::canonical_scope(stored).filter(|scope| *scope == stored)
+    rolling_scope(stored)
+        .or_else(|| crate::authorization::canonical_scope(stored).filter(|scope| *scope == stored))
+}
+
+/// A successful tool result was accepted by the transport. Recheck the
+/// same bearer and family under the writer lock before moving its deadline.
+pub(crate) struct ToolActivity<'a> {
+    pub session_id: &'a str,
+    pub access_id: &'a str,
+    pub revision: &'a str,
+    pub completed_at: i64,
+}
+
+impl ToolActivity<'_> {
+    pub(super) fn advance(
+        &self,
+        db: &Transaction<'_>,
+        deadline: i64,
+        access_expiry: i64,
+        now: Option<i64>,
+    ) -> Result<Option<i64>, LedgerUnavailable> {
+        let Some(now) = now else { return Ok(None) };
+        if self.completed_at <= 0 || now < self.completed_at || now >= deadline.min(access_expiry) {
+            return Ok(None);
+        }
+        let next = self
+            .completed_at
+            .checked_add(IDLE_SECONDS)
+            .ok_or(LedgerUnavailable)?;
+        if next <= deadline {
+            return Ok(None);
+        }
+        let changed = db.execute(
+            "UPDATE session SET expires_at=?1 WHERE session_id=?2 AND expires_at=?3
+             AND EXISTS (SELECT 1 FROM refresh_token WHERE session_id=?2 AND used=0)",
+            params![next, self.session_id, deadline],
+        )?;
+        Ok((changed == 1).then_some(next))
+    }
+}
+
+impl SessionLedger {
+    pub(crate) fn record_holder_call(
+        &self,
+        activity: ToolActivity<'_>,
+        now: impl FnOnce() -> Option<i64>,
+    ) -> Result<(), LedgerUnavailable> {
+        let [current, earlier] = self.access_keys(activity.access_id, activity.revision)?;
+        self.file.write_request(&self.holder, |db| {
+            if let Some(session) = super::lookup(db, &current, &earlier)?
+                && session.rolling
+                && session.id == activity.session_id
+            {
+                activity.advance(db, session.session_expires_at, session.expires_at, now())?;
+            }
+            Ok(())
+        })
+    }
 }
 
 pub(crate) struct Rotation<'a> {
@@ -221,7 +300,7 @@ pub(super) fn new_session(
             .ok_or(LedgerUnavailable)?
             .min(now);
         approved_at
-            .checked_add(30 * 86_400)
+            .checked_add(IDLE_SECONDS)
             .ok_or(LedgerUnavailable)?
     } else {
         access

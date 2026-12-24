@@ -10,7 +10,7 @@ use super::{
     suggestions::ApprovalEvidence,
 };
 use crate::{
-    authorization::{browser::is_canonical_32_byte_base64url, canonical_scope},
+    authorization::browser::is_canonical_32_byte_base64url,
     session_ledger::{
         LedgerUnavailable, Rotation, RotationOutcome, SessionLedger,
         calendar_consent::CalendarPermissions,
@@ -176,7 +176,7 @@ impl AccountSession {
 
     fn permissions(&self, keys: &AccountKeys) -> Result<Permissions, LedgerUnavailable> {
         if !is_canonical_32_byte_base64url(&self.id)
-            || canonical_scope(&self.scope) != Some(self.scope.as_str())
+            || renewal::refresh_scope(&self.scope).is_none()
         {
             return Err(LedgerUnavailable);
         }
@@ -417,7 +417,7 @@ impl Connection<'_> {
             let session = AccountSession {
                 id,
                 grant,
-                scope: scope.to_owned(),
+                scope: approved.stored_scope().to_owned(),
                 expires: lifetime.family,
                 subject: account.subject.clone(),
                 approval: Vec::new(),
@@ -568,6 +568,7 @@ impl SessionLedger {
             }
             self.file.verify_connection(db)?;
             Ok(Some(use_access(AccountAccess {
+                rolling: renewal::rolling_scope(&session.scope).is_some(),
                 subject: account.subject,
                 session_id: session.id,
                 mailbox: account.credential.mailbox,
@@ -575,6 +576,45 @@ impl SessionLedger {
                 password: account.credential.password,
                 permissions,
             })))
+        })
+    }
+
+    pub(crate) fn record_account_call(
+        &self,
+        activity: renewal::ToolActivity<'_>,
+        mail_key: &[u8; 32],
+        subject: &str,
+        now: impl FnOnce() -> Option<i64>,
+    ) -> Result<(), LedgerUnavailable> {
+        let keys = self.account_keys(mail_key)?;
+        let hash = self.account_access_hash(activity.access_id, activity.revision)?;
+        self.file.write_request(&self.holder, |db| {
+            keys.verify_installation(db)?;
+            let Some(access) = AccessRow::load(db, &keys, &hash)? else {
+                return Ok(());
+            };
+            if access.session != activity.session_id {
+                return Ok(());
+            }
+            let mut session = AccountSession::load(db, access.session)?;
+            if session.subject != subject || renewal::rolling_scope(&session.scope).is_none() {
+                return Ok(());
+            }
+            // The old deadline authenticates the grant. Reseal exactly those
+            // permissions with the new deadline in the same transaction.
+            let permissions = session.permissions(&keys)?;
+            if let Some(next) = activity.advance(db, session.expires, access.expires, now())? {
+                session.expires = next;
+                let approval = keys.seal(session.authentication_fields(), &permissions)?;
+                if db.execute(
+                    "UPDATE account_session SET approval=? WHERE session_id=?",
+                    params![approval, session.id],
+                )? != 1
+                {
+                    return Err(LedgerUnavailable);
+                }
+            }
+            Ok(())
         })
     }
 

@@ -207,16 +207,16 @@ session layout. Its upgrade and rollback still need a separate rehearsal.
    and eligible resources. Record missing options separately from the image test.
    For [renewable access](../../deploy/first_install/permissions.md#how-long-a-connection-lasts),
    confirm the challenge and protected resource metadata offer `offline_access`.
-   If **Allow access** offers a 30-day checkbox, select it on the final
+   If offered, select **Keep this mailbox connected** on the final
    review for each test mailbox. Check for refresh token issuance with
    the private watch, then repeat a permitted read after ten minutes
    without signing in again. Confirm a rotation occurred.
 
 **Rollback requires the stopped backup.** A larger approval can upgrade the
 session database beyond what rc.3 can read. Earlier builds can also reject
-encrypted account records with saved permission suggestions even when the
-database schema version stays the same. Stop the services, isolate client
-access and restore the matching files and volume contents in place, preserving
+saved permission suggestions or sessions with an inactivity deadline even
+when the database schema version stays the same. Stop the services, isolate
+client access and restore matching files and volume contents in place, preserving
 ownership and modes. Restore the old image references. Verify the baseline
 again before reopening access. Reconcile later revocations and approvals first.
 Restoring local state cannot undo changes already made in Mailcow.

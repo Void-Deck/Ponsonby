@@ -65,7 +65,9 @@ python3 -I -B tests/installed_upgrade/expiry_choices.py --candidate "$stage" --s
 
 The first five checks run in CI. They exercise separate mailbox approvals,
 declined and unfinished reviews, provider eligibility, revocation, discovery
-and refresh token rotation.
+and refresh token rotation. `renewable_access.py` checks the inactivity
+disclosure on each consent path. The [HTTP journeys](../../rust/README.md#replay-consent-and-renewal)
+exercise the deadlines with a simulated clock.
 
 `reconnect_forms.py` reads the HTML returned by the installed service.
 It submits the displayed choices after a restart, then changes just one

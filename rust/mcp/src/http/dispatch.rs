@@ -7,7 +7,7 @@ pub(super) use browser::Registration;
 use http_body_util::Full;
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode as Status,
-    body::Incoming,
+    body::{Bytes, Incoming},
     header::{self, HeaderName, HeaderValue},
 };
 use serde_json::json;
@@ -48,8 +48,25 @@ fn reply_open(send: &Sender<Reply>) -> bool {
     !send.is_closed() && request_budget::is_active()
 }
 
-fn json_bytes(bytes: Vec<u8>) -> Reply {
-    let mut reply = Response::new(Full::from(bytes));
+// Inspect only the server-generated result envelope. Ignore all content,
+// including any fields in mailbox data that resemble protocol errors.
+fn successful_tool_result(bytes: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Response {
+        result: ToolResult,
+    }
+    #[derive(serde::Deserialize)]
+    struct ToolResult {
+        content: Vec<serde::de::IgnoredAny>,
+        #[serde(default, rename = "isError")]
+        is_error: bool,
+    }
+    serde_json::from_slice::<Response>(bytes)
+        .is_ok_and(|response| !response.result.is_error && !response.result.content.is_empty())
+}
+
+fn json_bytes(bytes: impl Into<Bytes>) -> Reply {
+    let mut reply = Response::new(Full::new(bytes.into()));
     reply.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
@@ -408,11 +425,20 @@ impl Endpoint {
             if !crate::protocol::valid_envelope(&route) {
                 return Err(Failure::Invalid);
             }
-            let enqueue = |bytes| {
-                if request_budget::is_active() {
-                    let _ = send.try_send(json_bytes(bytes));
+            // Calendar tools can return unavailable or uncertain outcomes
+            // without isError. They report success explicitly at release.
+            let mut delivered = None;
+            let mut deliver = |bytes: Vec<u8>, eligible: bool| {
+                let bytes = Bytes::from(bytes);
+                if request_budget::is_active()
+                    && send.try_send(json_bytes(bytes.clone())).is_ok()
+                    && eligible
+                    && session.uses_inactivity_timeout()
+                {
+                    delivered = now().map(|at| (at, bytes));
                 }
             };
+            let enqueue = |bytes| deliver(bytes, true);
             match route["params"]["name"].as_str() {
                 Some(
                     name @ ("check_calendar_availability"
@@ -420,7 +446,7 @@ impl Endpoint {
                     | "search_calendar_events"
                     | "get_calendar_event"),
                 ) => tokio::runtime::Handle::current()
-                    .block_on(search.read_calendar(name, version, &route, enqueue))
+                    .block_on(search.read_calendar(name, version, &route, deliver))
                     .ok_or(Failure::Invalid),
                 Some(name) if is_task_mutation(name) => tokio::runtime::Handle::current()
                     .block_on(request_budget::track_mutation(
@@ -433,7 +459,7 @@ impl Endpoint {
                 Some(name @ ("save_calendar_event" | "delete_calendar_event")) => {
                     tokio::runtime::Handle::current()
                         .block_on(request_budget::track_mutation(
-                            search.change_calendar(name, version, &route, enqueue),
+                            search.change_calendar(name, version, &route, deliver),
                         ))
                         .ok_or(Failure::Invalid)
                 }
@@ -481,7 +507,15 @@ impl Endpoint {
                 .map_err(|_| Failure::Invalid),
                 _ => crate::get_message::handle_get_message(body, version, &search, enqueue)
                     .map_err(|_| Failure::Invalid),
+            }?;
+            // Inspect the shared bytes and update the ledger only after the
+            // handler has released its grant and session read transactions.
+            if let Some((at, bytes)) = delivered
+                && successful_tool_result(&bytes)
+            {
+                session.record_tool_call(at);
             }
+            Ok(())
         } else {
             discover(body, version, &search, |result| {
                 let reply = match result {

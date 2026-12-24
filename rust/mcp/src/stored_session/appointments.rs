@@ -53,12 +53,12 @@ impl StoredSearch<'_> {
         name: &str,
         protocol: Option<&str>,
         request: &Value,
-        send: impl FnOnce(Vec<u8>),
+        send: impl FnOnce(Vec<u8>, bool),
     ) -> Option<()> {
         Revision::subsequent(protocol).ok()?;
         let call = PageCall::parse(request, name)?;
         let Some(read) = Read::parse(name, call.params) else {
-            send(call.invalid("Invalid calendar arguments."));
+            send(call.invalid("Invalid calendar arguments."), false);
             return Some(());
         };
         let busy = name == BUSY;
@@ -84,11 +84,11 @@ impl StoredSearch<'_> {
                     g.calendar.is_some()
                 }
             });
-            send(if authorized {
-                result.unwrap_or(denied)
+            if let Some(bytes) = result.filter(|_| authorized) {
+                send(bytes, true);
             } else {
-                denied
-            });
+                send(denied, false);
+            }
         });
         Some(())
     }

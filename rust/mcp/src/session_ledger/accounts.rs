@@ -73,6 +73,7 @@ pub(crate) struct AccountDecision {
 }
 
 pub(crate) struct AccountAccess {
+    pub rolling: bool,
     pub draft_history: Vec<String>,
     pub subject: String,
     pub session_id: String,

@@ -75,15 +75,20 @@ pub(super) fn search_fields(grants: &InboxGrants) -> String {
     .join(", ")
 }
 
-fn connection_duration(offline: bool) -> &'static str {
+fn connection_duration(offline: bool) -> String {
+    let terms = "Renewal ends after 30 days without a successful tool call. Each successful tool call restarts the 30-day period. Automatic token renewal alone never counts as activity.";
     if offline {
-        r#"<p class="duration">The app can renew this connection for up to 30 days, including while you’re away.</p>"#
+        format!(
+            r#"<p class="duration">The app can renew this connection while you’re away. {terms}</p>"#
+        )
     } else {
-        r#"<fieldset class="mail-choice calendar-choice">
+        format!(
+            r#"<fieldset class="mail-choice calendar-choice">
 <legend>Connection length</legend>
-<div class="flag-choice"><label><input type="checkbox" name="renew" value="on" autocomplete="off" aria-describedby="renew-hint"> Keep this mailbox connected for up to 30 days</label></div>
-<p id="renew-hint">The app can renew the access you choose here while you’re away. Leave this unchecked to end access after 10 minutes.</p>
+<div class="flag-choice"><label><input type="checkbox" name="renew" value="on" autocomplete="off" aria-describedby="renew-hint"> Keep this mailbox connected</label></div>
+<p id="renew-hint">Leave this unchecked to end access after 10 minutes. If you select it, the app can renew access while you’re away. {terms}</p>
 </fieldset>"#
+        )
     }
 }
 
@@ -750,7 +755,7 @@ impl ConsentPage<'_> {
         let duration = if can_allow {
             connection_duration(self.offline)
         } else {
-            ""
+            String::new()
         };
         let (csrf, state) = (self.csrf, self.state);
         let allow = if can_allow {

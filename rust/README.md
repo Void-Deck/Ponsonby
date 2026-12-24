@@ -18,15 +18,19 @@ From this directory, run the mailbox journeys in isolation with
 cargo test --frozen --release --test http_session journey -- --test-threads=1
 ```
 
-The tests advance a clock through the ten-minute access and 30-day renewal
+The tests advance a clock through the ten-minute access and 30-day inactivity
 boundaries. They exercise the HTTP handlers and SQLite with fictional
 identities and local peers. The same-time cases run a fixed sequence of
 refresh, reuse and revocation requests, then replay it with fresh storage.
 The interactive journeys also check opt-in and unchecked approvals on
 both mailbox paths, including the expiry challenge, renewal with the
 original scope, and rejection of cross-mailbox references after rotation.
-This controls request order and time. It does not simulate every possible
-thread interleaving. Ports and credentials can differ between runs.
+For both forms of renewable consent, the journeys exercise two successful
+calls on each mailbox, restart and expiry at each independent deadline.
+A second session for the same mailbox expires despite refresh, discovery
+and unsuccessful calls. The clock controls request order and time.
+These tests do not cover every thread interleaving. Ports and credentials
+can differ between runs.
 
 Use the [installed service checks](../tests/installed_upgrade/README.md#reconnect-and-renew-access-on-the-installed-service)
 to test the submitted permissions and the resulting MCP calls.

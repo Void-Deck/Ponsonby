@@ -10,7 +10,7 @@ pub(crate) mod mail_consent;
 pub(crate) use mail_consent::{FolderChoice, valid_folder_key};
 pub(crate) mod pending;
 mod renewal;
-pub(crate) use renewal::{OFFLINE, Rotation, RotationOutcome};
+pub(crate) use renewal::{OFFLINE, Rotation, RotationOutcome, ToolActivity};
 mod storage;
 
 use std::{fmt, path::Path};
@@ -421,6 +421,7 @@ fn validate_access_key_inputs(access_id: &str, revision: &str) -> Result<(), Led
 }
 
 pub(crate) struct SessionMatch {
+    pub(crate) rolling: bool,
     pub(crate) id: String,
     pub(crate) grant_hash: String,
     expires_at: i64,
@@ -455,16 +456,18 @@ fn lookup(
         || !grant
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        || !matches!(
-            scope.as_str(),
-            "ponsonby.inbox.interactive"
-                | "ponsonby.inbox.interactive offline_access"
-                | "offline_access ponsonby.inbox.interactive"
-        )
+        || (renewal::rolling_scope(&scope).is_none()
+            && !matches!(
+                scope.as_str(),
+                "ponsonby.inbox.interactive"
+                    | "ponsonby.inbox.interactive offline_access"
+                    | "offline_access ponsonby.inbox.interactive"
+            ))
     {
         return Err(LedgerUnavailable);
     }
     Ok(Some(SessionMatch {
+        rolling: renewal::rolling_scope(&scope).is_some(),
         id,
         grant_hash: grant,
         expires_at: access_expiry.min(session_expiry),
