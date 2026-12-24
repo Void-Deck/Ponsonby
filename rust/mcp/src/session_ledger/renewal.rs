@@ -68,8 +68,8 @@ pub(super) fn refresh_scope(stored: &str) -> Option<&'static str> {
 }
 
 /// A successful response was enqueued under the final authorization locks.
-/// The bearer must cover that instant. Its row may already have been retired
-/// by rotation when the writer rechecks the original session.
+/// The bearer must cover that instant. The issuer lock keeps the family
+/// stable while the writer rechecks the original session.
 pub(crate) struct ToolActivity<'a> {
     pub session_id: &'a str,
     pub bearer_expires_at: i64,

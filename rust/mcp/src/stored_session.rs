@@ -4,6 +4,8 @@
 //! The caller verifies the signed access token and supplies one enrollment.
 
 mod appointments;
+#[cfg(test)]
+mod completion_tests;
 mod drafts;
 mod folders;
 mod listing;
@@ -51,11 +53,32 @@ pub struct VerifiedAccess<'a> {
 pub struct StoredSession<'a> {
     request: Request<'a>,
     rolling: bool,
+    completion: Option<ToolCompletion<'a>>,
     session_id: String,
     request_revision: String,
     authorization_revision: String,
     operator_revision: String,
     folders: Vec<FolderChoice>,
+}
+
+struct ToolCompletion<'a> {
+    writer: &'a std::sync::Mutex<()>,
+    take_success: &'a dyn Fn() -> Option<i64>,
+}
+
+impl ToolCompletion<'_> {
+    // Enter before either grant or sign-in reads. A token exchange or refresh
+    // cannot prune or rotate the family between its final authorization and
+    // recording activity. The provider runs outside these local decisions.
+    fn ordered<T>(&self, authorize: impl FnOnce() -> T, record: impl FnOnce(i64)) -> Option<T> {
+        let _writer = self.writer.lock().ok()?;
+        let result = authorize();
+        // Inspect the response only after the read transactions have closed.
+        if let Some(at) = (self.take_success)() {
+            record(at);
+        }
+        Some(result)
+    }
 }
 
 struct Decision<'a> {
@@ -146,6 +169,7 @@ impl<'a> StoredInbox<'a> {
         Some(StoredSession {
             request,
             rolling,
+            completion: None,
             session_id,
             request_revision,
             authorization_revision,
@@ -409,14 +433,24 @@ impl Request<'_> {
     }
 }
 
-impl StoredSession<'_> {
-    pub(crate) fn uses_inactivity_timeout(&self) -> bool {
-        self.rolling
+impl<'a> StoredSession<'a> {
+    pub(crate) fn track_tool_calls(
+        mut self,
+        writer: &'a std::sync::Mutex<()>,
+        take_success: &'a dyn Fn() -> Option<i64>,
+    ) -> Self {
+        if self.rolling {
+            self.completion = Some(ToolCompletion {
+                writer,
+                take_success,
+            });
+        }
+        self
     }
 
     /// Called after the tool releases its read locks. A failed update leaves
     /// the old deadline intact. Never turn a completed mutation into a retry.
-    pub(crate) fn record_tool_call(&self, completed_at: i64) {
+    fn record_tool_call(&self, completed_at: i64) {
         let request = &self.request;
         let inbox = &request.inbox;
         let _ = inbox.grants.with_current_record(|snapshot, _| {
@@ -488,14 +522,22 @@ impl StoredSession<'_> {
         // Both store callbacks are one-shot. Only take the caller's
         // callback after all fallible work, while both locks are held.
         let mut pending = Some(check);
-        let result = self.request.inspect(|decision| {
-            let grant = &decision.grant;
-            let current = grant.identity.session_id == self.session_id
-                && grant.revision == self.request_revision;
-            pending
-                .take()
-                .map(|check| check(current.then_some(decision)))
-        });
+        let mut authorize = || {
+            self.request.inspect(|decision| {
+                let grant = &decision.grant;
+                let current = grant.identity.session_id == self.session_id
+                    && grant.revision == self.request_revision;
+                pending
+                    .take()
+                    .map(|check| check(current.then_some(decision)))
+            })
+        };
+        let result = match &self.completion {
+            Some(completion) => completion
+                .ordered(authorize, |at| self.record_tool_call(at))
+                .flatten(),
+            None => authorize(),
+        };
         match pending {
             Some(deny) => deny(None),
             None => result.expect("a completed handoff always returns its result"),

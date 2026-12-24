@@ -411,31 +411,40 @@ impl Endpoint {
                 }
             }
         };
+        // The low-level tool handler accepts transport extensions. The
+        // direct HTTP profile checks the closed envelope before dispatch.
+        let route: serde_json::Value =
+            serde_json::from_slice(&body.0).map_err(|_| Failure::Invalid)?;
+        let tool_call = route["method"] == "tools/call";
+        let enqueued = std::cell::Cell::new(None::<(i64, Bytes)>);
+        let take_success = || {
+            let (at, bytes) = enqueued.take()?;
+            successful_tool_result(&bytes).then_some(at)
+        };
+        let session = if tool_call {
+            session.track_tool_calls(&self.issuer_writer, &take_success)
+        } else {
+            session
+        };
         let search = StoredSearch {
             session: &session,
             imap: &provider,
             calendar,
             drafts: drafts.as_ref(),
         };
-        // The low-level tool handler accepts transport extensions. The
-        // direct HTTP profile checks the closed envelope before dispatch.
-        let route: serde_json::Value =
-            serde_json::from_slice(&body.0).map_err(|_| Failure::Invalid)?;
-        if route["method"] == "tools/call" {
+        if tool_call {
             if !crate::protocol::valid_envelope(&route) {
                 return Err(Failure::Invalid);
             }
             // Calendar tools can return unavailable or uncertain outcomes
             // without isError. They report success explicitly at release.
-            let mut enqueued = None;
-            let mut deliver = |bytes: Vec<u8>, eligible: bool| {
-                let bytes = Bytes::from(bytes);
-                if request_budget::is_active()
-                    && send.try_send(json_bytes(bytes.clone())).is_ok()
-                    && eligible
-                    && session.uses_inactivity_timeout()
-                {
-                    enqueued = now().map(|at| (at, bytes));
+            let deliver = |bytes: Vec<u8>, eligible: bool| {
+                if request_budget::is_active() {
+                    let bytes = Bytes::from(bytes);
+                    let at = now();
+                    if send.try_send(json_bytes(bytes.clone())).is_ok() && eligible {
+                        enqueued.set(at.map(|at| (at, bytes)));
+                    }
                 }
             };
             let enqueue = |bytes| deliver(bytes, true);
@@ -507,15 +516,7 @@ impl Endpoint {
                 .map_err(|_| Failure::Invalid),
                 _ => crate::get_message::handle_get_message(body, version, &search, enqueue)
                     .map_err(|_| Failure::Invalid),
-            }?;
-            // Inspect the shared bytes and update the ledger only after the
-            // handler has released its grant and session read transactions.
-            if let Some((at, bytes)) = enqueued
-                && successful_tool_result(&bytes)
-            {
-                session.record_tool_call(at);
             }
-            Ok(())
         } else {
             discover(body, version, &search, |result| {
                 let reply = match result {
