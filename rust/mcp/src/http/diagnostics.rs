@@ -379,7 +379,7 @@ impl Observer {
 }
 
 // Only the observer thread touches the filesystem or the datagram socket.
-// Discard stalled observations rather than replaying them to a later watch.
+// Discard observations delayed for a second or longer before the send.
 fn deliver(directory: &Path, uid: u32, start: Instant, fields: Observation) {
     let path = directory.join(SOCKET_NAME);
     let Ok(info) = fs::symlink_metadata(&path) else {

@@ -199,6 +199,14 @@ def deny_access(reader):
             "denial did not return access_denied without a code")
 
 
+def send_watch_datagrams(socket_path, payloads):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+        sender.settimeout(2)
+        for payload in payloads:
+            sent = sender.sendto(payload, os.fspath(socket_path))
+            require(sent == len(payload), "could not send a complete diagnostic test datagram")
+
+
 def send_untrusted_datagrams(socket_path):
     issued = {
         "utc": int(time()),
@@ -218,11 +226,37 @@ def send_untrusted_datagrams(socket_path):
     )
     payloads = [untrusted, b"\x00\xff" + CANARY.encode(), untrusted[:-1]]
     payloads.extend(json.dumps(record).encode() for record in impossible_events)
-    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
-        sender.settimeout(2)
-        for payload in payloads:
-            sent = sender.sendto(payload, os.fspath(socket_path))
-            require(sent == len(payload), "could not send a complete diagnostic test datagram")
+    send_watch_datagrams(socket_path, payloads)
+
+
+def expect_independent_scope_observation(stage, work, root):
+    issued = {
+        "stage": "token",
+        "role": "account",
+        "grant": "authorization_code",
+        "scope": "interactive",
+        "issued": "interactive",
+        "outcome": "issued",
+    }
+    records = (
+        {**issued, "stage": "consent", "grant": "unknown", "issued": "none"},
+        {**issued, "role": "unknown"},
+        {**issued, "scope": "offline_access"},
+    )
+    expected = [
+        outcome("token", 200, "issued", role="account", grant="authorization_code",
+                scope="offline_access", issued="interactive"),
+    ]
+    socket_path = root / "sessions" / WATCH_SOCKET
+    output = work / "watch-local-observation.jsonl"
+    began_at = int(time())
+    with watch(stage, root, output, "120") as process:
+        # The observer must preserve these two categories from the producer independently.
+        send_watch_datagrams(socket_path, (json.dumps(record).encode() for record in records))
+        wait_for_lines(output, len(expected) + 1)
+        process.send_signal(signal.SIGTERM)
+        assert_events(finish_watch(process, output, "stopped"), expected, began_at)
+    require(not os.path.lexists(socket_path), "local observation left the OAuth watch socket")
 
 
 def expect_oauth_journeys(stage, work, root, reader):
@@ -492,6 +526,7 @@ def exercise(stage, work):
     root = runtime.install.data
     with reader.peers.serve(runtime.relay), runtime.listening(stage):
         expect_oauth_journeys(stage, work, root, reader)
+        expect_independent_scope_observation(stage, work, root)
         expect_original_renewal_and_token_denials(stage, work, root, reader)
         expect_installation_verification_outage(stage, work, root, reader)
         expect_outcome_limit(stage, work, root, reader)

@@ -86,6 +86,10 @@ local input and verifies that competing observers cannot displace each
 other. It checks the socket after a signal, the deadline and the event limit.
 It verifies that a failed installation check reports an anonymous refusal
 and that refresh succeeds while a local observer’s receive queue is full.
+A separate synthetic socket check exercises the local event format.
+It rejects invalid combinations of stage, outcome and mailbox role.
+It keeps the requested scope separate from the credential issued,
+even when the two differ. That fixture does not issue a credential.
 
 The last check waits just over ten minutes
 with the reader stopped. After restart it checks the expired tokens,

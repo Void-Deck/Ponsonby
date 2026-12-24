@@ -121,13 +121,17 @@ docker compose exec -T ponsonby /opt/ponsonby/ponsonby-stage watch-oauth /var/li
 | `token` with `grant=authorization_code` | Read `issued`. A client may omit `scope` here and still receive renewable access. Only `issued=offline_access` means the response included a refresh token. |
 | `token` with `grant=refresh_token` | `rotated` means Ponsonby prepared a replacement. `replay_rejected` means reuse of a spent refresh token revoked that session. Other refusals use the OAuth error name. |
 
-A failed client check leaves the grant and scope unknown. The reader
+The watch reports the requested scope and issued credential independently.
+If they differ, keep both categories. A failed client check leaves the
+grant and scope unknown. The reader
 does not inspect unauthenticated token bodies to classify them. A status
 describes the server’s result. It cannot prove delivery or client storage.
 Only successful browser transitions and handled token requests are
 reported. Missing events are inconclusive if a request never reached
 the handler, the watch ended or the observer was busy. Ponsonby skips
-observations when it cannot send them immediately. The local service
+observations when it cannot send them immediately. An event in flight
+can arrive just after a watch starts. Wait for the ready line before
+starting the test and avoid overlapping sign-ins. The local service
 account is trusted. Processes with that account’s privileges can also
 write to the socket, so use this watch for troubleshooting only.
 
