@@ -15,6 +15,7 @@ use tokio::sync::mpsc::Sender;
 
 use super::{
     Endpoint, Site,
+    diagnostics::TokenAttempt,
     transport::{Reply, collect},
 };
 use crate::{
@@ -110,10 +111,10 @@ fn validate_media(headers: &HeaderMap) -> Result<Option<&str>, Failure> {
     single(headers, HeaderName::from_static("mcp-protocol-version"))
 }
 
-impl Endpoint {
-    pub(super) fn failure(&self, problem: Failure) -> Reply {
+impl Failure {
+    pub(super) fn wire(&self) -> (Status, &'static str) {
         use Failure::*;
-        let (status, code) = match problem {
+        match self {
             Invalid => (Status::BAD_REQUEST, "invalid_request"),
             InvalidClient => (Status::UNAUTHORIZED, "invalid_client"),
             InvalidTarget => (Status::BAD_REQUEST, "invalid_target"),
@@ -128,7 +129,14 @@ impl Endpoint {
             Unsupported => (Status::UNSUPPORTED_MEDIA_TYPE, "invalid_request"),
             TooLarge => (Status::PAYLOAD_TOO_LARGE, "invalid_request"),
             Unavailable => (Status::SERVICE_UNAVAILABLE, "temporarily_unavailable"),
-        };
+        }
+    }
+}
+
+impl Endpoint {
+    pub(super) fn failure(&self, problem: Failure) -> Reply {
+        use Failure::*;
+        let (status, code) = problem.wire();
         let mut reply = json_bytes(json!({"error":code}).to_string().into_bytes());
         *reply.status_mut() = status;
         match problem {
@@ -152,6 +160,7 @@ impl Endpoint {
         site: Site,
         request: Request<Incoming>,
         send: &Sender<Reply>,
+        token: &mut TokenAttempt,
     ) -> Result<(), Failure> {
         self.sessions
             .verify_installation()
@@ -177,21 +186,25 @@ impl Endpoint {
                     send,
                 );
             }
-            (Site::Issuer, path @ ("/revoke" | "/token"), &Method::POST) => {
-                let key = if path == "/token" {
-                    Some(
-                        self.config
-                            .signing_key_pem
-                            .as_ref()
-                            .ok_or(Failure::NotFound)?,
-                    )
-                } else {
-                    None
-                };
+            (Site::Issuer, "/token", &Method::POST) => {
+                let key = self.config.signing_key_pem.as_ref().ok_or(Failure::NotFound)?;
                 if uri.query().is_some() {
                     return Err(Failure::Invalid);
                 }
-                return self.issuer_request(&parts.headers, body, key, send);
+                let response = self.issuer_request(&parts.headers, body, |request| {
+                    if !reply_open(send) {
+                        return Err(Failure::Unavailable);
+                    }
+                    self.issue(request, key, send, token)
+                })?;
+                token.issued(response);
+                return Ok(());
+            }
+            (Site::Issuer, "/revoke", &Method::POST) => {
+                if uri.query().is_some() {
+                    return Err(Failure::Invalid);
+                }
+                return self.issuer_request(&parts.headers, body, |request| self.revoke(request, send));
             }
             _ if uri.query().is_some() => return Err(Failure::NotFound),
             (Site::Resource, "/healthz", &Method::GET) => {
@@ -224,13 +237,12 @@ impl Endpoint {
         send.try_send(reply).map_err(|_| Failure::Unavailable)
     }
 
-    fn issuer_request(
+    fn issuer_request<T>(
         &self,
         headers: &HeaderMap,
         body: Incoming,
-        signing: Option<&crate::authorization::SigningKey>,
-        send: &Sender<Reply>,
-    ) -> Result<(), Failure> {
+        handle: impl FnOnce(IssuerRequest<'_>) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
         let client = single(headers, header::AUTHORIZATION)
             .ok()
             .flatten()
@@ -250,12 +262,12 @@ impl Endpoint {
             content_type,
             body: &bytes,
         };
-        if let Some(signing) = signing {
-            if !reply_open(send) {
-                return Err(Failure::Unavailable);
-            }
-            return self.issue(request, signing, send);
-        }
+        handle(request)
+    }
+
+    fn revoke(&self, request: IssuerRequest<'_>, send: &Sender<Reply>) -> Result<(), Failure> {
+        let issuer = self.issuer();
+        let key = &self.config.secret_sha256;
         // Queue local writers before they each take a checked rollback read lock.
         let _writer = self
             .issuer_writer

@@ -20,7 +20,11 @@ use crate::{
         mailcow::MailcowSignIn,
     },
     grant_snapshot::{DraftGrant, InboxSnapshot},
-    http::{Settings, trust_anchor},
+    http::{
+        Settings,
+        diagnostics::{BrowserStep, Role},
+        trust_anchor,
+    },
     inbox_reference::InboxScope,
     mailcow_https::Origin,
     session_ledger::{
@@ -204,12 +208,13 @@ impl Endpoint {
                             if !reply_open(send) {
                                 return Err(Unavailable);
                             }
+                            let step = BrowserStep::start(request.scope());
                             let start = request
                                 .begin(&self.sessions, &reg.origin, &reg.client_id, || {
                                     (self.now)().unwrap_or(0)
                                 })
                                 .map_err(login_error)?;
-                            redirect(&start.location, Some(&start.set_cookie))?
+                            step.mark(redirect(&start.location, Some(&start.set_cookie))?)
                         }
                     },
                     "/callback" => self.callback(reg, client, target, &cookies(headers)?, send)?,
@@ -369,14 +374,19 @@ impl Endpoint {
                                     Some(code) => ("code", code),
                                     None => ("error", "access_denied"),
                                 };
-                                connection.client.response(field, value, downstream)
+                                (
+                                    connection.client.response(field, value, downstream),
+                                    code.is_some(),
+                                )
                             })
                             .map_err(|_| Unavailable)?
                             .ok_or(Invalid)?;
                         let clear_cookie = set_cookie(state, "", 0);
                         match result {
-                            DecisionOutcome::Redirect(location) => {
+                            DecisionOutcome::Redirect((location, approved)) => {
+                                let step = BrowserStep::decision(Role::Original, approved);
                                 redirect(&location, Some(&clear_cookie))
+                                    .map(|reply| step.mark(reply))
                             }
                             DecisionOutcome::ChooseDraftFolder => {
                                 page::draft_review_needed(&clear_cookie, true)
@@ -490,6 +500,9 @@ impl Endpoint {
                         callback.request.scope() == crate::session_ledger::OFFLINE,
                         options,
                     )
+                    .map(|reply| {
+                        BrowserStep::show(Role::Account, callback.request.scope()).mark(reply)
+                    })
                 })
                 .map_err(|_| Unavailable)?;
         }
@@ -542,6 +555,9 @@ impl Endpoint {
                     connection.draft_permissions(),
                     &issues,
                 )
+                .map(|reply| {
+                    BrowserStep::show(Role::Original, callback.request.scope()).mark(reply)
+                })
             })
             .map_err(|_| Unavailable)?
     }

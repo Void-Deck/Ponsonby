@@ -15,7 +15,7 @@ use super::{
 use crate::{
     authorization::{browser::is_canonical_32_byte_base64url, canonical_scope},
     session_ledger::{
-        LedgerUnavailable, OFFLINE, Rotation, SessionLedger,
+        LedgerUnavailable, OFFLINE, Rotation, RotationOutcome, SessionLedger,
         calendar_consent::CalendarPermissions,
         connection::{Connection, Issuance, Offer, Redemption, nonce},
         hash_fields, renewal, sha256_hex,
@@ -591,7 +591,8 @@ impl SessionLedger {
         mail_key: &[u8; 32],
         clock: fn() -> Option<i64>,
         issue: impl FnOnce(&str, i64, i64, String) -> Option<T>,
-    ) -> Result<Option<T>, LedgerUnavailable> {
+    ) -> Result<RotationOutcome<T>, LedgerUnavailable> {
+        use RotationOutcome::*;
         let keys = self.account_keys(mail_key)?;
         let hash = self.account_credential_hash(AccountCredential::Refresh, request.credential)?;
         let access = self.account_access_hash(request.access_id, request.revision)?;
@@ -603,14 +604,14 @@ impl SessionLedger {
                 keys.verify_installation(db)?;
                 let now = clock().filter(|t| *t > 0).ok_or(LedgerUnavailable)?;
                 let Some(refresh) = RefreshRow::load(db, &keys, &hash)? else {
-                    return Ok(None);
+                    return Ok(Rejected);
                 };
                 let session = AccountSession::load(db, refresh.session.clone())?;
                 if session.expires <= now
                     || session.scope != OFFLINE
                     || session.grant != self.account_grant(&request.inbox_grant(&self.holder)?)?
                 {
-                    return Ok(None);
+                    return Ok(Rejected);
                 }
                 session.permissions(&keys)?;
                 let account = Account::by_subject(db, &keys, session.subject)?;
@@ -619,12 +620,12 @@ impl SessionLedger {
                     db.execute("DELETE FROM session WHERE session_id=?", [&session.id])?;
                     Account::clear_session_suggestions(db, &keys, &account.subject, &session.id)?;
                     accepted_replay.set(true);
-                    return Ok(None);
+                    return Ok(ReplayRejected);
                 }
                 if request.requested_scope.is_some_and(|s| s != OFFLINE)
                     || !is_canonical_32_byte_base64url(request.nonce)
                 {
-                    return Ok(None);
+                    return Ok(Rejected);
                 }
 
                 renewal::check_capacity(db, now, &session.id)?;
@@ -640,7 +641,7 @@ impl SessionLedger {
                 AccessRow::install(db, &keys, &access, &session.id, expiry)?;
                 let next_hash = self.account_credential_hash(AccountCredential::Refresh, &next)?;
                 RefreshRow::install(db, &keys, &next_hash, &session.id)?;
-                Ok(Some(response))
+                Ok(Rotated(response))
             },
         )
     }

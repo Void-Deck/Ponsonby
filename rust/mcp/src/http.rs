@@ -5,6 +5,7 @@
 
 pub(crate) mod calendar;
 pub use calendar::account::initialize_account_calendar_storage;
+pub mod diagnostics;
 mod dispatch;
 mod installed;
 pub use installed::{
@@ -306,6 +307,7 @@ pub struct Listeners {
 }
 
 struct Serving {
+    observer: diagnostics::Observer,
     endpoint: Endpoint,
     // The listener lifetime ends on EOF. Its leases must also cover accepted
     // requests whose blocking workers can outlive their HTTP connections.
@@ -403,6 +405,7 @@ impl Listeners {
         active: tokio::sync::watch::Receiver<()>,
     ) -> std::io::Result<()> {
         let state = Arc::new(Serving {
+            observer: diagnostics::Observer::start(&self.endpoint.config),
             endpoint: self.endpoint,
             _active: active,
             _leases: match &self.pair {

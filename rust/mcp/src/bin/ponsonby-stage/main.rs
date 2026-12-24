@@ -15,7 +15,7 @@ use std::{
 };
 
 use ponsonby_mcp::{
-    http::{InstalledReader, Listeners},
+    http::{InstalledReader, Listeners, diagnostics::watch_oauth},
     socket_proxy::MailcowLink,
 };
 use tokio::{
@@ -199,6 +199,20 @@ enum Service {
     VerifyServerInstall(Vec<OsString>),
     Reader(Launch),
     Provider(PathBuf),
+    WatchOAuth { root: PathBuf, duration: Duration },
+}
+
+fn watch_arguments(mut args: impl Iterator<Item = OsString>) -> Option<Service> {
+    let root = PathBuf::from(args.next()?);
+    let duration = args.next()?;
+    let seconds = duration.to_str()?;
+    if !seconds.bytes().all(|byte| byte.is_ascii_digit()) || args.next().is_some() {
+        return None;
+    }
+    Some(Service::WatchOAuth {
+        root,
+        duration: Duration::from_secs(seconds.parse().ok()?),
+    })
 }
 
 fn targets() -> Option<MailcowLink> {
@@ -215,6 +229,10 @@ async fn run_service(service: Service) -> Result<(), &'static str> {
         Service::Upgrade(args) => owner::verify_upgrade(args).await,
         Service::VerifyServerInstall(args) => owner::verify_server_install(args).await,
         Service::Reader(launch) => serve(launch).await,
+        Service::WatchOAuth { root, duration } => {
+            let uid = settings::current_uid().ok_or("Reader identity is unavailable.")?;
+            watch_oauth(&root, uid, duration, shutdown()?).await
+        }
         Service::Provider(path) => {
             let uid = settings::current_uid().ok_or("Mailcow link identity is unavailable.")?;
             targets()
@@ -237,6 +255,7 @@ fn run() -> Result<(), &'static str> {
         Some("verify-upgrade") => owner::UPGRADE_REFUSED,
         Some("verify-server-install") => owner::SERVER_INSTALL_REFUSED,
         Some("verify-installed") => owner::ENROLLMENT_REFUSED,
+        Some("watch-oauth") => "The private OAuth watch could not start.",
         _ => "The private command failed.",
     };
     std::panic::set_hook(Box::new(move |_| eprintln!("{refusal}")));
@@ -251,6 +270,7 @@ fn run() -> Result<(), &'static str> {
         Some(mode) if mode == "owner-installed" => return owner::installed(args),
         Some(mode) if mode == "owner" => return owner::run(args),
         Some(mode) if mode == "serve" => Launch::read(args).map(Service::Reader),
+        Some(mode) if mode == "watch-oauth" => watch_arguments(args),
         Some(mode) if mode == "mail-link" => {
             ponsonby_mcp::socket_proxy::target_path(args).map(Service::Provider)
         }
@@ -264,6 +284,7 @@ fn run() -> Result<(), &'static str> {
         .map_err(|_| match &launch {
             Service::Upgrade(_) => owner::UPGRADE_REFUSED,
             Service::VerifyServerInstall(_) => owner::SERVER_INSTALL_REFUSED,
+            Service::WatchOAuth { .. } => "The private OAuth watch could not start.",
             Service::Reader(_) | Service::Provider(_) => {
                 "The private service runtime could not start."
             }

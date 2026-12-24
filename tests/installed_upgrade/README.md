@@ -59,10 +59,11 @@ python3 -I -B tests/installed_upgrade/remember_choices.py --candidate "$stage" -
 python3 -I -B tests/installed_upgrade/renewable_access.py --candidate "$stage" --scratch-root /tmp
 python3 -I -B tests/installed_upgrade/reconnect_forms.py --candidate "$stage" --scratch-root /tmp
 python3 -I -B tests/installed_upgrade/unified_consent.py --candidate "$stage" --scratch-root /tmp
+python3 -I -B tests/installed_upgrade/oauth_diagnostics.py --candidate "$stage" --scratch-root /tmp
 python3 -I -B tests/installed_upgrade/expiry_choices.py --candidate "$stage" --scratch-root /tmp
 ```
 
-The first four checks run in CI. They exercise separate mailbox approvals,
+The first five checks run in CI. They exercise separate mailbox approvals,
 declined and unfinished reviews, provider eligibility, revocation, discovery
 and refresh token rotation.
 
@@ -77,6 +78,18 @@ additional mailbox. It verifies that narrowing and later restoring inbox
 access leaves older sessions restricted through restart and renewal. It
 also checks both permanent deletion reminders on an additional mailbox,
 including the tools available after each approval.
+
+`oauth_diagnostics.py` starts a [private OAuth watch](../../deploy/first_install/permissions.md#diagnose-renewal)
+and exercises sign-in, denial, token exchange, rotation and replay for a
+migrated installation. It checks the allowed fields, rejects malformed
+local input and verifies that competing observers cannot displace each
+other. It checks the socket after a signal, the deadline and the event limit.
+It verifies that a failed installation check reports an anonymous refusal
+and that refresh succeeds while a local observer’s receive queue is full.
+A separate synthetic socket check exercises the local event format.
+It rejects invalid combinations of stage, outcome and mailbox role.
+It keeps the requested scope separate from the credential issued,
+even when the two differ. That fixture does not issue a credential.
 
 The last check waits just over ten minutes
 with the reader stopped. After restart it checks the expired tokens,

@@ -28,6 +28,11 @@ thread interleaving. Ports and credentials can differ between runs.
 Use the [installed service checks](../tests/installed_upgrade/README.md#reconnect-and-renew-access-on-the-installed-service)
 to test the submitted permissions and the resulting MCP calls.
 
+The installed reader reports [live OAuth outcomes](../deploy/first_install/permissions.md#diagnose-renewal)
+to a temporary local watch. See `mcp/src/http/diagnostics.rs` for the
+event vocabulary and `mcp/src/http/diagnostics/watch.rs` for the receiver.
+The observer does not read the session database.
+
 ## Dependency review
 
 Keep the reviewed toolchain, dependency versions and lockfile together.

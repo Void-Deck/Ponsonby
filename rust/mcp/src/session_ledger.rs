@@ -10,7 +10,7 @@ pub(crate) mod mail_consent;
 pub(crate) use mail_consent::{FolderChoice, valid_folder_key};
 pub(crate) mod pending;
 mod renewal;
-pub(crate) use renewal::{OFFLINE, Rotation};
+pub(crate) use renewal::{OFFLINE, Rotation, RotationOutcome};
 mod storage;
 
 use std::{fmt, path::Path};
