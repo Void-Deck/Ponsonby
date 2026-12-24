@@ -3,7 +3,10 @@
 Use this temporary diagnostic to check whether a connected assistant can
 respond to an [MCP event](https://developers.openai.com/plugins/build/mcp-events)
 without polling. It does not watch mail, tasks or appointments. No provider
-permissions change. Use a private chat and an operator terminal you control.
+permissions change. Use a private operator terminal and a dot with access
+to the existing plugin. You can also use an eligible cloud chat on the web
+or a desktop workspace with Work Cloud enabled. Confirm that the workspace
+allows event-triggered tasks before you start.
 
 **Success means the assistant posts the exact receipt while the chat is idle.**
 A verified callback, an HTTP success or a reply after another user message
@@ -13,15 +16,18 @@ event. Never paste the receipt into the chat.
 ## Start the trial
 
 These instructions assume Linux, Docker without UID remapping, and the
-[direct deployment](../rust/packaging/README.md). Use a verified build that
-includes the trial. Recreating the reader briefly interrupts MCP requests.
+[direct deployment](../rust/packaging/README.md). Start with a verified
+build that includes the trial **already running**. Check that the running
+reader and its rendered Compose service use the same digest. Stop on any
+mismatch. Recreating the reader briefly interrupts MCP requests.
 Schedule an appropriate time. Preserve the normal project name, environment
 and all existing Compose files, including overrides. Do not run an upgrade
 or change an enrollment during the trial.
 
 1. In a private shell, create a fresh empty directory on a local filesystem
    that supports Unix sockets. Use a separate path from the installation.
-   Set `PIN` to the exact verified reader image including its registry digest.
+   Set `PIN` to the running reader's verified image reference including its
+   registry digest. Use that same image for the sender.
 
    ```sh
    trial_dir=$(mktemp -d /run/ponsonby-event.XXXXXXXX)
@@ -53,7 +59,9 @@ or change an enrollment during the trial.
 3. Run a separate sender in the foreground. It needs public DNS and HTTPS,
    no published ports and no access to the Mailcow or ingress networks.
    Never mount the Docker socket, configuration, credentials or state.
-   Use a network that has no routes to private services.
+   Set `TRIAL_NETWORK` to an approved outbound network with no routes
+   to private services. Stop if you cannot verify network isolation or
+   directory ownership.
 
    ```sh
    docker run --rm -it --read-only --log-driver=none --cap-drop=ALL \
@@ -63,9 +71,7 @@ or change an enrollment during the trial.
      "$PIN" event-trial /trial
    ```
 
-   Set `TRIAL_NETWORK` first to the operator-approved outbound network.
-   Stop if the network or the file ownership cannot be verified. The
-   sender displays a 32-character trial code and exits within 20 minutes.
+   The sender displays a 32-character trial code and exits within 20 minutes.
 
 ## Check the existing connection
 

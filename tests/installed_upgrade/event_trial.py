@@ -5,7 +5,7 @@
 from argparse import ArgumentParser
 from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime
 import errno
 import json
@@ -15,6 +15,7 @@ import re
 import secrets
 from select import select
 import socket
+import sqlite3
 import sys
 from tempfile import TemporaryDirectory
 from time import sleep, time
@@ -34,6 +35,7 @@ SECRET = "whsec_" + b64encode(bytes(range(224, 256))).decode("ascii")
 INITIALIZE = {"protocolVersion": "2025-11-25", "capabilities": {},
               "clientInfo": {"name": "fictional-event-trial", "version": "1"}}
 OMITTED = object()
+INACTIVITY_SECONDS = 30 * 24 * 60 * 60
 
 
 def subscription(*, ttl=OMITTED):
@@ -344,6 +346,31 @@ def check_restart(runtime, stage, client, workers, listener):
         no_callback(listener, "restart of armed subscription")
 
 
+def inactivity_deadlines(runtime):
+    ledger = runtime.install.data / "sessions" / "sign-in.sqlite"
+    require(ledger.is_file(), "disposable installation did not create its sign-in ledger")
+    with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True, timeout=2)) as database:
+        rows = database.execute("SELECT session_id, expires_at FROM session").fetchall()
+    require(all(isinstance(identifier, str) and identifier and type(expiry) is int for identifier, expiry in rows),
+            "disposable ledger returned invalid session deadlines")
+    return dict(rows)
+
+
+def check_tool_renews_inactivity(runtime, reader, bob):
+    previous = inactivity_deadlines(runtime)
+    began = int(time())
+    reader.list_message(bob.access, mail.BOB)
+    finished = int(time())
+    current = inactivity_deadlines(runtime)
+    require(current.keys() == previous.keys(), "ordinary listing changed the disposable session identities")
+    changed = [identifier for identifier in current if current[identifier] != previous[identifier]]
+    require(len(changed) == 1, "ordinary listing did not advance exactly one session's inactivity deadline")
+    identifier, = changed
+    expiry = current[identifier]
+    require(expiry > previous[identifier] and began <= expiry - INACTIVITY_SECONDS <= finished,
+            "ordinary listing did not renew the thirty-day inactivity deadline")
+
+
 def exercise(stage, work):
     runtime, reader = mail.install_runtime(work, stage)
     directory = work / "event"
@@ -360,6 +387,9 @@ def exercise(stage, work):
 
         with patch.dict(os.environ, {TRIAL_ENV: str(directory)}):
             with runtime.listening(stage):
+                active_deadlines = inactivity_deadlines(runtime)
+                require(len(active_deadlines) >= 2, "disposable ledger did not record both renewable grants")
+                sleep(1.1)  # A same-second activity write could otherwise leave an identical deadline.
                 check_authentication(client, listener)
                 initialization(client, alice, enabled=True)
                 check_discovery(client)
@@ -370,7 +400,11 @@ def exercise(stage, work):
                 with negotiate(client, workers, listener, alice, rejected, verify=False):
                     no_callback(listener, "failed webhook challenge")
                 with negotiate(client, workers, listener, alice, rejected) as (connection, stream, _):
+                    require(inactivity_deadlines(runtime) == active_deadlines,
+                            "event discovery or a verified subscription changed an inactivity deadline")
                     allow_fire(connection, stream)
+                require(inactivity_deadlines(runtime) == active_deadlines,
+                        "successful trial delivery changed an inactivity deadline")
 
                 check_isolation(client, workers, listener)
                 check_unsubscribe(client, workers, listener)
@@ -379,6 +413,8 @@ def exercise(stage, work):
                 with negotiate(client, workers, listener, bob, expires) as (connection, stream, _):
                     sleep(1.8)
                     refuse_fire(connection, stream, "subscription TTL expiry")
+                require(inactivity_deadlines(runtime) == active_deadlines,
+                        "event delivery, unsubscribe or trial expiry changed an inactivity deadline")
 
                 revoked = subscription()
                 with negotiate(client, workers, listener, alice, revoked) as (connection, stream, _):
@@ -386,14 +422,20 @@ def exercise(stage, work):
                     client.rpc(alice, "events/list", authenticated=False)
                     refuse_fire(connection, stream, "OAuth revocation")
 
+                surviving_deadlines = inactivity_deadlines(runtime)
+                sleep(1.1)
                 remains = subscription()
                 with negotiate(client, workers, listener, bob, remains) as (connection, stream, _):
                     allow_fire(connection, stream)
+                require(inactivity_deadlines(runtime) == surviving_deadlines,
+                        "the surviving mailbox's successful trial changed an inactivity deadline")
 
             check_restart(runtime, stage, client, workers, listener)
 
-        require(reader.peers.checked_events(provider_start) == [] and reader.peers.imap_connections == imap_start,
-                "event trial operations contacted a provider")
+            require(reader.peers.checked_events(provider_start) == [] and reader.peers.imap_connections == imap_start,
+                    "event trial operations contacted a provider")
+            with runtime.listening(stage):
+                check_tool_renews_inactivity(runtime, reader, bob)
 
 
 def main():
@@ -418,7 +460,7 @@ def main():
     except Exception as failure:
         print(f"Installed event fixture failed ({type(failure).__name__})", file=sys.stderr)
         return 1
-    print("Installed event discovery, challenge, one-off delivery, isolation and cancellation passed")
+    print("Installed event discovery, challenge, one-off delivery, isolation, cancellation and inactivity passed")
     return 0
 
 
