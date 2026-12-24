@@ -71,12 +71,15 @@ impl Broker {
                 json!({"trial":target.trial,"url":target.url,"secret":secret,"id":id}).to_string();
             request.push('\n');
             stream.write_all(request.as_bytes()).await.ok()?;
+            // Consume the entire denial frame, too. Closing a Unix stream
+            // with unread bytes can reset the sender's connection on Linux.
             let mut verification = [0; 9];
-            stream.read_exact(&mut verification[..1]).await.ok()?;
-            if verification[0] != b'v' {
-                return None;
+            for byte in &mut verification {
+                *byte = stream.read_u8().await.ok()?;
+                if *byte == b'\n' {
+                    break;
+                }
             }
-            stream.read_exact(&mut verification[1..]).await.ok()?;
             (verification == *b"verified\n").then_some(stream)
         })
         .await

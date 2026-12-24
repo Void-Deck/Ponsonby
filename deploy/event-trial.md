@@ -3,9 +3,10 @@
 Use this temporary diagnostic to check whether a connected assistant can
 respond to an [MCP event](https://developers.openai.com/plugins/build/mcp-events)
 without polling. It does not watch mail, tasks or appointments. No provider
-permissions change. Use a private operator terminal and a dot with access
-to the existing plugin. You can also use an eligible cloud chat on the web
-or a desktop workspace with Work Cloud enabled. Confirm that the workspace
+permissions change. Use a private operator terminal. Share the trial code
+only in a private chat with the intended dot. You can also use an eligible
+private cloud chat on the web or a desktop workspace with Work Cloud enabled.
+Confirm that the chat has access to the plugin and that the workspace
 allows event-triggered tasks before you start.
 
 **Success means the assistant posts the exact receipt while the chat is idle.**
