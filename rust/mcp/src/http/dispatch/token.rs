@@ -8,8 +8,9 @@ use tokio::sync::mpsc::Sender;
 use super::{Endpoint, Failure, Reply, json_bytes, reply_open};
 use crate::{
     authorization::{IssuerRequest, SigningKey, canonical_scope, fresh_id, is_refresh},
+    http::diagnostics::{Role, TokenAttempt, TokenResponse},
     session_ledger::{
-        OFFLINE, Rotation,
+        OFFLINE, Rotation, RotationOutcome,
         connection::{ConsentEvidence, Issuance, Redemption},
     },
 };
@@ -20,19 +21,22 @@ impl Endpoint {
         request: IssuerRequest<'_>,
         key: &SigningKey,
         send: &Sender<Reply>,
-    ) -> Result<(), Failure> {
+        attempt: &mut TokenAttempt,
+    ) -> Result<TokenResponse, Failure> {
         use Failure::*;
         let issuer = self.issuer();
         let fields = request.form(issuer.client_id).ok_or(Invalid)?;
         let field = |name: &str| fields.get(name).map(|value| value.as_ref());
+        let grant_type = field("grant_type");
+        let scope = field("scope")
+            .map(|value| canonical_scope(value).ok_or(InvalidScope))
+            .transpose();
+        attempt.parsed(grant_type, scope.as_ref().copied());
         if field("resource").is_some_and(|resource| resource != issuer.resource) {
             return Err(InvalidTarget);
         }
-        let requested_scope = match field("scope") {
-            None => None,
-            Some(value) => Some(canonical_scope(value).ok_or(InvalidScope)?),
-        };
-        let exchange = match field("grant_type") {
+        let requested_scope = scope?;
+        let exchange = match grant_type {
             Some("authorization_code") if self.config.browser.is_some() => true,
             Some("refresh_token") => false,
             _ => return Err(UnsupportedGrant),
@@ -96,6 +100,11 @@ impl Endpoint {
                 .map_err(|_| Unavailable)?;
             None
         };
+        let role = if account_token {
+            Role::Account
+        } else {
+            Role::Original
+        };
         let _writer = self.issuer_writer.lock().map_err(|_| Unavailable)?;
         if !reply_open(send) {
             return Err(Unavailable);
@@ -154,7 +163,7 @@ impl Endpoint {
                             refresh: Some(next),
                         })
                     };
-                    if account_token {
+                    let outcome = if account_token {
                         self.sessions.rotate_account(
                             rotation,
                             &self.config.mail_key,
@@ -169,7 +178,15 @@ impl Endpoint {
                             |start, expiry, next| sign(issuer.subject, start, expiry, next),
                         )
                     }
-                    .map_err(|_| Unavailable)
+                    .map_err(|_| Unavailable)?;
+                    match outcome {
+                        RotationOutcome::Rotated(response) => Ok(Some(response)),
+                        RotationOutcome::Rejected => Err(InvalidGrant),
+                        RotationOutcome::ReplayRejected => {
+                            attempt.rejected_replay(role);
+                            Err(InvalidGrant)
+                        }
+                    }
                 };
                 let Issuance {
                     start,
@@ -194,11 +211,13 @@ impl Endpoint {
                         "expires_in": expiry - now,
                         "scope": scope,
                     });
+                    let renewable = refresh.is_some();
                     if let Some(token) = refresh {
                         response["refresh_token"] = token.into();
                     }
                     send.try_send(json_bytes(response.to_string().into_bytes()))
-                        .map_err(|_| Unavailable)
+                        .map_err(|_| Unavailable)?;
+                    Ok(TokenResponse { role, renewable })
                 };
                 let time = || (self.now)().unwrap_or(0);
                 if account_token {

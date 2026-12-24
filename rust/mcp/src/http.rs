@@ -5,6 +5,7 @@
 
 pub(crate) mod calendar;
 pub use calendar::account::initialize_account_calendar_storage;
+pub mod diagnostics;
 mod dispatch;
 mod installed;
 pub use installed::{

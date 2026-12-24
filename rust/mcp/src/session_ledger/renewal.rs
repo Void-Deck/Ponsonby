@@ -22,6 +22,14 @@ pub(crate) struct Rotation<'a> {
     pub nonce: &'a str,
 }
 
+/// Only a committed withdrawal distinguishes replay from ordinary rejection.
+/// Both refusals keep the same OAuth error on the wire.
+pub(crate) enum RotationOutcome<T> {
+    Rotated(T),
+    Rejected,
+    ReplayRejected,
+}
+
 struct Family {
     id: String,
     grant: String,
@@ -39,7 +47,8 @@ impl SessionLedger {
         mail_key: &[u8; 32],
         clock: fn() -> Option<i64>,
         issue: impl FnOnce(i64, i64, String) -> Option<T>,
-    ) -> Result<Option<T>, LedgerUnavailable> {
+    ) -> Result<RotationOutcome<T>, LedgerUnavailable> {
+        use RotationOutcome::*;
         if self.is_server() {
             return Err(LedgerUnavailable);
         }
@@ -65,30 +74,30 @@ impl SessionLedger {
                 )
                 .optional()?;
             let Some(family) = family else {
-                return Ok(None);
+                return Ok(Rejected);
             };
             if family.expires <= now
                 || family.scope != OFFLINE
                 || family.id.len() != 43
                 || !opaque_id(&family.id)
             {
-                return Ok(None);
+                return Ok(Rejected);
             }
             let Some(next) = request.successor(&self.holder, &family.grant)? else {
-                return Ok(None);
+                return Ok(Rejected);
             };
             if family.spent {
                 require_active_request()?;
                 db.execute("DELETE FROM session WHERE session_id = ?", [&family.id])?;
                 super::mail_consent::withdraw_suggestions(db, mail_key, &family.id)?;
                 accepted_replay.set(true);
-                return Ok(None);
+                return Ok(ReplayRejected);
             }
             if request
                 .requested_scope
                 .is_some_and(|scope| scope != family.scope)
             {
-                return Ok(None);
+                return Ok(Rejected);
             }
             check_capacity(db, now, &family.id)?;
             let expiry = access_expiry(now)?.min(family.expires);
@@ -110,7 +119,7 @@ impl SessionLedger {
                 "INSERT INTO refresh_token (token_hash,session_id) VALUES (?,?)",
                 [hash, family.id],
             )?;
-            Ok(Some(response))
+            Ok(Rotated(response))
         };
         self.file
             .write_checked(&self.holder, || !accepted_replay.get(), change)

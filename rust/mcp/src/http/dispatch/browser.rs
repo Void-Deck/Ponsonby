@@ -20,7 +20,11 @@ use crate::{
         mailcow::MailcowSignIn,
     },
     grant_snapshot::{DraftGrant, InboxSnapshot},
-    http::{Settings, trust_anchor},
+    http::{
+        Settings,
+        diagnostics::{BrowserStep, Role},
+        trust_anchor,
+    },
     inbox_reference::InboxScope,
     mailcow_https::Origin,
     session_ledger::{
@@ -204,12 +208,13 @@ impl Endpoint {
                             if !reply_open(send) {
                                 return Err(Unavailable);
                             }
+                            let step = BrowserStep::start(request.scope());
                             let start = request
                                 .begin(&self.sessions, &reg.origin, &reg.client_id, || {
                                     (self.now)().unwrap_or(0)
                                 })
                                 .map_err(login_error)?;
-                            redirect(&start.location, Some(&start.set_cookie))?
+                            step.mark(redirect(&start.location, Some(&start.set_cookie))?)
                         }
                     },
                     "/callback" => self.callback(reg, client, target, &cookies(headers)?, send)?,
@@ -227,7 +232,7 @@ impl Endpoint {
                 };
                 if self.uses_account_review(reg, &post)? {
                     let reply = self.account_consent(reg, post, send)?;
-                    return send.try_send(reply).map_err(|_| Unavailable);
+                    return self.send_browser(reply, send);
                 }
                 let submission = post
                     .parse_with_calendar_review(&self.config.issuer, |proof, id| {
@@ -369,14 +374,19 @@ impl Endpoint {
                                     Some(code) => ("code", code),
                                     None => ("error", "access_denied"),
                                 };
-                                connection.client.response(field, value, downstream)
+                                (
+                                    connection.client.response(field, value, downstream),
+                                    code.is_some(),
+                                )
                             })
                             .map_err(|_| Unavailable)?
                             .ok_or(Invalid)?;
                         let clear_cookie = set_cookie(state, "", 0);
                         match result {
-                            DecisionOutcome::Redirect(location) => {
+                            DecisionOutcome::Redirect((location, approved)) => {
+                                let step = BrowserStep::decision(Role::Original, approved);
                                 redirect(&location, Some(&clear_cookie))
+                                    .map(|reply| step.mark(reply))
                             }
                             DecisionOutcome::ChooseDraftFolder => {
                                 page::draft_review_needed(&clear_cookie, true)
@@ -390,7 +400,17 @@ impl Endpoint {
             }
             _ => return Err(NotFound),
         };
-        send.try_send(reply).map_err(|_| Unavailable)
+        self.send_browser(reply, send)
+    }
+
+    fn send_browser(&self, mut reply: Reply, send: &Sender<Reply>) -> Result<(), Failure> {
+        let step = reply.extensions_mut().remove::<BrowserStep>();
+        let status = reply.status().as_u16();
+        send.try_send(reply).map_err(|_| Unavailable)?;
+        if let Some(step) = step {
+            self.observe_browser(step, status);
+        }
+        Ok(())
     }
 
     fn callback(
@@ -490,6 +510,9 @@ impl Endpoint {
                         callback.request.scope() == crate::session_ledger::OFFLINE,
                         options,
                     )
+                    .map(|reply| {
+                        BrowserStep::show(Role::Account, callback.request.scope()).mark(reply)
+                    })
                 })
                 .map_err(|_| Unavailable)?;
         }
@@ -542,6 +565,9 @@ impl Endpoint {
                     connection.draft_permissions(),
                     &issues,
                 )
+                .map(|reply| {
+                    BrowserStep::show(Role::Original, callback.request.scope()).mark(reply)
+                })
             })
             .map_err(|_| Unavailable)?
     }

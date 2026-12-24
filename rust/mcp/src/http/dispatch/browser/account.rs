@@ -7,9 +7,9 @@ mod calendar;
 mod folders;
 
 use super::{
-    BrowserProof, ConsentPost, Endpoint,
+    BrowserProof, BrowserStep, ConsentPost, Endpoint,
     Failure::{self, *},
-    Registration, Reply, Sender, matching_cookie, redirect, reply_open, set_cookie,
+    Registration, Reply, Role, Sender, matching_cookie, redirect, reply_open, set_cookie,
 };
 use crate::{
     authorization::{browser::is_canonical_32_byte_base64url, form_fields},
@@ -366,7 +366,8 @@ impl Endpoint {
         let url = reg
             .client(&issuer)
             .response(field, value, result.state.as_deref());
-        redirect(&url, Some(&set_cookie(proof.state, "", 0)))
+        let step = BrowserStep::decision(Role::Account, result.code.is_some());
+        redirect(&url, Some(&set_cookie(proof.state, "", 0))).map(|reply| step.mark(reply))
     }
 }
 
