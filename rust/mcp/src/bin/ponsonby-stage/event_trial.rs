@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 #[cfg(test)]
+mod approval;
+#[cfg(test)]
 mod confirmation;
+mod control;
+mod service;
 mod webhook;
+
+pub(super) use service::{check_health, serve, start_trial};
 
 use std::{
     fs,
-    io::{self, IsTerminal, Read as _, Write as _},
+    io::{self, Read as _, Write as _},
     os::unix::{
         fs::{FileTypeExt, MetadataExt, PermissionsExt},
         net::UnixListener as StdUnixListener,
@@ -33,6 +39,9 @@ use tokio::{
 
 use webhook::Webhook;
 
+#[cfg(target_os = "macos")]
+const SYSTEM_CERTIFICATES: &str = "/etc/ssl/cert.pem";
+#[cfg(not(target_os = "macos"))]
 const SYSTEM_CERTIFICATES: &str = "/etc/ssl/certs/ca-certificates.crt";
 const MAX_OFFER_FRAME: u64 = 16 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -48,23 +57,52 @@ struct Offer {
 }
 
 pub(super) async fn run(dir: PathBuf, uid: u32) -> Result<(), &'static str> {
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err("the event trial needs an interactive terminal");
-    }
+    control::require_terminal()?;
+    let (operator, client) = UnixStream::pair().map_err(|_| "Could not open the private trial.")?;
+    let roots = Arc::new(system_roots().ok_or("could not load the system trust roots")?);
+    tokio::try_join!(
+        conduct(&dir, uid, roots, operator),
+        control::interact(client)
+    )?;
+    Ok(())
+}
+
+async fn conduct(
+    dir: &Path,
+    uid: u32,
+    roots: Arc<RootCertStore>,
+    operator: UnixStream,
+) -> Result<(), &'static str> {
     let trial = random_hex::<16>().ok_or("could not create an event trial code")?;
-    let (listener, _socket_path, roots) = tokio::task::spawn_blocking(move || {
-        let roots = system_roots().ok_or("could not load the system trust roots")?;
-        let (listener, socket_path) = SocketPath::bind(&dir, uid)
-            .ok_or("could not prepare the private event trial socket")?;
-        Ok::<_, &'static str>((listener, socket_path, Arc::new(roots)))
-    })
-    .await
-    .map_err(|_| "could not prepare the event trial")??;
+    let (listener, _socket_path) =
+        SocketPath::bind(dir, uid).ok_or("could not prepare the private event trial socket")?;
     let listener =
         UnixListener::from_std(listener).map_err(|_| "could not listen for the reader")?;
-    print_private(format!("Trial code {trial}")).await?;
+    let mut operator = BufReader::new(operator);
+    control::send(&mut operator, "trial", &trial).await?;
 
-    let (mut reader, webhook, deadline) = loop {
+    let (mut reader, webhook, deadline) = tokio::select! {
+        biased;
+        _ = operator.fill_buf() => return Err("the private terminal disconnected"),
+        result = accept_offer(listener, uid, &trial, roots) => result?,
+    };
+    control::authorize(&mut reader, deadline, &mut operator).await?;
+    let receipt = random_hex::<8>().ok_or("could not create the event trial receipt")?;
+    let outcome = if webhook.deliver(&receipt).await {
+        "accepted"
+    } else {
+        "unknown"
+    };
+    control::send(&mut operator, outcome, &receipt).await
+}
+
+async fn accept_offer(
+    listener: UnixListener,
+    uid: u32,
+    trial: &str,
+    roots: Arc<RootCertStore>,
+) -> Result<(BufReader<UnixStream>, Webhook, Instant), &'static str> {
+    loop {
         let (peer, _) = listener
             .accept()
             .await
@@ -79,23 +117,12 @@ pub(super) async fn run(dir: PathBuf, uid: u32) -> Result<(), &'static str> {
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
         if let Ok(Some(webhook)) = timeout_at(
             deadline,
-            verify_offer(&mut reader, &trial, Arc::clone(&roots)),
+            verify_offer(&mut reader, trial, Arc::clone(&roots)),
         )
         .await
         {
-            break (reader, webhook, deadline);
+            return Ok((reader, webhook, deadline));
         }
-    };
-
-    drop(listener);
-    confirm(&mut reader, deadline, operator_confirmation).await?;
-    let receipt = random_hex::<8>().ok_or("could not create the event trial receipt")?;
-    let accepted = webhook.deliver(&receipt).await;
-    if accepted {
-        print_private(format!("Callback accepted the event. Receipt {receipt}")).await
-    } else {
-        print_private(format!("Callback acceptance is unknown. Receipt {receipt}")).await?;
-        Err("the callback did not confirm delivery")
     }
 }
 
@@ -174,15 +201,12 @@ fn system_roots() -> Option<RootCertStore> {
     (accepted > 0).then_some(roots)
 }
 
-fn operator_confirmation() -> Result<oneshot::Receiver<bool>, &'static str> {
+fn operator_confirmation(code: String) -> Result<oneshot::Receiver<bool>, &'static str> {
     let (sender, result) = oneshot::channel();
     // Tokio cannot cancel a blocking terminal read. A detached thread keeps
     // peer disconnection and trial cancellation from delaying process exit.
     thread::Builder::new()
         .spawn(move || {
-            let Some(code) = random_hex::<3>() else {
-                return;
-            };
             let mut input = [0; 7];
             let confirmed = write_private(&format!(
                 "When the chat is idle, enter {code} to send one fictional event."
@@ -234,17 +258,26 @@ struct SocketPath {
     inode: u64,
 }
 
+fn private_directory(dir: &Path, uid: u32) -> Option<fs::Metadata> {
+    let canonical = dir.canonicalize().ok()?;
+    if !dir.is_absolute() || dir.as_os_str() != canonical.as_os_str() {
+        return None;
+    }
+    let metadata = fs::symlink_metadata(dir).ok()?;
+    if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o7777 != 0o700 {
+        return None;
+    }
+
+    Some(metadata)
+}
+
 impl SocketPath {
     fn bind(dir: &Path, uid: u32) -> Option<(StdUnixListener, Self)> {
-        let canonical = dir.canonicalize().ok()?;
-        if !dir.is_absolute() || dir.as_os_str() != canonical.as_os_str() {
-            return None;
-        }
-        let metadata = fs::symlink_metadata(dir).ok()?;
-        if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o7777 != 0o700 {
-            return None;
-        }
+        Self::bind_named(dir, uid, "event.sock")
+    }
 
+    fn bind_named(dir: &Path, uid: u32, name: &str) -> Option<(StdUnixListener, Self)> {
+        private_directory(dir, uid)?;
         // Refuse accidental reuse of any state or configuration directory.
         if fs::read_dir(dir).ok()?.next().is_some() {
             return None;
@@ -252,7 +285,7 @@ impl SocketPath {
 
         // The enclosing 0700 directory protects the new socket until its
         // own permissions are set. bind never replaces an existing entry.
-        let path = dir.join("event.sock");
+        let path = dir.join(name);
         let listener = StdUnixListener::bind(&path).ok()?;
         let metadata = fs::symlink_metadata(&path).ok()?;
         if !metadata.file_type().is_socket() {

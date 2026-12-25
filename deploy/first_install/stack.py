@@ -18,7 +18,9 @@ _MAILBOX_ONLY_DIGEST = "sha256:86c0bdd2af11a3755fb1672fb881948e34bb328a21124f232
 _IMAGE_ID = re.compile(r"sha256:[a-f0-9]{64}")
 _PLATFORM = "linux/amd64"
 _RECIPE = Path(__file__).resolve().parents[2] / "rust/packaging/compose.direct.yaml"
+_EVENT_RECIPE = _RECIPE.with_name("compose.direct-events.yaml")
 _PROJECT_LABEL = "com.docker.compose.project"
+_VOLUME_LABEL = "com.docker.compose.volume"
 _RUN_LABEL = "io.void-deck.ponsonby.first-install"
 _HELPER_LABEL = "io.void-deck.ponsonby.first-install-helper"
 _STATE = "/var/lib/ponsonby"
@@ -31,6 +33,15 @@ _VOLUMES = {
     "mail-link-sockets": ("62073:62070", "2750"),
 }
 _SERVICES = {"owner", "ponsonby", "mail-link", "mcp", "sign-in"}
+_EVENT_SERVICE = "event-delivery"
+_EVENT_NETWORK = "event-egress"
+_EVENT_VOLUME = "event-socket"
+_EVENT_SOCKET_PATH = "/run/ponsonby-events"
+_EVENT_VOLUME_OPTIONS = {
+    "type": "tmpfs",
+    "device": "tmpfs",
+    "o": "nosuid,nodev,noexec,uid=62070,gid=62070,mode=0700",
+}
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _DOCKER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
@@ -64,6 +75,7 @@ class Host:
     entrypoint: str
     image: str
     calendar_storage: bool = False
+    event_network: str = ""
 
     def validate(self, *, system_only: bool = False) -> None:
         if not isinstance(self.image, str) or not _IMAGE_ID.fullmatch(self.image.removeprefix(_PUBLIC_PACKAGE)):
@@ -81,11 +93,13 @@ class Host:
             raise SetupError(_HOST_SETTINGS_ERROR)
         if not all(_is_dns_name(alias) for alias in (self.imaps, self.https)):
             raise SetupError(_HOST_SETTINGS_ERROR)
-        networks = (self.proxy_network, self.mail_network)
-        for name in (*networks, self.entrypoint, self.resolver):
+        for name in (self.proxy_network, self.mail_network, self.event_network, self.entrypoint, self.resolver):
             if not isinstance(name, str) or (not _DOCKER_NAME.fullmatch(name) and name != ""):
                 raise SetupError(_HOST_SETTINGS_ERROR)
-        if (not self.entrypoint or self.proxy_network == self.mail_network
+        networks = (self.proxy_network, self.mail_network)
+        if self.event_network:
+            networks += (self.event_network,)
+        if (not self.entrypoint or len(set(networks)) != len(networks)
                 or any(name in ("", "bridge", "host", "none") for name in networks)):
             raise SetupError(_HOST_SETTINGS_ERROR)
 
@@ -151,6 +165,8 @@ def _mount(name: str, target: str, *, read_only: bool = False) -> str:
 class Stack:
     def __init__(self, host: Host):
         self.host = host
+        self._services = _SERVICES | {_EVENT_SERVICE} if host.event_network else _SERVICES
+        self._event_network_id = ""
         self._calendar_volumes = ("task-state", "task-anchor") if host.calendar_storage else ()
         self._state_volumes = _STATE_VOLUMES + self._calendar_volumes
         self._volumes = {**_VOLUMES, **dict.fromkeys(self._calendar_volumes, ("62070:62070", "0700"))}
@@ -169,9 +185,9 @@ class Stack:
 
     def _render(self) -> bytes:
         host = self.host
-        # The template has three distinct networks. Collapse the MCP key only after rendering.
+        # Render the base networks as distinct from one another before moving MCP onto Traefik.
         template_mcp_network = "ponsonby-first-install-render"
-        while template_mcp_network in (host.proxy_network, host.mail_network):
+        while template_mcp_network in (host.proxy_network, host.mail_network, host.event_network):
             template_mcp_network += "-unused"
         settings = {
             "COMPOSE_PROJECT_NAME": host.project,
@@ -186,32 +202,47 @@ class Stack:
             "PONSONBY_MAILCOW_HTTPS_HOST": host.https,
         }
         error = "The pinned Compose recipe could not be rendered safely."
-        output = _docker(*self._compose_args(_RECIPE), "--profile", "owner", "config", "--format", "json",
+        arguments = self._compose_args(_RECIPE)
+        volumes = set(_VOLUMES)
+        network_names = {"mailcow": host.mail_network, "traefik": host.proxy_network,
+                         "mcp-clients": template_mcp_network}
+        if host.event_network:
+            arguments += ("--file", str(_EVENT_RECIPE))
+            settings.update(PONSONBY_EVENT_IMAGE=host.image, PONSONBY_EVENT_NETWORK=host.event_network)
+            volumes.add(_EVENT_VOLUME)
+            network_names[_EVENT_NETWORK] = host.event_network
+        output = _docker(*arguments, "--profile", "owner", "config", "--format", "json",
                          settings=settings, error=error)
         model = _json_object(output, error)
         try:
             services = model["services"]
-            if services.keys() != _SERVICES or model["volumes"].keys() != _VOLUMES.keys():
+            if services.keys() != self._services or model["volumes"].keys() != volumes:
                 raise SetupError(error)
-            for role, volume in model["volumes"].items():
+            for role in _VOLUMES:
+                volume = model["volumes"][role]
                 if volume.get("external") is not True or volume.get("name") != self._volume(role):
                     raise SetupError(error)
             networks = model["networks"]
-            for key, name in (("mailcow", host.mail_network), ("traefik", host.proxy_network),
-                              ("mcp-clients", template_mcp_network)):
+            if networks.keys() != network_names.keys():
+                raise SetupError(error)
+            for key, name in network_names.items():
                 if networks[key].get("external") is not True or networks[key].get("name") != name:
                     raise SetupError(error)
-            for service in services.values():
+            for name, service in services.items():
                 if any(service.get(option) for option in ("ports", "privileged", "cap_add", "devices", "volumes_from")):
                     raise SetupError(error)
                 if (service.get("platform") != _PLATFORM or service.get("pull_policy") != "never"
                         or service.get("read_only") is not True or service.get("cap_drop") != ["ALL"]):
                     raise SetupError(error)
+                mount_sources = volumes if name in ("ponsonby", _EVENT_SERVICE) else _VOLUMES
                 for volume in service.get("volumes", ()):
-                    if volume.get("type") != "volume" or volume.get("source") not in _VOLUMES:
+                    if volume.get("type") != "volume" or volume.get("source") not in mount_sources:
                         raise SetupError(error)
                 service["image"] = host.image
                 service["labels"] = {"traefik.enable": "false", _RUN_LABEL: self._run}
+            if host.event_network:
+                self._check_event_recipe(model, error)
+                model["volumes"][_EVENT_VOLUME]["labels"] = {_RUN_LABEL: self._run}
             for role in self._calendar_volumes:
                 model["volumes"][role] = {"external": True, "name": self._volume(role)}
                 for service in ("ponsonby", "owner"):
@@ -236,6 +267,29 @@ class Stack:
             raise SetupError(error) from None
         # JSON is valid Compose YAML and preserves interpolation results as literal strings.
         return (json.dumps(model, indent=2) + "\n").encode("utf-8")
+
+    def _check_event_recipe(self, model: dict, error: str) -> None:
+        socket_volume = model["volumes"][_EVENT_VOLUME]
+        if (socket_volume.get("external") or socket_volume.get("name") != self._volume(_EVENT_VOLUME)
+                or socket_volume.get("driver") != "local" or socket_volume.get("driver_opts") != _EVENT_VOLUME_OPTIONS):
+            raise SetupError(error)
+        reader = model["services"]["ponsonby"]
+        delivery = model["services"][_EVENT_SERVICE]
+        if (reader.get("network_mode") != "none" or reader.get("networks")
+                or reader["environment"].get("PONSONBY_EVENT_TRIAL_DIR") != _EVENT_SOCKET_PATH
+                or delivery.get("network_mode") or delivery["networks"].keys() != {_EVENT_NETWORK}
+                or delivery.get("user") != "62070:62070" or delivery.get("logging") != {"driver": "none"}
+                or delivery.get("security_opt") != ["no-new-privileges:true"]
+                or len(delivery["volumes"]) != 1):
+            raise SetupError(error)
+        for service, read_only in ((reader, True), (delivery, False)):
+            mounts = [mount for mount in service["volumes"] if mount.get("source") == _EVENT_VOLUME]
+            if len(mounts) != 1:
+                raise SetupError(error)
+            mount = mounts[0]
+            if (mount.get("target") != _EVENT_SOCKET_PATH or mount.get("read_only", False) is not read_only
+                    or mount.get("volume", {}).get("nocopy") is not True):
+                raise SetupError(error)
 
     def _route(self, service: str, domain: str, paths: str) -> dict[str, str]:
         router_name = f"{self.host.project}-{service}"
@@ -272,6 +326,38 @@ class Stack:
         if self._containers() or self._project_volumes():
             raise SetupError("The Docker project already has containers or volumes.")
 
+    def _inspect_bridge(self, name: str, error: str) -> dict:
+        raw = _docker("network", "inspect", "--format", "{{json .}}", name, error=error)
+        item = _json_object(raw, error)
+        network_id = item.get("Id")
+        if (item.get("Name") != name or item.get("Driver") != "bridge" or item.get("Scope") != "local"
+                or not isinstance(network_id, str) or not _ID.fullmatch(network_id)):
+            raise SetupError(error)
+        return item
+
+    def _event_bridge(self, container: str = "") -> str:
+        error = "The event egress network must be a dedicated local bridge with outbound access."
+        item = self._inspect_bridge(self.host.event_network, error)
+        network_id = item["Id"]
+        if item.get("Internal") is not False or item.get("Ingress") or item.get("ConfigOnly"):
+            raise SetupError(error)
+        if self._event_network_id and network_id != self._event_network_id:
+            raise SetupError("The event egress network changed before installation completed.")
+        if "Containers" not in item:
+            raise SetupError(error)
+        endpoints = item["Containers"]
+        if endpoints is None:
+            endpoints = {}
+        expected = {container} if container else set()
+        if not isinstance(endpoints, dict) or endpoints.keys() != expected:
+            raise SetupError(error)
+        # A stopped container can be configured for the network without an active endpoint.
+        attached = _docker("container", "ls", "--all", "--no-trunc", "--format", "{{.ID}}",
+                           "--filter", f"network={network_id}", error=error)
+        if set(attached.splitlines()) != {value.encode("ascii") for value in expected}:
+            raise SetupError(error)
+        return network_id
+
     def _preflight(self) -> None:
         error = "First install requires the local Linux amd64 Docker engine and system Compose plugin."
         if _docker("version", "--format", "{{.Server.Os}}/{{.Server.Arch}}", error=error).strip() != b"linux/amd64":
@@ -279,16 +365,12 @@ class Stack:
         _docker("compose", "version", error=error)
         self._check_empty_project()
         error = "The selected Docker networks must be existing, distinct local bridges."
-        network_ids = set()
-        for name in (self.host.proxy_network, self.host.mail_network):
-            raw = _docker("network", "inspect", "--format", "{{json .}}", name, error=error)
-            item = _json_object(raw, error)
-            network_id = item.get("Id")
-            if (item.get("Name") != name or item.get("Driver") != "bridge" or item.get("Scope") != "local"
-                    or not isinstance(network_id, str) or not _ID.fullmatch(network_id)):
-                raise SetupError(error)
-            network_ids.add(network_id)
-        if len(network_ids) != 2:
+        names = (self.host.proxy_network, self.host.mail_network)
+        network_ids = [self._inspect_bridge(name, error)["Id"] for name in names]
+        if self.host.event_network:
+            self._event_network_id = self._event_bridge()
+            network_ids.append(self._event_network_id)
+        if len(set(network_ids)) != len(network_ids):
             raise SetupError(error)
 
     def _prepare_image(self) -> None:
@@ -316,15 +398,26 @@ class Stack:
         item = _json_object(raw, error)
         labels = item.get("Labels")
         if (item.get("Name") != name or item.get("Driver") != "local" or item.get("Scope") != "local"
-                or item.get("Options") not in (None, {}) or not isinstance(labels, dict)
-                or labels.get(_RUN_LABEL) != self._run or labels.get(_PROJECT_LABEL) != self.host.project):
+                or not isinstance(labels, dict) or labels.get(_RUN_LABEL) != self._run
+                or labels.get(_PROJECT_LABEL) != self.host.project):
+            raise SetupError(error)
+        options = item.get("Options")
+        if name == self._volume(_EVENT_VOLUME):
+            if options != _EVENT_VOLUME_OPTIONS or labels.get(_VOLUME_LABEL) != _EVENT_VOLUME:
+                raise SetupError(error)
+        elif options not in (None, {}):
             raise SetupError(error)
 
-    def _check_volume_ownership(self) -> None:
-        names = [self._volume(role) for role in self._volumes]
-        if self._project_volumes() != {name.encode("ascii") for name in names}:
+    def _check_volume_ownership(self, *, require_event: bool = False) -> None:
+        names = {self._volume(role) for role in self._volumes}
+        project_volumes = self._project_volumes()
+        event_volume = self._volume(_EVENT_VOLUME)
+        # Compose owns this tmpfs volume and may create it while starting the mail link.
+        if self.host.event_network and (require_event or event_volume.encode("ascii") in project_volumes):
+            names.add(event_volume)
+        if project_volumes != {name.encode("ascii") for name in names}:
             raise SetupError("The Docker project volume inventory changed.")
-        for name in names:
+        for name in sorted(names):
             self._verify_volume(name)
 
     def _provision(self) -> None:
@@ -414,7 +507,7 @@ class Stack:
             service = labels.get("com.docker.compose.service")
             if (labels.get(_RUN_LABEL) != self._run or labels.get(_PROJECT_LABEL) != self.host.project
                     or item.get("image") != self._image_id or not isinstance(service, str)
-                    or service not in _SERVICES or service in services):
+                    or service not in self._services or service in services):
                 raise SetupError(error)
             services[service] = container
         return services
@@ -471,11 +564,19 @@ class Stack:
         self._check_volume_ownership()
         if self._owned_project().keys() != {"mail-link"}:
             raise SetupError("The Docker project changed before activation.")
+        services = ("ponsonby", "mcp", "sign-in")
+        if self.host.event_network:
+            self._event_bridge()
+            services += (_EVENT_SERVICE,)
         self._activation_requested = True
-        self._installed_compose("up", "--detach", "--no-recreate", "--wait", "--wait-timeout", "90", "ponsonby", "mcp", "sign-in",
+        self._installed_compose("up", "--detach", "--no-recreate", "--wait", "--wait-timeout", "90", *services,
                                 timeout=110, error="The installed services did not become healthy.")
-        if self._owned_project().keys() != {"mail-link", "ponsonby", "mcp", "sign-in"}:
+        installed = self._owned_project()
+        if installed.keys() != {"mail-link", *services}:
             raise SetupError("Could not verify the installed Docker services.")
+        if self.host.event_network:
+            self._check_volume_ownership(require_event=True)
+            self._event_bridge(installed[_EVENT_SERVICE])
 
     def stop_link(self) -> None:
         if self._link_requested and not self._activation_requested:

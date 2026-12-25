@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Append to the installed direct Compose files to enable event delivery.
+services:
+  ponsonby:
+    environment:
+      PONSONBY_EVENT_TRIAL_DIR: /run/ponsonby-events
+    volumes:
+      - &event-socket
+        type: volume
+        source: event-socket
+        target: /run/ponsonby-events
+        read_only: true
+        volume:
+          nocopy: true
+
+  event-delivery:
+    platform: linux/amd64
+    image: ${PONSONBY_EVENT_IMAGE:?Set the same verified image pin as the reader}
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    user: "62070:62070"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    labels:
+      traefik.enable: "false"
+    logging:
+      driver: none
+    command: [event-delivery, /run/ponsonby-events, /run/ponsonby-control]
+    volumes:
+      - <<: *event-socket
+        read_only: false
+    tmpfs:
+      - /run/ponsonby-control:rw,nosuid,nodev,noexec,uid=62070,gid=62070,mode=0700
+    networks: [event-egress]
+    healthcheck:
+      test: ["CMD", "/opt/ponsonby/ponsonby-stage", "event-health", "/run/ponsonby-control"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  event-socket:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "nosuid,nodev,noexec,uid=62070,gid=62070,mode=0700"
+
+networks:
+  event-egress:
+    external: true
+    name: ${PONSONBY_EVENT_NETWORK:?Set the dedicated event egress network}

@@ -25,6 +25,7 @@ def options():
     parser.add_argument("--issuer", required=True, help="separate DNS name for sign-in")
     parser.add_argument("--proxy-network", required=True, help="existing Traefik Docker bridge")
     parser.add_argument("--mail-network", required=True, help="existing restricted Mailcow client bridge")
+    parser.add_argument("--event-network", default="", help="dedicated outbound Docker bridge for optional event delivery")
     parser.add_argument("--imaps", default="dovecot-mailcow", help="IMAPS service alias on the client bridge")
     parser.add_argument("--https", default="nginx-mailcow", help="HTTPS service alias on the client bridge")
     parser.add_argument("--image", required=True, help="full local image ID or immutable public server package digest")
@@ -52,7 +53,8 @@ def main():
         server.serve()
         if not server.completed:
             raise SetupError(server.failure or "Setup closed without confirming activation.")
-    print(f"All four services are healthy. Keep {host.directory}/compose.yaml and the Docker volumes.")
+    services = "five" if host.event_network else "four"
+    print(f"All {services} services are healthy. Keep {host.directory}/compose.yaml and the Docker volumes.")
     print(f"Connect to https://{host.mcp}/mcp with OAuth and approve access in your browser.")
 
 

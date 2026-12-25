@@ -78,6 +78,12 @@ On Linux x86-64, follow the [image build guide](rust/packaging/README.md)
 to build and test the application container locally. The image checks run
 without mailbox credentials. They do not set up a live installation.
 
+## Try an event
+
+The optional [event delivery service](deploy/event-trial.md) lets an
+operator send one fictional receipt to an idle chat. This development
+feature does not watch your mailbox, tasks or calendar.
+
 ## What stays private
 
 Self-hosting gives the operator control over the service and its credentials.

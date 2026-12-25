@@ -5,6 +5,12 @@ Mailcow relay, the HTTP proxies and the owner commands in one Linux AMD64
 image. The [Compose layout](compose.direct.yaml) assigns each service its
 own command, user, mounts and network access.
 
+[Event delivery](../../deploy/event-trial.md) adds an optional fifth
+service to a direct deployment. It uses the reader image, a dedicated
+outbound network and a private socket. Keep the configured service on
+the same image as the reader when upgrading. The legacy private launcher
+does not manage this additional service.
+
 ## Build and check the image
 
 Use a clean checkout on Linux x86-64 with Git, Bash, Docker Engine with
@@ -196,7 +202,7 @@ session layout. Its upgrade and rollback still need a separate rehearsal.
 
 3. Change only the application image references in the installed project.
    Check `docker compose --profile owner config --images` for the same
-   digest on all four services and the owner profile. Stop on any unexpected
+   digest on all installed services and the owner profile. Stop on any unexpected
    change to mounts, permissions or identities. Run `docker compose up -d --wait`.
 4. Verify the anonymous MCP HTTP 401 challenge and both OAuth discovery
    documents. Check existing connections before reconnecting. Existing
