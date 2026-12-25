@@ -23,7 +23,9 @@ pub(crate) use inventory::task::{
     mutation::{TaskLookup, TaskTarget, TaskWrite},
 };
 pub use inventory::{
-    VerifiedInventory, evaluate_event_only_report, evaluate_event_report, evaluate_inventory,
+    CalendarChange, CalendarObservation, CalendarSnapshot, VerifiedInventory,
+    evaluate_event_only_inventory, evaluate_event_only_report, evaluate_event_report,
+    evaluate_inventory,
 };
 pub(crate) use multistatus::selectable as selectable_collection;
 

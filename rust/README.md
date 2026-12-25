@@ -64,6 +64,58 @@ Run `cargo test --frozen --release --bin ponsonby-stage` for the sender
 and signature checks. These tests never contact ChatGPT. Only the hosted
 test can establish whether an idle assistant receives a receipt.
 
+## Detect changes without delivering events
+
+The provider library can compare two observations. It has no background
+loop, saved subscription or authority to send a notification. The installed
+service still delivers only the fictional trial. Run the detector tests
+from this directory with fictional mail and calendars.
+
+```sh
+cargo test --frozen --release --test imap_arrivals --test caldav_changes --test caldav
+```
+
+### New mail
+
+Check current listing and monitoring consent before each provider call.
+Use `ImapAccount::baseline_inbox` once when monitoring starts. Keep the
+cursor private to that account, INBOX and grant. A new grant starts with a
+fresh baseline. `watch_inbox` opens a bounded IMAPS connection and examines
+INBOX read-only. If caught up, it waits up to eight seconds in IDLE when
+supported. An IDLE response is only a hint to check the mailbox again.
+The caller must pace new connections and back off on failure.
+
+Each advance covers at most 256 consecutive UID positions. Stage the
+arrivals and their new cursor together. A failure leaves the old cursor
+in place. A changed UIDVALIDITY starts a quiet baseline and identifies a
+gap. A message that leaves INBOX before the search may never be observed.
+The detector requests neither message content nor read status.
+
+### Tasks and appointments
+
+Before polling, verify the current monitoring permission and the authority
+to read the selected calendar. Use `CalDavAccount::inventory` only with
+approval for the combined calendar and its mixed metadata checks. It reads
+both task and appointment metadata. For an appointment-only calendar use
+`CalDavAccount::event_only_inventory`, which never requests tasks. Supply a
+callback that rechecks enrollment, credentials, policy and current authority
+before each exchange and before returning the result. Filtering a snapshot
+cannot authorize an earlier read.
+
+Compare complete CalDAV inventories using `monitoring_snapshot` and
+`changes_since`. Use independent subscriptions for tasks and appointments.
+A change of origin, account, collection, calendar profile, component or
+subscription generation starts a quiet baseline. An incomplete inventory
+cannot replace the previous snapshot. Several edits between snapshots
+can appear as one revision. A member missing from the next inventory
+might have moved or become inaccessible.
+
+Member names and revisions stay private. Before releasing any signal,
+a caller must check the current monitoring grant and the visible projection
+of the item, including the managed task identity. Availability alone does
+not permit item notifications. A clock reaching a reminder time requires
+separate scheduling. It need not change any calendar data.
+
 ## Dependency review
 
 Keep the reviewed toolchain, dependency versions and lockfile together.

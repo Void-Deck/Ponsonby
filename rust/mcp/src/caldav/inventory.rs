@@ -4,7 +4,9 @@
 //! to the same collection before its member sets are reconciled.
 
 pub(super) mod changes;
+mod monitoring;
 pub(super) mod task;
+pub use monitoring::{CalendarChange, CalendarObservation, CalendarSnapshot};
 
 use std::collections::BTreeMap;
 
@@ -24,17 +26,27 @@ pub(super) const MAX_INVENTORY_BYTES: usize = 4 * 1024 * 1024;
 
 /// The component observed at a canonical member name and strong ETag.
 /// This snapshot conveys no authority to fetch content or calculate availability.
-pub struct VerifiedInventory(BTreeMap<String, (String, Component)>);
+pub struct VerifiedInventory {
+    scope: InventoryScope,
+    members: BTreeMap<String, (String, Component)>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct InventoryScope {
+    origin: String,
+    collection_path: String,
+    profile: CalendarProfile,
+}
 
 impl VerifiedInventory {
     pub(crate) fn member(&self, name: &str) -> Option<(&str, Component)> {
-        self.0
+        self.members
             .get(name)
             .map(|(etag, component)| (etag.as_str(), *component))
     }
 
     pub fn component(&self, name: &str, etag: &str) -> Option<Component> {
-        let (revision, component) = self.0.get(name)?;
+        let (revision, component) = self.members.get(name)?;
         (revision == etag).then_some(*component)
     }
 }
@@ -55,6 +67,26 @@ pub fn evaluate_inventory(
         collection,
         appointments,
         Some(tasks),
+        inventory,
+        Report::AppointmentEtags,
+    )?
+    .membership)
+}
+
+/// Replay complete event-only DAV metadata without provider access or authority.
+pub fn evaluate_event_only_inventory(
+    origin: &str,
+    username: &str,
+    collection: &str,
+    appointments: &[u8],
+    inventory: &[u8],
+) -> Result<VerifiedInventory, InvalidMembership> {
+    Ok(evaluate_coverage(
+        origin,
+        username,
+        collection,
+        appointments,
+        None,
         inventory,
         Report::AppointmentEtags,
     )?
@@ -141,7 +173,14 @@ fn evaluate_coverage(
         MemberRows::Inventory(profile),
         inventory,
     )?;
-    Coverage::verify(appointments, &tasks, &inventory)
+    Coverage::verify(
+        origin,
+        collection,
+        profile,
+        appointments,
+        &tasks,
+        &inventory,
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -209,6 +248,28 @@ impl CalDavAccount<'_> {
             .coverage(
                 policy,
                 collection,
+                Report::AppointmentEtags,
+                &still_current,
+                &|| {},
+            )
+            .await?
+            .0
+            .membership)
+    }
+
+    /// Call only with current approval for this exact private event-only calendar.
+    /// Verify authority, enrollment, credential and policy on each exchange and return.
+    pub async fn event_only_inventory(
+        &self,
+        policy: DiscoveryPolicy<'_>,
+        collection: &str,
+        still_current: impl Fn() -> bool,
+    ) -> Result<VerifiedInventory, InvalidMembership> {
+        Ok(self
+            .read_coverage(
+                policy,
+                collection,
+                CalendarProfile::EventOnly,
                 Report::AppointmentEtags,
                 &still_current,
                 &|| {},
@@ -354,7 +415,14 @@ impl CalDavAccount<'_> {
             MemberRows::Inventory(profile),
             &inventory,
         )?;
-        let coverage = Coverage::verify(appointments, &tasks, &inventory)?;
+        let coverage = Coverage::verify(
+            home.origin,
+            decoded_path,
+            profile,
+            appointments,
+            &tasks,
+            &inventory,
+        )?;
 
         let label = check_home().await?;
         still_current()
@@ -482,6 +550,9 @@ struct Coverage {
 
 impl Coverage {
     fn verify(
+        origin: &str,
+        collection_path: String,
+        profile: CalendarProfile,
         appointments: Vec<MemberRow>,
         tasks: &[MemberRow],
         inventory: &[MemberRow],
@@ -492,7 +563,14 @@ impl Coverage {
             &member_refs(tasks),
         )?;
         Ok(Self {
-            membership: VerifiedInventory(snapshot.into_owned()),
+            membership: VerifiedInventory {
+                scope: InventoryScope {
+                    origin: origin.to_owned(),
+                    collection_path,
+                    profile,
+                },
+                members: snapshot.into_owned(),
+            },
             appointments,
         })
     }

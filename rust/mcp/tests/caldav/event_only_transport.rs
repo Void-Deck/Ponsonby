@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ponsonby_mcp::caldav::DiscoveryPolicy;
-use ponsonby_mcp::calendar_membership::InvalidMembership;
+use ponsonby_mcp::caldav::{CalendarObservation, DiscoveryPolicy, VerifiedInventory};
+use ponsonby_mcp::calendar_membership::{Component, InvalidMembership};
 use rustls::{RootCertStore, ServerConfig};
 
 use super::event_only_report::{FIRST_NAME, event_snapshot, parse_event_fixture};
@@ -15,7 +15,8 @@ use super::transport::{
     AUTHORIZATION, IO_LIMIT, account, fixtures, listener, no_connection_after, response,
 };
 use super::{
-    BIND, EVENT_COMPONENTS, NAMED_EVENTS, ORIGIN, READ_POLICY, SOURCE_ABSENT, USERNAME, candidate,
+    BIND, EVENT_COMPONENTS, HOME, NAMED_EVENTS, ORIGIN, READ_POLICY, SOURCE_ABSENT, USERNAME,
+    candidate, multistatus, row,
 };
 
 const DISPLAY_NAME: &str = "Fictional legacy events";
@@ -33,6 +34,89 @@ fn event_only_script() -> Vec<Exchange> {
         xml_exchange(Request::Inventory, &inventory),
         xml_exchange(Request::Home, &home),
     ]
+}
+
+fn event_only_inventory_script() -> Vec<Exchange> {
+    let home = home_with(&private_events());
+    let collection = format!("{HOME}{NAMED_EVENTS}/");
+    let parent = row(
+        &collection,
+        "<d:resourcetype><d:collection/><c:calendar/></d:resourcetype>",
+        "",
+    );
+    let event = row(
+        &format!("{collection}{FIRST_NAME}"),
+        "<d:getetag>&quot;monitor-revision&quot;</d:getetag>",
+        "",
+    );
+    let appointments = multistatus(&[&event]);
+    let inventory = multistatus(&[&event, &parent]);
+    vec![
+        xml_exchange(Request::Home, &home),
+        xml_exchange(Request::Appointments, &appointments),
+        xml_exchange(Request::Inventory, &inventory),
+        xml_exchange(Request::Home, &home),
+    ]
+}
+
+async fn read_event_only_inventory(
+    tls: &Arc<ServerConfig>,
+    roots: &RootCertStore,
+    script: Vec<Exchange>,
+    withdraw_at: Option<usize>,
+) -> Result<VerifiedInventory, InvalidMembership> {
+    let (listener, current, peer) = scripted_peer_for_collection(
+        tls,
+        NAMED_EVENTS,
+        script,
+        withdraw_at.map(AuthorizationChange::WithdrawBeforeResponse),
+    );
+    let account = account(roots, listener.local_addr().expect("socket address").port());
+    let result = tokio::time::timeout(
+        IO_LIMIT,
+        account.event_only_inventory(READ_POLICY, NAMED_EVENTS, || current.load(Ordering::SeqCst)),
+    )
+    .await;
+    peer.join().expect("complete event-only metadata exchange");
+    no_connection_after(&listener);
+    result.expect("bounded event-only inventory")
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn monitors_event_only_appointments_with_etags_and_no_task_or_content_read() {
+    let (tls, roots, _) = fixtures();
+    let verified = read_event_only_inventory(&tls, &roots, event_only_inventory_script(), None)
+        .await
+        .expect("verified event-only inventory");
+    assert_eq!(
+        verified.component(FIRST_NAME, "\"monitor-revision\""),
+        Some(Component::Appointment)
+    );
+    let generation = [73; 32];
+    let snapshot = verified
+        .monitoring_snapshot(Component::Appointment, generation)
+        .expect("appointment monitoring");
+    assert_eq!(snapshot.changes_since(None), CalendarObservation::Baseline);
+    assert!(
+        verified
+            .monitoring_snapshot(Component::Task, generation)
+            .is_none(),
+        "an event-only observation offered a task snapshot"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn withdrawal_during_event_only_monitoring_stops_reads_and_withholds_inventory() {
+    let (tls, roots, _) = fixtures();
+    for withdraw_at in [2, 4] {
+        let mut script = event_only_inventory_script();
+        script.truncate(withdraw_at);
+        let result = read_event_only_inventory(&tls, &roots, script, Some(withdraw_at)).await;
+        assert!(
+            result.is_err(),
+            "released inventory after withdrawal at exchange {withdraw_at}"
+        );
+    }
 }
 
 async fn read_events<T>(
