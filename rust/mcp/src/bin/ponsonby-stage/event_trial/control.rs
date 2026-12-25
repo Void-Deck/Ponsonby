@@ -3,11 +3,13 @@
 //! Private terminal protocol. Only operator-facing codes cross this boundary.
 //! Callback addresses and signing secrets stay in the delivery process.
 
+use std::time::Duration;
+
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
     sync::oneshot,
-    time::Instant,
+    time::{Instant, timeout},
 };
 
 use super::{confirm, operator_confirmation, print_private, random_hex, read_frame};
@@ -67,11 +69,19 @@ pub(super) async fn authorize(
         let _ = operator.fill_buf().await;
         Err(REFUSED)
     };
-    tokio::select! {
+    let result = tokio::select! {
         biased;
         result = watch_operator => result,
         result = approval => result,
+    };
+    if result.is_err() {
+        // Refuse immediately. On Linux, dropping a socket with an unread
+        // arming frame can reset the peer. Discard at most one in-flight
+        // reply after closing the command channel. It cannot authorize.
+        let _ = reader.get_mut().shutdown().await;
+        let _ = timeout(Duration::from_millis(100), read_frame(reader, 6)).await;
     }
+    result
 }
 
 async fn code_line(
