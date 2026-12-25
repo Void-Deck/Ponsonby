@@ -5,6 +5,8 @@ mod approval;
 #[cfg(test)]
 mod confirmation;
 mod control;
+#[cfg(test)]
+mod handoff;
 mod service;
 mod webhook;
 
@@ -58,6 +60,7 @@ struct Offer {
 
 pub(super) async fn run(dir: PathBuf, uid: u32) -> Result<(), &'static str> {
     control::require_terminal()?;
+    let _shared_lock = service::claim(&dir, uid)?;
     let (operator, client) = UnixStream::pair().map_err(|_| "Could not open the private trial.")?;
     let roots = Arc::new(system_roots().ok_or("could not load the system trust roots")?);
     tokio::try_join!(

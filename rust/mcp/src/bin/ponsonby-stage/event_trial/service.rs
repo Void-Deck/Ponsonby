@@ -24,7 +24,6 @@ use super::{SocketPath, conduct, control, private_directory, system_roots};
 const CONTROL: &str = "control.sock";
 const START_FAILED: &str = "Event delivery could not start. Check the private socket directories.";
 const UNAVAILABLE: &str = "Event delivery is unavailable.";
-
 const LIMIT: Duration = Duration::from_secs(1200);
 
 fn private_socket(path: &Path, uid: u32) -> bool {
@@ -38,7 +37,7 @@ fn private_socket(path: &Path, uid: u32) -> bool {
 
 // Hold the directory lock through shutdown. A competing instance must not
 // unlink a live peer, including during a rolling Compose replacement.
-fn claim(dir: &Path, uid: u32) -> Result<File, &'static str> {
+pub(super) fn claim(dir: &Path, uid: u32) -> Result<File, &'static str> {
     private_directory(dir, uid).ok_or(START_FAILED)?;
     let lock = File::open(dir).map_err(|_| START_FAILED)?;
     lock.try_lock().map_err(|_| START_FAILED)?;

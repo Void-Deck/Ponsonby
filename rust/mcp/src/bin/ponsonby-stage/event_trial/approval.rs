@@ -20,7 +20,7 @@ const TRIAL_LIMIT: Duration = Duration::from_secs(30);
 
 async fn exchange<F>(scenario: impl FnOnce(Peer, Peer) -> F) -> Result<(), &'static str>
 where
-    F: Future<Output = (Peer, Peer)>,
+    F: Future,
 {
     let (reader, service_reader) = UnixStream::pair().expect("create reader pair");
     let (operator, service_operator) = UnixStream::pair().expect("create operator pair");
@@ -192,4 +192,36 @@ async fn reader_withdrawal_does_not_wait_for_the_operator() {
     })
     .await;
     assert!(outcome.is_err(), "withdrawn trial authorized");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn operator_disconnect_closes_the_reader_before_arming() {
+    let outcome = exchange(|mut reader, operator| async move {
+        drop(operator);
+        require_no_fire(&mut reader).await;
+        reader
+    })
+    .await;
+    assert!(
+        outcome.is_err(),
+        "trial authorized after the operator disconnected before arming"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn operator_disconnect_closes_the_reader_before_allow() {
+    let outcome = exchange(|mut reader, mut operator| async move {
+        send(&mut reader, b"armed\n").await;
+        let reply = confirmation(&mut operator).await;
+        send(&mut operator, &reply).await;
+        require_fire(&mut reader).await;
+        drop(operator);
+        require_no_fire(&mut reader).await;
+        reader
+    })
+    .await;
+    assert!(
+        outcome.is_err(),
+        "trial authorized after the operator disconnected before allow"
+    );
 }

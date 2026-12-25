@@ -393,23 +393,82 @@ class DockerStackTests(unittest.TestCase):
                     tmpfs_paths.update(item.split(":", 1)[0] for item in service.get("tmpfs", []))
                     self.assertIn(EVENT_CONTROL, tmpfs_paths)
 
-    def assert_direct_event_fragment(self):
+    def assert_direct_event_overlay(self, original):
+        self.assertEqual(set(original), {"ponsonby", "mcp", "sign-in", "mail-link"})
         event_network = f"{self.host.project}-events"
-        self.create_event_network(event_network)
-        command = ("compose", "--file", "compose.yaml", "--file", str(DIRECT_EVENTS),
-                   "--profile", "*", "config", "--format", "json")
+        self.create_network(event_network, "--internal")
+        command = ("compose", "--file", "compose.yaml", "--file", str(DIRECT_EVENTS))
+        config = ("--profile", "*", "config", "--format", "json")
         settings = {**os.environ, "PONSONBY_EVENT_IMAGE": self.host.image,
                     "PONSONBY_EVENT_NETWORK": event_network}
-        compose = json.loads(docker(*command, directory=self.host.directory, environment=settings))
+
+        def overlay(*arguments, environment=settings):
+            return docker(*command, *arguments, directory=self.host.directory, environment=environment)
+
+        compose = json.loads(overlay(*config))
         self.assert_event_compose(compose, event_network)
         for variable in ("PONSONBY_EVENT_IMAGE", "PONSONBY_EVENT_NETWORK"):
             with self.subTest(required=variable), self.assertRaises(RuntimeError):
-                docker(*command, directory=self.host.directory, environment={**settings, variable: ""})
+                overlay(*config, environment={**settings, variable: ""})
 
-    def assert_running_event_boundary(self, running):
+        compose_path = self.host.directory / "compose.yaml"
+        original_compose = compose_path.read_bytes()
+        original_files = set(self.host.directory.iterdir())
+        durable_volumes = [object_inspect("volume", self.volume_names[suffix]) for suffix in VOLUMES]
+        doctor = {"listEnabled": True, "plainTextBody": True}
+
+        overlay("up", "-d", "--no-deps", "--wait", "event-delivery", "ponsonby")
+        enabled = self.running_services()
+        self.assertEqual(set(enabled), set(original) | {"event-delivery"})
+        self.assertNotEqual(enabled["ponsonby"]["Id"], original["ponsonby"]["Id"])
+        for name in ("event-delivery", "ponsonby"):
+            self.assertEqual(enabled[name]["State"]["Health"]["Status"], "healthy")
+        self.assert_original_installation_preserved(original, enabled, durable_volumes)
+        self.assert_running_event_boundary(enabled, event_network)
+        self.assertEqual(json.loads(overlay("run", "--rm", "--no-deps", "owner", "doctor-local")), doctor)
+        self.assert_operator_trial_lifecycle(enabled)
+
+        overlay("stop", "event-delivery")
+        stopped = self.running_services()
+        self.assertEqual(set(stopped), set(original))
+        self.assertEqual(stopped["ponsonby"]["Id"], enabled["ponsonby"]["Id"])
+        overlay("rm", "--force", "event-delivery")
+        self.assertNotIn(enabled["event-delivery"]["Id"], self.project_containers())
+
+        self.compose("up", "-d", "--no-deps", "--wait", "ponsonby")
+        restored = self.running_services()
+        self.assertEqual(set(restored), set(original))
+        reader = restored["ponsonby"]
+        self.assertNotEqual(reader["Id"], enabled["ponsonby"]["Id"])
+        self.assertEqual(reader["State"]["Health"]["Status"], "healthy")
+        self.assertEqual(reader["HostConfig"]["NetworkMode"], "none")
+        self.assertFalse(any(entry.startswith("PONSONBY_EVENT_TRIAL_DIR=") for entry in reader["Config"]["Env"]))
+        self.assertFalse(any(mount["Destination"] == EVENT_PATH for mount in reader["Mounts"]))
+        self.wait_for_reader_event_socket(reader["Id"], active=False, seconds=5)
+        self.assert_original_installation_preserved(original, restored, durable_volumes)
+        self.assertEqual(json.loads(self.compose("run", "--rm", "--no-deps", "owner", "doctor-local")), doctor)
+        self.assertEqual(set(self.host.directory.iterdir()), original_files)
+        self.assertTrue(compose_path.read_bytes() == original_compose, "overlay changed the original Compose file")
+        self.assertFalse(object_inspect("network", event_network)["Containers"])
+
+    def assert_original_installation_preserved(self, original, current, durable_volumes):
+        for name in sorted(original.keys() - {"ponsonby"}):
+            with self.subTest(service=name):
+                self.assertEqual(current[name]["Id"], original[name]["Id"])
+                self.assertEqual(current[name]["State"]["StartedAt"], original[name]["State"]["StartedAt"])
+                self.assertEqual(current[name]["State"]["Health"]["Status"], "healthy")
+        old_mounts = {mount["Destination"]: mount for mount in original["ponsonby"]["Mounts"]}
+        current_mounts = {mount["Destination"]: mount for mount in current["ponsonby"]["Mounts"]
+                          if mount["Destination"] != EVENT_PATH}
+        self.assertEqual(current_mounts, old_mounts)
+        for volume in durable_volumes:
+            with self.subTest(volume=volume["Name"]):
+                self.assertEqual(object_inspect("volume", volume["Name"]), volume)
+
+    def assert_running_event_boundary(self, running, event_network):
         delivery = running["event-delivery"]
         reader = running["ponsonby"]
-        self.assertEqual(set(delivery["NetworkSettings"]["Networks"]), {self.host.event_network})
+        self.assertEqual(set(delivery["NetworkSettings"]["Networks"]), {event_network})
         self.assertEqual(reader["HostConfig"]["NetworkMode"], "none")
         self.assertFalse(delivery["HostConfig"]["PortBindings"])
         self.assertTrue(delivery["HostConfig"]["ReadonlyRootfs"])
@@ -447,7 +506,7 @@ test -w /run/ponsonby-control
 test ! -e /run/ponsonby-events/event.sock
 test ! -L /run/ponsonby-events/event.sock
 """
-        self.compose("exec", "-T", "event-delivery", "/bin/sh", "-ec", script)
+        docker("exec", delivery["Id"], "/bin/sh", "-ec", script)
 
     def wait_for_reader_event_socket(self, reader_id, *, active, seconds):
         script = r"""
@@ -595,7 +654,7 @@ fi
         after_stop = self.running_services()
         self.assertEqual({name: item["Id"] for name, item in after_stop.items()},
                          {name: item["Id"] for name, item in running.items()})
-        self.assert_direct_event_fragment()
+        self.assert_direct_event_overlay(after_stop)
 
     def test_configured_event_delivery_starts_healthy_and_idle(self):
         event_network = f"{self.host.project}-events"
@@ -632,7 +691,7 @@ fi
         for name, container in running.items():
             with self.subTest(service=name):
                 self.assertEqual(container["State"]["Health"]["Status"], "healthy")
-        self.assert_running_event_boundary(running)
+        self.assert_running_event_boundary(running, event_network)
         self.assert_operator_trial_lifecycle(running)
         self.assertEqual(json.loads(self.compose("run", "--rm", "--no-deps", "owner", "doctor-local")),
                          {"listEnabled": True, "plainTextBody": True})

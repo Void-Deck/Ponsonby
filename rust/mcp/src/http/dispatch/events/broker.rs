@@ -40,11 +40,22 @@ impl Broker {
         }
         let path = dir.join("event.sock");
         let info = fs::symlink_metadata(&path).ok()?;
-        (info.file_type().is_socket()
-            && info.uid() == self.uid
-            && info.nlink() == 1
-            && info.mode() & 0o7777 == 0o600)
-            .then_some(path)
+        if !info.file_type().is_socket()
+            || info.uid() != self.uid
+            || info.nlink() != 1
+            || info.mode() & 0o7777 != 0o600
+        {
+            return None;
+        }
+        // A crashed sender can leave its socket behind on the mounted
+        // volume. The exclusive lock dies with the sender. A shared probe
+        // neither impersonates a sender to other readers nor consumes an offer.
+        let directory = fs::File::open(dir).ok()?;
+        matches!(
+            directory.try_lock_shared(),
+            Err(fs::TryLockError::WouldBlock)
+        )
+        .then_some(path)
     }
 
     pub(super) fn available(&self) -> bool {

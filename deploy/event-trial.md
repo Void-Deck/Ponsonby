@@ -77,7 +77,9 @@ The client displays a 32-character trial code. The service permits one
 trial at a time for up to 20 minutes. A second client cannot replace it.
 Use Ctrl-C to cancel before confirming. If you lose terminal access,
 stop the service to cancel an outstanding trial. No pending trial resumes
-after a restart.
+after a restart. Discovery requires both a private trial socket and
+the sender’s exclusive lock on its directory. A crash releases the lock
+even if the socket file remains.
 
 ## Check the existing connection
 
@@ -97,12 +99,14 @@ after a restart.
 4. Compare the receipt with the terminal locally. Record only the stages
    reached and whether the receipt matched. Do not share codes, receipts,
    callback addresses, signatures, account names, headers or raw requests.
-   Never retry an uncertain delivery automatically.
+   If the terminal disconnects after confirmation, the outcome is unknown
+   unless the chat shows a receipt you can match. Never retry automatically.
 
 To test withdrawal separately, start a fresh trial and ask the assistant to
-stop monitoring before you confirm delivery. The terminal client should exit without
-sending. A withdrawal after the reader's final authorization cannot recall
-a delivery already in progress.
+stop monitoring before you confirm delivery. The terminal client should exit
+without sending. The service watches for a terminal disconnect until
+the reader authorizes delivery. Neither withdrawal nor disconnect can
+recall a delivery already in progress.
 
 ## Finish or disable the test
 

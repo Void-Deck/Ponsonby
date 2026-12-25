@@ -49,18 +49,29 @@ pub(super) async fn authorize(
         armed.send(()).map_err(|_| REFUSED)?;
         Ok(confirmation)
     });
-    let ask_operator = async {
-        wait_for_reader.await.map_err(|_| REFUSED)?;
+    let watch_operator = async {
+        tokio::select! {
+            biased;
+            _ = operator.fill_buf() => return Err(REFUSED),
+            armed = wait_for_reader => armed.map_err(|_| REFUSED)?,
+        }
         let challenge = random_hex::<3>().ok_or(REFUSED)?;
         send(operator, "confirm", &challenge).await?;
         let answer = read_frame(operator, 7).await.ok_or(REFUSED)?;
         if answer != challenge.as_bytes() || !operator.buffer().is_empty() {
             return Err(REFUSED);
         }
-        decision.send(true).map_err(|_| REFUSED)
+        decision.send(true).map_err(|_| REFUSED)?;
+        // A confirmation is necessary but the reader still has to allow
+        // this send. Abandon it on EOF or unsolicited input until then.
+        let _ = operator.fill_buf().await;
+        Err(REFUSED)
     };
-    tokio::try_join!(approval, ask_operator)?;
-    Ok(())
+    tokio::select! {
+        biased;
+        result = watch_operator => result,
+        result = approval => result,
+    }
 }
 
 async fn code_line(
