@@ -12,8 +12,8 @@ use super::{
 use crate::{
     authorization::browser::is_canonical_32_byte_base64url,
     session_ledger::{
-        LedgerUnavailable, Membership, NotificationChoices, Rotation, RotationOutcome,
-        SessionLedger,
+        LedgerUnavailable, Membership, NotificationChoices, NotificationKind, Rotation,
+        RotationOutcome, SessionLedger,
         calendar_consent::CalendarPermissions,
         connection::{ApprovedCode, Connection, Issuance, Redemption, nonce},
         hash_fields, renewal, sha256_hex,
@@ -564,6 +564,7 @@ impl SessionLedger {
     pub(crate) fn account_notification_retired(
         &self,
         family_id: &str,
+        kind: NotificationKind,
         operator_grants: &crate::inbox_grants::InboxGrants,
         mail_key: &[u8; 32],
         original_mailbox: &str,
@@ -601,7 +602,7 @@ impl SessionLedger {
                 .calendar
                 .choice()
                 .is_some_and(|choice| choice.details);
-            Ok(!choices.can_deliver(can_list, can_read_appointments))
+            Ok(!choices.permits(kind, can_list, can_read_appointments))
         })
     }
 

@@ -61,6 +61,12 @@ pub(crate) enum NotificationChoices {
     Both,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum NotificationKind {
+    Inbox,
+    Appointments,
+}
+
 impl NotificationChoices {
     pub(crate) fn from_checks(inbox: bool, appointments: bool) -> Self {
         match (inbox, appointments) {
@@ -79,8 +85,16 @@ impl NotificationChoices {
         matches!(self, Self::Appointments | Self::Both)
     }
 
-    pub(super) fn can_deliver(self, can_list: bool, can_read_appointments: bool) -> bool {
-        (self.inbox() && can_list) || (self.appointments() && can_read_appointments)
+    pub(super) fn permits(
+        self,
+        kind: NotificationKind,
+        can_list: bool,
+        can_read_appointments: bool,
+    ) -> bool {
+        match kind {
+            NotificationKind::Inbox => self.inbox() && can_list,
+            NotificationKind::Appointments => self.appointments() && can_read_appointments,
+        }
     }
 
     pub(super) const ENABLED: [Self; 3] = [Self::Inbox, Self::Appointments, Self::Both];

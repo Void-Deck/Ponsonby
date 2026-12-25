@@ -75,14 +75,38 @@ impl<'a> Binding<'a> {
         Some(BASE64_URL_SAFE_NO_PAD.encode(hmac::sign(&key, &fields)))
     }
 
-    pub(super) fn matches(&self, request: &Request<'_>, authorization_revision: &str) -> bool {
-        self.principal == request.principal
-            && Self::tag(request, self.session_id, authorization_revision)
-                .is_some_and(|tag| bool::from(tag.as_bytes().ct_eq(self.tag.as_bytes())))
+    pub(super) fn matches(
+        &self,
+        request: &Request<'_>,
+        authorization_revision: &str,
+    ) -> Option<bool> {
+        if self.principal != request.principal {
+            return None;
+        }
+        let tag = Self::tag(request, self.session_id, authorization_revision)?;
+        Some(bool::from(tag.as_bytes().ct_eq(self.tag.as_bytes())))
     }
 }
 
 impl<'a> StoredInbox<'a> {
+    pub(crate) fn notification_binding_mismatched(
+        self,
+        binding: &'a Binding<'a>,
+        now: &'a dyn Fn() -> Option<i64>,
+    ) -> bool {
+        if !self.scope.has_identifiers() {
+            return false;
+        }
+        let request = Request {
+            drafts: None,
+            principal: binding.principal,
+            inbox: self,
+            authority: RequestAuthority::Notification(binding),
+            current_time: now,
+        };
+        request.inspect_binding(|_| Some(false), || Some(true)) == Some(true)
+    }
+
     pub(crate) fn bind_notification(
         self,
         binding: &'a Binding<'a>,
@@ -111,11 +135,16 @@ impl StoredSearch<'_> {
         self.with_access(|grants, _, latest| {
             let grants = grants?;
             let decision = latest?;
+            let inbox = decision.notifications.inbox() && decision.grant.permissions.can_list();
+            let appointments = decision.notifications.appointments()
+                && grants.calendar.is_some()
+                && self
+                    .calendar
+                    .as_ref()
+                    .is_some_and(|source| source.policy_is_current());
             if self.session.request.now()? >= decision.session_expires_at {
                 return None;
             }
-            let inbox = decision.notifications.inbox() && decision.grant.permissions.can_list();
-            let appointments = decision.notifications.appointments() && grants.calendar.is_some();
             if !inbox && !appointments {
                 return None;
             }

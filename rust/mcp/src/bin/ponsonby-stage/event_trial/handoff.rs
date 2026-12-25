@@ -652,3 +652,55 @@ async fn private_notify_socket_verifies_and_delivers_only_authorized_signed_noti
     );
     require_no_post(&mut receiver);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn private_notify_socket_waits_for_slow_reminder_authorization() {
+    let root = PrivateRoot::create();
+    let shared = root.directory("shared");
+    let control = root.directory("control");
+    let uid = shared.metadata().expect("inspect fixture directory").uid();
+    let notify_path = shared.join("notify.sock");
+    let (_hook, mut receiver) = HttpHook::capture();
+    let (stop, stopped) = oneshot::channel();
+    let daemon = tokio::spawn(super::serve(shared, control, uid, async move {
+        let _ = stopped.await;
+    }));
+
+    let mut reader = timeout(LIMIT, async {
+        let reminder = notice(REMINDER, REMINDER_ID, REMINDER_REFERENCE);
+        let mut reader = open_notify(&notify_path, reminder).await;
+        read_code(&mut reader, b'?').await;
+        reader
+    })
+    .await
+    .expect("notify socket did not request reminder authorization");
+
+    tokio::select! {
+        () = sleep(Duration::from_secs(11)) => {}
+        _ = reader.read_u8() => panic!("notify socket ended pending reminder authorization early"),
+        _ = receiver.recv() => panic!("reminder reached the webhook before reader authorization"),
+    }
+    require_no_post(&mut receiver);
+
+    timeout(LIMIT, async {
+        send(&mut reader, b"+").await;
+        let post = Post::receive(&mut receiver).await;
+        verify_notice(&post, REMINDER, REMINDER_ID, REMINDER_REFERENCE);
+        post.reply(&json!({})).await;
+        read_code(&mut reader, b'+').await;
+        require_closed(&mut reader).await;
+    })
+    .await
+    .expect("approved reminder was not delivered after slow authorization");
+
+    assert!(
+        stop.send(()).is_ok(),
+        "daemon stopped before fixture shutdown"
+    );
+    let outcome = timeout(LIMIT, daemon)
+        .await
+        .expect("daemon did not stop")
+        .expect("daemon task failed");
+    assert!(outcome.is_ok(), "daemon did not stop successfully");
+    require_no_post(&mut receiver);
+}

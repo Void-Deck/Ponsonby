@@ -10,7 +10,9 @@ pub(crate) mod mail_consent;
 pub(crate) use mail_consent::{FolderChoice, valid_folder_key};
 pub(crate) mod pending;
 mod renewal;
-pub(crate) use renewal::{NotificationChoices, OFFLINE, Rotation, RotationOutcome, ToolActivity};
+pub(crate) use renewal::{
+    NotificationChoices, NotificationKind, OFFLINE, Rotation, RotationOutcome, ToolActivity,
+};
 mod storage;
 
 use std::{fmt, path::Path};
@@ -274,6 +276,7 @@ impl SessionLedger {
     pub(crate) fn holder_notification_retired(
         &self,
         family_id: &str,
+        kind: NotificationKind,
         snapshot: crate::grant_snapshot::InboxSnapshot<'_>,
         mail_key: &[u8; 32],
         now: impl FnOnce() -> Option<i64>,
@@ -320,7 +323,7 @@ impl SessionLedger {
             let can_read_appointments = choices.calendar.is_some_and(|choice| choice.details);
             Ok(!session
                 .notifications
-                .can_deliver(can_list, can_read_appointments))
+                .permits(kind, can_list, can_read_appointments))
         })
     }
 

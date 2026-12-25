@@ -20,7 +20,7 @@ SOURCE = Path(__file__).resolve().parent
 sys.path[:0] = [str(SOURCE), str(SOURCE.parent)]
 
 import account_calendar as calendar
-from account_calendar_peers import CALDAV, DAV, OWN_CALENDAR, CalendarPeers, home, row
+from account_calendar_peers import CALDAV, DAV, OWN_CALENDAR, CalendarPeers, CalendarWriterPeers, home, row
 import event_trial as trial
 import live_events as live
 import mailbox_consent as mail
@@ -47,6 +47,8 @@ class Appointment:
     due_ms: int
     recurrence_properties: str = ""
     detached_events: str = ""
+    title: str = FIXTURE_TITLE
+    renamed_file: str | None = None
 
     @property
     def uid(self):
@@ -56,20 +58,30 @@ class Appointment:
     def start_ms(self):
         return self.due_ms + LEAD_MS
 
-    def properties(self, *, include_body):
-        metadata = f'<d:getetag>"revision-{self.due_ms}"</d:getetag>'
-        if not include_body:
-            return metadata
+    @property
+    def filename(self):
+        return (self.renamed_file or self.name) + ".ics"
+
+    @property
+    def etag(self):
+        return f'"revision-{self.due_ms}"'
+
+    def calendar_body(self):
         start = calendar_time(self.start_ms)
-        body = (
+        return (
             "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"
             f"UID:{self.uid}\r\nDTSTART:{start}\r\n{self.recurrence_properties}"
-            f"SUMMARY:{FIXTURE_TITLE}\r\n"
+            f"SUMMARY:{self.title}\r\n"
             f"LOCATION:{FIXTURE_LOCATION}\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\n"
             f"TRIGGER:-PT5M\r\nDESCRIPTION:{FIXTURE_ALARM}\r\nEND:VALARM\r\n"
             f"END:VEVENT\r\n{self.detached_events}END:VCALENDAR\r\n"
         )
-        return f"{metadata}<c:calendar-data>{escape(body)}</c:calendar-data>"
+
+    def properties(self, *, include_body):
+        metadata = f"<d:getetag>{self.etag}</d:getetag>"
+        if not include_body:
+            return metadata
+        return f"{metadata}<c:calendar-data>{escape(self.calendar_body())}</c:calendar-data>"
 
 
 def ambiguous_series(due_ms):
@@ -88,6 +100,19 @@ class ReminderPeers(CalendarPeers):
         super().__init__(context)
         self.appointments = ()
 
+    def respond_member(self, tls, method, path, headers, body, address):
+        collection = home(ALICE.address) + OWN_CALENDAR[ALICE.address][0] + "/"
+        require(address == ALICE.address and path.startswith(collection) and method in {"GET", "HEAD"} and not body,
+                "appointment lookup attempted a write or contacted a different collection")
+        filename = path.removeprefix(collection)
+        require(filename and "/" not in filename, "appointment lookup requested a nonmember path")
+        appointment = next((member for member in self.appointments if member.filename == filename), None)
+        if appointment is None:
+            CalendarWriterPeers.empty(tls, "404 Not Found")
+            return
+        data = appointment.calendar_body().encode("ascii") if method == "GET" else b""
+        CalendarWriterPeers.member_response(tls, "200 OK", appointment.etag, data)
+
     def respond(self, tls, method, path, headers, query, address):
         collection = home(address) + OWN_CALENDAR[address][0] + "/"
         read_members = method in {"PROPFIND", "REPORT"} and path == collection and headers.get("depth") == "1"
@@ -104,7 +129,7 @@ class ReminderPeers(CalendarPeers):
             require(len(properties) == 1 and properties[0].tag == DAV + "getetag",
                     "reminder inventory requested unexpected provider data")
         rows = [
-            row(collection + appointment.name + ".ics", appointment.properties(include_body=include_body))
+            row(collection + appointment.filename, appointment.properties(include_body=include_body))
             for appointment in self.appointments
         ]
         if not include_body:
@@ -210,7 +235,7 @@ def validate_notice(frame, receipt, appointment, all_appointments, *, acknowledg
             "reminder was delivered outside the fixture's eligible time")
     private = [ALICE.address, ALICE.password, FIXTURE_TITLE, FIXTURE_LOCATION, FIXTURE_ALARM, trial.SECRET]
     for item in all_appointments:
-        private.extend((item.uid, item.name + ".ics"))
+        private.extend((item.uid, item.filename, item.title))
     for field in ("event_id", "reference"):
         value = notice[field]
         require(isinstance(value, str) and value, "reminder lacked an opaque event identity or reference")
@@ -237,28 +262,37 @@ def wait_for_restart_read(peers, listener, parameters, index, appointment, deliv
     require(False, "restart did not recheck the approved fixture calendar")
 
 
-def acknowledge_reminder(connection):
-    live.authorize_delivery(connection)
+def request_release(connection):
+    try:
+        connection.sendall(b"?")
+        return connection.recv(1)
+    except (BrokenPipeError, ConnectionResetError):
+        return b""
+
+
+def acknowledge_release(connection):
     connection.sendall(b"+")
     require(connection.recv(1) == b"", "acknowledgment did not end the reminder exchange")
 
 
-def check_moved_and_ambiguous_reminders(peers, listener, parameters, receipt, existing, acknowledged):
+def acknowledge_reminder(connection):
+    require(request_release(connection) == b"+", "reader withheld a currently authorized reminder")
+    acknowledge_release(connection)
+
+
+def check_appointment_changes_before_delivery(peers, listener, parameters, receipt, existing, acknowledged):
     now = live.unix_ms() // 1000 * 1000
     movable = Appointment("appointment-to-move", now + 12_000)
     ambiguous = ambiguous_series(now + 24_000)
-    healthy = Appointment("healthy-weekly-series", now + 45_000, "RRULE:FREQ=WEEKLY;COUNT=2\r\n")
+    healthy = Appointment("healthy-weekly-series", now + 45_000, "RRULE:FREQ=WEEKLY;COUNT=2\r\n",
+                          title="Fictional appointment with a renamed calendar member")
     peers.appointments = (*existing, movable, ambiguous, healthy)
     with live.next_notify(listener, parameters) as (connection, frame):
         validate_notice(frame, receipt, movable, peers.appointments, acknowledged=acknowledged)
         moved = replace(movable, due_ms=movable.due_ms + 20 * LEAD_MS)
         peers.appointments = (*existing, moved, ambiguous, healthy)
-        try:
-            connection.sendall(b"?")
-            answer = connection.recv(1)
-        except (BrokenPipeError, ConnectionResetError):
-            answer = b""
-        require(answer in {b"", b"-"}, "reader authorized a reminder for the old appointment time")
+        require(request_release(connection) in {b"", b"-"},
+                "reader authorized a reminder for the old appointment time")
         require(live.unix_ms() < movable.start_ms, "source recheck missed the original reminder window")
 
     with live.next_notify(listener, parameters) as (connection, frame):
@@ -270,9 +304,37 @@ def check_moved_and_ambiguous_reminders(peers, listener, parameters, receipt, ex
         require(delivered["event_id"] != acknowledged["event_id"]
                 and delivered["reference"] != acknowledged["reference"],
                 "a different occurrence reused the acknowledged identity or reference")
-        acknowledge_reminder(connection)
+        renamed = replace(healthy, renamed_file="current-weekly-series")
+        peers.appointments = (*existing, moved, ambiguous, renamed)
+        answer = request_release(connection)
+        require(answer in {b"+", b"-", b""}, "rename produced an invalid sender response")
+        if answer == b"+":
+            acknowledge_release(connection)
+
+    if answer != b"+":
+        with live.next_notify(listener, parameters) as (connection, frame):
+            fresh = validate_notice(frame, receipt, renamed, (*peers.appointments, healthy), acknowledged=acknowledged)
+            require(fresh["event_id"] == delivered["event_id"],
+                    "renaming an unchanged occurrence generated a different reminder identity")
+            acknowledge_reminder(connection)
+        delivered = fresh
+
     print("PASS installed reminder rechecks moved appointments and isolates ambiguous recurrences", flush=True)
-    return delivered
+    return delivered, renamed
+
+
+def require_reminder_opens(reader, session, notice, appointment):
+    result = reader.call_json(session, "get_calendar_event", {"reference": notice["reference"]})
+    event = result.get("event")
+    require(result.get("status") == "found" and isinstance(event, dict) and event.get("title") == appointment.title,
+            "the released reminder reference did not open the renamed appointment")
+    start = event.get("start")
+    end = event.get("end")
+    require(isinstance(start, str) and isinstance(end, str), "the renamed appointment did not return dated endpoints")
+    expected = datetime.fromtimestamp(appointment.start_ms // 1000, UTC)
+    require(datetime.fromisoformat(start) == expected and datetime.fromisoformat(end) == expected,
+            "the released reference opened a different occurrence of the renamed series")
+    print("PASS installed reminder reference opens the same occurrence after a DAV rename", flush=True)
 
 
 def exercise(stage, work):
@@ -302,9 +364,10 @@ def exercise(stage, work):
             initial_index = len(peers.events)
             with runtime.listening(stage):
                 wait_for_restart_read(peers, listener, parameters, initial_index, first, delivered)
-                healthy = check_moved_and_ambiguous_reminders(
+                healthy, renamed = check_appointment_changes_before_delivery(
                     peers, listener, parameters, receipt, (old, first), delivered
                 )
+                require_reminder_opens(reader, session, healthy, renamed)
                 now = live.unix_ms() // 1000 * 1000
                 next_appointment = Appointment("reminder-to-withdraw", now + 12_000)
                 peers.appointments = (*peers.appointments, next_appointment)

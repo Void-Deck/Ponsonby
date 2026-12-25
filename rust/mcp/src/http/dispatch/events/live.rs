@@ -224,9 +224,22 @@ impl Endpoint {
         let Some(claim) = Claim::acquire(&self.trial.live, &id) else {
             return request.reject(-32000, "Subscription update in progress.");
         };
-        let (start, existing) = self
-            .subscriptions(|entries, now| Some((now, entries.get(&id).cloned())), false)
+        let at_capacity = || request.reject(-32000, "Notification subscription limit reached.");
+        let (start, existing, full) = self
+            .subscriptions(
+                |entries, now| {
+                    Some((
+                        now,
+                        entries.get(&id).cloned(),
+                        entries.len() >= MAX_SUBSCRIPTIONS,
+                    ))
+                },
+                false,
+            )
             .ok_or(Failure::Unavailable)?;
+        if full && existing.is_none() {
+            return at_capacity();
+        }
         let expires = start.checked_add(ttl).ok_or(Failure::Invalid)?;
         let cached = existing.as_ref().is_some_and(|s| {
             s.secret == secret
@@ -286,36 +299,44 @@ impl Endpoint {
             {
                 return Err(Failure::Unavailable);
             }
-            self.subscriptions(
-                |entries, now| {
-                    if now >= expires || filter.authorized(search)? != binding {
-                        return None;
-                    }
-                    if let Some(entry) = fresh {
-                        if entries.len() >= MAX_SUBSCRIPTIONS || entries.contains_key(&id) {
+            let registered = self
+                .subscriptions(
+                    |entries, now| {
+                        if now >= expires || filter.authorized(search)? != binding {
                             return None;
                         }
-                        entries.insert(id.clone(), entry);
-                    } else {
-                        // Keep any progress made while the new challenge was in flight.
-                        let current = entries.get_mut(&id)?;
-                        if current.generation != existing.as_ref()?.generation {
-                            return None;
+                        if let Some(entry) = fresh {
+                            if entries.contains_key(&id) {
+                                return None;
+                            }
+                            if entries.len() >= MAX_SUBSCRIPTIONS {
+                                return Some(false);
+                            }
+                            entries.insert(id.clone(), entry);
+                        } else {
+                            // Keep any progress made while the new challenge was in flight.
+                            let current = entries.get_mut(&id)?;
+                            if current.generation != existing.as_ref()?.generation {
+                                return None;
+                            }
+                            if !cached {
+                                current.verified = start;
+                            }
+                            if current.secret != secret {
+                                current.secret = secret.into();
+                                current.generation = generation;
+                            }
+                            current.expires = expires;
                         }
-                        if !cached {
-                            current.verified = start;
-                        }
-                        if current.secret != secret {
-                            current.secret = secret.into();
-                            current.generation = generation;
-                        }
-                        current.expires = expires;
-                    }
-                    Some(())
-                },
-                true,
-            )
-            .ok_or(Failure::Unavailable)?;
+                        Some(true)
+                    },
+                    true,
+                )
+                .ok_or(Failure::Unavailable)?;
+            if !registered {
+                drop(claims);
+                return at_capacity();
+            }
         }
         request.current(|| {
             request.enqueue(

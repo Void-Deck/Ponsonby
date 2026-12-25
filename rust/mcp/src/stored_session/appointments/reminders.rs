@@ -64,8 +64,10 @@ impl StoredSearch<'_> {
                         };
                         let occurrence = series.recurring.then_some(event.start_ms);
                         let occurrence_id = handles.reminder_identity(&series.uid, occurrence)?;
-                        let reference =
-                            handles.reference(starts.bounds(), name, &series.uid, occurrence)?;
+                        // Use a stable opening window independent of the poll time.
+                        // A changed DAV href must still change the target.
+                        let range = (event.start_ms, event.start_ms.checked_add(1)?);
+                        let reference = handles.reference(range, name, &series.uid, occurrence)?;
                         due.push(DueAppointment::new(
                             occurrence_id,
                             reference,

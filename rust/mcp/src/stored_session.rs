@@ -117,6 +117,11 @@ enum RequestAuthority<'a> {
     Notification(&'a notifications::Binding<'a>),
 }
 
+enum RequestRevision {
+    Current(String),
+    NotificationBindingMismatch,
+}
+
 struct Request<'a> {
     drafts: Option<&'a DraftSource<'a>>,
     principal: Principal,
@@ -230,17 +235,22 @@ impl Request<'_> {
         }
     }
 
-    fn request_revision(&self, authorization: &str) -> Option<String> {
+    fn request_revision(&self, authorization: &str) -> Option<RequestRevision> {
         match self.authority {
             RequestAuthority::Bearer(access) => hash_fields(&[
                 "ponsonby/stored-inbox-request/v2",
                 access.access_id,
                 authorization,
             ])
-            .ok(),
-            RequestAuthority::Notification(binding) => binding
-                .matches(self, authorization)
-                .then(|| authorization.to_owned()),
+            .ok()
+            .map(RequestRevision::Current),
+            RequestAuthority::Notification(binding) => {
+                Some(if binding.matches(self, authorization)? {
+                    RequestRevision::Current(authorization.to_owned())
+                } else {
+                    RequestRevision::NotificationBindingMismatch
+                })
+            }
         }
     }
 
@@ -254,6 +264,14 @@ impl Request<'_> {
     /// Keep the order used by the release callback. A writer
     /// to either store must wait for the final in-memory enqueue.
     fn inspect<T>(&self, apply: impl FnOnce(Decision<'_>) -> Option<T>) -> Option<T> {
+        self.inspect_binding(apply, || None)
+    }
+
+    fn inspect_binding<T>(
+        &self,
+        apply: impl FnOnce(Decision<'_>) -> Option<T>,
+        binding_mismatched: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
         self.inbox
             .grants
             .with_current_record(|snapshot, drafts| {
@@ -273,6 +291,23 @@ impl Request<'_> {
                                     return None;
                                 }
                                 let rights = &account.permissions;
+                                if !rights.mail.is_valid() || !rights.calendar.is_valid() {
+                                    return None;
+                                }
+                                let authorization = hash_fields(&[
+                                    "ponsonby/account-permissions/v2",
+                                    &account.subject,
+                                    &account.session_id,
+                                    snapshot.revision,
+                                    &rights.revision().ok()?,
+                                ])
+                                .ok()?;
+                                let revision = match self.request_revision(&authorization)? {
+                                    RequestRevision::Current(revision) => revision,
+                                    RequestRevision::NotificationBindingMismatch => {
+                                        return binding_mismatched();
+                                    }
+                                };
                                 let permissions = rights.inbox(&snapshot.permissions)?;
                                 let folders = self
                                     .drafts
@@ -286,15 +321,6 @@ impl Request<'_> {
                                         )
                                     })
                                     .unwrap_or_default();
-                                let authorization = hash_fields(&[
-                                    "ponsonby/account-permissions/v2",
-                                    &account.subject,
-                                    &account.session_id,
-                                    snapshot.revision,
-                                    &rights.revision().ok()?,
-                                ])
-                                .ok()?;
-                                let revision = self.request_revision(&authorization)?;
                                 let session_expires_at = match self.authority {
                                     RequestAuthority::Bearer(access) => {
                                         access.expires.min(account.session_expires_at)
@@ -348,7 +374,12 @@ impl Request<'_> {
                             // The operation remains tied to this bearer. Search handles
                             // can instead survive a refresh in the same authorized session.
                             let request_revision =
-                                self.request_revision(&authorization_revision)?;
+                                match self.request_revision(&authorization_revision)? {
+                                    RequestRevision::Current(revision) => revision,
+                                    RequestRevision::NotificationBindingMismatch => {
+                                        return binding_mismatched();
+                                    }
+                                };
                             let search_epoch = match consent {
                                 InboxConsent::Reviewed { epoch } => {
                                     permissions.can_search().then_some(epoch)

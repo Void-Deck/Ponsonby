@@ -146,7 +146,10 @@ impl Job<'_> {
     }
 
     fn defer(&self) {
-        if self.reader.notification_retired(&self.sub.binding) {
+        if self
+            .reader
+            .notification_retired(&self.sub.binding, self.sub.filter.kind())
+        {
             self.terminate();
             return;
         }
@@ -198,7 +201,7 @@ impl Job<'_> {
                     Filter::Inbox => None,
                     Filter::Appointment { minutes } => {
                         let Some(item) = self.pending_reminder(search, pending, minutes)? else {
-                            return self.discard(pending, None);
+                            return Some(());
                         };
                         Some(item)
                     }
@@ -253,10 +256,33 @@ impl Job<'_> {
         pending: &Pending,
         minutes: u16,
     ) -> Option<Option<DueAppointment>> {
-        Some(self.reminders(search, minutes)?.into_iter().find(|item| {
+        let latest = self.reminders(search, minutes)?.into_iter().find(|item| {
             Some(&item.occurrence_id) == pending.occurrence.as_ref()
                 && item.due_ms == pending.occurred_ms
-        }))
+        });
+        let Some(item) = latest else {
+            self.discard(pending, None)?;
+            return Some(None);
+        };
+        if pending.reference != item.reference {
+            // A DAV rename keeps the occurrence and event ID. Withdraw the
+            // obsolete frame and retry using the new scoped reference.
+            self.update(
+                |sub, now| {
+                    let first = sub.waiting.first_mut()?;
+                    if first.id != pending.id || first.reference != pending.reference {
+                        return None;
+                    }
+                    first.reference = item.reference;
+                    first.retry_ms = now;
+                    sub.next_check = now;
+                    Some(())
+                },
+                true,
+            )?;
+            return Some(None);
+        }
+        Some(Some(item))
     }
 
     fn check_pending(&self, search: &StoredSearch<'_>, pending: &Pending) -> Option<bool> {
@@ -282,7 +308,6 @@ impl Job<'_> {
             }
             Filter::Appointment { minutes } => {
                 if self.pending_reminder(search, pending, minutes)?.is_none() {
-                    self.discard(pending, None)?;
                     return Some(false);
                 }
             }

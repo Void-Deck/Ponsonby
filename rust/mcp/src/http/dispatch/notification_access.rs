@@ -4,32 +4,61 @@
 
 use super::Endpoint;
 use crate::{
+    http::trial_callback::notification::Kind,
     request_budget,
+    session_ledger::NotificationKind,
     stored_session::{Principal, StoredSearch, notifications::Binding},
 };
 
 impl Endpoint {
-    pub(super) fn notification_retired(&self, binding: &str) -> bool {
+    pub(super) fn notification_retired(&self, binding: &str, kind: Kind) -> bool {
         let Some(binding) = Binding::parse(binding) else {
             return false;
         };
-        self.grants
+        let kind = match kind {
+            Kind::Arrival => NotificationKind::Inbox,
+            Kind::Reminder => NotificationKind::Appointments,
+        };
+        let family_retired = self
+            .grants
             .with_current(|snapshot| match binding.principal {
                 Principal::Holder => self.sessions.holder_notification_retired(
                     binding.session_id,
+                    kind,
                     snapshot,
                     &self.config.mail_key,
                     self.now,
                 ),
                 Principal::Account => self.sessions.account_notification_retired(
                     binding.session_id,
+                    kind,
                     &snapshot.permissions,
                     &self.config.mail_key,
                     &self.config.mailbox,
                     self.now,
                 ),
             })
-            .is_ok_and(|retired| retired == Ok(true))
+            .is_ok_and(|retired| retired == Ok(true));
+        if family_retired {
+            return true;
+        }
+
+        let mut inbox = self.inbox();
+        let account;
+        if binding.principal == Principal::Account {
+            let loaded = self.sessions.account_for_notification_family(
+                binding.session_id,
+                &self.config.mail_key,
+                || (self.now)().unwrap_or_default(),
+            );
+            let Ok(Some(loaded)) = loaded else {
+                return false;
+            };
+            account = loaded;
+            inbox.scope.owner_id = &account.subject;
+            inbox.scope.mailbox_id = &account.subject;
+        }
+        inbox.notification_binding_mismatched(&binding, &self.now)
     }
 
     pub(super) fn with_notification_access<T>(

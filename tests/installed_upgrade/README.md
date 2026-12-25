@@ -131,14 +131,18 @@ journey in turn. The peers and appointments are fictional.
 
 ```sh
 stage="$PWD/rust/target/release/ponsonby-stage"
-python3 -I -B tests/installed_upgrade/live_events.py --candidate "$stage" --scratch-root /tmp
-python3 -I -B tests/installed_upgrade/live_reminders.py --candidate "$stage" --scratch-root /tmp
+python3 -I -B tests/installed_upgrade/live_events.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
+python3 -I -B tests/installed_upgrade/retired_notifications.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
+python3 -I -B tests/installed_upgrade/live_reminders.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 ```
 
 The inbox journey exercises separate mailbox approvals, registration,
-pending deliveries, renewal and cancellation. The reminder journey waits
+pending deliveries, renewal and cancellation. The capacity check fills the
+subscription limit and verifies recovery after a permission change.
+The reminder journey waits
 for timed appointments and changes the provider state while delivery is
-pending. It checks restart, rescheduling, recurrence and withdrawal.
+pending. It checks restart, rescheduling, recurrence, opening a renamed appointment
+and withdrawal.
 These journeys replace the external sender with a local socket peer.
 The sender has separate signature and delivery tests. To check wake-up
 in a hosted client, follow [the live guide](../../deploy/notifications.md).
