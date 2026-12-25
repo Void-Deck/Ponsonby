@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::{Acknowledgment, Cell, Claim, Failure, Success, Version, Writer};
+use super::{Acknowledgment, Cell, Claim, Deleted, Failure, Success, Version, Writer};
 use crate::{caldav::TaskWrite, task_calendar::writable_task};
 
 impl Writer<'_, '_> {
@@ -14,10 +14,13 @@ impl Writer<'_, '_> {
             if attempt.revision != version.revision {
                 return Err(Failure::Unknown);
             }
-            return self.reconcile_deletion(&claim, attempt.acknowledged).await;
+            return self
+                .reconcile_deletion(&claim, attempt.acknowledged)
+                .await
+                .map(|()| Success::Deleted(None));
         }
 
-        let (file, _) = self.review(version, &claim).await?;
+        let (file, note) = self.review(version, &claim).await?;
         if !writable_task(&file.calendar, &claim.uid, self.categories()) {
             return Err(Failure::Unavailable);
         }
@@ -67,23 +70,25 @@ impl Writer<'_, '_> {
         match answer {
             Some(Acknowledgment::Conflict) => Err(Failure::Conflict),
             Some(Acknowledgment::Denied) => Err(Failure::Unavailable),
-            _ if sent.get() => self.reconcile_deletion(&claim, acknowledged).await,
+            _ if sent.get() => {
+                self.reconcile_deletion(&claim, acknowledged).await?;
+                Ok(Success::Deleted(Some(Box::new(Deleted {
+                    claim,
+                    fields: note.fields,
+                }))))
+            }
             _ => Err(Failure::Unavailable),
         }
     }
 
-    async fn reconcile_deletion(
-        &self,
-        claim: &Claim,
-        acknowledged: bool,
-    ) -> Result<Success, Failure> {
+    async fn reconcile_deletion(&self, claim: &Claim, acknowledged: bool) -> Result<(), Failure> {
         self.provider.absent(claim).await.ok_or(Failure::Unknown)?;
         self.access
             .claim
             .retire_note(self.scope(), claim)
             .ok_or(Failure::Unavailable)?;
         if acknowledged {
-            Ok(Success::Deleted)
+            Ok(())
         } else {
             Err(Failure::Unknown)
         }

@@ -145,7 +145,7 @@ def read_exact(connection, length):
 
 
 @contextmanager
-def next_notify(listener, parameters):
+def notification_frame(listener):
     try:
         connection, _ = listener.accept()
     except TimeoutError:
@@ -160,13 +160,23 @@ def next_notify(listener, parameters):
             raise RehearsalError("notify peer did not receive JSON") from None
         require(isinstance(message, dict) and set(message) == {"subscription", "url", "secret", "notice"},
                 "notification exchange omitted or disclosed extra fields")
-        require(message["url"] == parameters["delivery"]["url"],
-                "notification went to the wrong mailbox's webhook")
-        require(message["secret"] == parameters["delivery"]["secret"],
-                "notification used the wrong webhook verifier")
         require(isinstance(message["subscription"], str) and message["subscription"],
                 "notification exchange omitted its subscription identity")
         yield connection, message
+
+
+def require_notify_target(frame, parameters):
+    require(frame["url"] == parameters["delivery"]["url"],
+            "notification went to the wrong webhook")
+    require(frame["secret"] == parameters["delivery"]["secret"],
+            "notification used the wrong webhook verifier")
+
+
+@contextmanager
+def next_notify(listener, parameters):
+    with notification_frame(listener) as (connection, frame):
+        require_notify_target(frame, parameters)
+        yield connection, frame
 
 
 def subscribe(client, worker, listener, session, parameters, *, challenge=True):

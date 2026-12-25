@@ -86,8 +86,20 @@ async fn monitor(endpoint: Weak<Endpoint>, running: Arc<AtomicBool>) {
                         })
                         .collect::<Vec<_>>();
                     due.sort_by_key(|(_, sub)| sub.next_check);
+                    // Change feeds on one connection share a calendar read
+                    // marker. Keep them in due order instead of making the
+                    // final authorization read compete with another poll.
+                    let changes = |sub: &Subscription| {
+                        matches!(sub.filter, Filter::TaskChanges | Filter::AppointmentChanges)
+                    };
+                    let mut reading = entries
+                        .iter()
+                        .filter(|(id, sub)| occupied.contains(*id) && changes(sub))
+                        .map(|(_, sub)| &sub.binding)
+                        .collect::<BTreeSet<_>>();
                     Some(
                         due.into_iter()
+                            .filter(|(_, sub)| !changes(sub) || reading.insert(&sub.binding))
                             .take(available)
                             .map(|(id, sub)| (id.clone(), sub.clone()))
                             .collect::<Vec<_>>(),

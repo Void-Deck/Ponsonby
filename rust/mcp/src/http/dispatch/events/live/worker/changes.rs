@@ -3,12 +3,12 @@
 //! A baseline advances only for the reference a callback acknowledged.
 //! Other edits are coalesced against the next complete observation.
 
-use super::super::Change;
+use super::super::{Change, Filter, Projection};
 use super::{Job, Pending, READ_PERIOD, StoredSearch, random_id};
-use crate::caldav::{CalendarChange, CalendarSnapshot};
-use std::collections::BTreeMap;
-
-type Projection = BTreeMap<String, String>;
+use crate::{
+    caldav::{CalendarChange, CalendarSnapshot},
+    stored_session::notifications::ChangeFingerprint,
+};
 
 impl Job<'_> {
     fn projection(&self, search: &StoredSearch<'_>) -> Option<Projection> {
@@ -22,13 +22,25 @@ impl Job<'_> {
         let baseline = self.sub.baseline.as_ref()?;
         // Retire old keys before adding replacements. The committed map
         // stays within the per-observation cap even if every member moves.
-        let difference = CalendarSnapshot::compare_members(&current, baseline)
-            .into_iter()
-            .min_by_key(|item| !matches!(item, CalendarChange::NoLongerListed { .. }));
+        let difference =
+            CalendarSnapshot::compare_members(&current, baseline, ChangeFingerprint::same_revision)
+                .into_iter()
+                .min_by_key(|item| !matches!(item, CalendarChange::NoLongerListed { .. }));
         self.update(
             |sub, now| {
-                if !sub.waiting.is_empty() || sub.baseline.as_ref()? != baseline {
+                if self.reader.origin_writing(sub) {
                     return None;
+                }
+                let saved = sub.baseline.as_mut()?;
+                if !sub.waiting.is_empty() || saved != baseline {
+                    return None;
+                }
+                if sub.filter == Filter::AppointmentChanges {
+                    for (reference, fingerprint) in saved.iter_mut() {
+                        if let Some(observed) = current.get(reference) {
+                            fingerprint.enrich_unchanged(observed);
+                        }
+                    }
                 }
                 sub.failures = 0;
                 sub.next_check = now + READ_PERIOD;
@@ -64,7 +76,12 @@ impl Job<'_> {
         pending: &Pending,
     ) -> Option<bool> {
         let latest = self.projection(search)?;
-        if latest.get(&pending.reference) != pending.fingerprint.as_ref() {
+        let unchanged = match (latest.get(&pending.reference), pending.fingerprint.as_ref()) {
+            (Some(observed), Some(expected)) => observed.same_revision(expected),
+            (None, None) => true,
+            _ => false,
+        };
+        if !unchanged {
             // A later edit or withdrawal superseded this frame. The next
             // poll compares with the last acknowledged version again.
             self.discard(pending, None)?;

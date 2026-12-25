@@ -14,17 +14,24 @@ use ring::{
 use serde::{Deserialize, Serialize};
 
 use super::{Endpoint, Filter, now_ms};
-use crate::{imap::InboxCursor, private_storage::PrivateDirectory};
+use crate::{
+    imap::InboxCursor, private_storage::PrivateDirectory,
+    stored_session::notifications::ChangeFingerprint,
+};
 
 const FILE: &str = "notifications.v1";
 const LIMIT: usize = 8 * 1024 * 1024;
 
 pub(super) type Subscriptions = BTreeMap<String, Subscription>;
+pub(super) type Projection = BTreeMap<String, ChangeFingerprint>;
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Subscription {
     pub binding: String,
+    // A family-scoped digest. Neither conversation IDs nor pairing codes are stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     pub filter: Filter,
     pub url: String,
     pub secret: String,
@@ -37,7 +44,7 @@ pub(super) struct Subscription {
     pub cursor: Option<Progress>,
     // Only scoped references and keyed digests of consented fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub baseline: Option<BTreeMap<String, String>>,
+    pub baseline: Option<Projection>,
     pub waiting: Vec<Pending>,
     // Opaque occurrence key to due instant. A backwards clock step must
     // not cause a delivered reminder to fire twice within this subscription.
@@ -76,7 +83,7 @@ pub(super) struct Pending {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change: Option<super::Change>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fingerprint: Option<String>,
+    pub fingerprint: Option<ChangeFingerprint>,
     pub occurred_ms: i64,
     pub occurrence: Option<String>,
     pub attempts: u8,

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::{Acknowledgment, Cell, Failure, Saved, Success, Version, Writer};
+use super::{Acknowledgment, Cell, Failure, Saved, SavedEdit, Success, Version, Writer};
 use crate::{
     caldav::TaskWrite,
     calendar_claim::attempts::Phase,
@@ -139,6 +139,7 @@ impl Writer<'_, '_> {
             claim,
             note: saved_note,
             before,
+            edit: Some(SavedEdit::Revised(note.fields)),
         })))
     }
 }

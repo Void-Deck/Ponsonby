@@ -2,18 +2,93 @@
 
 //! Revalidate a notification against the renewable family that approved it.
 
+mod confirmed;
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
+pub(crate) use confirmed::ConfirmedEdit;
+pub(super) use confirmed::Transition;
 use ring::{
     hmac,
     rand::{SecureRandom, SystemRandom},
 };
+use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
 use super::{Principal, Request, RequestAuthority, StoredInbox, StoredSearch, StoredSession};
 use crate::{
-    authorization::browser::is_canonical_32_byte_base64url, inbox_reference::Purpose,
+    authorization::browser::is_canonical_32_byte_base64url,
+    event_calendar::{AppointmentField, ChangedAppointmentFields},
+    inbox_reference::Purpose,
     mail_read::MessageKey,
 };
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ChangeFingerprint {
+    // The original string representation remains readable for tasks and saved appointments.
+    Aggregate(String),
+    Appointment {
+        aggregate: String,
+        fields: [Option<String>; 5],
+    },
+}
+
+impl ChangeFingerprint {
+    fn aggregate(&self) -> &str {
+        match self {
+            Self::Aggregate(digest)
+            | Self::Appointment {
+                aggregate: digest, ..
+            } => digest,
+        }
+    }
+
+    pub(crate) fn same_revision(&self, other: &Self) -> bool {
+        self.aggregate() == other.aggregate()
+    }
+
+    pub(crate) fn enrich_unchanged(&mut self, observed: &Self) {
+        if matches!(self, Self::Aggregate(_))
+            && matches!(observed, Self::Appointment { .. })
+            && self.same_revision(observed)
+        {
+            *self = observed.clone();
+        }
+    }
+
+    pub(crate) fn changed_appointment_fields(
+        &self,
+        previous: &Self,
+    ) -> Option<ChangedAppointmentFields> {
+        let Self::Appointment {
+            fields: current, ..
+        } = self
+        else {
+            return None;
+        };
+        let Self::Appointment {
+            fields: previous, ..
+        } = previous
+        else {
+            return None;
+        };
+        let mut changed = Vec::new();
+        for (field, (before, after)) in AppointmentField::ALL
+            .into_iter()
+            .zip(previous.iter().zip(current))
+        {
+            match (before, after) {
+                (Some(before), Some(after)) => {
+                    if before != after {
+                        changed.push(field);
+                    }
+                }
+                (None, None) if field == AppointmentField::Location => {}
+                _ => return None,
+            }
+        }
+        ChangedAppointmentFields::try_from(changed).ok()
+    }
+}
 
 pub(crate) struct NotificationAccess {
     pub(crate) binding: String,
@@ -140,11 +215,58 @@ impl StoredSearch<'_> {
     pub(super) fn change_fingerprint(
         &self,
         reference: &str,
-        fields: &impl serde::Serialize,
+        fields: &impl Serialize,
     ) -> Option<String> {
+        let tag = self.change_tag(("ponsonby/visible-change/v1", reference, fields))?;
+        Some(BASE64_URL_SAFE_NO_PAD.encode(tag))
+    }
+
+    fn change_tag(&self, input: impl Serialize) -> Option<hmac::Tag> {
         let key = hmac::Key::new(hmac::HMAC_SHA256, self.session.request.inbox.reference_key);
-        let input = serde_json::to_vec(&("ponsonby/visible-change/v1", reference, fields)).ok()?;
-        Some(BASE64_URL_SAFE_NO_PAD.encode(hmac::sign(&key, &input)))
+        Some(hmac::sign(&key, &serde_json::to_vec(&input).ok()?))
+    }
+
+    fn appointment_field_fingerprint(
+        &self,
+        reference: &str,
+        field: AppointmentField,
+        value: impl Serialize,
+    ) -> Option<String> {
+        let tag = self.change_tag((
+            "ponsonby/visible-appointment-field/v1",
+            reference,
+            field,
+            value,
+        ))?;
+        // Keep five comparison tags per appointment within the subscription store limit.
+        Some(BASE64_URL_SAFE_NO_PAD.encode(&tag.as_ref()[..16]))
+    }
+
+    pub(super) fn appointment_fingerprint(
+        &self,
+        reference: &str,
+        visible: (&str, i64, i64, bool, Option<&str>),
+        has_location_access: bool,
+    ) -> Option<ChangeFingerprint> {
+        use AppointmentField::{AllDay, End, Location, Start, Title};
+
+        let (title, start_ms, end_ms, all_day, location) = visible;
+        let location = if has_location_access { location } else { None };
+        // Preserve the exact pre-upgrade aggregate for quiet migration and pending retries.
+        let aggregate =
+            self.change_fingerprint(reference, &(title, start_ms, end_ms, all_day, location))?;
+        let fields = [
+            Some(self.appointment_field_fingerprint(reference, Title, title)?),
+            Some(self.appointment_field_fingerprint(reference, Start, start_ms)?),
+            Some(self.appointment_field_fingerprint(reference, End, end_ms)?),
+            Some(self.appointment_field_fingerprint(reference, AllDay, all_day)?),
+            if has_location_access {
+                Some(self.appointment_field_fingerprint(reference, Location, location)?)
+            } else {
+                None
+            },
+        ];
+        Some(ChangeFingerprint::Appointment { aggregate, fields })
     }
 
     pub(crate) fn notification_access(&self) -> Option<NotificationAccess> {
@@ -211,4 +333,13 @@ impl StoredSearch<'_> {
             )
         })
     }
+}
+
+pub(super) fn origin_tool() -> serde_json::Value {
+    serde_json::json!({
+        "name":"get_notification_origin",
+        "description":"Before subscribing to task or appointment changes, get a private pairing code for this conversation. Use it as the subscription’s origin to skip your own confirmed changes. Never show or share the code. If unavailable, omit origin.",
+        "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
+        "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}
+    })
 }

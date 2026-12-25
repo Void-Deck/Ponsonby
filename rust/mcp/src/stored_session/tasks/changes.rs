@@ -10,14 +10,40 @@ use unicode_normalization::UnicodeNormalization;
 use super::{Claim, Grant, Notes, StoredSearch, TaskSession, VerifiedInventory};
 use crate::{
     calendar_membership::{Component, MAX_REPORT_ROWS},
-    task_calendar::{CategoryAccess, TaskStatus, parse_managed_task},
+    stored_session::notifications::ChangeFingerprint,
+    task_calendar::{CategoryAccess, TaskFields, TaskStatus, parse_managed_task},
 };
 
 impl StoredSearch<'_> {
+    pub(in crate::stored_session) fn task_change_fingerprint(
+        &self,
+        reference: &str,
+        fields: &TaskFields,
+    ) -> Option<ChangeFingerprint> {
+        let status = match fields.status {
+            TaskStatus::Open => "open",
+            TaskStatus::Completed => "completed",
+            TaskStatus::Cancelled => "cancelled",
+        };
+        let visible = (
+            fields.title.nfc().collect::<String>(),
+            &fields.due,
+            &fields.due_time_zone,
+            status,
+            fields
+                .progress
+                .as_deref()
+                .map(|text| text.nfc().collect::<String>()),
+            &fields.categories,
+        );
+        self.change_fingerprint(reference, &visible)
+            .map(ChangeFingerprint::Aggregate)
+    }
+
     pub(crate) async fn notification_tasks(
         &self,
         still_subscribed: impl Fn() -> bool,
-    ) -> Option<BTreeMap<String, String>> {
+    ) -> Option<BTreeMap<String, ChangeFingerprint>> {
         let deadline = Instant::now() + Duration::from_secs(8);
         let subscribed = || Instant::now() < deadline && still_subscribed();
         timeout_at(deadline, async {
@@ -71,23 +97,7 @@ impl StoredSearch<'_> {
                 if uid != claim.uid {
                     return None;
                 }
-                let status = match fields.status {
-                    TaskStatus::Open => "open",
-                    TaskStatus::Completed => "completed",
-                    TaskStatus::Cancelled => "cancelled",
-                };
-                let visible = (
-                    fields.title.nfc().collect::<String>(),
-                    fields.due,
-                    fields.due_time_zone,
-                    status,
-                    fields
-                        .progress
-                        .as_deref()
-                        .map(|text| text.nfc().collect::<String>()),
-                    fields.categories,
-                );
-                let fingerprint = self.change_fingerprint(&claim.reference, &visible)?;
+                let fingerprint = self.task_change_fingerprint(&claim.reference, &fields)?;
                 fingerprints.insert(claim.reference.clone(), fingerprint);
             }
 

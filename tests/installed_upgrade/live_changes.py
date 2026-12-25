@@ -40,6 +40,7 @@ APPOINTMENT = "ponsonby.appointment.changed"
 TASK_OPT_IN = "notifyTaskChanges"
 APPOINTMENT_OPT_IN = "notifyAppointmentChanges"
 CHANGE_KINDS = {"added", "revised", "noLongerListed"}
+APPOINTMENT_FIELDS = {"title", "start", "end", "allDay", "location"}
 POLL_DEADLINE = 65
 QUIET_GRACE = 2
 DETAILS = {"calendarDetails": "on"}
@@ -100,14 +101,26 @@ def require_discovery(client, session, expected):
         require(event.get("delivery") == ["webhook"], "change event omitted webhook delivery")
         inputs = event.get("inputSchema")
         payload = event.get("payloadSchema")
+        arguments = inputs.get("properties") if isinstance(inputs, dict) else None
         require(isinstance(inputs, dict) and inputs.get("type") == "object"
-                and inputs.get("properties", {}) == {} and inputs.get("required", []) == [],
-                "change discovery offered filter arguments")
+                and isinstance(arguments, dict) and set(arguments) == {"origin"}
+                and isinstance(arguments["origin"], dict) and arguments["origin"].get("type") == "string"
+                and inputs.get("required", []) == [],
+                "change discovery did not offer only the optional origin string")
+        properties = {"reference", "change"}
+        is_appointment = event["name"] == APPOINTMENT
+        if is_appointment:
+            properties.add("changedFields")
         require(isinstance(payload, dict) and payload.get("type") == "object"
                 and isinstance(payload.get("properties"), dict)
-                and set(payload["properties"]) == {"reference", "change"}
+                and set(payload["properties"]) == properties
                 and set(payload.get("required", [])) == {"reference", "change"},
-                "discovered change payload included data beyond the reference and change")
+                "discovered change payload did not expose exactly the approved fields")
+        if is_appointment:
+            field_list = payload["properties"]["changedFields"]
+            items = field_list.get("items", {})
+            require(field_list.get("type") == "array" and set(items.get("enum", [])) == APPOINTMENT_FIELDS,
+                    "appointment payload did not declare the approved changed field names")
         reference = payload["properties"]["reference"]
         change = payload["properties"]["change"]
         require(isinstance(reference, dict) and reference.get("type") == "string"
@@ -170,8 +183,11 @@ def approve_connections(reader, listener):
     review = prepare(reader, BOB)
     require_unchecked(review, TASK_OPT_IN)
     require_unchecked(review, APPOINTMENT_OPT_IN)
+    require(calendar.checkbox_offered(review.controls, "calendarLocation"),
+            "the managed calendar did not offer approved location access")
     bob = calendar.grant(reader, BOB, review, review.controls.choice_for("Ponsonby"),
-                         {**DETAILS, **TASK_WRITE, **RENEW, TASK_OPT_IN: "on", APPOINTMENT_OPT_IN: "on"})
+                         {**DETAILS, **TASK_WRITE, **RENEW, "calendarLocation": "on",
+                          TASK_OPT_IN: "on", APPOINTMENT_OPT_IN: "on"})
     review = prepare(reader, BOB)
     require_unchecked(review, TASK_OPT_IN)
     require_unchecked(review, APPOINTMENT_OPT_IN)
@@ -220,33 +236,46 @@ def wait_for_reads(peers, listener, since, expected, operation):
     require(False, f"{operation} did not reach the expected provider reads")
 
 
+def change_notice(frame, request, receipt, change, private, *, fields=None):
+    require(frame["subscription"] == receipt["id"], "change switched subscriptions")
+    notice = frame["notice"]
+    required = {"kind", "event_id", "occurred_ms", "reference", "change"}
+    is_appointment_revision = request["name"] == APPOINTMENT and change == "revised"
+    require(is_appointment_revision == (fields is not None),
+            "only appointment revisions require an expected list of changed fields")
+    if is_appointment_revision:
+        required.add("changed_fields")
+    require(isinstance(notice, dict) and set(notice) == required,
+            "change notice omitted a required field or exposed additional data")
+    if is_appointment_revision:
+        require(notice["changed_fields"] == fields,
+                "appointment notice did not list exactly the changed visible fields in order")
+    require(notice["kind"] == request["name"] and notice["change"] == change,
+            f"expected a {change} delivery on {request['name']}")
+    require(type(notice["occurred_ms"]) is int and 0 < notice["occurred_ms"] <= live.unix_ms(),
+            "change notice omitted a plausible observation time")
+    for field in ("event_id", "reference"):
+        value = notice[field]
+        require(isinstance(value, str) and value and not any(marker in value for marker in private),
+                "change notice exposed a fixture credential, provider coordinate or private content")
+    return notice
+
+
 @contextmanager
-def next_change(listener, request, receipt, change, private):
+def next_change(listener, request, receipt, change, private, *, fields=None):
     with live.next_notify(listener, request) as (connection, frame):
-        require(frame["subscription"] == receipt["id"], "change switched subscriptions")
-        notice = frame["notice"]
-        require(isinstance(notice, dict)
-                and set(notice) == {"kind", "event_id", "occurred_ms", "reference", "change"},
-                "change notice omitted a required field or exposed additional data")
-        require(notice["kind"] == request["name"] and notice["change"] == change,
-                f"expected a {change} delivery on {request['name']}")
-        require(type(notice["occurred_ms"]) is int and 0 < notice["occurred_ms"] <= live.unix_ms(),
-                "change notice omitted a plausible observation time")
-        for field in ("event_id", "reference"):
-            value = notice[field]
-            require(isinstance(value, str) and value and not any(marker in value for marker in private),
-                    "change notice exposed a fixture credential, provider coordinate or private content")
-        yield connection, notice
+        yield connection, change_notice(frame, request, receipt, change, private, fields=fields)
 
 
-def receive_change(listener, request, receipt, change, private):
-    with next_change(listener, request, receipt, change, private) as (connection, notice):
+def receive_change(listener, request, receipt, change, private, *, fields=None):
+    with next_change(listener, request, receipt, change, private, fields=fields) as (connection, notice):
         require(request_release(connection) == b"+", "reader withheld an authorized current change")
         acknowledge_release(connection)
         return notice
 
 
-def open_change(reader, session, notice, title, *, list_ref=None):
+def open_change(reader, session, notice, title, *, list_ref=None, start_at=datetime(2091, 7, 2, 14, tzinfo=UTC),
+                location=None):
     arguments = {"reference": notice["reference"]}
     tool, key = "get_calendar_event", "event"
     if list_ref is not None:
@@ -258,9 +287,9 @@ def open_change(reader, session, notice, title, *, list_ref=None):
             f"active {key} notification reference did not resolve to its current fixture")
     if key == "event":
         start = item.get("start")
-        require(isinstance(start, str) and datetime.fromisoformat(start) == datetime(2091, 7, 2, 14, tzinfo=UTC)
-                and item.get("location") is None,
-                "appointment reference lost the distant one-off date or revealed unapproved location")
+        require(isinstance(start, str) and datetime.fromisoformat(start) == start_at
+                and item.get("location") == location,
+                "appointment reference did not resolve to the expected date and permitted location")
     return reply
 
 
@@ -296,7 +325,6 @@ def calendar_paths(peers):
     return {
         "alice-baseline": collection_for(ALICE.address) + "fixture-alice-baseline.ics",
         "alice-added": collection_for(ALICE.address) + "fixture-alice-new.ics",
-        "alice-withdrawn": collection_for(ALICE.address) + "fixture-alice-withdrawn.ics",
         "bob-added": peers.created + "fixture-additional-new.ics",
         "bob-unmanaged": peers.created + "fixture-foreign-task.ics",
     }
@@ -310,7 +338,8 @@ def exercise(stage, work):
         (runtime.install.data / directory).mkdir(mode=0o700)
     storage = runtime.installed(stage, calendar.INITIALIZE)
     calendar.configure(runtime, {**calendar.PROFILE, "write": True, "allowCreation": True, "taskRead": True,
-                                 "taskWrite": True, "taskDelete": True, "storeId": storage["storeId"]})
+                                 "taskWrite": True, "taskDelete": True, "location": True,
+                                 "storeId": storage["storeId"]})
     peers = reader.peers
     directory = work / "notify"
     with peers.serve(runtime.relay), live.notify_peer(directory) as listener, ThreadPoolExecutor(1) as worker:
@@ -368,7 +397,7 @@ def exercise(stage, work):
 
                 peers.members[paths["bob-added"]] = bob_event
                 mixed = receive_change(listener, bob_request, bob_receipt, "added", private)
-                open_change(reader, bob, mixed, bob_title)
+                open_change(reader, bob, mixed, bob_title, location=PRIVATE_LOCATION)
                 verify_cross_mailbox_reference(reader, alice, mixed)
 
                 peers.members[paths["alice-added"]] = event
@@ -396,27 +425,52 @@ def exercise(stage, work):
                         "a user open did not advance the last-open task comparison")
 
                 stale_title = "Fictional superseded appointment title"
-                fresh_title = "Fictional revised appointment title"
                 stale = revise(event, "stale-revision", before=event_title, after=stale_title)
+                rescheduled = revise(event, "rescheduled-start", before="20910702T140000Z", after="20910702T150000Z")
+                rescheduled = revise(rescheduled, "rescheduled-end",
+                                     before="20910702T143000Z", after="20910702T153000Z")
                 peers.members[paths["alice-added"]] = stale
                 with next_change(listener, alice_request, alice_receipt, "revised",
-                                 (*private, stale_title)) as (connection, _):
-                    peers.members[paths["alice-added"]] = revise(
-                        stale, "current-revision", before=stale_title, after=fresh_title,
-                    )
+                                 (*private, stale_title), fields=["title"]) as (connection, _):
+                    # The title returns to the last acknowledged value before the first revision can be sent.
+                    peers.members[paths["alice-added"]] = rescheduled
                     require(request_release(connection) in {b"", b"-"},
                             "reader released a stale appointment revision after verified replacement")
-                fresh = receive_change(listener, alice_request, alice_receipt, "revised", (*private, fresh_title))
-                require(fresh["event_id"] != added["event_id"], "appointment revision reused the addition's event ID")
-                open_change(reader, alice, fresh, fresh_title)
-                print("PASS visible revisions on both feeds and stale appointment withholding before release",
-                      flush=True)
+                rescheduled_private = (*private, "20910702T150000Z", "20910702T153000Z",
+                                       "2091-07-02T15:00:00", "2091-07-02T15:30:00")
+                with next_change(listener, alice_request, alice_receipt, "revised",
+                                 rescheduled_private, fields=["start", "end"]) as (connection, first_reschedule):
+                    require(request_release(connection) == b"+", "reader withheld a current reschedule")
+                reschedule = receive_change(listener, alice_request, alice_receipt, "revised",
+                                            rescheduled_private, fields=["start", "end"])
+                require(reschedule == first_reschedule and reschedule["event_id"] != added["event_id"],
+                        "lost acknowledgment changed the reschedule notice or reused the addition's event ID")
+                new_start = datetime(2091, 7, 2, 15, tzinfo=UTC)
+                open_change(reader, alice, reschedule, event_title, start_at=new_start)
+                print("PASS visible revisions, stale title withholding and exact reschedule retry", flush=True)
 
             since = len(peers.events)
             with runtime.listening(stage):
                 wait_for_reads(peers, listener, since, inventories, "restart after acknowledged changes")
+                new_title = "Fictional revised remote appointment"
+                hidden_location = "Fictional hidden second annex"
+                combined = revise(rescheduled, "combined-title", before=event_title, after=new_title)
+                combined = revise(combined, "combined-end", before="20910702T153000Z", after="20910702T160000Z")
+                peers.members[paths["alice-added"]] = revise(
+                    combined, "combined-hidden-location", before=PRIVATE_LOCATION, after=hidden_location,
+                )
+                combined_private = (*rescheduled_private, new_title, hidden_location,
+                                    "20910702T160000Z", "2091-07-02T16:00:00")
+                fresh = receive_change(listener, alice_request, alice_receipt, "revised",
+                                       combined_private, fields=["title", "end"])
+                require(fresh["reference"] == reschedule["reference"] and fresh["event_id"] != reschedule["event_id"],
+                        "the restarted subscription did not report a distinct revision of the same appointment")
+                opened = open_change(reader, alice, fresh, new_title, start_at=new_start)
+                end = opened["event"].get("end")
+                require(isinstance(end, str) and datetime.fromisoformat(end) == datetime(2091, 7, 2, 16, tzinfo=UTC),
+                        "the appointment did not reopen with its updated end time")
                 observe_incomplete_then_disappearance(
-                    peers, listener, alice_request, alice_receipt, paths["alice-added"], fresh, private,
+                    peers, listener, alice_request, alice_receipt, paths["alice-added"], fresh, combined_private,
                     account=ALICE, component="VEVENT",
                 )
                 observe_incomplete_then_disappearance(
@@ -434,16 +488,38 @@ def exercise(stage, work):
                             "reader released a task change after subscription cancellation")
 
                 still_allowed = "Fictional mixed appointment after task cancellation"
-                peers.members[paths["bob-added"]] = revise(bob_event, "mixed-appt-current",
-                                                           before=bob_title, after=still_allowed)
-                notice = receive_change(listener, bob_request, bob_receipt, "revised", (*private, still_allowed))
-                open_change(reader, bob, notice, still_allowed)
-                withdrawn_title = "Fictional appointment after withdrawal"
-                peers.members[paths["alice-withdrawn"]] = appointment(
-                    "fixture-withdrawn@example.invalid", "withdrawn-appt", withdrawn_title,
+                renamed = revise(bob_event, "mixed-appt-title", before=bob_title, after=still_allowed)
+                peers.members[paths["bob-added"]] = renamed
+                title_notice = receive_change(listener, bob_request, bob_receipt, "revised",
+                                             (*private, still_allowed), fields=["title"])
+                open_change(reader, bob, title_notice, still_allowed, location=PRIVATE_LOCATION)
+
+                all_day_title = "Fictional all-day appointment"
+                visible_location = "Fictional open courtyard"
+                all_day = revise(renamed, "mixed-all-day-title", before=still_allowed, after=all_day_title)
+                all_day = revise(all_day, "mixed-all-day-start", before="DTSTART:20910702T140000Z",
+                                 after="DTSTART;VALUE=DATE:20910703")
+                all_day = revise(all_day, "mixed-all-day-end", before="DTEND:20910702T143000Z",
+                                 after="DTEND;VALUE=DATE:20910704")
+                peers.members[paths["bob-added"]] = revise(
+                    all_day, "mixed-all-day-location", before=PRIVATE_LOCATION, after=visible_location,
                 )
-                with next_change(listener, alice_request, alice_receipt, "added",
-                                 (*private, withdrawn_title, "fixture-withdrawn@example.invalid")) as (connection, _):
+                notice = receive_change(listener, bob_request, bob_receipt, "revised",
+                                        (*private, all_day_title, visible_location, "20910703", "20910704",
+                                         "2091-07-03", "2091-07-04"),
+                                        fields=["title", "start", "end", "allDay", "location"])
+                result = reader.call_json(bob, "get_calendar_event", {"reference": notice["reference"]})
+                appointment_now = result.get("event", {})
+                require(result.get("status") == "found" and appointment_now.get("title") == all_day_title
+                        and appointment_now.get("allDay") is True and appointment_now.get("location") == visible_location,
+                        "approved lookup did not return the updated all-day appointment and its location")
+
+                withdrawn_title = "Fictional appointment revision before withdrawal"
+                path = paths["alice-baseline"]
+                peers.members[path] = revise(peers.members[path], "withdrawn-appt",
+                                             before="Fictional alice baseline", after=withdrawn_title)
+                with next_change(listener, alice_request, alice_receipt, "revised",
+                                 (*private, withdrawn_title), fields=["title"]) as (connection, _):
                     live.revoke_while_waiting(client, alice, connection)
                 live.expect_no_delivery(listener, live.POLL_WINDOW, "withdrawn appointment and canceled task change")
                 peers.checked_events(0)

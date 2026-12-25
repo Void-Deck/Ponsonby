@@ -279,6 +279,15 @@ impl InventoryAccess for StoredSearch<'_> {
                             grants.calendar.is_some(),
                         ))
                         .chain(draft_tools)
+                        .chain(
+                            decision
+                                .filter(|d| {
+                                    (events.tasks.is_some() && d.notifications.tasks())
+                                        || (grants.calendar.is_some()
+                                            && d.notifications.appointment_changes())
+                                })
+                                .map(|_| super::notifications::origin_tool()),
+                        )
                         .chain(events.tasks.into_iter().flat_map(|tasks| {
                             super::tasks::tools(tasks.categories).into_iter().chain(
                                 super::tasks::mutation_tools(

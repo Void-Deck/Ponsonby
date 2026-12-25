@@ -3,7 +3,7 @@
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::{Editable, Phase, Refusal, Version, Writer};
+use super::{Applied, CalendarEdit, Editable, Phase, Refusal, Transition, Version, Writer};
 use crate::event_calendar::change::Save;
 
 #[derive(Serialize)]
@@ -19,7 +19,7 @@ impl Writer<'_> {
         request: &str,
         prior: Option<Version<'_>>,
         save: Save<'_>,
-    ) -> Result<Value, Refusal> {
+    ) -> Result<Applied, Refusal> {
         let scope = self.mac((
             "event-saves",
             self.source.store_id().ok_or(Refusal::Unavailable)?,
@@ -46,6 +46,7 @@ impl Writer<'_> {
         }) {
             return Err(Refusal::Conflict);
         }
+        let fresh = original.is_none();
         let previous = match prior {
             Some(v) => {
                 let existing = self.locate(v).await?;
@@ -135,6 +136,20 @@ impl Writer<'_> {
         {
             projection["location"] = Value::String(place.to_owned());
         }
-        Ok(json!({"status":"saved","event":projection}))
+        let edit = (fresh && self.dispatched.get()).then_some(CalendarEdit {
+            name: file.name,
+            transition: match previous {
+                Some(previous) => Transition::Revised {
+                    before: previous.event,
+                    after: event,
+                },
+                None => Transition::Created(event),
+            },
+            location: self.location,
+        });
+        Ok(Applied {
+            response: json!({"status":"saved","event":projection}),
+            edit,
+        })
     }
 }

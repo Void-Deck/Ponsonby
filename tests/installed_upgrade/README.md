@@ -137,6 +137,7 @@ stage="$PWD/rust/target/release/ponsonby-stage"
 python3 -I -B tests/installed_upgrade/live_holder_changes.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B tests/installed_upgrade/live_change_crash.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B tests/installed_upgrade/live_changes.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
+python3 -I -B tests/installed_upgrade/live_change_origins.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B tests/installed_upgrade/live_events.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B tests/installed_upgrade/retired_notifications.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B tests/installed_upgrade/retired_reminders.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
@@ -152,6 +153,13 @@ It checks hidden edits, incomplete reports for both kinds of item, task
 changes since the last user open, clean restarts, stale delivery, lost
 acknowledgments, cancellation and withdrawal. These tests use a private
 socket peer. The signed request tests check the external payload separately.
+
+The origin journey checks task and appointment writes with four subscribers
+on one OAuth connection. Two identify the same conversation through request
+metadata and an explicit origin tag. Both stay quiet for their confirmed
+writes, while the other conversation and an unpaired subscriber receive
+them. Visible SOGo edits and writes without a conversation ID reach all four.
+The journey also covers an unknown deletion outcome after the provider commits.
 
 The interruption journey kills its own disposable reader while a provider
 request is pending. It checks that the affected calendar stays blocked
@@ -172,3 +180,14 @@ denied request that must stop before any calendar traffic.
 These journeys replace the external sender with a local socket peer.
 The sender has separate signature and delivery tests. To check wake-up
 in a hosted client, follow [the live guide](../../deploy/notifications.md).
+
+
+### Compare saved appointment subscriptions across versions
+
+Use a previous reader that supports appointment changes without field names.
+The first revision after the upgrade cannot identify changed fields. Once
+that revision is acknowledged, the next edit should identify the title.
+
+```sh
+python3 -I -B tests/installed_upgrade/appointment_change_upgrade.py --previous "$previous_stage" --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
+```
