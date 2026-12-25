@@ -258,17 +258,22 @@ fn quiet_idle_sends_done_after_its_deadline_and_rechecks_unchanged() {
 
 #[test]
 fn epoch_change_on_idle_recheck_resets_without_searching() {
-    let peer = Peer {
-        idle: IdleReply::Notified {
-            notice: "* 6 EXISTS\r\n",
-            confirmed: (EPOCH + 1, 14),
-        },
-        ..Peer::at(100)
-    };
-    let (result, wire) = watch(peer, cursor(EPOCH, 100, 100));
-    assert_reset(result, EPOCH + 1, 14);
-    assert!(wire.ended_idle && wire.checked_after_idle);
-    assert!(wire.searches.is_empty());
+    for notice in [
+        "* 6 EXISTS\r\n",
+        "* OK [UIDVALIDITY 304] metadata\r\n* 6 EXISTS\r\n",
+    ] {
+        let peer = Peer {
+            idle: IdleReply::Notified {
+                notice,
+                confirmed: (EPOCH + 1, 14),
+            },
+            ..Peer::at(100)
+        };
+        let (result, wire) = watch(peer, cursor(EPOCH, 100, 100));
+        assert_reset(result, EPOCH + 1, 14);
+        assert!(wire.sent_idle_notice && wire.ended_idle && wire.examined_after_idle);
+        assert!(wire.searches.is_empty());
+    }
 }
 
 #[test]
@@ -311,10 +316,22 @@ fn contradictory_idle_metadata_cannot_be_hidden_by_a_later_recheck() {
 fn contradictory_capability_epoch_cannot_be_hidden_by_examine() {
     let peer = Peer {
         capability_epoch: Some(EPOCH + 1),
+        idle: IdleReply::Notified {
+            notice: "* 6 EXISTS\r\n",
+            confirmed: (EPOCH, 104),
+        },
         ..Peer::at(100)
     };
     let (result, wire) = watch(peer, cursor(EPOCH, 100, 100));
-    assert!(wire.sent_capability_notice);
+    assert!(wire.authenticated && wire.selected);
+    assert!(
+        wire.sent_capability_notice,
+        "no post-selection CAPABILITY notice"
+    );
+    assert!(
+        wire.capability_reconfirmed,
+        "no later EXAMINE confirming the original epoch"
+    );
     assert!(result.is_err(), "accepted contradictory CAPABILITY epoch");
 }
 
@@ -457,14 +474,17 @@ enum IdleReply {
 
 #[derive(Default)]
 struct WireObservation {
+    authenticated: bool,
     selected: bool,
     idled: bool,
     ended_idle: bool,
     checked_after_idle: bool,
+    examined_after_idle: bool,
     checked_after_search: bool,
     sent_idle_completion: bool,
     sent_idle_notice: bool,
     sent_capability_notice: bool,
+    capability_reconfirmed: bool,
     idle_wait: Option<Duration>,
     searches: Vec<(u32, u32)>,
 }
@@ -501,7 +521,6 @@ impl<'a> Peer<'a> {
         let connection = ServerConnection::new(Arc::clone(config)).expect("fixture TLS");
         let mut wire = BufReader::new(StreamOwned::new(connection, socket));
         let mut observed = WireObservation::default();
-        let mut authenticated = false;
         let capabilities = match self.idle {
             IdleReply::NotAdvertised => "IMAP4rev1",
             IdleReply::Arrival(_)
@@ -525,33 +544,45 @@ impl<'a> Peer<'a> {
             let verb = words.next().expect("command verb").to_ascii_uppercase();
             let reply = match verb.as_str() {
                 "CAPABILITY" => {
-                    let notice = self.capability_epoch.map_or_else(String::new, |epoch| {
-                        self.uid_next = Some(104);
-                        format!("* OK [UIDVALIDITY {epoch}] metadata\r\n")
-                    });
+                    let notice = if observed.selected && !observed.sent_capability_notice {
+                        self.capability_epoch.map_or_else(String::new, |epoch| {
+                            self.uid_next = Some(104);
+                            format!("* OK [UIDVALIDITY {epoch}] metadata\r\n")
+                        })
+                    } else {
+                        String::new()
+                    };
+                    send(
+                        &mut wire,
+                        &format!("{notice}* CAPABILITY {capabilities}\r\n{tag} OK capability\r\n"),
+                    );
                     observed.sent_capability_notice |= !notice.is_empty();
-                    format!("{notice}* CAPABILITY {capabilities}\r\n{tag} OK capability\r\n")
+                    continue;
                 }
                 "LOGIN" => {
-                    assert!(!authenticated, "repeated LOGIN");
+                    assert!(!observed.authenticated, "repeated LOGIN");
                     assert!(
                         words
                             .map(|word| word.trim_matches('"'))
                             .eq([username.as_str(), password.as_str()]),
                         "fixture credentials differ"
                     );
-                    authenticated = true;
+                    observed.authenticated = true;
                     format!("{tag} OK{capability_hint} authenticated\r\n")
                 }
                 "EXAMINE" => {
-                    assert!(authenticated);
+                    assert!(observed.authenticated);
                     assert!(
                         words.next().is_some_and(|name| name
                             .trim_matches('"')
                             .eq_ignore_ascii_case("INBOX"))
                     );
                     assert!(words.next().is_none());
+                    observed.capability_reconfirmed |= observed.sent_capability_notice
+                        && self.epoch == Some(EPOCH)
+                        && self.uid_next == Some(104);
                     observed.selected = true;
+                    observed.examined_after_idle |= observed.idled;
                     observed.checked_after_idle |= observed.idled;
                     observed.checked_after_search |= !observed.searches.is_empty();
                     let untagged_mode = if self.selection_code.is_empty() {

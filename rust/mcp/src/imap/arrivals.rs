@@ -93,7 +93,7 @@ impl ImapAccount<'_> {
             let mut notices = MailboxNotices::new(selected);
             let idle = supports_idle(&mut session, &mut notices)?;
             // A notice during CAPABILITY already warrants a fresh EXAMINE.
-            if !notices.changed {
+            if !notices.needs_recheck {
                 if !idle {
                     return Ok(InboxObservation::Unchanged);
                 }
@@ -196,7 +196,7 @@ struct MailboxNotices {
     original: NonZeroU32,
     replacement: Option<NonZeroU32>,
     minimum_next: NonZeroU32,
-    changed: bool,
+    needs_recheck: bool,
 }
 
 impl MailboxNotices {
@@ -205,12 +205,12 @@ impl MailboxNotices {
             original: selected.uid_validity,
             replacement: None,
             minimum_next: selected.observed_uid_next,
-            changed: false,
+            needs_recheck: false,
         }
     }
 
     fn observe(&mut self, reply: Reply) -> Result<bool, MessageUnavailable> {
-        let changed = match reply {
+        let hint = match reply {
             Reply::Untagged(Some(code)) | Reply::Complete(Some(code)) => match code {
                 Code::UidValidity(epoch) => {
                     if self.replacement.is_some_and(|prior| prior != epoch) {
@@ -233,8 +233,8 @@ impl MailboxNotices {
             Reply::Untagged(None) | Reply::Complete(None) => false,
             Reply::Data(data) => mailbox_notice(data)?,
         };
-        self.changed |= changed;
-        Ok(changed)
+        self.needs_recheck |= hint;
+        Ok(hint)
     }
 
     fn confirm(&self, selection: InboxCursor) -> Result<(), MessageUnavailable> {
