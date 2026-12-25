@@ -183,7 +183,7 @@ def require_invalid_input(reader, session, list_ref, identity):
             "the installed MCP server did not reject blank progress as invalid arguments")
 
 
-def exercise(reader, session, list_ref, path, title, opened, added, receive_revision):
+def exercise(reader, session, list_ref, path, title, opened, previous_notice, receive_revision):
     peers = reader.peers
     require_progress_schema(reader, session)
     original = calendar.item_revision(opened.get("task"), title)
@@ -221,12 +221,13 @@ def exercise(reader, session, list_ref, path, title, opened, added, receive_revi
                 "progress did not produce exactly one conditional provider write")
 
         notice = receive_revision(progress)
-        require(notice["reference"] == added["reference"] and notice["event_id"] != added["event_id"],
+        require(notice["reference"] == previous_notice["reference"]
+                and notice["event_id"] != previous_notice["event_id"],
                 "the progress notification did not identify a new revision of the same task")
         require(read_progress(reader, session, list_ref, notice["reference"], title, progress) == confirmed,
                 "the notification did not reopen the confirmed progress revision")
         stale, original = original, confirmed
-        added = notice
+        previous_notice = notice
 
     before = len(peers.put_requests)
     current_member = peers.members[path]
@@ -239,6 +240,56 @@ def exercise(reader, session, list_ref, path, title, opened, added, receive_revi
             "refused progress changed the confirmed revision")
     print("PASS advertised progress, an overlapping task check, two confirmed saves and notifications, "
           "invalid input and revision conflict", flush=True)
+
+
+def exercise_withdrawn_update(reader, observer, observer_list_ref, observer_reference, path, title, writer):
+    peers = reader.peers
+    writer_list_ref = calendar.native_task_list_ref(reader, writer)
+    listed = reader.call_json(writer, "list_tasks", {"listRef": writer_list_ref})
+    require(listed.get("status") == "listed" and isinstance(listed.get("tasks"), list),
+            "the independent writer could not read its approved task list")
+    matches = [task for task in listed["tasks"] if task.get("title") == title]
+    require(len(matches) == 1, "the independent writer did not find the established task")
+    writer_identity = read_progress(reader, writer, writer_list_ref, matches[0]["reference"], title, SHORT_NOTE)
+    before = len(peers.put_requests)
+    member = peers.members[path]
+    with peers.hold_next_task_report() as (entered, resume, resumed):
+        require(entered.wait(live.WAIT), "the active monitor did not reach its task report before withdrawal")
+
+        def withdraw_before_release(connection):
+            ready, _, _ = select([connection], [], [], 0.5)
+            require(not ready and not resumed.is_set() and len(peers.put_requests) == before,
+                    "the queued update returned or reached the provider before withdrawal")
+            reader.revoke(writer)
+            require(not resumed.is_set(), "the provider report resumed before the independent writer was revoked")
+            resume.set()
+
+        progress = "This update should be withheld."
+        payload = {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {
+            "name": UPDATE,
+            "arguments": {"listRef": writer_list_ref, **writer_identity, "change": {"progress": progress}},
+        }}
+        status, _, body = protocol.request(reader.mcp, "POST", "/mcp", headers={
+            "Authorization": f"Bearer {writer.access}",
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+            "MCP-Protocol-Version": "2025-11-25",
+        }, body=json.dumps(payload), on_sent=withdraw_before_release)
+        require(resumed.is_set(), "the overlapping provider report did not resume after withdrawal")
+
+    require(status in {200, 401}, f"the withdrawn update returned unexpected HTTP status {status}")
+    private = (title, progress, SHORT_NOTE, writer_identity["reference"], writer_identity["revision"])
+    require(all(value.encode("ascii") not in body for value in private),
+            "the withdrawn request returned private task data")
+    if status == 200:
+        envelope = json.loads(body)
+        require(envelope.get("id") == 10 and envelope.get("jsonrpc") == "2.0",
+                "the withdrawn update did not return its requested JSON-RPC envelope")
+        require_outcome(reader, envelope, "unavailable", failed=True)
+    read_progress(reader, observer, observer_list_ref, observer_reference, title, SHORT_NOTE)
+    require(len(peers.put_requests) == before and peers.members[path] == member,
+            "the withdrawn request reached the provider write boundary or changed the task")
+    print("PASS a queued update lost its independent authorization before the active task report resumed", flush=True)
 
 
 def exercise_lost_save(reader, session, list_ref):
@@ -301,6 +352,13 @@ def run_progress_check(stage, work):
             return changes.receive_change(listener, request, receipt, "revised", (*private, progress))
 
         exercise(reader, session, list_ref, path, title, opened, added, receive_revision)
+        with patch.object(mail, "SCOPE", INTERACTIVE), patch.object(protocol, "SCOPE", INTERACTIVE):
+            review = changes.prepare(reader, BOB)
+            choice = review.controls.choice_for("Ponsonby")
+            writer = calendar.grant(reader, BOB, review, choice, {**changes.TASK_WRITE, **changes.RENEW})
+        require(isinstance(writer.refresh, str) and writer.refresh and writer.refresh != session.refresh,
+                "the withdrawal control did not obtain an independent renewable connection")
+        exercise_withdrawn_update(reader, session, list_ref, added["reference"], path, title, writer)
         live.unsubscribe(client, session, request)
         exercise_lost_save(reader, session, list_ref)
         peers.checked_events(0)
