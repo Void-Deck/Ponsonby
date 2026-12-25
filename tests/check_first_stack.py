@@ -1,11 +1,12 @@
 """Exercise the fresh-only installer contract with an optional local Linux AMD64 image."""
 
 from argparse import ArgumentParser
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import FrozenInstanceError, replace
 from http.client import HTTPConnection
 import io
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 from threading import Thread
+from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
 from urllib.parse import urlencode
@@ -51,6 +53,10 @@ VOLUMES = {
     "mail-link-sockets": "62073:62070:2750",
 }
 TASK_VOLUMES = {"task-state": "62070:62070:700", "task-anchor": "62070:62070:700"}
+EVENT_VOLUME = "event-socket"
+EVENT_PATH = "/run/ponsonby-events"
+EVENT_CONTROL = "/run/ponsonby-control"
+DIRECT_EVENTS = SOURCE.parent / "rust" / "packaging" / "compose.direct-events.yaml"
 
 
 def host_choices(directory, project, image):
@@ -126,10 +132,26 @@ class HostTests(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(SetupError):
                 replace(self.host, **changes).validate()
 
+    def test_event_network_is_optional_and_distinct(self):
+        self.assertEqual(self.host.event_network, "")
+        replace(self.host, event_network="first-install-events").validate()
+        for network in (self.host.proxy_network, self.host.mail_network,
+                        "host", "none", "bridge", "events\nforged"):
+            with self.subTest(network=network), self.assertRaises(SetupError):
+                replace(self.host, event_network=network).validate()
 
-def docker(*arguments, directory=None):
+    def test_install_cli_exposes_event_network_option(self):
+        help_result = subprocess.run(
+            (sys.executable, "-I", "-B", str(SOURCE.parent / "Scripts" / "install"), "--help"),
+            capture_output=True, timeout=15, check=True,
+        )
+        self.assertIn(b"--event-network", help_result.stdout)
+
+
+def docker(*arguments, directory=None, environment=None, timeout=180):
     command = ("docker", *arguments)
-    result = subprocess.run(command, cwd=directory, capture_output=True, timeout=180, check=False)
+    result = subprocess.run(command, cwd=directory, env=environment, capture_output=True,
+                            timeout=timeout, check=False)
     if result.returncode:
         raise RuntimeError(f"{command[:3]} failed with exit {result.returncode}")
     return result.stdout
@@ -186,16 +208,26 @@ class DockerStackTests(unittest.TestCase):
         directory = self.enterContext(tempfile.TemporaryDirectory(prefix="ponsonby-first-install-"))
         project = f"ponsonby-fi-{uuid4().hex}"
         self.host = host_choices(Path(directory) / "install", project, DOCKER_IMAGE)
-        self.volume_names = {suffix: f"{project}_{suffix}" for suffix in (*VOLUMES, *TASK_VOLUMES)}
+        self.volume_names = {
+            suffix: f"{project}_{suffix}" for suffix in (*VOLUMES, *TASK_VOLUMES, EVENT_VOLUME)
+        }
 
         self.assertEqual(self.project_containers(), [])
         self.assertFalse(set(self.volume_names.values()) & self.docker_volume_names())
+        self.network_cleanup = self.enterContext(ExitStack())
         for name in (self.host.proxy_network, self.host.mail_network):
-            network = docker("network", "create", "--internal", "--label", f"{TEST_LABEL}={project}", name)
-            self.addCleanup(docker, "network", "rm", network.decode().strip())
+            self.create_network(name, "--internal")
         # Initial absence and a random project name bind cleanup to this test's exact resources.
         self.addCleanup(self.remove_volumes)
         self.addCleanup(self.remove_project_containers)
+
+    def create_network(self, name, *options):
+        network = docker("network", "create", *options, "--label", f"{TEST_LABEL}={self.host.project}", name)
+        self.network_cleanup.callback(docker, "network", "rm", network.decode().strip())
+
+    def create_event_network(self, name):
+        self.create_network(name, "--driver", "bridge",
+                            "--opt", "com.docker.network.bridge.enable_ip_masquerade=false")
 
     def project_containers(self):
         return docker(
@@ -262,6 +294,14 @@ class DockerStackTests(unittest.TestCase):
                 self.assertFalse(service.get("ports"))
                 self.assertFalse(any(mount["type"] == "bind" for mount in service.get("volumes", [])))
         self.assertEqual(services["ponsonby"]["network_mode"], "none")
+        if self.host.event_network:
+            self.assert_event_compose(compose, self.host.event_network)
+        else:
+            self.assertNotIn("event-delivery", services)
+            self.assertNotIn("PONSONBY_EVENT_TRIAL_DIR", services["ponsonby"].get("environment", {}))
+            self.assertFalse(any(mount["target"] == EVENT_PATH
+                                 for mount in services["ponsonby"].get("volumes", [])))
+            self.assertNotIn(EVENT_VOLUME, compose["volumes"])
         for service_name, network in (
             ("mcp", self.host.proxy_network),
             ("sign-in", self.host.proxy_network),
@@ -300,6 +340,264 @@ class DockerStackTests(unittest.TestCase):
                 self.assertEqual(labels[f"{router}.tls"], "true")
                 self.assertEqual(labels[f"{router}.entrypoints"], self.host.entrypoint)
             self.assertEqual(routed_paths, paths)
+
+    def assert_event_compose(self, compose, event_network):
+        services = compose["services"]
+        delivery = services["event-delivery"]
+        self.assertEqual(delivery["image"], self.host.image)
+        self.assertEqual(delivery["user"], "62070:62070")
+        self.assertTrue(delivery["read_only"])
+        self.assertFalse(delivery.get("privileged"))
+        self.assertFalse(delivery.get("cap_add"))
+        self.assertIn("ALL", delivery["cap_drop"])
+        self.assertTrue(
+            {"no-new-privileges", "no-new-privileges=true", "no-new-privileges:true"}
+            & set(delivery["security_opt"])
+        )
+        self.assertEqual(delivery["logging"]["driver"], "none")
+        self.assertFalse(delivery.get("ports"))
+        self.assertFalse(delivery.get("expose"))
+        self.assertFalse(delivery.get("secrets"))
+        self.assertFalse(delivery.get("configs"))
+        self.assertFalse(delivery.get("volumes_from"))
+
+        (network,) = delivery["networks"]
+        self.assertEqual(compose["networks"][network]["name"], event_network)
+        self.assertTrue(compose["networks"][network]["external"])
+        for name, service in services.items():
+            if name != "event-delivery":
+                actual_networks = {compose["networks"][key]["name"] for key in service.get("networks", {})}
+                self.assertNotIn(event_network, actual_networks)
+
+        reader = services["ponsonby"]
+        self.assertEqual(reader["network_mode"], "none")
+        self.assertEqual(reader["environment"]["PONSONBY_EVENT_TRIAL_DIR"], EVENT_PATH)
+        self.assertEqual(compose["volumes"][EVENT_VOLUME]["name"], self.volume_names[EVENT_VOLUME])
+        self.assertFalse(compose["volumes"][EVENT_VOLUME].get("external"))
+        for name, service in services.items():
+            with self.subTest(event_mounts=name):
+                mounts = service.get("volumes", [])
+                event_mounts = [mount for mount in mounts
+                                if mount.get("source") == EVENT_VOLUME or mount["target"] == EVENT_PATH]
+                if name not in {"event-delivery", "ponsonby"}:
+                    self.assertEqual(event_mounts, [])
+                    continue
+                self.assertEqual(len(event_mounts), 1)
+                mount = event_mounts[0]
+                self.assertEqual((mount["type"], mount["source"], mount["target"]),
+                                 ("volume", EVENT_VOLUME, EVENT_PATH))
+                self.assertIs(mount.get("read_only", False), name == "ponsonby")
+                if name == "event-delivery":
+                    self.assertEqual([item for item in mounts if item["type"] != "tmpfs"], event_mounts)
+                    tmpfs_paths = {item["target"] for item in mounts if item["type"] == "tmpfs"}
+                    tmpfs_paths.update(item.split(":", 1)[0] for item in service.get("tmpfs", []))
+                    self.assertIn(EVENT_CONTROL, tmpfs_paths)
+
+    def assert_direct_event_overlay(self, original):
+        self.assertEqual(set(original), {"ponsonby", "mcp", "sign-in", "mail-link"})
+        event_network = f"{self.host.project}-events"
+        self.create_network(event_network, "--internal")
+        command = ("compose", "--file", "compose.yaml", "--file", str(DIRECT_EVENTS))
+        config = ("--profile", "*", "config", "--format", "json")
+        settings = {**os.environ, "PONSONBY_EVENT_IMAGE": self.host.image,
+                    "PONSONBY_EVENT_NETWORK": event_network}
+
+        def overlay(*arguments, environment=settings):
+            return docker(*command, *arguments, directory=self.host.directory, environment=environment)
+
+        compose = json.loads(overlay(*config))
+        self.assert_event_compose(compose, event_network)
+        for variable in ("PONSONBY_EVENT_IMAGE", "PONSONBY_EVENT_NETWORK"):
+            with self.subTest(required=variable), self.assertRaises(RuntimeError):
+                overlay(*config, environment={**settings, variable: ""})
+
+        compose_path = self.host.directory / "compose.yaml"
+        original_compose = compose_path.read_bytes()
+        original_files = set(self.host.directory.iterdir())
+        durable_volumes = [object_inspect("volume", self.volume_names[suffix]) for suffix in VOLUMES]
+        doctor = {"listEnabled": True, "plainTextBody": True}
+
+        overlay("up", "-d", "--no-deps", "--wait", "event-delivery", "ponsonby")
+        enabled = self.running_services()
+        self.assertEqual(set(enabled), set(original) | {"event-delivery"})
+        self.assertNotEqual(enabled["ponsonby"]["Id"], original["ponsonby"]["Id"])
+        for name in ("event-delivery", "ponsonby"):
+            self.assertEqual(enabled[name]["State"]["Health"]["Status"], "healthy")
+        self.assert_original_installation_preserved(original, enabled, durable_volumes)
+        self.assert_running_event_boundary(enabled, event_network)
+        self.assertEqual(json.loads(overlay("run", "--rm", "--no-deps", "owner", "doctor-local")), doctor)
+        self.assert_operator_trial_lifecycle(enabled)
+
+        overlay("stop", "event-delivery")
+        stopped = self.running_services()
+        self.assertEqual(set(stopped), set(original))
+        self.assertEqual(stopped["ponsonby"]["Id"], enabled["ponsonby"]["Id"])
+        overlay("rm", "--force", "event-delivery")
+        self.assertNotIn(enabled["event-delivery"]["Id"], self.project_containers())
+
+        self.compose("up", "-d", "--no-deps", "--wait", "ponsonby")
+        restored = self.running_services()
+        self.assertEqual(set(restored), set(original))
+        reader = restored["ponsonby"]
+        self.assertNotEqual(reader["Id"], enabled["ponsonby"]["Id"])
+        self.assertEqual(reader["State"]["Health"]["Status"], "healthy")
+        self.assertEqual(reader["HostConfig"]["NetworkMode"], "none")
+        self.assertFalse(any(entry.startswith("PONSONBY_EVENT_TRIAL_DIR=") for entry in reader["Config"]["Env"]))
+        self.assertFalse(any(mount["Destination"] == EVENT_PATH for mount in reader["Mounts"]))
+        self.wait_for_reader_event_state(reader["Id"], expected="disabled", seconds=5)
+        self.assert_original_installation_preserved(original, restored, durable_volumes)
+        self.assertEqual(json.loads(self.compose("run", "--rm", "--no-deps", "owner", "doctor-local")), doctor)
+        self.assertEqual(set(self.host.directory.iterdir()), original_files)
+        self.assertTrue(compose_path.read_bytes() == original_compose, "overlay changed the original Compose file")
+        self.assertFalse(object_inspect("network", event_network)["Containers"])
+
+    def assert_original_installation_preserved(self, original, current, durable_volumes):
+        for name in sorted(original.keys() - {"ponsonby"}):
+            with self.subTest(service=name):
+                self.assertEqual(current[name]["Id"], original[name]["Id"])
+                self.assertEqual(current[name]["State"]["StartedAt"], original[name]["State"]["StartedAt"])
+                self.assertEqual(current[name]["State"]["Health"]["Status"], "healthy")
+        old_mounts = {mount["Destination"]: mount for mount in original["ponsonby"]["Mounts"]}
+        current_mounts = {mount["Destination"]: mount for mount in current["ponsonby"]["Mounts"]
+                          if mount["Destination"] != EVENT_PATH}
+        self.assertEqual(current_mounts, old_mounts)
+        for volume in durable_volumes:
+            with self.subTest(volume=volume["Name"]):
+                self.assertEqual(object_inspect("volume", volume["Name"]), volume)
+
+    def assert_running_event_boundary(self, running, event_network):
+        delivery = running["event-delivery"]
+        reader = running["ponsonby"]
+        self.assertEqual(set(delivery["NetworkSettings"]["Networks"]), {event_network})
+        self.assertEqual(reader["HostConfig"]["NetworkMode"], "none")
+        self.assertFalse(delivery["HostConfig"]["PortBindings"])
+        self.assertTrue(delivery["HostConfig"]["ReadonlyRootfs"])
+        self.assertFalse(delivery["HostConfig"]["Privileged"])
+        self.assertFalse(delivery["HostConfig"]["CapAdd"])
+        self.assertIn("ALL", delivery["HostConfig"]["CapDrop"])
+        self.assertTrue(
+            {"no-new-privileges", "no-new-privileges=true", "no-new-privileges:true"}
+            & set(delivery["HostConfig"]["SecurityOpt"])
+        )
+        self.assertEqual([mount["Destination"] for mount in delivery["Mounts"] if mount["Type"] != "tmpfs"],
+                         [EVENT_PATH])
+        self.assertEqual(delivery["HostConfig"]["LogConfig"]["Type"], "none")
+        self.assertEqual(delivery["Config"]["User"], "62070:62070")
+        self.assertIn(f"PONSONBY_EVENT_TRIAL_DIR={EVENT_PATH}", reader["Config"]["Env"])
+        event_volume = object_inspect("volume", self.volume_names[EVENT_VOLUME])
+        self.assertEqual(event_volume["Labels"][PROJECT_LABEL], self.host.project)
+        for name, container in running.items():
+            with self.subTest(runtime_event_mounts=name):
+                mounts = [mount for mount in container["Mounts"]
+                          if mount.get("Name") == event_volume["Name"] or mount["Destination"] == EVENT_PATH]
+                if name not in {"event-delivery", "ponsonby"}:
+                    self.assertEqual(mounts, [])
+                    continue
+                self.assertEqual(len(mounts), 1)
+                mount = mounts[0]
+                self.assertEqual((mount["Type"], mount["Name"], mount["Destination"]),
+                                 ("volume", event_volume["Name"], EVENT_PATH))
+                self.assertIs(mount["RW"], name == "event-delivery")
+
+        script = r"""
+awk '$5 == "/run/ponsonby-control" && $0 ~ / - tmpfs / {found=1} END {exit !found}' /proc/self/mountinfo
+case "$(stat -c %a /run/ponsonby-control)" in *00) ;; *) exit 1 ;; esac
+test -w /run/ponsonby-control
+test ! -e /run/ponsonby-events/event.sock
+test ! -L /run/ponsonby-events/event.sock
+"""
+        docker("exec", delivery["Id"], "/bin/sh", "-ec", script)
+
+    def wait_for_reader_event_state(self, reader_id, *, expected, seconds):
+        script = r"""
+root=$1
+socket="$root/event.sock"
+active="$root/active"
+
+probe_shared_lock() {
+    # The descriptor stays read-only, and only the dedicated conflict status proves a held lock.
+    flock --shared --nonblock --conflict-exit-code 42 9 9<"$1"
+}
+
+if test "$2" != disabled; then
+    test -d "$root" && test ! -L "$root" || exit 21
+    status=0
+    probe_shared_lock "$root" || status=$?
+    test "$status" -eq 42 || exit 22
+fi
+if test -L "$socket" || test -L "$active"; then
+    exit 23
+elif test -S "$socket"; then
+    if test "$2" = active; then
+        if ! test -e "$active"; then
+            printf 'pending\n'
+            exit 0
+        fi
+        test -d "$active" && test "$(stat -c %a "$active")" = 700 || exit 24
+        status=0
+        probe_shared_lock "$active" || status=$?
+        case "$status" in
+            42) ;;
+            0) printf 'pending\n'; exit 0 ;;
+            *) exit 25 ;;
+        esac
+    fi
+    printf 'active\n'
+elif test -e "$socket"; then
+    exit 23
+elif test -d "$active"; then
+    printf 'pending\n'
+elif test -e "$active"; then
+    exit 24
+else
+    printf 'idle\n'
+fi
+"""
+        receipt = b"active\n" if expected == "active" else b"idle\n"
+        deadline = monotonic() + seconds
+        while monotonic() < deadline:
+            state = docker("exec", reader_id, "/bin/sh", "-ec", script,
+                           "check-event-state", EVENT_PATH, expected, timeout=5)
+            self.assertTrue(state in {b"active\n", b"idle\n", b"pending\n"},
+                            "reader event probe returned no valid state")
+            if state == receipt:
+                return
+            sleep(0.2)
+        self.fail(f"running reader did not observe the {expected} event state")
+
+    def assert_operator_trial_lifecycle(self, running):
+        reader = running["ponsonby"]["Id"]
+        delivery = running["event-delivery"]["Id"]
+        self.wait_for_reader_event_state(reader, expected="idle", seconds=5)
+        # The in-container supervisor targets only the CLI, even if the Docker attachment fails.
+        command = (
+            "docker", "exec", "-t", delivery,
+            "timeout", "--foreground", "--signal=TERM", "--kill-after=5s", "20s",
+            "/opt/ponsonby/ponsonby-stage", "event-trial", "--service", EVENT_CONTROL,
+        )
+        with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL) as client:
+            try:
+                self.wait_for_reader_event_state(reader, expected="active", seconds=12)
+                self.assertIsNone(client.poll(), "the operator CLI exited before its scheduled TERM")
+                self.assertEqual(client.wait(timeout=27), 124, "the operator trial did not end on timed TERM")
+            finally:
+                if client.poll() is None:
+                    client.kill()
+        self.wait_for_reader_event_state(reader, expected="idle", seconds=5)
+        after_trial = self.running_services()
+        self.assertEqual(
+            {name: (container["Id"], container["State"]["StartedAt"]) for name, container in after_trial.items()},
+            {name: (container["Id"], container["State"]["StartedAt"]) for name, container in running.items()},
+        )
+
+    def assert_event_network_refused(self, name):
+        with self.subTest(event_network=name):
+            with self.assertRaises(SetupError):
+                Stack(replace(self.host, event_network=name)).prepare()
+            self.assertFalse(self.host.directory.exists())
+            self.assertEqual(self.project_containers(), [])
+            self.assertFalse(set(self.volume_names.values()) & self.docker_volume_names())
 
     def running_services(self):
         running = {}
@@ -390,6 +688,47 @@ class DockerStackTests(unittest.TestCase):
         after_stop = self.running_services()
         self.assertEqual({name: item["Id"] for name, item in after_stop.items()},
                          {name: item["Id"] for name, item in running.items()})
+        self.assert_direct_event_overlay(after_stop)
+
+    def test_configured_event_delivery_starts_healthy_and_idle(self):
+        event_network = f"{self.host.project}-events"
+        self.assert_event_network_refused(event_network)
+        internal_network = f"{event_network}-internal"
+        self.create_network(internal_network, "--internal")
+        self.assert_event_network_refused(internal_network)
+
+        self.create_event_network(event_network)
+        occupant = docker(
+            "container", "create", "--network", event_network, "--read-only",
+            "--label", f"{TEST_LABEL}={self.host.project}", "--entrypoint", "/bin/sh",
+            self.host.image, "-c", "sleep 300",
+        ).decode().strip()
+        try:
+            docker("container", "start", occupant)
+            self.assert_event_network_refused(event_network)
+            self.assertTrue(object_inspect("container", occupant)["State"]["Running"])
+        finally:
+            docker("container", "rm", "--force", occupant)
+
+        self.host = replace(self.host, event_network=event_network)
+        stack = Stack(self.host)
+        stack.prepare()
+        self.assert_compose_topology()
+        self.assertEqual(set(self.running_services()), {"mail-link"})
+
+        mailcow = MailcowRegistration(client_id="upstream", client_secret="fictional-secret",
+                                      listing=True, body=True)
+        Registration.generate(self.host, mailcow).install(stack)
+        stack.start()
+        running = self.running_services()
+        self.assertEqual(set(running), {"ponsonby", "mcp", "sign-in", "mail-link", "event-delivery"})
+        for name, container in running.items():
+            with self.subTest(service=name):
+                self.assertEqual(container["State"]["Health"]["Status"], "healthy")
+        self.assert_running_event_boundary(running, event_network)
+        self.assert_operator_trial_lifecycle(running)
+        self.assertEqual(json.loads(self.compose("run", "--rm", "--no-deps", "owner", "doctor-local")),
+                         {"listEnabled": True, "plainTextBody": True})
 
     def enroll_advanced_wizard(self):
         code = secrets.token_urlsafe(24)

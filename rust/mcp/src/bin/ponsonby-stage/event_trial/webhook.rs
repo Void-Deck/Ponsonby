@@ -164,6 +164,11 @@ impl Webhook {
     }
 
     async fn post(&self, request: WebhookRequest, response: ResponseBody) -> Option<Vec<u8>> {
+        #[cfg(test)]
+        if self.host == "delivery-fixture.chatgpt.com" {
+            return post_http(super::handoff::connect(), request, response).await;
+        }
+
         // An absolute DNS query avoids expanding the validated name with a search suffix.
         let dns_name = format!("{}.", self.host);
         let addresses: Vec<_> = lookup_host((dns_name.as_str(), HTTPS_PORT))

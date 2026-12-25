@@ -43,13 +43,19 @@ The observer does not read the session database.
 ## Test event delivery
 
 The [one-event trial](../deploy/event-trial.md) is off by default. The HTTP
-adapter checks the subscription and the installed session. A temporary
-`ponsonby-stage event-trial` process handles the signed callback.
+adapter checks the subscription and the installed session. The optional Compose
+service `event-delivery` handles the signed callback. An operator starts
+one trial via the service's private control socket. The standalone
+`event-trial DIR` command shares the same delivery and confirmation logic.
 
-From this directory after the release build, exercise the installed reader
-against a fictional local sender with two disposable accounts.
+Run these checks from this directory after the release build.
+The first starts the delivery service and its terminal client with a
+fictional reader. The second tests the installed reader against a
+fictional local sender with two disposable accounts.
 
 ```sh
+python3 -I -B ../tests/installed_upgrade/event_service.py \
+  --candidate "$PWD/target/release/ponsonby-stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B ../tests/installed_upgrade/event_trial.py \
   --candidate "$PWD/target/release/ponsonby-stage" --scratch-root "$(cd /tmp && pwd -P)"
 ```

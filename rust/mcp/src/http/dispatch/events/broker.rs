@@ -29,13 +29,30 @@ impl Broker {
         Some(Self { dir, uid })
     }
 
+    fn locked_directory(&self, dir: &std::path::Path) -> bool {
+        let Ok(info) = fs::symlink_metadata(dir) else {
+            return false;
+        };
+        if !info.is_dir() || info.uid() != self.uid || info.mode() & 0o7777 != 0o700 {
+            return false;
+        }
+        // A shared probe detects a live exclusive owner without creating
+        // the appearance of one for a concurrent reader.
+        fs::File::open(dir).is_ok_and(|directory| {
+            matches!(
+                directory.try_lock_shared(),
+                Err(fs::TryLockError::WouldBlock)
+            )
+        })
+    }
+
     fn path(&self) -> Option<PathBuf> {
         let dir = &self.dir;
         if !dir.is_absolute() || dir.canonicalize().ok()?.as_os_str() != dir.as_os_str() {
             return None;
         }
-        let info = fs::symlink_metadata(dir).ok()?;
-        if !info.is_dir() || info.uid() != self.uid || info.mode() & 0o7777 != 0o700 {
+        // Startup recovery owns the outer lock but never the trial lock.
+        if !self.locked_directory(dir) || !self.locked_directory(&dir.join("active")) {
             return None;
         }
         let path = dir.join("event.sock");

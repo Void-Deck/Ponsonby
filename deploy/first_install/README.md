@@ -67,6 +67,27 @@ and the `websecure` Traefik entry point. Use `--imaps`, `--https`,
 `--entrypoint` or `--resolver` to match your network. Use `--help` for
 all system options. No mailbox settings go on the command line.
 
+### Add event delivery during setup
+
+Use a verified development image that includes event delivery. Pass
+`--event-network ponsonby-events` with the name of an existing dedicated
+Docker bridge. Start with an empty local bridge that you manage separately
+from the installation. Keep the bridge exclusive to the event service. On
+the host, verify that it has DNS and outbound HTTPS access and cannot reach
+Mailcow, the ingress network, the Docker API or other private services.
+The installer checks the bridge identity, local scope and container
+membership. Check the host's routing and firewall policy separately.
+
+The generated Compose file includes the event service when you supply
+`--event-network`. It uses the same pinned image as the reader. The event
+service has no published port. Its only volume is the reader's event socket
+directory, which the reader mounts read-only while remaining off the network.
+The socket and local control directories use temporary memory-backed storage.
+See [Test a single event](../event-trial.md) for the operator procedure after
+setup. Omit the flag for the four-service installation.
+
+### Complete enrollment
+
 1. Open [the setup page](http://127.0.0.1:8766/) in your local browser.
    Type the code from the terminal into the page. Keep the terminal open.
    You have 15 minutes from launch to complete the form and provider checks.
@@ -89,8 +110,9 @@ all system options. No mailbox settings go on the command line.
    query and fragment.
 5. Choose **Verify and start Ponsonby**. The launcher first checks
    Mailcow HTTPS and IMAPS certificate trust using temporary storage. It
-   saves the enrollment and starts the reader and two public proxies
-   only after verification. Keep the generated Compose file and volumes.
+   saves the enrollment and starts the reader, two public proxies and
+   optional event service after verification. Keep the generated Compose
+   file and volumes.
 
 ## Connect and check
 
@@ -144,7 +166,7 @@ instead. Keep the original OAuth registration and volumes.
 
 The launcher refuses an existing directory, project containers or project
 volumes. It uses the pinned image for isolated initialization and the
-four running services. Containers never receive the Docker socket. The
+running services. Containers never receive the Docker socket. The
 reader has no Docker network. A separate relay forwards the two Mailcow
 connections. Secret files live in private Docker volumes. Protect those
 volumes, the host, swap and backups as you protect the mailbox.
@@ -194,3 +216,6 @@ Docker test uses the selected image and fictional data on isolated
 networks. It checks that an unreachable mail server leaves the persistent
 volumes empty. A separate startup check installs a fictional server
 enrollment and runs the local doctor using the isolated networks.
+The suite exercises event delivery on a new install and adds and removes
+it on an existing one. It checks the reader’s network isolation, the socket
+mounts, the original volumes and the unaffected services.

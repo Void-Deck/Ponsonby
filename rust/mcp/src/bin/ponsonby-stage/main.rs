@@ -201,6 +201,9 @@ enum Service {
     Reader(Launch),
     Provider(PathBuf),
     EventTrial(PathBuf),
+    EventDelivery { shared: PathBuf, control: PathBuf },
+    TestDelivery(PathBuf),
+    EventHealth(PathBuf),
     WatchOAuth { root: PathBuf, duration: Duration },
 }
 
@@ -234,6 +237,23 @@ async fn run_service(service: Service) -> Result<(), &'static str> {
         Service::WatchOAuth { root, duration } => {
             let uid = settings::current_uid().ok_or("Reader identity is unavailable.")?;
             watch_oauth(&root, uid, duration, shutdown()?).await
+        }
+        Service::EventDelivery { shared, control } => {
+            let uid = settings::current_uid().ok_or("Delivery identity is unavailable.")?;
+            event_trial::serve(shared, control, uid, shutdown()?).await
+        }
+        Service::EventHealth(dir) => {
+            let uid = settings::current_uid().ok_or("Delivery identity is unavailable.")?;
+            event_trial::check_health(&dir, uid).await
+        }
+        Service::TestDelivery(dir) => {
+            let uid = settings::current_uid().ok_or("Trial identity is unavailable.")?;
+            tokio::select! {
+                biased;
+                _ = shutdown()? => Err("The event trial was interrupted."),
+                result = timeout(Duration::from_secs(1200), event_trial::start_trial(&dir, uid)) =>
+                    result.map_err(|_| "The event trial timed out.")?,
+            }
         }
         Service::EventTrial(dir) => {
             let uid = settings::current_uid().ok_or("Trial identity is unavailable.")?;
@@ -281,11 +301,33 @@ fn run() -> Result<(), &'static str> {
         Some(mode) if mode == "owner-installed" => return owner::installed(args),
         Some(mode) if mode == "owner" => return owner::run(args),
         Some(mode) if mode == "serve" => Launch::read(args).map(Service::Reader),
-        Some(mode) if mode == "event-trial" => args
+        Some(mode) if mode == "event-delivery" => {
+            match args.map(PathBuf::from).collect::<Vec<_>>().as_slice() {
+                [shared, control]
+                    if shared.is_absolute() && control.is_absolute() && shared != control =>
+                {
+                    Some(Service::EventDelivery {
+                        shared: shared.clone(),
+                        control: control.clone(),
+                    })
+                }
+                _ => None,
+            }
+        }
+        Some(mode) if mode == "event-health" => args
             .next()
             .map(PathBuf::from)
             .filter(|p| p.is_absolute() && args.next().is_none())
-            .map(Service::EventTrial),
+            .map(Service::EventHealth),
+        Some(mode) if mode == "event-trial" => {
+            match args.map(PathBuf::from).collect::<Vec<_>>().as_slice() {
+                [dir] if dir.is_absolute() => Some(Service::EventTrial(dir.clone())),
+                [flag, dir] if flag == std::path::Path::new("--service") && dir.is_absolute() => {
+                    Some(Service::TestDelivery(dir.clone()))
+                }
+                _ => None,
+            }
+        }
         Some(mode) if mode == "watch-oauth" => watch_arguments(args),
         Some(mode) if mode == "mail-link" => {
             ponsonby_mcp::socket_proxy::target_path(args).map(Service::Provider)
@@ -301,9 +343,12 @@ fn run() -> Result<(), &'static str> {
             Service::Upgrade(_) => owner::UPGRADE_REFUSED,
             Service::VerifyServerInstall(_) => owner::SERVER_INSTALL_REFUSED,
             Service::WatchOAuth { .. } => "The private OAuth watch could not start.",
-            Service::Reader(_) | Service::Provider(_) | Service::EventTrial(_) => {
-                "The private service runtime could not start."
-            }
+            Service::Reader(_)
+            | Service::Provider(_)
+            | Service::EventTrial(_)
+            | Service::TestDelivery(_)
+            | Service::EventDelivery { .. }
+            | Service::EventHealth(_) => "The private service runtime could not start.",
         })?;
     let result = runtime.block_on(run_service(launch));
     // A stuck blocking worker cannot make the process exceed the drain limit.

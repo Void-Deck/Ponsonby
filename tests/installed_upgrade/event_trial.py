@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime
 import errno
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ import secrets
 from select import select
 import socket
 import sqlite3
+import stat
 import sys
 from tempfile import TemporaryDirectory
 from time import sleep, time
@@ -97,15 +99,29 @@ def require_error(envelope, operation, *, code=None):
 
 
 @contextmanager
+def trial_lock(directory):
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        require(not os.get_inheritable(descriptor), "fictional broker lock can be inherited")
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
 def trial_broker(directory):
     directory.mkdir(mode=0o700)
     endpoint = directory / "event.sock"
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+    with trial_lock(directory), socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
         listener.bind(str(endpoint))
         endpoint.chmod(0o600)
         listener.listen(8)
         listener.settimeout(5)
-        yield listener
+        active = directory / "active"
+        active.mkdir(mode=0o700)
+        with trial_lock(active):
+            yield listener
 
 
 def no_callback(listener, operation):
@@ -221,14 +237,18 @@ def check_authentication(client, listener):
         no_callback(listener, f"unauthenticated {method}")
 
 
-def check_disabled(client, listener):
-    initialization(client, client.alice, enabled=False)
-    envelope = client.rpc(client.alice, "events/list")
+def check_disabled_discovery(client, session):
+    initialization(client, session, enabled=False)
+    envelope = client.rpc(session, "events/list")
     if "error" in envelope:
         require_error(envelope, "disabled event discovery")
     else:
         require(result(envelope, "disabled event discovery").get("events") == [],
                 "event discovery returned an event with the trial disabled")
+
+
+def check_disabled(client, listener):
+    check_disabled_discovery(client, client.alice)
     parameters = subscription()
     require_error(client.rpc(client.alice, "events/subscribe", parameters), "disabled subscription")
     no_callback(listener, "disabled event operations")
@@ -245,8 +265,8 @@ def schema_field(schema, field, operation):
     return value
 
 
-def check_discovery(client):
-    discovery = result(client.rpc(client.alice, "events/list"), "events/list")
+def check_discovery(client, session):
+    discovery = result(client.rpc(session, "events/list"), "events/list")
     events = discovery.get("events")
     require(isinstance(events, list) and len(events) == 1 and isinstance(events[0], dict),
             "event discovery did not return exactly one event")
@@ -346,6 +366,34 @@ def check_restart(runtime, stage, client, workers, listener):
         no_callback(listener, "restart of armed subscription")
 
 
+def check_stale_discovery(client, session, directory, live_socket, live_marker):
+    endpoint = directory / "event.sock"
+    active = directory / "active"
+    stale_socket = endpoint.lstat()
+    stale_marker = active.lstat()
+    require((stale_socket.st_dev, stale_socket.st_ino) == (live_socket.st_dev, live_socket.st_ino),
+            "fictional broker shutdown did not leave the original socket entry")
+    require(stat.S_ISSOCK(stale_socket.st_mode) and stat.S_IMODE(stale_socket.st_mode) == 0o600
+            and stale_socket.st_uid == os.geteuid(), "stale broker socket lost its private socket metadata")
+    require((stale_marker.st_dev, stale_marker.st_ino) == (live_marker.st_dev, live_marker.st_ino),
+            "fictional broker shutdown did not leave the original active marker")
+    require(stat.S_ISDIR(stale_marker.st_mode) and stat.S_IMODE(stale_marker.st_mode) == 0o700
+            and stale_marker.st_uid == os.geteuid() and not any(active.iterdir()),
+            "stale active marker was not an empty private directory")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        require(probe.connect_ex(str(endpoint)) == errno.ECONNREFUSED, "stale broker socket still accepted connections")
+    try:
+        with trial_lock(directory), trial_lock(active):
+            pass  # Release both probes before testing discovery with neither directory locked.
+    except BlockingIOError:
+        raise RehearsalError("closed fictional broker still holds a trial directory lock") from None
+    check_disabled_discovery(client, session)
+    # A recovering daemon can acquire the shared lock before removing the stale marker.
+    for path in (directory, active):
+        with trial_lock(path):
+            check_disabled_discovery(client, session)
+
+
 def inactivity_deadlines(runtime):
     ledger = runtime.install.data / "sessions" / "sign-in.sqlite"
     require(ledger.is_file(), "disposable installation did not create its sign-in ledger")
@@ -374,7 +422,8 @@ def check_tool_renews_inactivity(runtime, reader, bob):
 def exercise(stage, work):
     runtime, reader = mail.install_runtime(work, stage)
     directory = work / "event"
-    with reader.peers.serve(runtime.relay), trial_broker(directory) as listener, ThreadPoolExecutor(max_workers=2) as workers:
+    with reader.peers.serve(runtime.relay), ExitStack() as broker, ThreadPoolExecutor(max_workers=2) as workers:
+        listener = broker.enter_context(trial_broker(directory))
         with patch.dict(os.environ):
             os.environ.pop(TRIAL_ENV, None)
             with runtime.listening(stage):
@@ -392,7 +441,7 @@ def exercise(stage, work):
                 sleep(1.1)  # A same-second activity write could otherwise leave an identical deadline.
                 check_authentication(client, listener)
                 initialization(client, alice, enabled=True)
-                check_discovery(client)
+                check_discovery(client, alice)
                 no_callback(listener, "event discovery")
                 check_invalid(client, listener)
 
@@ -432,9 +481,16 @@ def exercise(stage, work):
 
             check_restart(runtime, stage, client, workers, listener)
 
-            require(reader.peers.checked_events(provider_start) == [] and reader.peers.imap_connections == imap_start,
-                    "event trial operations contacted a provider")
             with runtime.listening(stage):
+                initialization(client, bob, enabled=True)
+                check_discovery(client, bob)
+                no_callback(listener, "discovery before the broker closes")
+                live_socket = (directory / "event.sock").lstat()
+                live_marker = (directory / "active").lstat()
+                broker.close()
+                check_stale_discovery(client, bob, directory, live_socket, live_marker)
+                require(reader.peers.checked_events(provider_start) == [] and reader.peers.imap_connections == imap_start,
+                        "event trial operations contacted a provider")
                 check_tool_renews_inactivity(runtime, reader, bob)
 
 
