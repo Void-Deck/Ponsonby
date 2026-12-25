@@ -242,10 +242,6 @@ impl CalendarClaim {
         self.try_observe(CalendarOperation::Read)
     }
 
-    pub(crate) fn begin_write(&self) -> Option<CalendarObservationGuard<'_>> {
-        self.try_observe(CalendarOperation::Write)
-    }
-
     pub(crate) async fn begin_task_read(
         &self,
         current: impl Fn() -> bool,
