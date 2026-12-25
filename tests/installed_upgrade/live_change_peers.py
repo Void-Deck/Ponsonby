@@ -6,7 +6,7 @@ from dataclasses import replace
 from account_calendar_peers import (
     CALDAV, DAV, OWN_CALENDAR, CalendarMember, CalendarWriterPeers, home, row,
 )
-from mailbox_peers import ALICE, BOB
+from mailbox_peers import BOB
 from protocol import require
 
 PRIVATE_LOCATION = "Fictional sealed atrium"
@@ -48,10 +48,10 @@ def revise(member, etag, *, before="", after=""):
 class ChangePeers(CalendarWriterPeers):
     def __init__(self, context):
         super().__init__(context)
-        self.incomplete_report = False
+        self.incomplete_reports = set()
 
     def respond(self, tls, method, path, headers, query, address):
-        ordinary = address == ALICE.address and path == collection_for(address)
+        ordinary = address in OWN_CALENDAR and address != BOB.address and path == collection_for(address)
         managed = address == BOB.address and self.private and path == self.created
         depth = headers.get("depth")
         inventory = method == "PROPFIND" and depth == "1"
@@ -80,11 +80,11 @@ class ChangePeers(CalendarWriterPeers):
         properties = {DAV + "getetag", CALDAV + "calendar-data"} if content else {DAV + "getetag"}
         self.require_calendar_query(query, kind, properties)
         match = component.find(f"{CALDAV}prop-filter/{CALDAV}text-match")
-        if ordinary and self.incomplete_report:
+        if (address, kind) in self.incomplete_reports:
             body = b"<d:multistatus xmlns:d='DAV:'><d:response>"
             tls.sendall(b"HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nConnection: close\r\n"
                         + f"Content-Length: {len(body) + 100}\r\n\r\n".encode("ascii") + body)
-            self.events.append(("changes-incomplete", address))
+            self.events.append((f"changes-incomplete-{kind}", address))
             return
         self.multistatus(tls, [member.row(target, with_content=content) for target, member in members.items()
                                if member.kind == kind and (match is None or match.text == member.uid)])

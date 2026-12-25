@@ -107,6 +107,15 @@ connection. Unsubscribe works while the mail provider is offline. Revoke the
 connection to withdraw its authority. Other connections have their own grants.
 A request already released to the sender cannot be recalled.
 
+After a clean restart, Ponsonby resumes from the last acknowledged
+changes. If the reader crashes while checking a calendar that also
+holds managed tasks, it can leave an unfinished check on disk. The
+reader then blocks access to that calendar, including background
+delivery, because it cannot verify that the original calendar survived.
+Keep the task state, anchor and sessions together. Do not clear a
+pending marker by hand. Stop the reader and investigate the calendar
+identity before restoring a verified, consistent offline backup.
+
 Subscriptions last at most 30 days per registration. Clients must renew by
 `refreshBefore`. The reader stores an encrypted record in the private sessions
 volume. Keep it with the rest of that volume in offline backups. Treat a restore

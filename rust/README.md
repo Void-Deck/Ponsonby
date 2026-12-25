@@ -76,6 +76,10 @@ Run the installed journeys with synthetic providers and a private socket
 peer. They exercise browser approval and the resulting subscription.
 
 ```sh
+python3 -I -B ../tests/installed_upgrade/live_holder_changes.py \
+  --candidate "$PWD/target/release/ponsonby-stage" --scratch-root "$(cd /tmp && pwd -P)"
+python3 -I -B ../tests/installed_upgrade/live_change_crash.py \
+  --candidate "$PWD/target/release/ponsonby-stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B ../tests/installed_upgrade/live_changes.py \
   --candidate "$PWD/target/release/ponsonby-stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B ../tests/installed_upgrade/live_events.py \

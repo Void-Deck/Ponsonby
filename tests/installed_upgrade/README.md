@@ -127,10 +127,15 @@ It does not advance the installed reader’s clock or measure a 30-day lifetime.
 ## Check new mail, calendar changes and appointment reminders
 
 From the repository root, use a release build of the reader and run each
-journey in turn. The peers and appointments are fictional.
+journey in turn. The installed reader uses loopback ports 1443 and 1993
+even when each fixture has its own socket directory. Two native readers
+on the same host can prevent each other from starting. The peers and
+appointments are fictional.
 
 ```sh
 stage="$PWD/rust/target/release/ponsonby-stage"
+python3 -I -B tests/installed_upgrade/live_holder_changes.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
+python3 -I -B tests/installed_upgrade/live_change_crash.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B tests/installed_upgrade/live_changes.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B tests/installed_upgrade/live_events.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B tests/installed_upgrade/retired_notifications.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
@@ -138,11 +143,18 @@ python3 -I -B tests/installed_upgrade/retired_reminders.py --candidate "$stage" 
 python3 -I -B tests/installed_upgrade/live_reminders.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 ```
 
-The change journey checks separate task and appointment approvals on two
-mailboxes and a migrated mailbox without calendar setup. It covers hidden
-edits, incomplete reports, restarts, stale delivery, lost acknowledgments,
-cancellation and withdrawal. It uses a private socket peer. The signed
-request tests check the external payload separately.
+The original mailbox journey checks a migrated calendar, a previous
+approval without notification access and delivery after token rotation.
+The change journey covers an original mailbox without calendar setup
+and independent task and appointment approvals on two additional mailboxes.
+It checks hidden edits, incomplete reports for both kinds of item, task
+changes since the last user open, clean restarts, stale delivery, lost
+acknowledgments, cancellation and withdrawal. These tests use a private
+socket peer. The signed request tests check the external payload separately.
+
+The interruption journey kills its own disposable reader while a provider
+request is pending. It checks that the affected calendar stays blocked
+after restart, no callback escapes and the independent calendar still works.
 
 The inbox journey exercises separate mailbox approvals, registration,
 pending deliveries, renewal and cancellation. The capacity checks fill the

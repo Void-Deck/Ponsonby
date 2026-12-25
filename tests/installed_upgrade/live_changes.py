@@ -261,6 +261,7 @@ def open_change(reader, session, notice, title, *, list_ref=None):
         require(isinstance(start, str) and datetime.fromisoformat(start) == datetime(2091, 7, 2, 14, tzinfo=UTC)
                 and item.get("location") is None,
                 "appointment reference lost the distant one-off date or revealed unapproved location")
+    return reply
 
 
 def verify_cross_mailbox_reference(reader, session, notice):
@@ -278,12 +279,15 @@ def mark_disappearance(notice, previous):
             "calendar disappearance did not retain the old reference with a distinct event identity")
 
 
-def observe_incomplete_then_disappearance(peers, listener, request, receipt, path, previous, private):
-    peers.incomplete_report = True
+def observe_incomplete_then_disappearance(peers, listener, request, receipt, path, previous, private,
+                                          *, account, component):
+    incomplete = (account.address, component)
+    peers.incomplete_reports.add(incomplete)
     since = len(peers.events)
     del peers.members[path]
-    wait_for_reads(peers, listener, since, {("changes-incomplete", ALICE.address)}, "incomplete DAV report")
-    peers.incomplete_report = False
+    wait_for_reads(peers, listener, since, {(f"changes-incomplete-{component}", account.address)},
+                   f"incomplete {component} inventory")
+    peers.incomplete_reports.remove(incomplete)
     gone = receive_change(listener, request, receipt, "noLongerListed", private)
     mark_disappearance(gone, previous)
 
@@ -384,7 +388,12 @@ def exercise(stage, work):
                 revised_task = receive_change(listener, task_request, task_receipt, "revised",
                                               (*private, task_revised_title))
                 require(revised_task["event_id"] != task["event_id"], "task revision reused the addition's event ID")
-                open_change(reader, bob, revised_task, task_revised_title, list_ref=list_ref)
+                reopened = open_change(reader, bob, revised_task, task_revised_title, list_ref=list_ref)
+                require(reopened.get("changedFields") == ["title"],
+                        "change polling advanced the last-open task comparison")
+                repeated = open_change(reader, bob, revised_task, task_revised_title, list_ref=list_ref)
+                require(repeated.get("changedFields") == [],
+                        "a user open did not advance the last-open task comparison")
 
                 stale_title = "Fictional superseded appointment title"
                 fresh_title = "Fictional revised appointment title"
@@ -408,10 +417,12 @@ def exercise(stage, work):
                 wait_for_reads(peers, listener, since, inventories, "restart after acknowledged changes")
                 observe_incomplete_then_disappearance(
                     peers, listener, alice_request, alice_receipt, paths["alice-added"], fresh, private,
+                    account=ALICE, component="VEVENT",
                 )
-                del peers.members[task_path]
-                gone_task = receive_change(listener, task_request, task_receipt, "noLongerListed", private)
-                mark_disappearance(gone_task, revised_task)
+                observe_incomplete_then_disappearance(
+                    peers, listener, task_request, task_receipt, task_path, revised_task, private,
+                    account=BOB, component="VTODO",
+                )
                 print("PASS restart, incomplete report refusal and both disappearance references", flush=True)
 
                 peers.members[baseline_task] = revise(peers.members[baseline_task], "cancel-task",
