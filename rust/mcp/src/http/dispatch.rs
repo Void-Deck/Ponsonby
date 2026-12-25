@@ -2,6 +2,7 @@
 
 mod browser;
 mod events;
+mod notification_access;
 pub(super) use events::Trial;
 mod token;
 pub(super) use browser::Registration;
@@ -389,13 +390,6 @@ impl Endpoint {
         let body = collect(body)?;
         let route: serde_json::Value =
             serde_json::from_slice(&body.0).map_err(|_| Failure::Invalid)?;
-        if route["method"]
-            .as_str()
-            .is_some_and(|s| s.starts_with("events/"))
-        {
-            let owner = events::Owner::new(access.claims(), principal, &subject, &session);
-            return self.events(&session, owner, route, version, send);
-        }
         let target;
         let account_calendar;
         let calendar = match &account {
@@ -441,6 +435,13 @@ impl Endpoint {
             calendar,
             drafts: drafts.as_ref(),
         };
+        if route["method"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("events/"))
+        {
+            let owner = events::Owner::new(access.claims(), principal, &subject, &session);
+            return self.events(&search, owner, route, version, send);
+        }
         if tool_call {
             if !crate::protocol::valid_envelope(&route) {
                 return Err(Failure::Invalid);
@@ -531,7 +532,8 @@ impl Endpoint {
                 body,
                 version,
                 &search,
-                route["method"] == "initialize" && self.trial.available(),
+                route["method"] == "initialize"
+                    && (self.trial.available() || self.offers_notifications(&search)),
                 |result| {
                     let reply = match result {
                         DiscoveryReply::Json(bytes) => json_bytes(bytes),

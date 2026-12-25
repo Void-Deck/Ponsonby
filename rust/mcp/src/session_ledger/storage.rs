@@ -314,7 +314,7 @@ impl LedgerFile {
     }
 }
 
-fn check_integrity(transaction: &Transaction<'_>) -> Result<(), LedgerUnavailable> {
+pub(super) fn check_integrity(transaction: &Transaction<'_>) -> Result<(), LedgerUnavailable> {
     let check: String = transaction.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
     if check != "ok"
         || transaction

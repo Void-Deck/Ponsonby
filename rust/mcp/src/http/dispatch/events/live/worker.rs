@@ -1,0 +1,442 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Provider I/O never holds the subscription lock. Before each handoff
+//! the same generation and current authorization must still exist.
+
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    runtime::Handle,
+    task::{JoinHandle, JoinSet},
+};
+
+use super::{
+    Endpoint, Filter, ReminderLeadTime, StoredSearch, now_ms, random_id, sender,
+    storage::{Pending, Subscription},
+};
+use crate::{
+    appointment_reminder::{DueAppointment, ReminderWindow},
+    imap::{InboxCursor, InboxObservation},
+    mail_read::MessageKey,
+};
+
+const WORKERS: usize = 4;
+const READ_PERIOD: u64 = 15_000;
+const MAX_OCCURRENCES: usize = 2048;
+const MAX_BACKOFF: u64 = 300_000;
+
+pub(in crate::http) struct Monitor {
+    task: JoinHandle<()>,
+    running: Arc<AtomicBool>,
+}
+
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Release);
+        self.task.abort();
+    }
+}
+
+impl Endpoint {
+    pub(in crate::http) fn start_notifications(self: &Arc<Self>) -> Option<impl Drop + use<>> {
+        self.trial.broker.as_ref()?;
+        let running = Arc::new(AtomicBool::new(true));
+        let task = tokio::spawn(monitor(Arc::downgrade(self), Arc::clone(&running)));
+        Some(Monitor { task, running })
+    }
+}
+
+async fn monitor(endpoint: Weak<Endpoint>, running: Arc<AtomicBool>) {
+    let mut work = JoinSet::new();
+    let mut busy = BTreeSet::new();
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        while let Some(result) = work.try_join_next() {
+            let Ok(id) = result else {
+                return;
+            };
+            busy.remove(&id);
+        }
+        let Some(reader) = endpoint.upgrade() else {
+            return;
+        };
+        if work.len() >= WORKERS || !reader.notifications_enabled() {
+            continue;
+        }
+        let available = WORKERS - work.len();
+        let mailbox = Arc::clone(&reader);
+        let occupied = busy.clone();
+        let batch = tokio::task::spawn_blocking(move || {
+            mailbox.subscriptions(
+                |entries, now| {
+                    let mut due = entries
+                        .iter()
+                        .filter(|(id, sub)| {
+                            !occupied.contains(*id)
+                                && (sub.next_check <= now
+                                    || sub.next_check > now.saturating_add(MAX_BACKOFF))
+                        })
+                        .collect::<Vec<_>>();
+                    due.sort_by_key(|(_, sub)| sub.next_check);
+                    Some(
+                        due.into_iter()
+                            .take(available)
+                            .map(|(id, sub)| (id.clone(), sub.clone()))
+                            .collect::<Vec<_>>(),
+                    )
+                },
+                false,
+            )
+        })
+        .await;
+        let Ok(Some(batch)) = batch else {
+            continue;
+        };
+        for (id, sub) in batch {
+            busy.insert(id.clone());
+            let reader = Arc::clone(&reader);
+            let active = Arc::clone(&running);
+            work.spawn_blocking(move || {
+                let job = Job {
+                    reader: &reader,
+                    id: &id,
+                    sub: &sub,
+                    running: &active,
+                };
+                if job.run().is_none() {
+                    job.defer();
+                }
+                id
+            });
+        }
+    }
+}
+
+struct Job<'a> {
+    reader: &'a Endpoint,
+    id: &'a str,
+    sub: &'a Subscription,
+    running: &'a AtomicBool,
+}
+
+impl Job<'_> {
+    fn update<T>(
+        &self,
+        work: impl FnOnce(&mut Subscription, u64) -> Option<T>,
+        write: bool,
+    ) -> Option<T> {
+        self.reader.subscriptions(
+            |entries, now| {
+                let current = entries.get_mut(self.id)?;
+                if current.generation != self.sub.generation
+                    || !self.running.load(Ordering::Acquire)
+                {
+                    return None;
+                }
+                work(current, now)
+            },
+            write,
+        )
+    }
+
+    fn defer(&self) {
+        if self.reader.notification_retired(&self.sub.binding) {
+            self.terminate();
+            return;
+        }
+        self.update(
+            |sub, now| {
+                sub.failures = sub.failures.saturating_add(1).min(7);
+                sub.next_check = now + (5000u64 << (sub.failures - 1)).min(MAX_BACKOFF);
+                Some(())
+            },
+            true,
+        );
+    }
+
+    fn current(&self, search: &StoredSearch<'_>) -> bool {
+        self.reader.notifications_enabled()
+            && self.sub.filter.authorized(search).as_deref() == Some(self.sub.binding.as_str())
+            && self.update(|_, _| Some(()), false).is_some()
+    }
+
+    fn run(&self) -> Option<()> {
+        self.reader.sessions.verify_installation().ok()?;
+        self.reader
+            .with_notification_access(&self.sub.binding, |search| {
+                if !self.current(search) {
+                    return None;
+                }
+                if self.sub.waiting.is_empty() {
+                    return match self.sub.filter {
+                        Filter::Inbox => self.observe_inbox(search),
+                        Filter::Appointment { minutes } => {
+                            self.queue_reminder(self.reminders(search, minutes)?)
+                        }
+                    };
+                }
+                let pending = self.sub.waiting.first()?;
+                if !self.check_pending(search, pending)? {
+                    return Some(());
+                }
+                // Make an uncertain attempt retryable under its original ID before
+                // handing anything to a process that can reach the network.
+                if pending.attempts >= 12 {
+                    return self.terminate();
+                }
+                let attempt = self.reserve(pending)?;
+                let mut socket = self.reader.prepare_delivery(self.id, self.sub, pending)?;
+                // The callback may have taken time to prepare. Check the actual
+                // occurrence again before releasing the final authorization.
+                let due = match self.sub.filter {
+                    Filter::Inbox => None,
+                    Filter::Appointment { minutes } => {
+                        let Some(item) = self.pending_reminder(search, pending, minutes)? else {
+                            return self.discard(pending, None);
+                        };
+                        Some(item)
+                    }
+                };
+                if !self.current(search) {
+                    return None;
+                }
+                self.update(
+                    |sub, _| {
+                        let first = sub.waiting.first()?;
+                        if first.id != pending.id || first.attempts != attempt {
+                            return None;
+                        }
+                        // Authorize one byte, without waiting for I/O, while both
+                        // the subscription and the effective permission are current.
+                        search.with_current_notifications(|access| {
+                            let now = now_ms()?;
+                            let permitted = match sub.filter {
+                                Filter::Inbox => access.inbox,
+                                Filter::Appointment { .. } => access.appointments,
+                            };
+                            if !permitted
+                                || access.binding != sub.binding
+                                || now >= sub.expires
+                                || !self.running.load(Ordering::Acquire)
+                                || due.as_ref().is_some_and(|item| !item.is_due_at(now as i64))
+                            {
+                                return None;
+                            }
+                            (socket.try_write(b"+").ok()? == 1).then_some(())
+                        })?
+                    },
+                    false,
+                )?;
+                match sender::outcome(&mut socket) {
+                    Some(b'+') => self.discard(pending, Some(attempt)),
+                    Some(b'-') => self.terminate(),
+                    _ => Some(()),
+                }
+            })?
+    }
+
+    fn reminders(&self, search: &StoredSearch<'_>, minutes: u16) -> Option<Vec<DueAppointment>> {
+        let window =
+            ReminderWindow::new(now_ms()?.try_into().ok()?, ReminderLeadTime::new(minutes)?)?;
+        Handle::current().block_on(search.due_appointments(window, || self.current(search)))
+    }
+
+    fn pending_reminder(
+        &self,
+        search: &StoredSearch<'_>,
+        pending: &Pending,
+        minutes: u16,
+    ) -> Option<Option<DueAppointment>> {
+        Some(self.reminders(search, minutes)?.into_iter().find(|item| {
+            Some(&item.occurrence_id) == pending.occurrence.as_ref()
+                && item.due_ms == pending.occurred_ms
+        }))
+    }
+
+    fn check_pending(&self, search: &StoredSearch<'_>, pending: &Pending) -> Option<bool> {
+        match self.sub.filter {
+            Filter::Inbox => {
+                // Backlogged mail must not cross an INBOX replacement.
+                let saved = InboxCursor::from(self.sub.cursor?);
+                let latest = search.imap.baseline_inbox().ok()?;
+                if latest.uid_validity != saved.uid_validity {
+                    self.update(
+                        |sub, _| {
+                            sub.cursor = Some(latest.into());
+                            sub.waiting.clear();
+                            Some(())
+                        },
+                        true,
+                    )?;
+                    return Some(false);
+                }
+                if latest.next_uid < saved.observed_uid_next {
+                    return None;
+                }
+            }
+            Filter::Appointment { minutes } => {
+                if self.pending_reminder(search, pending, minutes)?.is_none() {
+                    self.discard(pending, None)?;
+                    return Some(false);
+                }
+            }
+        }
+        self.current(search).then_some(true)
+    }
+
+    fn observe_inbox(&self, search: &StoredSearch<'_>) -> Option<()> {
+        let cursor: InboxCursor = self.sub.cursor?.into();
+        let observed = search.imap.watch_inbox(cursor).ok()?;
+        if !self.current(search) {
+            return None;
+        }
+        let now = now_ms()?;
+        let mut waiting = Vec::new();
+        let next = match observed {
+            InboxObservation::Unchanged => cursor,
+            InboxObservation::Reset { cursor } => cursor,
+            InboxObservation::Advanced { cursor, uids } => {
+                for uid in uids {
+                    let key = MessageKey {
+                        uid_validity: cursor.uid_validity,
+                        uid,
+                    };
+                    waiting.push(Pending {
+                        id: random_id()?,
+                        reference: search.notification_inbox_reference(key)?,
+                        occurred_ms: now as i64,
+                        occurrence: None,
+                        attempts: 0,
+                        retry_ms: now,
+                    });
+                }
+                cursor
+            }
+        };
+        self.update(
+            |sub, now| {
+                if !sub.waiting.is_empty() || InboxCursor::from(sub.cursor?) != cursor {
+                    return None;
+                }
+                sub.cursor = Some(next.into());
+                sub.failures = 0;
+                sub.next_check = if waiting.is_empty() && next.next_uid == next.observed_uid_next {
+                    now + READ_PERIOD
+                } else {
+                    now
+                };
+                sub.waiting = waiting;
+                Some(())
+            },
+            true,
+        )
+    }
+
+    fn queue_reminder(&self, due: Vec<DueAppointment>) -> Option<()> {
+        self.update(
+            |sub, now| {
+                if !sub.waiting.is_empty() {
+                    return None;
+                }
+                sub.failures = 0;
+                sub.next_check = now + READ_PERIOD;
+                // Do not replay already-due appointments on a new subscription.
+                if let Some(event) = due.into_iter().find(|item| {
+                    item.due_ms >= sub.started as i64
+                        && !sub.delivered.contains_key(&item.occurrence_id)
+                        && item.is_due_at(now as i64)
+                }) {
+                    if sub.delivered.len() >= MAX_OCCURRENCES {
+                        return None;
+                    }
+                    sub.waiting.push(Pending {
+                        id: super::reminder_id(
+                            &self.reader.config.reference_key,
+                            self.id,
+                            sub.started,
+                            &event.occurrence_id,
+                            event.due_ms,
+                        ),
+                        reference: event.reference,
+                        occurred_ms: event.due_ms,
+                        occurrence: Some(event.occurrence_id),
+                        attempts: 0,
+                        retry_ms: now,
+                    });
+                    sub.next_check = now;
+                }
+                Some(())
+            },
+            true,
+        )
+    }
+
+    fn reserve(&self, pending: &Pending) -> Option<u8> {
+        self.update(
+            |sub, now| {
+                let first = sub.waiting.first_mut()?;
+                if first.id != pending.id
+                    || first.attempts != pending.attempts
+                    || (first.retry_ms > now && first.retry_ms <= now + MAX_BACKOFF)
+                {
+                    return None;
+                }
+                first.attempts = first.attempts.checked_add(1)?;
+                sub.next_check = now + (5000u64 << (first.attempts - 1).min(6)).min(MAX_BACKOFF);
+                first.retry_ms = sub.next_check;
+                Some(first.attempts)
+            },
+            true,
+        )
+    }
+
+    // Keep the socket open until a positive receipt is committed. Shutdown or
+    // a callback secret rotation must not lose this acknowledgment. Only the
+    // matching attempt can settle, and a removed entry is never recreated.
+    fn discard(&self, pending: &Pending, accepted: Option<u8>) -> Option<()> {
+        self.reader.subscriptions(
+            |entries, now| {
+                let sub = entries.get_mut(self.id)?;
+                let first = sub.waiting.first()?;
+                if first.id != pending.id || sub.started != self.sub.started {
+                    return None;
+                }
+                if let Some(attempt) = accepted {
+                    if first.attempts != attempt {
+                        return None;
+                    }
+                    if let Some(occurrence) = &pending.occurrence {
+                        sub.delivered
+                            .insert(occurrence.clone(), pending.occurred_ms);
+                    }
+                } else if sub.generation != self.sub.generation {
+                    return None;
+                }
+                sub.waiting.remove(0);
+                sub.failures = 0;
+                sub.next_check = now;
+                Some(())
+            },
+            true,
+        )
+    }
+
+    fn terminate(&self) -> Option<()> {
+        self.reader.subscriptions(
+            |entries, _| {
+                if entries.get(self.id)?.generation != self.sub.generation {
+                    return None;
+                }
+                entries.remove(self.id);
+                Some(())
+            },
+            true,
+        )
+    }
+}

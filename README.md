@@ -78,11 +78,12 @@ On Linux x86-64, follow the [image build guide](rust/packaging/README.md)
 to build and test the application container locally. The image checks run
 without mailbox credentials. They do not set up a live installation.
 
-## Try an event
+## Receive notifications
 
-The optional [event delivery service](deploy/event-trial.md) lets an
-operator send one fictional receipt to an idle chat. This development
-feature does not watch your mailbox, tasks or calendar.
+On development builds, a connected assistant can subscribe to
+[new inbox messages and appointment reminders](deploy/notifications.md).
+Each mailbox holder chooses what to allow. The optional delivery service
+also supports a [one-time fictional test](deploy/event-trial.md).
 
 ## What stays private
 

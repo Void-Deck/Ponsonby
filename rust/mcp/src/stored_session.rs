@@ -10,6 +10,7 @@ mod drafts;
 mod folders;
 mod listing;
 mod message;
+pub(crate) mod notifications;
 mod read_state;
 mod search;
 mod tasks;
@@ -24,7 +25,8 @@ use crate::{
     inbox_grants::{InboxGrants, SearchField},
     inbox_reference::InboxScope,
     session_ledger::{
-        CalendarChoice, HolderChoices, InboxConsent, SearchChoice, SessionLedger,
+        CalendarChoice, HolderChoices, InboxConsent, Membership, NotificationChoices, SearchChoice,
+        SessionLedger,
         calendar_consent::{CalendarConsent, HolderBinding},
         hash_fields,
     },
@@ -43,6 +45,7 @@ pub struct StoredInbox<'a> {
 
 /// Verified bundled token claims. Times are whole Unix seconds. Use the
 /// later of issuance and not-before for the inclusive start.
+#[derive(Clone, Copy)]
 pub struct VerifiedAccess<'a> {
     pub access_id: &'a str,
     pub starts: i64,
@@ -82,6 +85,7 @@ impl ToolCompletion<'_> {
 }
 
 struct Decision<'a> {
+    notifications: NotificationChoices,
     rolling: bool,
     grant: SessionGrant<'a>,
     authorization_revision: &'a str,
@@ -107,11 +111,17 @@ pub(crate) enum Principal {
     Account,
 }
 
+#[derive(Clone, Copy)]
+enum RequestAuthority<'a> {
+    Bearer(VerifiedAccess<'a>),
+    Notification(&'a notifications::Binding<'a>),
+}
+
 struct Request<'a> {
     drafts: Option<&'a DraftSource<'a>>,
     principal: Principal,
     inbox: StoredInbox<'a>,
-    access: VerifiedAccess<'a>,
+    authority: RequestAuthority<'a>,
     current_time: &'a dyn Fn() -> Option<i64>,
 }
 
@@ -139,6 +149,21 @@ impl<'a> StoredInbox<'a> {
         principal: Principal,
         drafts: Option<&'a DraftSource<'a>>,
     ) -> Option<StoredSession<'a>> {
+        self.bind_authority(
+            RequestAuthority::Bearer(access),
+            current_time,
+            principal,
+            drafts,
+        )
+    }
+
+    fn bind_authority(
+        self,
+        authority: RequestAuthority<'a>,
+        current_time: &'a dyn Fn() -> Option<i64>,
+        principal: Principal,
+        drafts: Option<&'a DraftSource<'a>>,
+    ) -> Option<StoredSession<'a>> {
         if !self.scope.has_identifiers() {
             return None;
         }
@@ -146,7 +171,7 @@ impl<'a> StoredInbox<'a> {
             drafts,
             principal,
             inbox: self,
-            access,
+            authority,
             current_time,
         };
         let (
@@ -182,7 +207,41 @@ impl<'a> StoredInbox<'a> {
 impl Request<'_> {
     fn now(&self) -> Option<i64> {
         let now = (self.current_time)()?;
-        (now > 0 && self.access.starts <= now && now < self.access.expires).then_some(now)
+        if now <= 0 {
+            return None;
+        }
+        match self.authority {
+            RequestAuthority::Bearer(access) if now < access.starts || now >= access.expires => {
+                None
+            }
+            RequestAuthority::Bearer(_) | RequestAuthority::Notification(_) => Some(now),
+        }
+    }
+
+    fn membership<'a>(&'a self, revision: &'a str) -> Membership<'a> {
+        match self.authority {
+            RequestAuthority::Bearer(access) => Membership::Access {
+                id: access.access_id,
+                revision,
+            },
+            RequestAuthority::Notification(binding) => {
+                Membership::NotificationFamily(binding.session_id)
+            }
+        }
+    }
+
+    fn request_revision(&self, authorization: &str) -> Option<String> {
+        match self.authority {
+            RequestAuthority::Bearer(access) => hash_fields(&[
+                "ponsonby/stored-inbox-request/v2",
+                access.access_id,
+                authorization,
+            ])
+            .ok(),
+            RequestAuthority::Notification(binding) => binding
+                .matches(self, authorization)
+                .then(|| authorization.to_owned()),
+        }
     }
 
     fn identity<'a>(&'a self, session_id: &'a str) -> SessionIdentity<'a> {
@@ -203,9 +262,8 @@ impl Request<'_> {
                     return self
                         .inbox
                         .sessions
-                        .with_account_access(
-                            self.access.access_id,
-                            snapshot.revision,
+                        .with_account_membership(
+                            self.membership(snapshot.revision),
                             self.inbox.mail_key,
                             || self.now().unwrap_or_default(),
                             |account| {
@@ -236,12 +294,13 @@ impl Request<'_> {
                                     &rights.revision().ok()?,
                                 ])
                                 .ok()?;
-                                let revision = hash_fields(&[
-                                    "ponsonby/stored-inbox-request/v2",
-                                    self.access.access_id,
-                                    &authorization,
-                                ])
-                                .ok()?;
+                                let revision = self.request_revision(&authorization)?;
+                                let session_expires_at = match self.authority {
+                                    RequestAuthority::Bearer(access) => {
+                                        access.expires.min(account.session_expires_at)
+                                    }
+                                    RequestAuthority::Notification(_) => account.session_expires_at,
+                                };
                                 apply(Decision {
                                     authorization_revision: &authorization,
                                     operator_revision: snapshot.revision,
@@ -256,7 +315,8 @@ impl Request<'_> {
                                     drafts: None,
                                     session_grant: &authorization,
                                     rolling: account.rolling,
-                                    session_expires_at: self.access.expires,
+                                    notifications: account.notifications,
+                                    session_expires_at,
                                     has_exchanged_consent: true,
                                     is_mail_blocked: false,
                                     grant: SessionGrant {
@@ -274,7 +334,7 @@ impl Request<'_> {
                 self.inbox
                     .sessions
                     .with_mail_consent(
-                        self.access.access_id,
+                        self.membership(snapshot.revision),
                         snapshot.revision,
                         self.inbox.mail_key,
                         snapshot.permissions.can_change_read_state(),
@@ -287,12 +347,8 @@ impl Request<'_> {
                                 self.decision(&snapshot, session_id, &consent, &choices)?;
                             // The operation remains tied to this bearer. Search handles
                             // can instead survive a refresh in the same authorized session.
-                            let request_revision = hash_fields(&[
-                                "ponsonby/stored-inbox-request/v2",
-                                self.access.access_id,
-                                &authorization_revision,
-                            ])
-                            .ok()?;
+                            let request_revision =
+                                self.request_revision(&authorization_revision)?;
                             let search_epoch = match consent {
                                 InboxConsent::Reviewed { epoch } => {
                                     permissions.can_search().then_some(epoch)
@@ -315,6 +371,7 @@ impl Request<'_> {
                                 },
                                 session_grant: &session.grant_hash,
                                 rolling: session.rolling,
+                                notifications: session.notifications,
                                 session_expires_at: session.session_expires_at,
                                 has_exchanged_consent: choices.is_exchanged,
                                 is_mail_blocked: matches!(consent, InboxConsent::Blocked { .. }),
@@ -462,6 +519,9 @@ impl<'a> StoredSession<'a> {
     /// the old deadline intact. Never turn a completed mutation into a retry.
     fn record_tool_call(&self, completed_at: i64) {
         let request = &self.request;
+        let RequestAuthority::Bearer(access) = request.authority else {
+            return;
+        };
         let inbox = &request.inbox;
         let _ = inbox.grants.with_current_record(|snapshot, _| {
             if !self.rolling || snapshot.revision != self.operator_revision {
@@ -469,7 +529,7 @@ impl<'a> StoredSession<'a> {
             }
             let activity = crate::session_ledger::ToolActivity {
                 session_id: &self.session_id,
-                bearer_expires_at: request.access.expires,
+                bearer_expires_at: access.expires,
                 completed_at,
             };
             match request.principal {

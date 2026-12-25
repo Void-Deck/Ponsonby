@@ -20,26 +20,26 @@ pub(crate) const OFFLINE: &str = "ponsonby.inbox.interactive offline_access";
 #[derive(Clone, Copy)]
 pub(super) enum Grant {
     Interactive,
-    RenewableInteractive,
-    Offline,
+    RenewableInteractive(NotificationChoices),
+    Offline(NotificationChoices),
     FixedOffline,
 }
 
 impl Grant {
     pub(super) fn scope(self) -> &'static str {
         match self {
-            Self::Interactive | Self::RenewableInteractive => crate::authorization::INTERACTIVE,
-            Self::Offline | Self::FixedOffline => OFFLINE,
+            Self::Interactive | Self::RenewableInteractive(_) => crate::authorization::INTERACTIVE,
+            Self::Offline(_) | Self::FixedOffline => OFFLINE,
         }
     }
 
     // Only session rows carry this policy marker. Unmarked families keep
     // the fixed deadline displayed by older consent screens.
-    pub(super) fn stored_scope(self) -> &'static str {
+    pub(super) fn stored_scope(self) -> String {
         match self {
-            Self::Interactive | Self::FixedOffline => self.scope(),
-            Self::RenewableInteractive => IDLE_INTERACTIVE,
-            Self::Offline => IDLE_OFFLINE,
+            Self::Interactive | Self::FixedOffline => self.scope().to_owned(),
+            Self::RenewableInteractive(choices) => choices.stored_scope(IDLE_INTERACTIVE),
+            Self::Offline(choices) => choices.stored_scope(IDLE_OFFLINE),
         }
     }
 
@@ -52,8 +52,71 @@ const IDLE_INTERACTIVE: &str = "idle-v1:ponsonby.inbox.interactive";
 const IDLE_OFFLINE: &str = "idle-v1:ponsonby.inbox.interactive offline_access";
 const IDLE_SECONDS: i64 = 30 * 86_400;
 
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub(crate) enum NotificationChoices {
+    #[default]
+    None,
+    Inbox,
+    Appointments,
+    Both,
+}
+
+impl NotificationChoices {
+    pub(crate) fn from_checks(inbox: bool, appointments: bool) -> Self {
+        match (inbox, appointments) {
+            (false, false) => Self::None,
+            (true, false) => Self::Inbox,
+            (false, true) => Self::Appointments,
+            (true, true) => Self::Both,
+        }
+    }
+
+    pub(crate) fn inbox(self) -> bool {
+        matches!(self, Self::Inbox | Self::Both)
+    }
+
+    pub(crate) fn appointments(self) -> bool {
+        matches!(self, Self::Appointments | Self::Both)
+    }
+
+    pub(super) fn can_deliver(self, can_list: bool, can_read_appointments: bool) -> bool {
+        (self.inbox() && can_list) || (self.appointments() && can_read_appointments)
+    }
+
+    pub(super) const ENABLED: [Self; 3] = [Self::Inbox, Self::Appointments, Self::Both];
+
+    pub(super) fn key(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Inbox => "inbox",
+            Self::Appointments => "appointments",
+            Self::Both => "both",
+        }
+    }
+
+    fn stored_scope(self, rolling: &str) -> String {
+        if self == Self::None {
+            rolling.to_owned()
+        } else {
+            format!("{rolling}:notify-v1-{}", self.key())
+        }
+    }
+}
+
+pub(super) fn notification_scope(stored: &str) -> Option<(&str, NotificationChoices)> {
+    let (rolling, key) = stored.split_once(":notify-v1-")?;
+    if !matches!(rolling, IDLE_INTERACTIVE | IDLE_OFFLINE) {
+        return None;
+    }
+    let choices = NotificationChoices::ENABLED
+        .into_iter()
+        .find(|choice| choice.key() == key)?;
+    Some((rolling, choices))
+}
+
 pub(super) fn rolling_scope(stored: &str) -> Option<&'static str> {
-    match stored {
+    let rolling = notification_scope(stored).map_or(stored, |(rolling, _)| rolling);
+    match rolling {
         IDLE_INTERACTIVE => Some(crate::authorization::INTERACTIVE),
         IDLE_OFFLINE => Some(OFFLINE),
         _ => None,

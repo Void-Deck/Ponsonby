@@ -35,6 +35,7 @@ const ACCOUNT_LIMIT: i64 = 4096;
 const CREDENTIAL_LIMIT: usize = 8192;
 
 pub(crate) struct AccountReview {
+    pub offers_notifications: bool,
     pub cookie: String,
     pub csrf: String,
     pub remaining: i64,
@@ -61,6 +62,7 @@ pub(crate) struct PreparedReview {
 }
 
 pub(crate) struct AccountApproval<'a> {
+    pub notifications: super::NotificationChoices,
     pub renew: bool,
     pub password: Option<&'a str>,
     pub permissions: Permissions,
@@ -73,6 +75,8 @@ pub(crate) struct AccountDecision {
 }
 
 pub(crate) struct AccountAccess {
+    pub notifications: super::NotificationChoices,
+    pub session_expires_at: i64,
     pub rolling: bool,
     pub draft_history: Vec<String>,
     pub subject: String,

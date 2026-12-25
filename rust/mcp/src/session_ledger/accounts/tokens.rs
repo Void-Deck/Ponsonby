@@ -12,7 +12,8 @@ use super::{
 use crate::{
     authorization::browser::is_canonical_32_byte_base64url,
     session_ledger::{
-        LedgerUnavailable, Rotation, RotationOutcome, SessionLedger,
+        LedgerUnavailable, Membership, NotificationChoices, Rotation, RotationOutcome,
+        SessionLedger,
         calendar_consent::CalendarPermissions,
         connection::{ApprovedCode, Connection, Issuance, Redemption, nonce},
         hash_fields, renewal, sha256_hex,
@@ -417,7 +418,7 @@ impl Connection<'_> {
             let session = AccountSession {
                 id,
                 grant,
-                scope: approved.stored_scope().to_owned(),
+                scope: approved.stored_scope(),
                 expires: lifetime.family,
                 subject: account.subject.clone(),
                 approval: Vec::new(),
@@ -549,25 +550,152 @@ impl SessionLedger {
         now_seconds: impl FnOnce() -> i64,
         use_access: impl FnOnce(AccountAccess) -> T,
     ) -> Result<Option<T>, LedgerUnavailable> {
+        self.with_account_membership(
+            Membership::Access {
+                id: access_id,
+                revision,
+            },
+            mail_key,
+            now_seconds,
+            use_access,
+        )
+    }
+
+    pub(crate) fn account_notification_retired(
+        &self,
+        family_id: &str,
+        operator_grants: &crate::inbox_grants::InboxGrants,
+        mail_key: &[u8; 32],
+        original_mailbox: &str,
+        now: impl FnOnce() -> Option<i64>,
+    ) -> Result<bool, LedgerUnavailable> {
         let keys = self.account_keys(mail_key)?;
-        let hash = self.account_access_hash(access_id, revision)?;
+        self.verified_notification_retirement(|db| {
+            keys.verify_installation(db)?;
+            if !db
+                .prepare("SELECT 1 FROM session WHERE session_id=?")?
+                .exists([family_id])?
+            {
+                return Ok(true);
+            }
+            let session = AccountSession::load(db, family_id.to_owned())?;
+            let permissions = session.permissions(&keys)?;
+            let account = Account::by_subject(db, &keys, session.subject)?;
+            let expired = now().is_some_and(|now| now > 0 && now >= session.expires);
+            if expired
+                || account
+                    .credential
+                    .mailbox
+                    .eq_ignore_ascii_case(original_mailbox)
+            {
+                return Ok(true);
+            }
+            let Some((_, choices)) = renewal::notification_scope(&session.scope) else {
+                return Ok(true);
+            };
+            if !permissions.calendar.is_valid() {
+                return Err(LedgerUnavailable);
+            }
+            let can_list = permissions.list && operator_grants.can_list();
+            let can_read_appointments = permissions
+                .calendar
+                .choice()
+                .is_some_and(|choice| choice.details);
+            Ok(!choices.can_deliver(can_list, can_read_appointments))
+        })
+    }
+
+    pub(crate) fn account_for_notification_family(
+        &self,
+        family_id: &str,
+        mail_key: &[u8; 32],
+        now_seconds: impl FnOnce() -> i64,
+    ) -> Result<Option<AccountAccess>, LedgerUnavailable> {
+        self.with_account_membership(
+            Membership::NotificationFamily(family_id),
+            mail_key,
+            now_seconds,
+            |access| access,
+        )
+    }
+
+    pub(crate) fn with_account_membership<T>(
+        &self,
+        membership: Membership<'_>,
+        mail_key: &[u8; 32],
+        now_seconds: impl FnOnce() -> i64,
+        use_access: impl FnOnce(AccountAccess) -> T,
+    ) -> Result<Option<T>, LedgerUnavailable> {
+        let keys = self.account_keys(mail_key)?;
         self.file.read(&self.holder, |db| {
             keys.verify_installation(db)?;
-            let Some(access) = AccessRow::load(db, &keys, &hash)? else {
-                return Ok(None);
+            let (session_id, bearer_expiry) = match membership {
+                Membership::Access { id, revision } => {
+                    let hash = self.account_access_hash(id, revision)?;
+                    let Some(access) = AccessRow::load(db, &keys, &hash)? else {
+                        return Ok(None);
+                    };
+                    (access.session, Some(access.expires))
+                }
+                Membership::NotificationFamily(id) => {
+                    if !is_canonical_32_byte_base64url(id) {
+                        return Ok(None);
+                    }
+                    let present = db
+                        .query_row(
+                            "SELECT 1 FROM account_session WHERE session_id=?",
+                            [id],
+                            |_| Ok(()),
+                        )
+                        .optional()?
+                        .is_some();
+                    if !present {
+                        return Ok(None);
+                    }
+                    (id.to_owned(), None)
+                }
             };
-            let session = AccountSession::load(db, access.session)?;
+            let session = AccountSession::load(db, session_id)?;
             let permissions = session.permissions(&keys)?;
+            let notifications =
+                if let Some((_, choices)) = renewal::notification_scope(&session.scope) {
+                    let refresh: Option<String> = db
+                        .query_row(
+                            "SELECT token_hash FROM refresh_token WHERE session_id=? AND used=0",
+                            [&session.id],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    match refresh {
+                        Some(hash) => {
+                            let refresh =
+                                RefreshRow::load(db, &keys, &hash)?.ok_or(LedgerUnavailable)?;
+                            if refresh.used || refresh.session != session.id {
+                                return Err(LedgerUnavailable);
+                            }
+                            choices
+                        }
+                        None => NotificationChoices::None,
+                    }
+                } else {
+                    NotificationChoices::None
+                };
+            if bearer_expiry.is_none() && notifications == NotificationChoices::None {
+                return Ok(None);
+            }
             let account = Account::by_subject(db, &keys, session.subject)?;
             let now = now_seconds();
             if now <= 0 {
                 return Err(LedgerUnavailable);
             }
-            if now >= access.expires.min(session.expires) {
+            if now >= bearer_expiry.map_or(session.expires, |expires| expires.min(session.expires))
+            {
                 return Ok(None);
             }
             self.file.verify_connection(db)?;
             Ok(Some(use_access(AccountAccess {
+                notifications,
+                session_expires_at: session.expires,
                 rolling: renewal::rolling_scope(&session.scope).is_some(),
                 subject: account.subject,
                 session_id: session.id,
@@ -690,10 +818,22 @@ impl SessionLedger {
             let Some(access) = AccessRow::load(db, &keys, &hash)? else {
                 return Ok(());
             };
-            let session = AccountSession::load(db, access.session)?;
-            session.permissions(&keys)?;
+            let mut session = AccountSession::load(db, access.session)?;
+            let permissions = session.permissions(&keys)?;
             if session.subject == subject {
                 db.execute("DELETE FROM access_token WHERE jti_hash=?", [hash])?;
+                if let Some((scope, _)) = renewal::notification_scope(&session.scope) {
+                    session.scope = scope.to_owned();
+                    let approval = keys.seal(session.authentication_fields(), &permissions)?;
+                    db.execute(
+                        "UPDATE session SET scope=? WHERE session_id=?",
+                        params![session.scope, session.id],
+                    )?;
+                    db.execute(
+                        "UPDATE account_session SET approval=? WHERE session_id=?",
+                        params![approval, session.id],
+                    )?;
+                }
                 Account::clear_session_suggestions(db, &keys, subject, &session.id)?;
             }
             Ok(())

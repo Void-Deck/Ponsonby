@@ -8,7 +8,9 @@ mod choices;
 use super::{is_canonical_32_byte_base64url, login::matching_cookie};
 use crate::{
     authorization::issuer_request::form_fields,
-    session_ledger::{calendar_consent::CalendarPermissions, pending::BrowserProof},
+    session_ledger::{
+        NotificationChoices, calendar_consent::CalendarPermissions, pending::BrowserProof,
+    },
 };
 use std::collections::BTreeMap;
 
@@ -28,6 +30,7 @@ pub struct Submission {
     action: Action,
     has_draft_choice: bool,
     pub(crate) renew: bool,
+    pub(crate) notifications: NotificationChoices,
 }
 
 impl Submission {
@@ -117,6 +120,19 @@ pub enum CalendarIntent {
     Selected(String),
 }
 
+pub(crate) fn notification_choices(
+    fields: &mut BTreeMap<std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>>,
+) -> Option<NotificationChoices> {
+    let mut checked = |name| match fields.remove(name).as_deref() {
+        Some("on") => Some(true),
+        None => Some(false),
+        _ => None,
+    };
+    let inbox = checked("notifyInbox")?;
+    let appointments = checked("notifyAppointments")?;
+    Some(NotificationChoices::from_checks(inbox, appointments))
+}
+
 impl ConsentPost<'_> {
     pub fn parse(&self, issuer: &str) -> Option<Submission> {
         self.parse_with_calendar_review(issuer, |_, _| false)
@@ -153,6 +169,7 @@ impl ConsentPost<'_> {
             None => false,
             _ => return None,
         };
+        let notifications = notification_choices(&mut fields)?;
         let has_draft_choice = fields.contains_key("draftFolder");
         let action = choices::action(&decision, fields, |id| needs_review(&proof, id))?;
         Some(Submission {
@@ -160,6 +177,7 @@ impl ConsentPost<'_> {
             action,
             has_draft_choice,
             renew,
+            notifications,
         })
     }
 }

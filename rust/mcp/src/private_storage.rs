@@ -196,6 +196,26 @@ impl PrivateDirectory {
     /// The grant writer holds the anchor reservation. Publish only its
     /// inactive slot, and make the rename durable before changing the anchor.
     pub(crate) fn publish_grant_slot(&self, name: &str, bytes: &[u8]) -> Result<(), Unavailable> {
+        self.publish_record(name, ".grant-pending", bytes)
+    }
+
+    /// Serialize all changes to a single private record across reader processes.
+    pub(crate) fn lock_records(&self) -> Result<std::fs::File, Unavailable> {
+        self.verify()?;
+        let dir = std::fs::File::open(&self.canonical)?;
+        if Identity::from(&dir.metadata()?) != self.identity {
+            return Err(Unavailable);
+        }
+        dir.try_lock().map_err(|_| Unavailable)?;
+        Ok(dir)
+    }
+
+    pub(crate) fn publish_record(
+        &self,
+        name: &str,
+        temporary: &str,
+        bytes: &[u8],
+    ) -> Result<(), Unavailable> {
         self.verify()?;
         let directory = OpenOptions::new()
             .read(true)
@@ -204,7 +224,7 @@ impl PrivateDirectory {
         if Identity::from(&directory.metadata()?) != self.identity {
             return Err(Unavailable);
         }
-        let pending = self.canonical.join(".grant-pending");
+        let pending = self.canonical.join(temporary);
         match fs::symlink_metadata(&pending) {
             Ok(info) => {
                 private_file(&info, self.uid)?;

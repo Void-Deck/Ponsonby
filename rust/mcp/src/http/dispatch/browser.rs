@@ -278,6 +278,7 @@ impl Endpoint {
                     Action::Allow(c) if self.calendar_picker && c.tasks == TaskIntent::None => {
                         Decision::Allow {
                             renew: submission.renew,
+                            notifications: submission.notifications,
                             inbox: c.inbox,
                             requests_mark_permission: c.read_state,
                             choices: &c.folders,
@@ -299,6 +300,7 @@ impl Endpoint {
                     {
                         Decision::Allow {
                             renew: submission.renew,
+                            notifications: submission.notifications,
                             inbox: c.inbox,
                             requests_mark_permission: c.read_state,
                             choices: &c.folders,
@@ -804,6 +806,7 @@ impl Registration {
                 .as_ref()
                 .and_then(|setup| setup.existing_authority()),
             requires_calendar_review: endpoint.calendar_picker,
+            offers_notifications: endpoint.notifications_enabled(),
         }
     }
 }

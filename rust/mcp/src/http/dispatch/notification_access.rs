@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Reopen provider access for one locally authorized notification family.
+
+use super::Endpoint;
+use crate::{
+    request_budget,
+    stored_session::{Principal, StoredSearch, notifications::Binding},
+};
+
+impl Endpoint {
+    pub(super) fn notification_retired(&self, binding: &str) -> bool {
+        let Some(binding) = Binding::parse(binding) else {
+            return false;
+        };
+        self.grants
+            .with_current(|snapshot| match binding.principal {
+                Principal::Holder => self.sessions.holder_notification_retired(
+                    binding.session_id,
+                    snapshot,
+                    &self.config.mail_key,
+                    self.now,
+                ),
+                Principal::Account => self.sessions.account_notification_retired(
+                    binding.session_id,
+                    &snapshot.permissions,
+                    &self.config.mail_key,
+                    &self.config.mailbox,
+                    self.now,
+                ),
+            })
+            .is_ok_and(|retired| retired == Ok(true))
+    }
+
+    pub(super) fn with_notification_access<T>(
+        &self,
+        binding: &str,
+        inspect: impl FnOnce(&StoredSearch<'_>) -> T,
+    ) -> Option<T> {
+        if !self.notifications_enabled() {
+            return None;
+        }
+        let binding = Binding::parse(binding)?;
+        let now = || {
+            request_budget::may_check_authority()
+                .then(|| (self.now)())
+                .flatten()
+        };
+        let mut inbox = self.inbox();
+        let mut imap = self.provider();
+        let account = match binding.principal {
+            Principal::Holder => None,
+            Principal::Account => Some(
+                self.sessions
+                    .account_for_notification_family(
+                        binding.session_id,
+                        &self.config.mail_key,
+                        || now().unwrap_or_default(),
+                    )
+                    .ok()??,
+            ),
+        };
+        if let Some(account) = &account {
+            if account.mailbox.eq_ignore_ascii_case(&self.config.mailbox) {
+                return None;
+            }
+            inbox.scope.owner_id = &account.subject;
+            inbox.scope.mailbox_id = &account.subject;
+            imap.username = &account.mailbox;
+            imap.password = &account.password;
+        }
+        let session = inbox.bind_notification(&binding, &now)?;
+        let target;
+        let account_calendar;
+        let calendar = match &account {
+            Some(account) => {
+                account_calendar = self.account_calendar_setup.as_ref().and_then(|setup| {
+                    setup.access(
+                        &self.config.reference_key,
+                        &account.mailbox,
+                        &account.password,
+                        &account.permissions.calendar,
+                    )
+                });
+                account_calendar.as_ref().map(|access| access.source())
+            }
+            None => {
+                target = session.existing_calendar_target();
+                match &target {
+                    Some((enrollment, collection)) => {
+                        self.calendar_setup.as_ref().and_then(|setup| {
+                            setup.existing_source(&self.config, enrollment, collection)
+                        })
+                    }
+                    None => self.calendar(),
+                }
+            }
+        };
+        let search = StoredSearch {
+            session: &session,
+            imap: &imap,
+            calendar,
+            drafts: None,
+        };
+        search.notification_access()?;
+        Some(inspect(&search))
+    }
+}

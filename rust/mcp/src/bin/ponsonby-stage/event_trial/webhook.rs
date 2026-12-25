@@ -135,6 +135,15 @@ impl Webhook {
         matches!(timeout(CALLBACK_TIMEOUT, exchange).await, Ok(Some(())))
     }
 
+    pub(super) async fn notify(&self, id: &str, body: &Value) -> Option<u16> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+        let request = self.signed_request(id, now, body)?;
+        let bytes = timeout(CALLBACK_TIMEOUT, self.post(request, ResponseBody::Status))
+            .await
+            .ok()??;
+        Some(u16::from_be_bytes(bytes.try_into().ok()?))
+    }
+
     fn signed_request(&self, id: &str, timestamp: u64, body: &Value) -> Option<WebhookRequest> {
         let bytes = serde_json::to_vec(body).ok()?;
         if bytes.len() > MAX_REQUEST_BODY {
@@ -200,6 +209,7 @@ struct ChallengeEcho {
 enum ResponseBody {
     Challenge,
     Ignore,
+    Status,
 }
 
 /// Drive one request to completion on the authenticated connection, with no
@@ -218,6 +228,9 @@ async fn post_http(
 
     let receive = async {
         let response = sender.send_request(request).await.ok()?;
+        if matches!(body, ResponseBody::Status) {
+            return Some(response.status().as_u16().to_be_bytes().to_vec());
+        }
         if !response.status().is_success() {
             return None;
         }
@@ -226,7 +239,7 @@ async fn post_http(
                 let body = Limited::new(response.into_body(), MAX_CHALLENGE_RESPONSE);
                 Some(body.collect().await.ok()?.to_bytes().to_vec())
             }
-            ResponseBody::Ignore => Some(Vec::new()),
+            ResponseBody::Ignore | ResponseBody::Status => Some(Vec::new()),
         }
     };
     tokio::pin!(receive);

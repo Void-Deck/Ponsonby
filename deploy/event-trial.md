@@ -18,7 +18,9 @@ event. Never paste the receipt into the chat.
 
 The optional `event-delivery` service stays up between trials. It publishes
 no ports, mounts no mailbox data and never receives an OAuth bearer.
-The offline reader offers one subscription over a read-only socket mount.
+The offline reader offers the trial over a read-only socket mount.
+[Inbox alerts and appointment reminders](notifications.md) use a separate
+socket on that mount. Running a trial changes no monitoring permissions.
 A separate control socket is private to the delivery container. Both
 directories use memory-backed storage. No trial is active at startup.
 
@@ -113,7 +115,7 @@ recall a delivery already in progress.
 
 Stop the monitor in the chat and cancel any remaining terminal client.
 The service removes the trial socket when the trial ends. It stays
-healthy and idle. Rescan the plugin to check the event is gone.
+healthy and continues any separately approved subscriptions. Rescan the plugin to check the event is gone.
 There is no per-trial container or Compose file to remove.
 
 To disable delivery, stop and remove only `event-delivery` using the
@@ -128,7 +130,7 @@ ownership. Do not run `down -v`.
 
 ## Boundaries
 
-- Only one subscription can be active. It ends after one attempt, cancellation,
+- Only one trial subscription can be active. It ends after one attempt, cancellation,
   disconnection, restart, the requested lifetime, five minutes or expiry of
   the subscribing access token, whichever comes first. A duplicate request
   cannot extend the window. A renewed token cannot take over delivery.
@@ -142,6 +144,5 @@ ownership. Do not run `down -v`.
   callback hosts. The sender checks resolved addresses at each connection,
   refuses private destinations and redirects, verifies the challenge and
   signs the exact sent bytes. If a different host is required, stop for review.
-- This experiment omits persistent subscriptions, secret rotation, replay and
-  retries. Keep [background monitoring](https://github.com/Void-Deck/Ponsonby/issues/4)
-  off until hosted delivery is demonstrated and durable behavior is designed.
+- The trial has no persistence or retries. It does not exercise the
+  [background subscription lifecycle](notifications.md).

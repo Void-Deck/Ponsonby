@@ -5,7 +5,7 @@ Mailcow relay, the HTTP proxies and the owner commands in one Linux AMD64
 image. The [Compose layout](compose.direct.yaml) assigns each service its
 own command, user, mounts and network access.
 
-[Event delivery](../../deploy/event-trial.md) adds an optional fifth
+[Event delivery](../../deploy/notifications.md) adds an optional fifth
 service to a direct deployment. It uses the reader image, a dedicated
 outbound network and a private socket. Keep the configured service on
 the same image as the reader when upgrading. The legacy private launcher

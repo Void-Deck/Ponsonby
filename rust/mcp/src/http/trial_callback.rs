@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Shared validation for both ends of the temporary event socket.
+//! Validation and framing shared by the reader and isolated event sender.
+pub mod notification;
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use hyper::Uri;
 

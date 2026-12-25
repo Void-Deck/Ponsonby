@@ -421,6 +421,7 @@ impl Listeners {
                 Pair::Private { mcp, issuer } => Some([mcp.lease(), issuer.lease()]),
             },
         });
+        let _monitor = state.endpoint.start_notifications();
         match self.pair {
             Pair::Loopback { mcp, issuer } => {
                 serve_pair(

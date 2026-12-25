@@ -53,12 +53,31 @@ impl Handles {
     ) -> Option<(String, String)> {
         let identity = self.seal(("event", name, uid, occurrence))?;
         let revision = self.seal(("revision", &identity, etag, content))?;
+        Some((self.bind_reference(range, name, &identity)?, revision))
+    }
+
+    pub(super) fn reference(
+        &self,
+        range: (i64, i64),
+        name: &str,
+        uid: &str,
+        occurrence: Option<i64>,
+    ) -> Option<String> {
+        let identity = self.seal(("event", name, uid, occurrence))?;
+        self.bind_reference(range, name, &identity)
+    }
+
+    pub(super) fn reminder_identity(&self, uid: &str, occurrence: Option<i64>) -> Option<String> {
+        self.seal(("appointment-reminder/v1", uid, occurrence))
+    }
+
+    fn bind_reference(&self, range: (i64, i64), name: &str, identity: &str) -> Option<String> {
         let mut bytes = range.0.to_be_bytes().to_vec();
         bytes.extend(range.1.to_be_bytes());
         bytes.extend(self.target(name)?.as_bytes());
         bytes.extend(identity.as_bytes());
         bytes.extend(hmac::sign(&self.0, &bytes).as_ref());
-        Some((B64.encode(bytes), revision))
+        Some(B64.encode(bytes))
     }
 
     pub(super) fn target(&self, name: &str) -> Option<String> {

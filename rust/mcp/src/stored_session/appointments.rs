@@ -5,6 +5,7 @@
 mod arguments;
 mod handles;
 mod mutation;
+mod reminders;
 
 use super::StoredSearch;
 use crate::event_calendar::change::Editable;

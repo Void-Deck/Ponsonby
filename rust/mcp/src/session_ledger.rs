@@ -10,7 +10,7 @@ pub(crate) mod mail_consent;
 pub(crate) use mail_consent::{FolderChoice, valid_folder_key};
 pub(crate) mod pending;
 mod renewal;
-pub(crate) use renewal::{OFFLINE, Rotation, RotationOutcome, ToolActivity};
+pub(crate) use renewal::{NotificationChoices, OFFLINE, Rotation, RotationOutcome, ToolActivity};
 mod storage;
 
 use std::{fmt, path::Path};
@@ -225,7 +225,10 @@ impl SessionLedger {
         use_session: impl FnOnce(&str, InboxConsent<'_>) -> T,
     ) -> Result<Option<T>, LedgerUnavailable> {
         self.with_mail_consent(
-            access_id,
+            Membership::Access {
+                id: access_id,
+                revision,
+            },
             revision,
             mail_key,
             operator_read_state,
@@ -236,14 +239,14 @@ impl SessionLedger {
 
     pub(crate) fn with_mail_consent<T>(
         &self,
-        access_id: &str,
+        membership: Membership<'_>,
         revision: &str,
         mail_key: &[u8; 32],
         operator_read_state: bool,
         now_seconds: impl FnOnce() -> i64,
         use_session: impl FnOnce(&SessionMatch, InboxConsent<'_>, HolderChoices<'_>) -> T,
     ) -> Result<Option<T>, LedgerUnavailable> {
-        self.read_membership(access_id, revision, |transaction, session| {
+        let inspect = |transaction: &Transaction<'_>, session: SessionMatch| {
             let record = mail_consent::read(transaction, mail_key)?;
             let (consent, choices) = match &record {
                 None => (InboxConsent::Baseline, HolderChoices::NONE),
@@ -252,6 +255,86 @@ impl SessionLedger {
             self.hand_off(transaction, &session, now_seconds, |_| {
                 use_session(&session, consent, choices)
             })
+        };
+        match membership {
+            Membership::Access { id, revision } => self.read_membership(id, revision, inspect),
+            Membership::NotificationFamily(id) if !self.is_server() => {
+                self.file.read(&self.holder, |db| {
+                    let Some(session) = lookup_notification_family(db, id, self.is_migrated())?
+                    else {
+                        return Ok(None);
+                    };
+                    inspect(db, session)
+                })
+            }
+            Membership::NotificationFamily(_) => Ok(None),
+        }
+    }
+
+    pub(crate) fn holder_notification_retired(
+        &self,
+        family_id: &str,
+        snapshot: crate::grant_snapshot::InboxSnapshot<'_>,
+        mail_key: &[u8; 32],
+        now: impl FnOnce() -> Option<i64>,
+    ) -> Result<bool, LedgerUnavailable> {
+        if self.is_server() {
+            return Ok(false);
+        }
+        self.verified_notification_retirement(|db| {
+            if self.is_migrated()
+                && db
+                    .prepare("SELECT 1 FROM account_session WHERE session_id=?")?
+                    .exists([family_id])?
+            {
+                return Ok(false);
+            }
+            let mut query = db.prepare(
+                "SELECT session_id, scope, grant_hash, expires_at, expires_at, 1
+                 FROM session WHERE session_id=?",
+            )?;
+            let mut rows = query.query([family_id])?;
+            let Some(row) = rows.next()? else {
+                return Ok(true);
+            };
+            let session = decode_session(row)?;
+            let expired = now().is_some_and(|now| now > 0 && now >= session.session_expires_at);
+            if expired || session.notifications == NotificationChoices::None {
+                return Ok(true);
+            }
+
+            let record = mail_consent::read(db, mail_key)?;
+            let (consent, choices) =
+                record
+                    .as_ref()
+                    .map_or((InboxConsent::Baseline, HolderChoices::NONE), |record| {
+                        record.inbox_consent(
+                            family_id,
+                            snapshot.revision,
+                            snapshot.permissions.can_change_read_state(),
+                        )
+                    });
+            let can_list = snapshot.permissions.can_list()
+                && !matches!(consent, InboxConsent::Blocked { .. })
+                && choices.inbox.is_none_or(|reads| reads.list);
+            let can_read_appointments = choices.calendar.is_some_and(|choice| choice.details);
+            Ok(!session
+                .notifications
+                .can_deliver(can_list, can_read_appointments))
+        })
+    }
+
+    fn verified_notification_retirement(
+        &self,
+        inspect: impl FnOnce(&Transaction<'_>) -> Result<bool, LedgerUnavailable>,
+    ) -> Result<bool, LedgerUnavailable> {
+        self.file.read(&self.holder, |db| {
+            if !inspect(db)? {
+                return Ok(false);
+            }
+            storage::check_integrity(db)?;
+            self.file.verify_connection(db)?;
+            Ok(true)
         })
     }
 
@@ -334,9 +417,20 @@ impl SessionLedger {
             let removed = delete
                 .query_map(keys, |row| row.get::<_, String>(0))?
                 .collect::<Result<Vec<_>, _>>()?;
-            if let Some(key) = mail_key {
-                for session in removed {
+            for session in removed {
+                if let Some(key) = mail_key {
                     mail_consent::withdraw_suggestions(transaction, key, &session)?;
+                }
+                let scope: String = transaction.query_row(
+                    "SELECT scope FROM session WHERE session_id=?",
+                    [&session],
+                    |row| row.get(0),
+                )?;
+                if let Some((scope, _)) = renewal::notification_scope(&scope) {
+                    transaction.execute(
+                        "UPDATE session SET scope=? WHERE session_id=?",
+                        rusqlite::params![scope, session],
+                    )?;
                 }
             }
             Ok(())
@@ -420,7 +514,14 @@ fn validate_access_key_inputs(access_id: &str, revision: &str) -> Result<(), Led
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Membership<'a> {
+    Access { id: &'a str, revision: &'a str },
+    NotificationFamily(&'a str),
+}
+
 pub(crate) struct SessionMatch {
+    pub(crate) notifications: NotificationChoices,
     pub(crate) rolling: bool,
     pub(crate) id: String,
     pub(crate) grant_hash: String,
@@ -436,7 +537,8 @@ fn lookup(
     // Retain orphaned access rows. A missing family must fail the read
     // even if the other key format has a valid session.
     let mut query = transaction.prepare(
-        "SELECT session_id, scope, grant_hash, access_token.expires_at, session.expires_at
+        "SELECT session_id, scope, grant_hash, access_token.expires_at, session.expires_at,
+         EXISTS (SELECT 1 FROM refresh_token WHERE session_id=access_token.session_id AND used=0)
          FROM access_token LEFT JOIN session USING (session_id)
          WHERE jti_hash IN (?1, ?2) LIMIT 2",
     )?;
@@ -444,13 +546,48 @@ fn lookup(
     let Some(row) = rows.next()? else {
         return Ok(None);
     };
+    let session = decode_session(row)?;
+    if rows.next()?.is_some() {
+        return Err(LedgerUnavailable);
+    }
+    Ok(Some(session))
+}
+
+fn lookup_notification_family(
+    db: &Transaction<'_>,
+    id: &str,
+    migrated: bool,
+) -> Result<Option<SessionMatch>, LedgerUnavailable> {
+    if !crate::authorization::browser::is_canonical_32_byte_base64url(id) {
+        return Ok(None);
+    }
+    let sql = if migrated {
+        "SELECT session_id, scope, grant_hash, expires_at, expires_at, 1
+         FROM session WHERE session_id=?1
+          AND EXISTS (SELECT 1 FROM refresh_token WHERE session_id=?1 AND used=0)
+          AND NOT EXISTS (SELECT 1 FROM account_session WHERE session_id=?1)"
+    } else {
+        "SELECT session_id, scope, grant_hash, expires_at, expires_at, 1
+         FROM session WHERE session_id=?1
+          AND EXISTS (SELECT 1 FROM refresh_token WHERE session_id=?1 AND used=0)"
+    };
+    let mut query = db.prepare(sql)?;
+    let mut rows = query.query([id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let session = decode_session(row)?;
+    Ok((session.notifications != NotificationChoices::None).then_some(session))
+}
+
+fn decode_session(row: &rusqlite::Row<'_>) -> Result<SessionMatch, LedgerUnavailable> {
     let id: String = row.get(0)?;
     let scope: String = row.get(1)?;
     let grant: String = row.get(2)?;
     let access_expiry: i64 = row.get(3)?;
     let session_expiry: i64 = row.get(4)?;
-    if rows.next()?.is_some()
-        || id.len() != 43
+    let has_refresh: bool = row.get(5)?;
+    if id.len() != 43
         || !opaque_id(&id)
         || grant.len() != 64
         || !grant
@@ -466,13 +603,17 @@ fn lookup(
     {
         return Err(LedgerUnavailable);
     }
-    Ok(Some(SessionMatch {
+    let notifications = renewal::notification_scope(&scope)
+        .filter(|_| has_refresh)
+        .map_or(NotificationChoices::None, |(_, choices)| choices);
+    Ok(SessionMatch {
+        notifications,
         rolling: renewal::rolling_scope(&scope).is_some(),
         id,
         grant_hash: grant,
         expires_at: access_expiry.min(session_expiry),
         session_expires_at: session_expiry,
-    }))
+    })
 }
 
 pub(crate) fn opaque_id(value: &str) -> bool {

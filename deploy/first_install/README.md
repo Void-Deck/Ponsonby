@@ -83,8 +83,8 @@ The generated Compose file includes the event service when you supply
 service has no published port. Its only volume is the reader's event socket
 directory, which the reader mounts read-only while remaining off the network.
 The socket and local control directories use temporary memory-backed storage.
-See [Test a single event](../event-trial.md) for the operator procedure after
-setup. Omit the flag for the four-service installation.
+After setup, [subscribe to notifications](../notifications.md) per mailbox
+or [test a single event](../event-trial.md). Omit the flag for the four-service installation.
 
 ### Complete enrollment
 
