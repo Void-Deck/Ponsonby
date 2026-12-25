@@ -277,15 +277,14 @@ def exercise_withdrawn_update(reader, observer, observer_list_ref, observer_refe
         }, body=json.dumps(payload), on_sent=withdraw_before_release)
         require(resumed.is_set(), "the overlapping provider report did not resume after withdrawal")
 
-    require(status in {200, 401}, f"the withdrawn update returned unexpected HTTP status {status}")
+    require(status == 200, f"the queued update did not reach tool dispatch (HTTP {status})")
     private = (title, progress, SHORT_NOTE, writer_identity["reference"], writer_identity["revision"])
     require(all(value.encode("ascii") not in body for value in private),
             "the withdrawn request returned private task data")
-    if status == 200:
-        envelope = json.loads(body)
-        require(envelope.get("id") == 10 and envelope.get("jsonrpc") == "2.0",
-                "the withdrawn update did not return its requested JSON-RPC envelope")
-        require_outcome(reader, envelope, "unavailable", failed=True)
+    envelope = json.loads(body)
+    require(envelope.get("id") == 10 and envelope.get("jsonrpc") == "2.0",
+            "the withdrawn update did not return its requested JSON-RPC envelope")
+    require_outcome(reader, envelope, "unavailable", failed=True)
     read_progress(reader, observer, observer_list_ref, observer_reference, title, SHORT_NOTE)
     require(len(peers.put_requests) == before and peers.members[path] == member,
             "the withdrawn request reached the provider write boundary or changed the task")
