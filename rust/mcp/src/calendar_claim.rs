@@ -16,7 +16,10 @@ use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use ring::{hmac, rand};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde::Deserialize;
-use tokio::sync::Notify;
+use tokio::{
+    sync::Notify,
+    time::{Instant, timeout_at},
+};
 
 use crate::{
     private_storage::{CalendarReadMarker, Database, DatabaseFile, LOCK_WAIT, Unavailable},
@@ -63,12 +66,12 @@ pub(crate) enum CalendarOperation {
 }
 
 /// One exclusive DAV observation for this creation. No SQLite or mutex
-/// guard is held over I/O. Drop clears an ordinary read or cancellation.
-pub(crate) struct CalendarRead<'a> {
+/// guard is held over I/O. Drop clears the marker unless access was blocked.
+pub(crate) struct CalendarObservationGuard<'a> {
     claim: &'a CalendarClaim,
 }
 
-impl CalendarRead<'_> {
+impl CalendarObservationGuard<'_> {
     pub(crate) fn block(&self) {
         if let Ok(mut state) = self.claim.observation.lock() {
             *state = Observation::Blocked;
@@ -94,7 +97,7 @@ impl CalendarRead<'_> {
     }
 }
 
-impl Drop for CalendarRead<'_> {
+impl Drop for CalendarObservationGuard<'_> {
     fn drop(&mut self) {
         let Ok(mut state) = self.claim.observation.lock() else {
             return;
@@ -235,18 +238,18 @@ impl CalendarClaim {
         self.policy_current.as_ref().is_none_or(|current| current())
     }
 
-    pub(crate) fn begin_read(&self) -> Option<CalendarRead<'_>> {
+    pub(crate) fn begin_read(&self) -> Option<CalendarObservationGuard<'_>> {
         self.try_observe(CalendarOperation::Read)
     }
 
-    pub(crate) fn begin_write(&self) -> Option<CalendarRead<'_>> {
+    pub(crate) fn begin_write(&self) -> Option<CalendarObservationGuard<'_>> {
         self.try_observe(CalendarOperation::Write)
     }
 
     pub(crate) async fn begin_task_read(
         &self,
         current: impl Fn() -> bool,
-    ) -> Option<CalendarRead<'_>> {
+    ) -> Option<CalendarObservationGuard<'_>> {
         self.wait_for_observation(CalendarOperation::Read, current)
             .await
     }
@@ -258,7 +261,8 @@ impl CalendarClaim {
         &self,
         operation: CalendarOperation,
         current: impl Fn() -> bool,
-    ) -> Option<CalendarRead<'_>> {
+    ) -> Option<CalendarObservationGuard<'_>> {
+        let deadline = Instant::now() + Duration::from_secs(15);
         let wait = async {
             loop {
                 // Register before inspecting the state so Drop cannot race the wait.
@@ -268,6 +272,11 @@ impl CalendarClaim {
                 }
                 {
                     let mut state = self.observation.lock().ok()?;
+                    // Both the wake-up and timer can be ready on a late poll.
+                    // Check the admission deadline while we hold the slot.
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
                     match *state {
                         Observation::Idle => return self.mark_observation(&mut state, operation),
                         Observation::Active {
@@ -284,12 +293,12 @@ impl CalendarClaim {
                 changed.await;
             }
         };
-        crate::request_budget::cancel_read(tokio::time::timeout(Duration::from_secs(15), wait))
+        crate::request_budget::cancel_read(timeout_at(deadline, wait))
             .await?
             .ok()?
     }
 
-    fn try_observe(&self, operation: CalendarOperation) -> Option<CalendarRead<'_>> {
+    fn try_observe(&self, operation: CalendarOperation) -> Option<CalendarObservationGuard<'_>> {
         if !self.policy_is_current() {
             return None;
         }
@@ -304,13 +313,13 @@ impl CalendarClaim {
         &self,
         state: &mut Observation,
         operation: CalendarOperation,
-    ) -> Option<CalendarRead<'_>> {
+    ) -> Option<CalendarObservationGuard<'_>> {
         let marker = self.anchor.start_read(&self.operation).ok()?;
         *state = Observation::Active {
             marker: Arc::new(marker),
             operation,
         };
-        Some(CalendarRead { claim: self })
+        Some(CalendarObservationGuard { claim: self })
     }
 
     fn persist_retirement(&self) -> Result<(), Unavailable> {

@@ -6,7 +6,7 @@ use super::{Decision, DraftSource, StoredSession, TaskIdentity, tasks::TaskRight
 use crate::{
     caldav::{CalDavAccount, DiscoveryPolicy},
     calendar_claim::{
-        CalendarClaim, CalendarOperation, CalendarRead, attempts::Attempts,
+        CalendarClaim, CalendarObservationGuard, CalendarOperation, attempts::Attempts,
         setup::ExistingAuthority,
     },
     discovery::{InventoryAccess, ToolSet},
@@ -45,7 +45,7 @@ pub(crate) enum CalendarAuthority<'a> {
 }
 
 pub(super) enum CalendarObservation<'a> {
-    Anchored(CalendarRead<'a>),
+    Anchored(CalendarObservationGuard<'a>),
     Unclaimed,
 }
 

@@ -21,7 +21,7 @@ use tokio::runtime::Handle;
 use super::{CalendarSource, Decision, StoredSearch, StoredSession};
 use crate::{
     caldav::{ManagedTask, TaskRead, VerifiedInventory},
-    calendar_claim::{CalendarRead, tasks::Notes},
+    calendar_claim::{CalendarObservationGuard, tasks::Notes},
     calendar_membership::Component,
     mail_page::PageCall,
     protocol::Revision,
@@ -120,7 +120,7 @@ struct TaskSession<'a> {
     source: &'a CalendarSource<'a>,
     claim: &'a crate::calendar_claim::CalendarClaim,
     identity: &'a TaskIdentity,
-    observation: RefCell<Option<CalendarRead<'a>>>,
+    observation: RefCell<Option<CalendarObservationGuard<'a>>>,
     inventory: RefCell<Option<VerifiedInventory>>,
     revisions: RefCell<Vec<(String, String)>>,
     unresolved: RefCell<Vec<Claim>>,

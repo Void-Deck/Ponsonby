@@ -23,7 +23,7 @@ import account_calendar as calendar
 from account_calendar_peers import CalendarWriterPeers
 import event_trial as trial
 import live_events as live
-from live_reminders import ACTION, require_discovery, subscription
+from live_reminders import ACTION, acknowledge_reminder, require_discovery, subscription
 import mailbox_consent as mail
 from mailbox_peers import BOB
 import protocol
@@ -39,6 +39,8 @@ CHANGING = "Fictional telescope workshop"
 REVISED = "Fictional revised telescope workshop"
 BARRIER_SECONDS = 4
 RESPONSE_OBSERVATION_SECONDS = 1
+REMINDER_DELAY_SECONDS = 20
+REFUSED_READ = "dav-fixture-read-unavailable"
 
 
 class ReminderWritePeers(CalendarWriterPeers):
@@ -46,8 +48,10 @@ class ReminderWritePeers(CalendarWriterPeers):
         super().__init__(context)
         self.read_lock = Lock()
         self.next_read = None
+        self.dav_requests = 0
         self.delete_requests = []
         self.lose_delete_response = None
+        self.fail_calendar_reads = False
 
     def accept(self, listener, name, protocol, stop):
         if name != "https":
@@ -59,6 +63,11 @@ class ReminderWritePeers(CalendarWriterPeers):
             futures = [workers.submit(accept_connection, listener, name, protocol, stop) for _ in range(3)]
             for future in futures:
                 future.result()
+
+    def dav(self, tls, line, stream):
+        with self.read_lock:
+            self.dav_requests += 1
+        super().dav(tls, line, stream)
 
     @contextmanager
     def hold_next_calendar_read(self):
@@ -77,6 +86,9 @@ class ReminderWritePeers(CalendarWriterPeers):
     def respond(self, tls, method, path, headers, query, address):
         if (address == self.managed_address and path == self.created and headers.get("depth") == "1"
                 and method in {"PROPFIND", "REPORT"}):
+            if self.fail_calendar_reads:
+                self.refuse_read(tls, address)
+                return
             with self.read_lock:
                 held, self.next_read = self.next_read, None
                 if held is not None:
@@ -89,6 +101,10 @@ class ReminderWritePeers(CalendarWriterPeers):
         super().respond(tls, method, path, headers, query, address)
 
     def respond_member(self, tls, method, path, headers, body, address):
+        if (self.fail_calendar_reads and method in {"GET", "HEAD"} and address == self.managed_address
+                and path in self.members):
+            self.refuse_read(tls, address)
+            return
         if method == "DELETE":
             match = headers.get("if-match")
             self.delete_requests.append((path, match))
@@ -106,6 +122,10 @@ class ReminderWritePeers(CalendarWriterPeers):
                 self.events.append(("dav-delete-unknown-VEVENT", address))
                 return
         super().respond_member(tls, method, path, headers, body, address)
+
+    def refuse_read(self, tls, address):
+        self.events.append((REFUSED_READ, address))
+        self.empty(tls, "503 Service Unavailable")
 
     def member_path(self, title):
         summary = f"SUMMARY:{title}".encode("ascii")
@@ -177,6 +197,62 @@ def search(reader, session, title, window):
     return events
 
 
+def check_provider_read_failure(reader, session, saved):
+    peers = reader.peers
+    start = len(peers.events)
+    peers.fail_calendar_reads = True
+    try:
+        outcome = call(reader, session, GET, {"reference": saved["reference"]})
+    finally:
+        peers.fail_calendar_reads = False
+    require((REFUSED_READ, peers.managed_address) in peers.checked_events(start),
+            "the provider failure control did not reach the approved synthetic DAV calendar")
+    require(outcome == {"status": "unavailable"}, "a temporary provider failure did not report sanitized unavailability")
+    check_open(reader, session, saved, TARGET, "opening after the provider recovered")
+
+
+def check_limited_approval(reader, saved):
+    with patch.object(mail, "SCOPE", INTERACTIVE):
+        _, review, _ = calendar.prepare(reader, BOB)
+    require(calendar.checkbox_offered(review.controls, "calendarAvailability"),
+            "the same managed calendar did not offer availability")
+    choice = review.controls.choice_for("Ponsonby")
+    with patch.object(protocol, "SCOPE", INTERACTIVE):
+        limited = calendar.grant(reader, BOB, review, choice, {"calendarAvailability": "on", "renew": "on"})
+    tools = reader.rpc(limited.access, "tools/list").get("tools")
+    require(isinstance(tools, list), "the limited approval did not return a tool list")
+    names = {entry.get("name") for entry in tools}
+    require(calendar.AVAILABILITY in names and GET not in names,
+            "the limited approval did not separate availability from appointment details")
+
+    before = reader.peers.dav_requests
+    reader.denied_call(limited, GET, {"reference": saved["reference"]}, unavailable_status=True)
+    require(reader.peers.dav_requests == before, "the denied appointment read reached the synthetic DAV provider")
+    print("PASS availability-only approval refused the saved reference before contacting DAV", flush=True)
+
+
+def check_search_window(reader, session, saved, bounds):
+    matches = search(reader, session, TARGET, bounds)
+    require(len(matches) == 1, "the unchanged appointment did not appear exactly once in the search window")
+    found = calendar.item_revision(matches[0], TARGET)
+    require(found["revision"] == saved["revision"], "search changed the unchanged appointment revision")
+    check_open(reader, session, found, TARGET, "opening a search reference")
+
+
+def acknowledge_target_reminder(listener, parameters, receipt, due, start):
+    with live.next_notify(listener, parameters) as (connection, frame):
+        notice = frame["notice"]
+        require(frame["subscription"] == receipt["id"] and isinstance(notice, dict)
+                and notice.get("kind") == parameters["name"], "the target reminder did not reach its subscription")
+        require(notice.get("occurred_ms") == int(due.timestamp()) * 1000,
+                "the callback did not belong to the target appointment's due time")
+        require(due <= datetime.now(UTC) < start, "the reminder arrived outside its eligible window")
+        reference = notice.get("reference")
+        require(isinstance(reference, str) and reference, "the callback did not carry an appointment reference")
+        acknowledge_reminder(connection)
+        return reference
+
+
 def check_lost_response(reader, session, peers, saved, window):
     path = peers.member_path(CHANGING)
     original = peers.members[path]
@@ -225,41 +301,52 @@ def exercise(stage, work):
         client = trial.TrialClient(reader, session, session)
         require_discovery(client, session, offered=True)
 
-        start = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=1)
+        later = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=1)
+        later_end = later + timedelta(minutes=20)
+        later_times = window(later, later_end)
+        later_search = window(later - timedelta(minutes=5), later_end + timedelta(minutes=5))
+        control = save(reader, session, CONTROL, later_times)
+        changing = save(reader, session, CHANGING, later_times)
+
+        due = datetime.now(UTC).replace(microsecond=0) + timedelta(seconds=REMINDER_DELAY_SECONDS)
+        start = due + timedelta(minutes=parameters["arguments"]["minutesBefore"])
         end = start + timedelta(minutes=20)
-        times = window(start, end)
         windows = (window(start - timedelta(minutes=5), end + timedelta(minutes=5)),
                    window(start - timedelta(minutes=15), end + timedelta(minutes=30)))
-        saved = save(reader, session, TARGET, times)
-        control = save(reader, session, CONTROL, times)
-        changing = save(reader, session, CHANGING, times)
+        saved = save(reader, session, TARGET, window(start, end))
         target_path = peers.member_path(TARGET)
         target_etag = peers.members[target_path].etag
         control_path = peers.member_path(CONTROL)
         original_control = peers.members[control_path]
         check_open(reader, session, saved, TARGET, "opening before subscription")
+        check_provider_read_failure(reader, session, saved)
 
         for bounds in windows:
-            matches = search(reader, session, TARGET, bounds)
-            require(len(matches) == 1, "the unchanged appointment did not appear exactly once in each search window")
-            found = calendar.item_revision(matches[0], TARGET)
-            require(found["revision"] == saved["revision"], "search window changed the unchanged appointment revision")
-            check_open(reader, session, found, TARGET, "opening a search reference")
+            check_search_window(reader, session, saved, bounds)
 
-        live.subscribe(client, worker, listener, session, parameters)
+        receipt = live.subscribe(client, worker, listener, session, parameters)
+        require(datetime.now(UTC) < due, "subscription setup missed the target appointment's due time")
         check_open(reader, session, saved, TARGET, "opening during a reminder read", during_reminder=True)
+
+        listener.settimeout(REMINDER_DELAY_SECONDS + 2 * live.POLL_WINDOW)
+        reminder = acknowledge_target_reminder(listener, parameters, receipt, due, start)
+        check_open(reader, session, {**saved, "reference": reminder}, TARGET, "opening the delivered reminder")
+        check_open(reader, session, saved, TARGET, "opening the saved reference after reminder delivery")
+        check_search_window(reader, session, saved, windows[1])
         outcome = call_during_reminder(reader, session, DELETE, saved)
         require(outcome.get("status") == "deleted", "the unchanged appointment was not deleted during a reminder read")
 
         require(peers.delete_requests == [(target_path, target_etag)] and target_path not in peers.members,
                 "foreground deletion did not make exactly one conditional write to the intended appointment")
+        trial.no_callback(listener, "the acknowledged target and later appointments")
         live.unsubscribe(client, session, parameters)
         require(search(reader, session, TARGET, windows[0]) == [], "the deleted appointment reappeared in search")
         check_open(reader, session, control, CONTROL, "opening the unaffected appointment")
-        print("PASS the original saved reference opens and deletes across overlapping reminder reads", flush=True)
+        print("PASS the original saved reference opens, searches and deletes across reminder delivery", flush=True)
 
-        check_lost_response(reader, session, peers, changing, windows[0])
+        check_lost_response(reader, session, peers, changing, later_search)
         require(peers.members == {control_path: original_control}, "deletion affected another calendar member")
+        check_limited_approval(reader, control)
         peers.checked_events(0)
 
 

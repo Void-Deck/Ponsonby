@@ -145,9 +145,11 @@ and after a change to the calendar time zone. The reminder journey changes
 an appointment while delivery is pending. It checks restart, rescheduling,
 recurrence, opening a renamed appointment and withdrawal.
 The overlap journey holds a background calendar read while the client
-opens or deletes an appointment. It checks the saved revision, conditional
-deletion, an intervening edit and a lost response after the provider
-commits a deletion. Only the original operation may issue a delete.
+opens or deletes an appointment. It checks the saved revision before and
+after reminder delivery, an intervening edit and a lost response after
+the provider commits a deletion. Only the original operation may issue a
+delete. The peer also distinguishes a temporary provider error from a
+denied request that must stop before any calendar traffic.
 These journeys replace the external sender with a local socket peer.
 The sender has separate signature and delivery tests. To check wake-up
 in a hosted client, follow [the live guide](../../deploy/notifications.md).
