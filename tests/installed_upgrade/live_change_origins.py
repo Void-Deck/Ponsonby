@@ -35,8 +35,9 @@ from renewable_access import INTERACTIVE
 
 ORIGIN = "fictional-observatory-conversation"
 PEER = "fictional-sundial-conversation"
-ROLES = ("metadata", "paired", "other", "legacy")
-OTHER_ROLES = ("other", "legacy")
+ROLES = ("metadata", "paired", "other", "conflicting", "legacy")
+ORIGIN_RECIPIENTS = ("other", "conflicting", "legacy")
+PEER_RECIPIENTS = ("metadata", "paired", "conflicting", "legacy")
 FEEDS = {"task": changes.TASK, "event": changes.APPOINTMENT}
 COMPONENTS = {"task": "VTODO", "event": "VEVENT"}
 TIMES = {"start": "2030-07-02T14:00:00Z", "end": "2030-07-02T15:00:00Z"}
@@ -149,25 +150,35 @@ def reject_pairing(client, session, listener, origin, label, *, hint=None):
     require(not select([listener], [], [], 0)[0], f"{label} began a webhook challenge")
 
 
+def renew(client, session, listener, request, receipt, label):
+    renewed = trial.result(client.rpc(session, "events/subscribe", request), label)
+    require(renewed.get("id") == receipt["id"], f"{label} changed the subscription ID")
+    require(not select([listener], [], [], 0)[0], f"{label} began another webhook challenge")
+
+
 def subscribe(client, worker, listener, session, tag):
     subscriptions = {}
     for item, feed in FEEDS.items():
         for role in ROLES:
-            request = changes.parameters(feed, f"{item}-{role}")
-            if role == "metadata":
+            callback = "shared" if role in {"paired", "other"} else role
+            request = changes.parameters(feed, f"{item}-{callback}")
+            if role in {"metadata", "conflicting"}:
                 request["_meta"] = {"openai/session": ORIGIN}
             elif role == "paired":
                 request["arguments"]["origin"] = tag
             elif role == "other":
                 request["_meta"] = {"openai/session": PEER}
             receipt = events.subscribe(client, worker, listener, session, request)
+            require(receipt["id"] not in subscriptions, "distinct webhook registrations shared one receipt")
             if role == "paired":
-                renewal = {**request, "arguments": {}}
-                renewed = trial.result(client.rpc(session, "events/subscribe", renewal), "unhinted paired renewal")
-                require(renewed.get("id") == receipt["id"], "unhinted renewal changed the paired subscription ID")
-                require(not select([listener], [], [], 0)[0], "unhinted renewal began another webhook challenge")
-                request, receipt = renewal, renewed
-            require(receipt["id"] not in subscriptions, "two webhook registrations shared one receipt")
+                renew(client, session, listener, request, receipt, "repeated explicit origin")
+            elif role == "metadata":
+                unhinted = {key: value for key, value in request.items() if key != "_meta"}
+                renew(client, session, listener, unhinted, receipt, "metadata-free renewal")
+            elif role == "conflicting":
+                conflicting = {**request, "_meta": {"openai/session": PEER}}
+                renew(client, session, listener, conflicting, receipt, "conflicting metadata renewal")
+                renew(client, session, listener, request, receipt, "repeated original metadata")
             subscriptions[receipt["id"]] = Subscription(item, role, request, receipt)
     return subscriptions
 
@@ -271,14 +282,14 @@ def exercise_feeds(reader, listener, client, session, subscriptions, list_ref, t
 
     advance_controls(1)
     created = create(client, session, list_ref, TARGET, hint=ORIGIN)
-    observe("same-conversation creation", "added", roles=OTHER_ROLES, titles=TARGET)
+    observe("same-conversation creation", "added", roles=ORIGIN_RECIPIENTS, titles=TARGET)
     # The next provider revision must reach the originating webhooks too.
     advance_controls(2)
 
     first_edit = {**TARGET, "event": "Fictional revised compass workshop"}
     edit(client, session, list_ref, created, TARGET, subject=first_edit["event"],
          progress="Fictional compasses checked", hint=ORIGIN)
-    observe("same-conversation edit", "revised", roles=OTHER_ROLES, titles=first_edit,
+    observe("same-conversation edit", "revised", roles=ORIGIN_RECIPIENTS, titles=first_edit,
             progress="Fictional compasses checked", appointment_fields=["title"])
     advance_controls(3)
 
@@ -293,13 +304,24 @@ def exercise_feeds(reader, listener, client, session, subscriptions, list_ref, t
     last_notices, _ = observe("write without conversation metadata", "revised", titles=unsigned_edit,
                               progress="Fictional sextants checked", appointment_fields=["title"])
 
+    peer_edit = {**EXTERNAL, "event": "Fictional evening sextant workshop"}
+    current = edit(client, session, list_ref, current, EXTERNAL, subject=peer_edit["event"],
+                   progress="Fictional sextants packed", hint=PEER)
+    peer_notices, _ = observe("the other conversation's edit on the shared callback", "revised",
+                              roles=PEER_RECIPIENTS, titles=peer_edit, progress="Fictional sextants packed",
+                              appointment_fields=["title"])
+    last_notices.update(peer_notices)
+    advance_controls(4)
+
     task = tool(client, session, "delete_task", {"listRef": list_ref, **current["task"]}, hint=ORIGIN)
     event = tool(client, session, "delete_calendar_event", current["event"], hint=ORIGIN)
     require(task == event == {"status": "deleted"}, "fixture deletion was not confirmed")
-    observe("same-conversation deletion", "noLongerListed", roles=OTHER_ROLES, previous=last_notices)
-    control_notices, control_items = advance_controls(4)
+    observe("same-conversation deletion", "noLongerListed", roles=ORIGIN_RECIPIENTS, previous=last_notices)
+    control_notices, control_items = advance_controls(5)
     print("PASS matching metadata and paired webhooks stay quiet for confirmed creates, edits and deletes", flush=True)
     print("PASS different and legacy conversations receive changes, and SOGo and unidentified writes reach all",
+          flush=True)
+    print("PASS distinct origins share a callback and conflicting metadata stays unsuppressed after renewal",
           flush=True)
 
     path = peers.path_for_title(control["event"])

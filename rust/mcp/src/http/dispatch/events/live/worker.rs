@@ -211,10 +211,13 @@ impl Job<'_> {
                 let mut socket = self.reader.prepare_delivery(self.id, self.sub, pending)?;
                 // The callback may have taken time to prepare. Check the actual
                 // occurrence again before releasing the final authorization.
+                // Retain comparisons from the final read only on positive
+                // acknowledgment. A retry must keep its original payload.
+                let mut settlement = pending.clone();
                 let due = match self.sub.filter {
                     Filter::Inbox => None,
                     Filter::TaskChanges | Filter::AppointmentChanges => {
-                        if !self.revalidate_change(search, pending)? {
+                        if !self.revalidate_change(search, &mut settlement)? {
                             return Some(());
                         }
                         None
@@ -260,7 +263,7 @@ impl Job<'_> {
                     false,
                 )?;
                 match sender::outcome(&mut socket) {
-                    Some(b'+') => self.discard(pending, Some(attempt)),
+                    Some(b'+') => self.discard(&settlement, Some(attempt)),
                     Some(b'-') => self.terminate(),
                     _ => Some(()),
                 }

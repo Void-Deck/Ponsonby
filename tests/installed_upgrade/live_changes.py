@@ -41,6 +41,7 @@ TASK_OPT_IN = "notifyTaskChanges"
 APPOINTMENT_OPT_IN = "notifyAppointmentChanges"
 CHANGE_KINDS = {"added", "revised", "noLongerListed"}
 APPOINTMENT_FIELDS = {"title", "start", "end", "allDay", "location"}
+OMIT_LEGACY_FIELDS = object()
 POLL_DEADLINE = 65
 QUIET_GRACE = 2
 DETAILS = {"calendarDetails": "on"}
@@ -242,12 +243,13 @@ def change_notice(frame, request, receipt, change, private, *, fields=None):
     required = {"kind", "event_id", "occurred_ms", "reference", "change"}
     is_appointment_revision = request["name"] == APPOINTMENT and change == "revised"
     require(is_appointment_revision == (fields is not None),
-            "only appointment revisions require an expected list of changed fields")
-    if is_appointment_revision:
+            "appointment revisions require an exact field list or an explicit legacy omission")
+    expects_fields = is_appointment_revision and fields is not OMIT_LEGACY_FIELDS
+    if expects_fields:
         required.add("changed_fields")
     require(isinstance(notice, dict) and set(notice) == required,
             "change notice omitted a required field or exposed additional data")
-    if is_appointment_revision:
+    if expects_fields:
         require(notice["changed_fields"] == fields,
                 "appointment notice did not list exactly the changed visible fields in order")
     require(notice["kind"] == request["name"] and notice["change"] == change,

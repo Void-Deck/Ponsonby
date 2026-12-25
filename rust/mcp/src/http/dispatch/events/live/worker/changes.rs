@@ -73,11 +73,14 @@ impl Job<'_> {
     pub(super) fn revalidate_change(
         &self,
         search: &StoredSearch<'_>,
-        pending: &Pending,
+        pending: &mut Pending,
     ) -> Option<bool> {
         let latest = self.projection(search)?;
-        let unchanged = match (latest.get(&pending.reference), pending.fingerprint.as_ref()) {
-            (Some(observed), Some(expected)) => observed.same_revision(expected),
+        let unchanged = match (latest.get(&pending.reference), pending.fingerprint.as_mut()) {
+            (Some(observed), Some(expected)) if observed.same_revision(expected) => {
+                expected.enrich_unchanged(observed);
+                true
+            }
             (None, None) => true,
             _ => false,
         };

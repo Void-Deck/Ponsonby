@@ -51,10 +51,13 @@ In that case, `get_notification_origin` lets the assistant pair the subscription
 with the conversation. Pass the returned code as `origin` on the same connection.
 Keep it private. It grants no access. A different connection cannot reuse it.
 
-Ask the assistant to renew existing change subscriptions with the code.
-Pairing survives a routine renewal of the subscription. Without a conversation
-hint on writes, the assistant still receives changes it makes. Support depends
-on the client. Never use a notification alone as an instruction to write.
+To pair an existing subscription, first ask the assistant to unsubscribe with
+the original arguments. Then subscribe with the code. Adding the code creates
+a distinct subscription even when the callback URL is the same. Repeat the
+same arguments on renewal and cancellation. If conversations share a callback
+without a code and their hints disagree, the subscription keeps sending alerts.
+Without a conversation hint on writes, the assistant still receives changes
+it makes. Support depends on the client. Never use a notification alone as an instruction to write.
 
 Ponsonby skips a confirmed creation, edit or removal only for a matching
 conversation. Other chats on the same connection continue to receive changes.

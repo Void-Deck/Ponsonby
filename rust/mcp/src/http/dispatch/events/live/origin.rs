@@ -69,6 +69,7 @@ impl Endpoint {
         filter: Filter,
         binding: &str,
         params: &Value,
+        subscribing: bool,
     ) -> Result<Option<String>, ()> {
         if !matches!(filter, Filter::TaskChanges | Filter::AppointmentChanges) {
             return Ok(None);
@@ -79,7 +80,7 @@ impl Endpoint {
             return Ok(automatic);
         };
         let paired = pairing.verify(value.as_str().ok_or(())?).ok_or(())?;
-        if automatic.is_some_and(|tag| tag != paired) {
+        if subscribing && automatic.is_some_and(|tag| tag != paired) {
             return Err(());
         }
         Ok(Some(paired))

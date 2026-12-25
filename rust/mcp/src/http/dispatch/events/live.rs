@@ -120,8 +120,20 @@ impl Filter {
         }
     }
 
-    fn id(self, binding: &str, url: &str, key: &[u8; 32]) -> String {
-        let input = json!(["ponsonby/events/v1", binding, url, self.kind(), self]);
+    fn id(self, binding: &str, url: &str, pairing: Option<&str>, key: &[u8; 32]) -> String {
+        // Keep the original identity for subscriptions with no origin argument.
+        // Transport metadata is never part of the subscription arguments.
+        let input = match pairing {
+            Some(tag) => json!([
+                "ponsonby/paired-events/v1",
+                binding,
+                url,
+                self.kind(),
+                self,
+                tag
+            ]),
+            None => json!(["ponsonby/events/v1", binding, url, self.kind(), self]),
+        };
         let key = hmac::Key::new(hmac::HMAC_SHA256, key);
         BASE64_URL_SAFE_NO_PAD.encode(hmac::sign(&key, input.to_string().as_bytes()))
     }
@@ -246,7 +258,15 @@ impl Endpoint {
         let Some(binding) = filter.authorized(search) else {
             return unavailable();
         };
-        let id = filter.id(&binding, url, &self.config.reference_key);
+        let Ok(origin) =
+            self.subscription_origin(filter, &binding, params, method == "events/subscribe")
+        else {
+            return invalid();
+        };
+        let pairing = origin
+            .as_deref()
+            .filter(|_| params["arguments"].get("origin").is_some());
+        let id = filter.id(&binding, url, pairing, &self.config.reference_key);
         if method == "events/unsubscribe" {
             if !only(params, &["name", "arguments", "delivery", "_meta"])
                 || !only(delivery, &["mode", "url"])
@@ -293,9 +313,6 @@ impl Endpoint {
         {
             return invalid();
         }
-        let Ok(origin) = self.subscription_origin(filter, &binding, params) else {
-            return invalid();
-        };
         let ttl = match params.get("ttlMs") {
             None | Some(Value::Null) => LIFETIME,
             Some(value) => match value.as_u64() {
@@ -419,8 +436,14 @@ impl Endpoint {
                             if !cached {
                                 current.verified = start;
                             }
-                            if let Some(tag) = origin {
-                                current.origin = Some(tag);
+                            // A callback with no origin argument can be shared. Once
+                            // hints disagree, keep notifications on until cancellation.
+                            if origin
+                                .as_ref()
+                                .is_some_and(|tag| current.origin.as_ref() != Some(tag))
+                                || (origin.is_none() && current.secret != secret)
+                            {
+                                current.origin = None;
                             }
                             if current.secret != secret {
                                 current.secret = secret.into();

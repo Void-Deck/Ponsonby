@@ -19,6 +19,7 @@ import event_trial as trial
 from live_change_peers import ChangePeers, PRIVATE_LOCATION, PRIVATE_NOTE, appointment, collection_for, revise
 import live_changes as changes
 import live_events as live
+from live_reminders import request_release
 import mailbox_consent as mail
 from mailbox_peers import ALICE
 import protocol
@@ -34,7 +35,7 @@ def require_legacy_discovery(client, session):
             "the previous binary did not advertise the legacy appointment payload")
 
 
-def exercise(previous, candidate, work):
+def exercise(previous, candidate, work, *, leave_pending):
     runtime, reader = mail.install_runtime(work, previous, legacy=True, peer_type=ChangePeers)
     activation = runtime.installed(previous, "enable-multi-mailbox")
     require(activation.get("status") == "multi-mailbox-enabled", "could not activate the fictional mailbox")
@@ -49,6 +50,11 @@ def exercise(previous, candidate, work):
     original_title = "Fictional legacy appointment"
     initial = appointment("fixture-legacy-change@example.invalid", "legacy-baseline", original_title)
     peers.members[path] = initial
+    first_title = "Fictional appointment revised across upgrade"
+    first = revise(initial, "first-upgrade-revision", before=original_title, after=first_title)
+    private = (ALICE.address, ALICE.password, trial.SECRET, initial.uid, path,
+               PRIVATE_LOCATION, PRIVATE_NOTE, original_title, first_title)
+    pending = None
     parameters = changes.parameters(changes.APPOINTMENT, "legacy-upgrade")
     with (peers.serve(runtime.relay), live.notify_peer(directory) as listener, ThreadPoolExecutor(1) as worker,
           patch.dict(os.environ, {trial.TRIAL_ENV: str(directory)})):
@@ -66,17 +72,23 @@ def exercise(previous, candidate, work):
             changes.wait_for_reads(peers, listener, since, {
                 ("changes-inventory", ALICE.address), ("changes-report-VEVENT", ALICE.address),
             }, "quiet legacy appointment baseline")
+            if leave_pending:
+                peers.members[path] = first
+                with changes.next_change(listener, parameters, receipt, "revised", private,
+                                         fields=changes.OMIT_LEGACY_FIELDS) as (connection, pending):
+                    require(request_release(connection) == b"+", "the previous reader withheld a live revision")
+                    # Close after release so the previous reader never receives the acknowledgment.
 
-        first_title = "Fictional appointment revised across upgrade"
-        first = revise(initial, "first-candidate-revision", before=original_title, after=first_title)
-        peers.members[path] = first
-        private = (ALICE.address, ALICE.password, trial.SECRET, initial.uid, path,
-                   PRIVATE_LOCATION, PRIVATE_NOTE, original_title, first_title)
+        if not leave_pending:
+            peers.members[path] = first
         with runtime.listening(candidate):
             changes.require_discovery(client, session, {changes.APPOINTMENT})
-            legacy = changes.receive_change(listener, parameters, receipt, "revised", private)
-            changes.open_change(reader, session, legacy, first_title)
-
+            legacy = changes.receive_change(listener, parameters, receipt, "revised", private,
+                                            fields=changes.OMIT_LEGACY_FIELDS)
+            if leave_pending:
+                require(legacy == pending, "the upgrade changed an unacknowledged legacy revision")
+            else:
+                changes.open_change(reader, session, legacy, first_title)
             next_title = "Fictional appointment revised after upgrade"
             peers.members[path] = revise(first, "next-candidate-revision", before=first_title, after=next_title)
             compared = changes.receive_change(listener, parameters, receipt, "revised", (*private, next_title),
@@ -85,8 +97,11 @@ def exercise(previous, candidate, work):
                     "the restored subscription lost the original reference or reused a revision event ID")
             changes.open_change(reader, session, compared, next_title)
             peers.checked_events(0)
-    print("PASS legacy appointment baseline omitted unknown fields, then supplied an acknowledged comparison",
-          flush=True)
+    if leave_pending:
+        print("PASS the upgrade retried the pending legacy revision unchanged and compared the next edit", flush=True)
+    else:
+        print("PASS legacy appointment baseline omitted unknown fields, then supplied an acknowledged comparison",
+              flush=True)
 
 
 def main():
@@ -102,8 +117,11 @@ def main():
         parser.error("--scratch-root must be an existing canonical absolute directory")
     os.umask(0o077)
     try:
-        with TemporaryDirectory(prefix="pnchgu-", dir=scratch) as work:
-            exercise(mail.binary_path(options.previous), mail.binary_path(options.candidate), Path(work))
+        previous = mail.binary_path(options.previous)
+        candidate = mail.binary_path(options.candidate)
+        for leave_pending in (False, True):
+            with TemporaryDirectory(prefix="pnchgu-", dir=scratch) as work:
+                exercise(previous, candidate, Path(work), leave_pending=leave_pending)
     except RehearsalError as failure:
         print(f"Installed appointment change upgrade failed: {failure}", file=sys.stderr)
         return 1
