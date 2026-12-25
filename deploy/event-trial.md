@@ -77,9 +77,10 @@ The client displays a 32-character trial code. The service permits one
 trial at a time for up to 20 minutes. A second client cannot replace it.
 Use Ctrl-C to cancel before confirming. If you lose terminal access,
 stop the service to cancel an outstanding trial. No pending trial resumes
-after a restart. Discovery requires both a private trial socket and
-the sender’s exclusive lock on its directory. A crash releases the lock
-even if the socket file remains.
+after a restart. Discovery requires a private socket and
+two live locks, one for the service and one for the active trial. A crash
+releases both locks. Restarting the service removes stale trial files
+without advertising a subscription.
 
 ## Check the existing connection
 

@@ -5,6 +5,7 @@
 from argparse import ArgumentParser
 from contextlib import contextmanager
 import errno
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -52,6 +53,49 @@ def secure_socket(path):
 
 def is_absent(path):
     return not os.path.lexists(path)
+
+
+def secure_marker(path):
+    info = path.lstat()
+    require(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700,
+            "active marker is not a private directory")
+    require(info.st_uid == os.geteuid(), "active marker has the wrong owner")
+    require(not any(path.iterdir()), "active marker contains unexpected entries")
+    return info
+
+
+def require_directory_lock(path, *, held):
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            locked = True
+        else:
+            locked = False
+        require(locked == held, f"{path.name} directory lock state was incorrect")
+    finally:
+        os.close(descriptor)
+
+
+def await_active_trial(event_path, active_path):
+    await_state(lambda: not is_absent(event_path) and not is_absent(active_path),
+                "active trial did not expose both its socket and discovery marker")
+    socket_identity = secure_socket(event_path)
+    marker_identity = secure_marker(active_path)
+    require_directory_lock(active_path, held=True)
+    require_directory_lock(active_path.parent, held=True)
+    return socket_identity, marker_identity
+
+
+def leave_interrupted_bind(event_path):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as interrupted:
+        interrupted.bind(str(event_path))
+        event_path.chmod(0o755)
+    info = event_path.lstat()
+    require(stat.S_ISSOCK(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o755
+            and info.st_uid == os.geteuid() and info.st_nlink == 1,
+            "interrupted bind fixture did not leave an owned singleton socket before chmod")
 
 
 def require_private_output(output, codes=()):
@@ -253,47 +297,55 @@ def exercise(stage, work):
         directory.mkdir(mode=0o700)
     control_path = control / "control.sock"
     event_path = shared / "event.sock"
+    active_path = shared / "active"
     serve = [stage, "event-delivery", shared, control]
     health = [stage, "event-health", control]
     trial = [stage, "event-trial", "--service", control]
     require_refusal(health, "health before the daemon starts")
     check_directory_refusals(serve, health, shared, control, work)
+    leave_interrupted_bind(event_path)
+    require(is_absent(active_path), "interrupted bind fixture created an active marker")
     isolated = dict(stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     with process(serve, **isolated) as daemon:
         await_ready(daemon, health, control_path)
-        require(is_absent(event_path), "idle service exposed the event socket")
+        require(is_absent(event_path), "startup did not remove the interrupted bind socket")
+        require(is_absent(active_path), "idle service exposed an active marker")
+        require_directory_lock(shared, held=True)
         require_unresponsive_refusal(daemon, health, control_path)
         control_identity = secure_socket(control_path)
         require_refusal(serve, "second daemon with the same socket directories")
         require(secure_socket(control_path).st_ino == control_identity.st_ino,
                 "competing daemon replaced the live control socket")
         require_nonterminal_refusals(trial)
-        require(is_absent(event_path), "a refused nonterminal invocation armed the event socket")
+        require(is_absent(event_path) and is_absent(active_path), "a refused nonterminal invocation armed a trial")
 
         with terminal_client(trial) as (first, terminal_output):
             first_code = await_trial_code(terminal_output)
-            await_state(lambda: not is_absent(event_path), "active trial never exposed the event socket")
-            event_identity = secure_socket(event_path)
+            event_identity, marker_identity = await_active_trial(event_path, active_path)
             require_healthy(health, (first_code,))
             wrong_code = reject_fictional_offer(event_path, first_code)
             require_busy_refusal(trial, first_code)
             require(first.poll() is None, "a refused offer or competing client ended the active trial")
             require(secure_socket(event_path).st_ino == event_identity.st_ino,
                     "a refused offer or competing client replaced the event socket")
+            require(secure_marker(active_path).st_ino == marker_identity.st_ino,
+                    "a refused offer or competing client replaced the active marker")
+            require_directory_lock(active_path, held=True)
             first.terminate()
             _, stderr = first.communicate(timeout=WAIT_SECONDS)
             require_private_output(stderr, (first_code, wrong_code))
 
-        await_state(lambda: is_absent(event_path), "client exit did not remove the event socket")
+        await_state(lambda: is_absent(event_path) and is_absent(active_path),
+                    "client exit did not remove the event socket and active marker")
         require(daemon.poll() is None, "client exit stopped the delivery daemon")
+        require_directory_lock(shared, held=True)
         require_healthy(health, (first_code, wrong_code))
 
         with terminal_client(trial) as (second, terminal_output):
             second_code = await_trial_code(terminal_output)
             require(second_code != first_code, "new trial reused the previous trial code")
-            await_state(lambda: not is_absent(event_path), "second trial did not expose the event socket")
-            secure_socket(event_path)
+            crash_socket, crash_marker = await_active_trial(event_path, active_path)
             daemon.kill()
             stdout, stderr = daemon.communicate(timeout=WAIT_SECONDS)
             require(daemon.returncode == -signal.SIGKILL, "crash fixture did not kill the daemon")
@@ -303,16 +355,19 @@ def exercise(stage, work):
             require_private_output(client_stderr, codes)
 
     secure_socket(control_path)
-    secure_socket(event_path)
+    require(secure_socket(event_path).st_ino == crash_socket.st_ino, "crash did not leave the original event socket")
+    require(secure_marker(active_path).st_ino == crash_marker.st_ino, "crash did not leave the original active marker")
+    require_directory_lock(shared, held=False)
+    require_directory_lock(active_path, held=False)
     require_refusal(health, "health with only a stale control socket", codes=codes)
     with process(serve, **isolated) as restarted:
         await_ready(restarted, health, control_path)
-        require(is_absent(event_path), "daemon restart retained or replayed the prior trial")
+        require(is_absent(event_path) and is_absent(active_path), "daemon restart retained or replayed the prior trial")
+        require_directory_lock(shared, held=True)
         with terminal_client(trial) as (third, terminal_output):
             third_code = await_trial_code(terminal_output)
             require(third_code not in (first_code, second_code), "daemon restart reused a prior trial code")
-            await_state(lambda: not is_absent(event_path), "trial after restart did not expose the event socket")
-            secure_socket(event_path)
+            await_active_trial(event_path, active_path)
             codes = (*codes, third_code)
             require_healthy(health, codes)
             restarted.terminate()
@@ -322,7 +377,9 @@ def exercise(stage, work):
             require_private_output(client_stderr, codes)
 
     require(is_absent(event_path), "SIGTERM left the event socket behind")
+    require(is_absent(active_path), "SIGTERM left the active marker behind")
     require(is_absent(control_path), "SIGTERM left the control socket behind")
+    require_directory_lock(shared, held=False)
     require_refusal(health, "health after SIGTERM", codes=codes)
 
 

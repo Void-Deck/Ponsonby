@@ -48,8 +48,10 @@ service `event-delivery` handles the signed callback. An operator starts
 one trial via the service's private control socket. The standalone
 `event-trial DIR` command shares the same delivery and confirmation logic.
 
-From this directory after the release build, exercise the installed reader
-against a fictional local sender with two disposable accounts.
+Run these checks from this directory after the release build.
+The first starts the delivery service and its terminal client with a
+fictional reader. The second tests the installed reader against a
+fictional local sender with two disposable accounts.
 
 ```sh
 python3 -I -B ../tests/installed_upgrade/event_service.py \

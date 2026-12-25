@@ -81,6 +81,7 @@ async fn conduct(
         SocketPath::bind(dir, uid).ok_or("could not prepare the private event trial socket")?;
     let listener =
         UnixListener::from_std(listener).map_err(|_| "could not listen for the reader")?;
+    let _active = service::ActiveTrial::begin(dir, uid)?;
     let mut operator = BufReader::new(operator);
     control::send(&mut operator, "trial", &trial).await?;
 

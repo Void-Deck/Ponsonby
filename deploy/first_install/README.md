@@ -216,3 +216,6 @@ Docker test uses the selected image and fictional data on isolated
 networks. It checks that an unreachable mail server leaves the persistent
 volumes empty. A separate startup check installs a fictional server
 enrollment and runs the local doctor using the isolated networks.
+The suite exercises event delivery on a new install and adds and removes
+it on an existing one. It checks the reader’s network isolation, the socket
+mounts, the original volumes and the unaffected services.

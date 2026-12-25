@@ -118,7 +118,10 @@ def trial_broker(directory):
         endpoint.chmod(0o600)
         listener.listen(8)
         listener.settimeout(5)
-        yield listener
+        active = directory / "active"
+        active.mkdir(mode=0o700)
+        with trial_lock(active):
+            yield listener
 
 
 def no_callback(listener, operation):
@@ -363,21 +366,32 @@ def check_restart(runtime, stage, client, workers, listener):
         no_callback(listener, "restart of armed subscription")
 
 
-def check_stale_discovery(client, session, directory, live_socket):
+def check_stale_discovery(client, session, directory, live_socket, live_marker):
     endpoint = directory / "event.sock"
+    active = directory / "active"
     stale_socket = endpoint.lstat()
+    stale_marker = active.lstat()
     require((stale_socket.st_dev, stale_socket.st_ino) == (live_socket.st_dev, live_socket.st_ino),
             "fictional broker shutdown did not leave the original socket entry")
     require(stat.S_ISSOCK(stale_socket.st_mode) and stat.S_IMODE(stale_socket.st_mode) == 0o600
             and stale_socket.st_uid == os.geteuid(), "stale broker socket lost its private socket metadata")
+    require((stale_marker.st_dev, stale_marker.st_ino) == (live_marker.st_dev, live_marker.st_ino),
+            "fictional broker shutdown did not leave the original active marker")
+    require(stat.S_ISDIR(stale_marker.st_mode) and stat.S_IMODE(stale_marker.st_mode) == 0o700
+            and stale_marker.st_uid == os.geteuid() and not any(active.iterdir()),
+            "stale active marker was not an empty private directory")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
         require(probe.connect_ex(str(endpoint)) == errno.ECONNREFUSED, "stale broker socket still accepted connections")
     try:
-        with trial_lock(directory):
-            pass  # Prove the broker released its lock, then release the probe's lock before discovery.
+        with trial_lock(directory), trial_lock(active):
+            pass  # Release both probes before testing discovery with neither directory locked.
     except BlockingIOError:
-        raise RehearsalError("closed fictional broker still holds the trial directory lock") from None
+        raise RehearsalError("closed fictional broker still holds a trial directory lock") from None
     check_disabled_discovery(client, session)
+    # A recovering daemon can acquire the shared lock before removing the stale marker.
+    for path in (directory, active):
+        with trial_lock(path):
+            check_disabled_discovery(client, session)
 
 
 def inactivity_deadlines(runtime):
@@ -472,8 +486,9 @@ def exercise(stage, work):
                 check_discovery(client, bob)
                 no_callback(listener, "discovery before the broker closes")
                 live_socket = (directory / "event.sock").lstat()
+                live_marker = (directory / "active").lstat()
                 broker.close()
-                check_stale_discovery(client, bob, directory, live_socket)
+                check_stale_discovery(client, bob, directory, live_socket, live_marker)
                 require(reader.peers.checked_events(provider_start) == [] and reader.peers.imap_connections == imap_start,
                         "event trial operations contacted a provider")
                 check_tool_renews_inactivity(runtime, reader, bob)

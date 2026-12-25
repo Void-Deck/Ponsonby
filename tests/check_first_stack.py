@@ -444,7 +444,7 @@ class DockerStackTests(unittest.TestCase):
         self.assertEqual(reader["HostConfig"]["NetworkMode"], "none")
         self.assertFalse(any(entry.startswith("PONSONBY_EVENT_TRIAL_DIR=") for entry in reader["Config"]["Env"]))
         self.assertFalse(any(mount["Destination"] == EVENT_PATH for mount in reader["Mounts"]))
-        self.wait_for_reader_event_socket(reader["Id"], active=False, seconds=5)
+        self.wait_for_reader_event_state(reader["Id"], expected="disabled", seconds=5)
         self.assert_original_installation_preserved(original, restored, durable_volumes)
         self.assertEqual(json.loads(self.compose("run", "--rm", "--no-deps", "owner", "doctor-local")), doctor)
         self.assertEqual(set(self.host.directory.iterdir()), original_files)
@@ -508,33 +508,67 @@ test ! -L /run/ponsonby-events/event.sock
 """
         docker("exec", delivery["Id"], "/bin/sh", "-ec", script)
 
-    def wait_for_reader_event_socket(self, reader_id, *, active, seconds):
+    def wait_for_reader_event_state(self, reader_id, *, expected, seconds):
         script = r"""
-if test -L "$1"; then
-    exit 1
-elif test -S "$1"; then
+root=$1
+socket="$root/event.sock"
+active="$root/active"
+
+probe_shared_lock() {
+    # The descriptor stays read-only, and only the dedicated conflict status proves a held lock.
+    flock --shared --nonblock --conflict-exit-code 42 9 9<"$1"
+}
+
+if test "$2" != disabled; then
+    test -d "$root" && test ! -L "$root" || exit 21
+    status=0
+    probe_shared_lock "$root" || status=$?
+    test "$status" -eq 42 || exit 22
+fi
+if test -L "$socket" || test -L "$active"; then
+    exit 23
+elif test -S "$socket"; then
+    if test "$2" = active; then
+        if ! test -e "$active"; then
+            printf 'pending\n'
+            exit 0
+        fi
+        test -d "$active" && test "$(stat -c %a "$active")" = 700 || exit 24
+        status=0
+        probe_shared_lock "$active" || status=$?
+        case "$status" in
+            42) ;;
+            0) printf 'pending\n'; exit 0 ;;
+            *) exit 25 ;;
+        esac
+    fi
     printf 'active\n'
-elif test -e "$1"; then
-    exit 1
+elif test -e "$socket"; then
+    exit 23
+elif test -d "$active"; then
+    printf 'pending\n'
+elif test -e "$active"; then
+    exit 24
 else
     printf 'idle\n'
 fi
 """
-        expected = b"active\n" if active else b"idle\n"
+        receipt = b"active\n" if expected == "active" else b"idle\n"
         deadline = monotonic() + seconds
         while monotonic() < deadline:
             state = docker("exec", reader_id, "/bin/sh", "-ec", script,
-                           "check-event-socket", f"{EVENT_PATH}/event.sock", timeout=5)
-            self.assertTrue(state in {b"active\n", b"idle\n"}, "reader socket probe returned no valid state")
-            if state == expected:
+                           "check-event-state", EVENT_PATH, expected, timeout=5)
+            self.assertTrue(state in {b"active\n", b"idle\n", b"pending\n"},
+                            "reader event probe returned no valid state")
+            if state == receipt:
                 return
             sleep(0.2)
-        self.fail(f"running reader did not observe the {expected.decode().strip()} event socket state")
+        self.fail(f"running reader did not observe the {expected} event state")
 
     def assert_operator_trial_lifecycle(self, running):
         reader = running["ponsonby"]["Id"]
         delivery = running["event-delivery"]["Id"]
-        self.wait_for_reader_event_socket(reader, active=False, seconds=5)
+        self.wait_for_reader_event_state(reader, expected="idle", seconds=5)
         # The in-container supervisor targets only the CLI, even if the Docker attachment fails.
         command = (
             "docker", "exec", "-t", delivery,
@@ -544,13 +578,13 @@ fi
         with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL) as client:
             try:
-                self.wait_for_reader_event_socket(reader, active=True, seconds=12)
+                self.wait_for_reader_event_state(reader, expected="active", seconds=12)
                 self.assertIsNone(client.poll(), "the operator CLI exited before its scheduled TERM")
                 self.assertEqual(client.wait(timeout=27), 124, "the operator trial did not end on timed TERM")
             finally:
                 if client.poll() is None:
                     client.kill()
-        self.wait_for_reader_event_socket(reader, active=False, seconds=5)
+        self.wait_for_reader_event_state(reader, expected="idle", seconds=5)
         after_trial = self.running_services()
         self.assertEqual(
             {name: (container["Id"], container["State"]["StartedAt"]) for name, container in after_trial.items()},

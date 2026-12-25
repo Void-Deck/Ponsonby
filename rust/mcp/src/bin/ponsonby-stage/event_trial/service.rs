@@ -6,7 +6,7 @@
 use std::{
     fs::{self, File},
     io::ErrorKind,
-    os::unix::fs::{FileTypeExt, MetadataExt},
+    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -21,6 +21,8 @@ use tokio::{
 
 use super::{SocketPath, conduct, control, private_directory, system_roots};
 
+const ACTIVE: &str = "active";
+const EVENT: &str = "event.sock";
 const CONTROL: &str = "control.sock";
 const START_FAILED: &str = "Event delivery could not start. Check the private socket directories.";
 const UNAVAILABLE: &str = "Event delivery is unavailable.";
@@ -44,18 +46,81 @@ pub(super) fn claim(dir: &Path, uid: u32) -> Result<File, &'static str> {
     Ok(lock)
 }
 
+// Discovery needs evidence of a live *trial*, independent of the
+// service lock that protects startup, stale socket cleanup and shutdown.
+pub(super) struct ActiveTrial {
+    path: PathBuf,
+    lock: File,
+}
+
+impl ActiveTrial {
+    pub(super) fn begin(shared: &Path, uid: u32) -> Result<Self, &'static str> {
+        let path = shared.join(ACTIVE);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .map_err(|_| START_FAILED)?;
+        let lock = File::open(&path).map_err(|_| START_FAILED)?;
+        // Install the cleanup guard before taking the lock. A discovery
+        // probe may briefly own a shared lock while this trial starts.
+        let trial = Self { path, lock };
+        private_directory(&trial.path, uid).ok_or(START_FAILED)?;
+        trial.lock.try_lock().map_err(|_| START_FAILED)?;
+        Ok(trial)
+    }
+}
+
+impl Drop for ActiveTrial {
+    fn drop(&mut self) {
+        let Ok(owned) = self.lock.metadata() else {
+            return;
+        };
+        if fs::symlink_metadata(&self.path)
+            .is_ok_and(|current| current.dev() == owned.dev() && current.ino() == owned.ino())
+        {
+            let _ = fs::remove_dir(&self.path);
+        }
+    }
+}
+
 async fn recover(dir: &Path, name: &str, uid: u32) -> Result<(), &'static str> {
-    let mut entries = fs::read_dir(dir).map_err(|_| START_FAILED)?;
-    let Some(first) = entries.next() else {
-        return Ok(());
-    };
-    let path = first.map_err(|_| START_FAILED)?.path();
-    if path != dir.join(name) || entries.next().is_some() || !private_socket(&path, uid) {
+    let path = dir.join(name);
+    let active = dir.join(ACTIVE);
+    let mut has_socket = false;
+    let mut has_marker = false;
+    for entry in fs::read_dir(dir).map_err(|_| START_FAILED)? {
+        let entry = entry.map_err(|_| START_FAILED)?.path();
+        if entry == path {
+            has_socket = true;
+        } else if name == EVENT && entry == active {
+            has_marker = true;
+        } else {
+            return Err(START_FAILED);
+        }
+    }
+    if !has_socket {
+        return if has_marker {
+            Err(START_FAILED)
+        } else {
+            Ok(())
+        };
+    }
+    // A killed bind can leave the socket at its initial mode before chmod.
+    // Only recover an inactive socket in the locked private directory.
+    let info = fs::symlink_metadata(&path).map_err(|_| START_FAILED)?;
+    if !info.file_type().is_socket() || info.uid() != uid || info.nlink() != 1 {
         return Err(START_FAILED);
     }
     if !matches!(UnixStream::connect(&path).await, Err(error) if error.kind() == ErrorKind::ConnectionRefused)
     {
         return Err(START_FAILED);
+    }
+    if has_marker {
+        private_directory(&active, uid).ok_or(START_FAILED)?;
+        let marker = File::open(&active).map_err(|_| START_FAILED)?;
+        // Never acquire a trial's exclusive lock during recovery.
+        marker.try_lock_shared().map_err(|_| START_FAILED)?;
+        fs::remove_dir(&active).map_err(|_| START_FAILED)?;
     }
     fs::remove_file(path).map_err(|_| START_FAILED)
 }
@@ -68,7 +133,7 @@ pub(in super::super) async fn serve(
 ) -> Result<(), &'static str> {
     let _shared_lock = claim(&shared, uid)?;
     let _control_lock = claim(&control, uid)?;
-    recover(&shared, "event.sock", uid).await?;
+    recover(&shared, EVENT, uid).await?;
     recover(&control, CONTROL, uid).await?;
     let roots = Arc::new(system_roots().ok_or("Could not load the system trust roots.")?);
     let (socket, _owned_path) =
