@@ -86,8 +86,20 @@ async fn monitor(endpoint: Weak<Endpoint>, running: Arc<AtomicBool>) {
                         })
                         .collect::<Vec<_>>();
                     due.sort_by_key(|(_, sub)| sub.next_check);
+                    // Change feeds on one connection share a calendar read
+                    // marker. Keep them in due order instead of making the
+                    // final authorization read compete with another poll.
+                    let changes = |sub: &Subscription| {
+                        matches!(sub.filter, Filter::TaskChanges | Filter::AppointmentChanges)
+                    };
+                    let mut reading = entries
+                        .iter()
+                        .filter(|(id, sub)| occupied.contains(*id) && changes(sub))
+                        .map(|(_, sub)| &sub.binding)
+                        .collect::<BTreeSet<_>>();
                     Some(
                         due.into_iter()
+                            .filter(|(_, sub)| !changes(sub) || reading.insert(&sub.binding))
                             .take(available)
                             .map(|(id, sub)| (id.clone(), sub.clone()))
                             .collect::<Vec<_>>(),
@@ -199,10 +211,13 @@ impl Job<'_> {
                 let mut socket = self.reader.prepare_delivery(self.id, self.sub, pending)?;
                 // The callback may have taken time to prepare. Check the actual
                 // occurrence again before releasing the final authorization.
+                // Retain comparisons from the final read only on positive
+                // acknowledgment. A retry must keep its original payload.
+                let mut settlement = pending.clone();
                 let due = match self.sub.filter {
                     Filter::Inbox => None,
                     Filter::TaskChanges | Filter::AppointmentChanges => {
-                        if !self.revalidate_change(search, pending)? {
+                        if !self.revalidate_change(search, &mut settlement)? {
                             return Some(());
                         }
                         None
@@ -248,7 +263,7 @@ impl Job<'_> {
                     false,
                 )?;
                 match sender::outcome(&mut socket) {
-                    Some(b'+') => self.discard(pending, Some(attempt)),
+                    Some(b'+') => self.discard(&settlement, Some(attempt)),
                     Some(b'-') => self.terminate(),
                     _ => Some(()),
                 }

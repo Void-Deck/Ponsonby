@@ -4,16 +4,30 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Handles, StoredSearch};
 use crate::event_calendar::{EventAccess, EventWindow, ReportBudget, valid_zone};
+use crate::stored_session::notifications::ChangeFingerprint;
 
 const RECURRENCE_HORIZON_MS: i64 = 93 * 24 * 60 * 60 * 1_000;
 const MAX_REFERENCES: usize = 512;
 
+fn notification_range(started_ms: i64) -> Option<(i64, i64)> {
+    Some((started_ms, started_ms.checked_add(RECURRENCE_HORIZON_MS)?))
+}
+
 impl StoredSearch<'_> {
+    pub(in crate::stored_session) fn one_off_notification_reference(
+        &self,
+        started_ms: i64,
+        name: &str,
+        uid: &str,
+    ) -> Option<String> {
+        Handles::for_session(self)?.reference(notification_range(started_ms)?, name, uid, None)
+    }
+
     pub(crate) async fn notification_appointments(
         &self,
         started_ms: i64,
         still_subscribed: impl Fn() -> bool,
-    ) -> Option<BTreeMap<String, String>> {
+    ) -> Option<BTreeMap<String, ChangeFingerprint>> {
         if !still_subscribed() {
             return None;
         }
@@ -26,9 +40,8 @@ impl StoredSearch<'_> {
         }
         let current = || still_subscribed() && effective_calendar() == Some(calendar);
         // Poll time must not change the set of recurring occurrences or their references.
-        let end_ms = started_ms.checked_add(RECURRENCE_HORIZON_MS)?;
-        let range = (started_ms, end_ms);
-        let window = EventWindow::new(started_ms, end_ms)?;
+        let range = notification_range(started_ms)?;
+        let window = EventWindow::new(range.0, range.1)?;
         let access = if calendar.location {
             EventAccess::DetailsWithLocation
         } else {
@@ -60,15 +73,16 @@ impl StoredSearch<'_> {
                         let occurrence = series.recurring.then_some(event.start_ms);
                         let reference = handles.reference(range, name, &series.uid, occurrence)?;
                         let details = event.details?;
-                        let fingerprint = self.change_fingerprint(
+                        let fingerprint = self.appointment_fingerprint(
                             &reference,
-                            &(
-                                details.title,
+                            (
+                                &details.title,
                                 event.start_ms,
                                 event.end_ms,
                                 event.all_day,
-                                details.location,
+                                details.location.as_deref(),
                             ),
+                            calendar.location,
                         )?;
                         if events.insert(reference, fingerprint).is_some() {
                             return None;

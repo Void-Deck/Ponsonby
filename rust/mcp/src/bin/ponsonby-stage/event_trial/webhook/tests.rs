@@ -437,18 +437,39 @@ async fn notification_signs_exact_change_and_existing_reference_payloads() {
 
     let webhook = webhook();
     let started = unix_seconds();
-    for (kind, change) in [
-        ("ponsonby.task.changed", Some("added")),
-        ("ponsonby.task.changed", Some("revised")),
-        ("ponsonby.task.changed", Some("noLongerListed")),
-        ("ponsonby.appointment.changed", Some("added")),
-        ("ponsonby.appointment.changed", Some("revised")),
-        ("ponsonby.appointment.changed", Some("noLongerListed")),
-        ("ponsonby.inbox.arrived", None),
-        ("ponsonby.appointment.reminder", None),
-    ] {
-        let notice: Notice = serde_json::from_value(socket_notice(kind, change))
-            .expect("valid local notification fixture");
+    type NotificationCase<'a> = (&'a str, Option<&'a str>, Option<&'a [&'a str]>);
+    let cases: [NotificationCase<'_>; 11] = [
+        ("ponsonby.task.changed", Some("added"), None),
+        ("ponsonby.task.changed", Some("revised"), None),
+        ("ponsonby.task.changed", Some("noLongerListed"), None),
+        ("ponsonby.appointment.changed", Some("added"), None),
+        ("ponsonby.appointment.changed", Some("revised"), None),
+        (
+            "ponsonby.appointment.changed",
+            Some("revised"),
+            Some(&["title"]),
+        ),
+        (
+            "ponsonby.appointment.changed",
+            Some("revised"),
+            Some(&["start", "end"]),
+        ),
+        (
+            "ponsonby.appointment.changed",
+            Some("revised"),
+            Some(&["title", "start", "end", "allDay", "location"]),
+        ),
+        ("ponsonby.appointment.changed", Some("noLongerListed"), None),
+        ("ponsonby.inbox.arrived", None, None),
+        ("ponsonby.appointment.reminder", None, None),
+    ];
+    for (kind, change, fields) in cases {
+        let mut socket = socket_notice(kind, change);
+        if let Some(fields) = fields {
+            socket["changed_fields"] = json!(fields);
+        }
+        let notice: Notice =
+            serde_json::from_value(socket).expect("valid local notification fixture");
         let outgoing = notification_body(&notice).expect("valid callback body");
         let request = webhook
             .signed_request(NOTICE_ID, started, &outgoing)
@@ -459,9 +480,13 @@ async fn notification_signs_exact_change_and_existing_reference_payloads() {
         let occurrence = chrono::DateTime::parse_from_rfc3339(timestamp)
             .expect("event occurrence has a timezone");
         assert_eq!(occurrence.timestamp_millis(), NOTICE_TIME_MS);
-        let data = match change {
-            Some(value) => json!({"reference": NOTICE_REFERENCE, "change": value}),
-            None => json!({"reference": NOTICE_REFERENCE}),
+        let data = match (change, fields) {
+            (Some(value), Some(fields)) => {
+                json!({"reference": NOTICE_REFERENCE, "change": value, "changedFields": fields})
+            }
+            (Some(value), None) => json!({"reference": NOTICE_REFERENCE, "change": value}),
+            (None, None) => json!({"reference": NOTICE_REFERENCE}),
+            (None, Some(_)) => unreachable!("fixture fields require a change"),
         };
         assert_eq!(
             body,
@@ -520,6 +545,79 @@ fn notification_rejects_incompatible_change_and_unsafe_identifiers() {
         assert!(
             external_body.is_none(),
             "invalid notice reached signing: {case}"
+        );
+    }
+}
+
+#[test]
+fn notification_refuses_invalid_changed_fields_before_signing() {
+    use super::super::delivery::notification_body;
+    use ponsonby_mcp::http::trial_callback::notification::Notice;
+
+    for (case, kind, change, fields) in [
+        (
+            "empty comparison",
+            "ponsonby.appointment.changed",
+            Some("revised"),
+            json!([]),
+        ),
+        (
+            "private values in a comparison",
+            "ponsonby.appointment.changed",
+            Some("revised"),
+            json!(["Fictional sealed atrium"]),
+        ),
+        (
+            "duplicate changed field",
+            "ponsonby.appointment.changed",
+            Some("revised"),
+            json!(["title", "title"]),
+        ),
+        (
+            "out of order changed fields",
+            "ponsonby.appointment.changed",
+            Some("revised"),
+            json!(["end", "start"]),
+        ),
+        (
+            "non-array comparison",
+            "ponsonby.appointment.changed",
+            Some("revised"),
+            json!("title"),
+        ),
+        (
+            "comparison on an addition",
+            "ponsonby.appointment.changed",
+            Some("added"),
+            json!(["title"]),
+        ),
+        (
+            "comparison on a disappearance",
+            "ponsonby.appointment.changed",
+            Some("noLongerListed"),
+            json!(["title"]),
+        ),
+        (
+            "comparison on a task",
+            "ponsonby.task.changed",
+            Some("revised"),
+            json!(["title"]),
+        ),
+        (
+            "comparison on a reminder",
+            "ponsonby.appointment.reminder",
+            None,
+            json!(["title"]),
+        ),
+    ] {
+        let mut socket = socket_notice(kind, change);
+        socket["changed_fields"] = fields;
+        let external_body = serde_json::from_value::<Notice>(socket)
+            .ok()
+            .and_then(|notice| notification_body(&notice));
+        assert!(
+            external_body.is_none(),
+            "invalid comparison reached signing: {case}"
         );
     }
 }

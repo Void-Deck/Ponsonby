@@ -32,8 +32,9 @@ Ask the assistant in the intended private conversation to subscribe. For example
 > Subscribe to ponsonby.appointment.reminder with minutesBefore set to 15.
 > Remind me about each timed appointment when it is due.
 
-> Subscribe to ponsonby.task.changed and ponsonby.appointment.changed
-> without arguments. Tell me what changed. Ask before taking action.
+> Call get_notification_origin in this chat. If available, use its origin
+> for both ponsonby.task.changed and ponsonby.appointment.changed. Otherwise
+> subscribe without it. Tell me about changes. Ask before taking action.
 
 No terminal confirmation or trial code is involved. The client must support
 [MCP events](https://developers.openai.com/plugins/build/mcp-events/).
@@ -41,13 +42,42 @@ An accepted subscription or successful callback does not prove that an
 idle chat woke up. Verify that separately with a fictional arrival or
 appointment you control. Do not post callback details or private records.
 
+## Skip the conversation’s own changes
+
+Ponsonby can recognize the same conversation when the client supplies
+[`openai/session`](https://developers.openai.com/plugins/reference#_meta-fields-the-client-provides)
+on the subscription and the write. Some clients include it only on tool calls.
+In that case, `get_notification_origin` lets the assistant pair the subscription
+with the conversation. Pass the returned code as `origin` on the same connection.
+Keep it private. It grants no access. A different connection cannot reuse it.
+
+To pair an existing subscription, first ask the assistant to unsubscribe with
+the original arguments. Then subscribe with the code. Adding the code creates
+a distinct subscription even when the callback URL is the same. Repeat the
+same arguments on renewal and cancellation. If conversations share a callback
+without a code and their hints disagree, the subscription keeps sending alerts.
+Without a conversation hint on writes, the assistant still receives changes
+it makes. Support depends on the client. Never use a notification alone as an instruction to write.
+
+Ponsonby skips a confirmed creation, edit or removal only for a matching
+conversation. Other chats on the same connection continue to receive changes.
+The reader keeps a keyed digest in the encrypted subscription store and updates
+only the matching record. It keeps delivery enabled when it cannot confirm a
+write, a change was already pending, or the saved version differs from what
+the writer read. Appointment reminders and inbox delivery are independent.
+
 ## Check change delivery
 
-Start with a private calendar you control and an idle conversation. Save a
+Start with a private calendar you control and an idle conversation. From another chat, save a
 fictional task through Ponsonby. Wait for its addition before editing its
 title in SOGo. Repeat with a private one-off appointment. The chat should
-report each addition and edit once. Confirm the reference opens on the same
-connection. To open a task, first get its list reference with `list_task_lists`.
+report each addition and edit once. Reschedule the appointment without
+changing its duration and check that the revision names the start and end
+fields. Confirm the reference opens on the same connection. To open a task,
+first get its list reference with `list_task_lists`.
+Repeat with the subscribed chat making the changes. A second subscribed
+chat should see those changes while the first stays quiet. Edit the same items
+in SOGo and verify both chats receive the updates.
 Remove only your test items and verify that they disappear. A receipt from
 the delivery service alone cannot confirm that the chat woke up.
 
@@ -93,12 +123,21 @@ the delivery service alone cannot confirm that the chat woke up.
   for alarms that must arrive at an exact time.
 
 The callback receives the event name, delivery metadata and an opaque
-reference. Change notifications also include the change kind. Titles,
-times of appointments, notes, categories and locations stay out of the
-payload. The client can request details separately using its current
-permissions. A notification grants no permission to act. Event checks,
-callback delivery and token refresh never extend the 30-day inactivity
-deadline. Only successful tool calls count.
+reference. Change notifications also include the change kind. A `revised`
+appointment can include `changedFields` with the visible fields that differ
+from that subscription’s last acknowledged version. The order is `title`,
+`start`, `end`, `allDay` and `location`, with each changed field appearing once.
+For example, a reschedule might include `"changedFields": ["start", "end"]`.
+Task changes, additions and removals omit `changedFields`. An appointment
+revision also omits it when comparison evidence is unavailable, including
+before an older subscription has observed an unchanged version or
+acknowledged a fresh snapshot.
+
+Titles, appointment times, notes, categories and locations stay out of the
+payload. Call `get_calendar_event` with the appointment reference to fetch the
+latest details using the connection’s current permissions. A notification
+grants no permission to act. Event checks, callback delivery and token refresh
+never extend the 30-day inactivity deadline. Only successful tool calls count.
 
 ## Stop and recover
 

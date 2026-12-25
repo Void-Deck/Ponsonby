@@ -14,7 +14,7 @@ use super::{
     Endpoint,
     storage::{Pending, Subscription},
 };
-use crate::http::trial_callback::notification::{Dispatch, MAX_FRAME, Notice};
+use crate::http::trial_callback::notification::{Change, Dispatch, Kind, MAX_FRAME, Notice};
 
 const WAIT: Duration = Duration::from_secs(8);
 
@@ -63,18 +63,39 @@ impl Endpoint {
     ) -> Option<UnixStream> {
         Handle::current().block_on(async {
             timeout(Duration::from_secs(2), async {
+                let kind = sub.filter.kind();
+                // A retry derives the same names from the two durable snapshots.
+                let changed_fields = match (kind, pending.change) {
+                    (Kind::AppointmentChange, Some(Change::Revised)) => pending
+                        .fingerprint
+                        .as_ref()
+                        .zip(
+                            sub.baseline
+                                .as_ref()
+                                .and_then(|snapshot| snapshot.get(&pending.reference)),
+                        )
+                        .and_then(|(current, previous)| {
+                            current.changed_appointment_fields(previous)
+                        }),
+                    _ => None,
+                };
+                let notice = Notice {
+                    kind,
+                    change: pending.change,
+                    changed_fields,
+                    reference: pending.reference.clone(),
+                    event_id: pending.id.clone(),
+                    occurred_ms: pending.occurred_ms,
+                };
+                if !notice.has_valid_change() {
+                    return None;
+                }
                 let mut socket = self
                     .connect_sender(Dispatch {
                         subscription: id.into(),
                         url: sub.url.clone(),
                         secret: sub.secret.clone(),
-                        notice: Some(Notice {
-                            kind: sub.filter.kind(),
-                            change: pending.change,
-                            reference: pending.reference.clone(),
-                            event_id: pending.id.clone(),
-                            occurred_ms: pending.occurred_ms,
-                        }),
+                        notice: Some(notice),
                     })
                     .await?;
                 if socket.read_u8().await.ok()? != b'?' {

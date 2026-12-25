@@ -41,18 +41,18 @@ async fn receive(peer: &mut UnixStream) -> Option<Dispatch> {
 }
 
 pub(super) fn notification_body(notice: &Notice) -> Option<serde_json::Value> {
-    if !opaque(&notice.reference) || !opaque(&notice.event_id) {
+    if !opaque(&notice.reference) || !opaque(&notice.event_id) || !notice.has_valid_change() {
         return None;
     }
     let timestamp = DateTime::from_timestamp_millis(notice.occurred_ms)?
         .to_rfc3339_opts(SecondsFormat::Millis, true);
-    let data = match (notice.kind, notice.change) {
-        (Kind::TaskChange | Kind::AppointmentChange, Some(change)) => {
-            json!({"reference":notice.reference, "change":change})
-        }
-        (Kind::Arrival | Kind::Reminder, None) => json!({"reference":notice.reference}),
-        _ => return None,
-    };
+    let mut data = json!({"reference":notice.reference});
+    if let Some(change) = notice.change {
+        data["change"] = json!(change);
+    }
+    if let Some(fields) = &notice.changed_fields {
+        data["changedFields"] = json!(fields);
+    }
     Some(
         json!({"eventId":notice.event_id,"name":notice.kind,"timestamp":timestamp,
         "data":data,"cursor":null}),

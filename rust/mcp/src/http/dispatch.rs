@@ -448,17 +448,35 @@ impl Endpoint {
             }
             // Calendar tools can return unavailable or uncertain outcomes
             // without isError. They report success explicitly at release.
+            let sent = std::cell::Cell::new(false);
             let deliver = |bytes: Vec<u8>, eligible: bool| {
                 if request_budget::is_active() {
                     let bytes = Bytes::from(bytes);
                     let at = now();
                     if send.try_send(json_bytes(bytes.clone())).is_ok() && eligible {
+                        sent.set(true);
                         enqueued.set(at.map(|at| (at, bytes)));
                     }
                 }
             };
             let enqueue = |bytes| deliver(bytes, true);
-            match route["params"]["name"].as_str() {
+            let params = &route["params"];
+            let name = params["name"].as_str();
+            let _writing = name
+                .filter(|n| {
+                    is_task_mutation(n)
+                        || matches!(*n, "save_calendar_event" | "delete_calendar_event")
+                })
+                .and_then(|_| self.begin_notification_write(&search, params));
+            let record = |edit: crate::stored_session::notifications::ConfirmedEdit<'_>| {
+                if sent.get() {
+                    self.acknowledge_own_change(&search, params, edit);
+                }
+            };
+            match name {
+                Some("get_notification_origin") => self
+                    .notification_origin(&search, &route, version, deliver)
+                    .ok_or(Failure::Invalid),
                 Some(
                     name @ ("check_calendar_availability"
                     | "list_calendar_events"
@@ -469,7 +487,7 @@ impl Endpoint {
                     .ok_or(Failure::Invalid),
                 Some(name) if is_task_mutation(name) => tokio::runtime::Handle::current()
                     .block_on(request_budget::track_mutation(
-                        search.change_task(name, version, &route, enqueue),
+                        search.change_task(name, version, &route, enqueue, &record),
                     ))
                     .ok_or(Failure::Invalid),
                 Some(name) if is_task_tool(name) => search
@@ -478,7 +496,7 @@ impl Endpoint {
                 Some(name @ ("save_calendar_event" | "delete_calendar_event")) => {
                     tokio::runtime::Handle::current()
                         .block_on(request_budget::track_mutation(
-                            search.change_calendar(name, version, &route, deliver),
+                            search.change_calendar(name, version, &route, deliver, &record),
                         ))
                         .ok_or(Failure::Invalid)
                 }

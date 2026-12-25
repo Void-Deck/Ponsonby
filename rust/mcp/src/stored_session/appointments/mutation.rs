@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::cell::Cell;
 
-use super::super::CalendarSource;
+use super::super::{CalendarSource, search::CalendarObservation};
 use super::{Handles, StoredSearch};
 use crate::{
     caldav::{Acknowledgment, EventTarget, MemberFile},
@@ -26,6 +26,7 @@ use crate::{
     mail_page::PageCall,
     protocol::Revision,
     request_budget,
+    stored_session::notifications::{ConfirmedEdit, Transition},
     universal_search::event_content,
 };
 use request::{Change, Version};
@@ -48,6 +49,17 @@ struct Existing {
     revision: String,
 }
 
+struct CalendarEdit {
+    name: String,
+    transition: Transition<Editable>,
+    location: bool,
+}
+
+struct Applied {
+    response: Value,
+    edit: Option<CalendarEdit>,
+}
+
 #[derive(Clone, Copy)]
 enum Refusal {
     Unavailable,
@@ -62,6 +74,7 @@ impl StoredSearch<'_> {
         protocol: Option<&str>,
         request: &Value,
         send: impl FnOnce(Vec<u8>, bool),
+        record: &dyn Fn(ConfirmedEdit<'_>),
     ) -> Option<()> {
         Revision::subsequent(protocol).ok()?;
         let call = PageCall::parse(request, name)?;
@@ -70,29 +83,50 @@ impl StoredSearch<'_> {
             return Some(());
         };
         let deleting = matches!(change, Change::Delete(_));
-        let outcome = self.apply_change(change).await;
+        let mut observation = None;
+        let outcome = self.apply_change(change, &mut observation).await;
         let succeeded = outcome.is_ok();
-        let result = outcome.unwrap_or_else(|refusal| {
-            let status = match refusal {
-                Refusal::Unavailable => "unavailable",
-                Refusal::Conflict => "conflict",
-                Refusal::Unknown => "unknown",
-            };
-            json!({ "status": status })
-        });
+        let Applied { response, edit } = match outcome {
+            Ok(applied) => applied,
+            Err(refusal) => {
+                let status = match refusal {
+                    Refusal::Unavailable => "unavailable",
+                    Refusal::Conflict => "conflict",
+                    Refusal::Unknown => "unknown",
+                };
+                Applied {
+                    response: json!({ "status": status }),
+                    edit: None,
+                }
+            }
+        };
         let denied = call.success(&json!({"status":"unavailable"}))?;
-        let bytes = call.success(&result)?;
-        self.with_access(|grants, events, _| {
+        let bytes = call.success(&response)?;
+        let released = self.with_access(|grants, events, _| {
             if grants.is_some() && events.write && (!deleting || events.delete) {
                 send(bytes, succeeded);
+                true
             } else {
                 send(denied, false);
+                false
             }
         });
+        if released && let Some(edit) = edit {
+            record(ConfirmedEdit::Appointment {
+                name: &edit.name,
+                transition: edit.transition.as_ref(),
+                location: edit.location,
+            });
+        }
+        drop(observation);
         Some(())
     }
 
-    async fn apply_change(&self, change: Change<'_>) -> Result<Value, Refusal> {
+    async fn apply_change<'a>(
+        &'a self,
+        change: Change<'_>,
+        held_observation: &mut Option<CalendarObservation<'a>>,
+    ) -> Result<Applied, Refusal> {
         let deleting = matches!(change, Change::Delete(_));
         let authorized = || {
             self.with_access(|grants, events, _| {
@@ -112,6 +146,8 @@ impl StoredSearch<'_> {
             .wait_for_observation(CalendarOperation::Write, current)
             .await
             .ok_or(Refusal::Unavailable)?;
+        // Keep the observation through the request's response and notification handoff.
+        let observation = held_observation.insert(observation);
         let missing = || observation.retire();
         let mut policy = source.policy;
         policy.write = true;

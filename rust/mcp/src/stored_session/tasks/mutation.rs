@@ -22,7 +22,8 @@ use crate::{
     mailcow_https::Enqueue,
     protocol::Revision,
     request_budget,
-    task_calendar::{CategoryAccess, parse_managed_task},
+    stored_session::notifications::{ConfirmedEdit, Transition},
+    task_calendar::{CategoryAccess, TaskFields, parse_managed_task},
     task_reader::{
         Claim, File, Observation, Snapshot,
         observation::{Note, mac},
@@ -47,11 +48,46 @@ struct Saved {
     claim: Claim,
     note: Note,
     before: Option<Snapshot>,
+    edit: Option<SavedEdit>,
+}
+
+enum SavedEdit {
+    Created,
+    Revised(TaskFields),
+}
+
+struct Deleted {
+    claim: Claim,
+    fields: TaskFields,
 }
 
 enum Success {
     Saved(Box<Saved>),
-    Deleted,
+    Deleted(Option<Box<Deleted>>),
+}
+
+impl Success {
+    fn confirmed_edit(&self) -> Option<ConfirmedEdit<'_>> {
+        let (reference, transition) = match self {
+            Self::Saved(saved) => {
+                let after = &saved.note.fields;
+                let transition = match saved.edit.as_ref()? {
+                    SavedEdit::Created => Transition::Created(after),
+                    SavedEdit::Revised(before) => Transition::Revised { before, after },
+                };
+                (&saved.claim.reference, transition)
+            }
+            Self::Deleted(Some(deleted)) => (
+                &deleted.claim.reference,
+                Transition::Deleted(&deleted.fields),
+            ),
+            Self::Deleted(None) => return None,
+        };
+        Some(ConfirmedEdit::Task {
+            reference,
+            transition,
+        })
+    }
 }
 
 enum Release {
@@ -95,6 +131,7 @@ impl StoredSearch<'_> {
         protocol: Option<&str>,
         request: &Value,
         send: impl FnOnce(Vec<u8>),
+        record: &dyn Fn(ConfirmedEdit<'_>),
     ) -> Option<()> {
         Revision::subsequent(protocol).ok()?;
         let call = PageCall::parse(request, name)?;
@@ -134,22 +171,28 @@ impl StoredSearch<'_> {
         }
 
         let result = access.mutate(&grant, deleting, mutation).await;
-        let (response, saved) = match result {
+        let (response, saved) = match &result {
             Ok(Success::Saved(saved)) => (
                 call.success(&json!({"status":"saved","task":saved.note.view()}))?,
-                Some(saved),
+                Some(saved.as_ref()),
             ),
-            Ok(Success::Deleted) => (call.success(&json!({"status":"deleted"}))?, None),
+            Ok(Success::Deleted(_)) => (call.success(&json!({"status":"deleted"}))?, None),
             Err(failure) => (call.task_failure(&failure.value(deleting))?, None),
         };
         let uncertain = call.task_failure(&Failure::Unknown.value(deleting))?;
-        access.publish_mutation(&grant, deleting, saved.as_deref(), |release| {
+        let mut released = false;
+        access.publish_mutation(&grant, deleting, saved, |release| {
+            released = matches!(release, Release::Allowed);
             send(match release {
                 Release::Allowed => response,
                 Release::CheckpointUnavailable => uncertain,
                 Release::Denied => denied,
             });
         });
+        // The observation marker still excludes polls after the claim and grant locks close.
+        if released && let Some(edit) = result.as_ref().ok().and_then(Success::confirmed_edit) {
+            record(edit);
+        }
         Some(())
     }
 }

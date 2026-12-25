@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDateTime;
 use ical::tree::line::IcalLine;
+use serde::{Deserialize, Serialize};
 
 use crate::calendar_file::{
     Component, Evidence, InvalidCalendar,
@@ -50,6 +51,43 @@ pub struct EventOccurrence {
 pub struct EventDetails {
     pub title: String,
     pub location: Option<String>,
+}
+
+/// Fields visible when reopening an appointment, in notification order.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AppointmentField {
+    Title,
+    Start,
+    End,
+    AllDay,
+    Location,
+}
+
+impl AppointmentField {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Title,
+        Self::Start,
+        Self::End,
+        Self::AllDay,
+        Self::Location,
+    ];
+}
+
+/// A nonempty, ordered set of changed appointment field names.
+#[derive(Serialize, Deserialize)]
+#[serde(try_from = "Vec<AppointmentField>")]
+pub struct ChangedAppointmentFields(Vec<AppointmentField>);
+
+impl TryFrom<Vec<AppointmentField>> for ChangedAppointmentFields {
+    type Error = &'static str;
+
+    fn try_from(fields: Vec<AppointmentField>) -> Result<Self, Self::Error> {
+        if fields.is_empty() || fields.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err("Expected distinct appointment fields in notification order");
+        }
+        Ok(Self(fields))
+    }
 }
 
 /// Return the internal UID and its occurrence. A cancellation has no

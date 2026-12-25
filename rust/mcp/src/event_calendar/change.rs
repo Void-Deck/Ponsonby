@@ -132,6 +132,10 @@ impl Editable {
         self.event.details.as_ref()?.location.as_deref()
     }
 
+    pub(crate) fn utc_event(&self) -> &UtcEvent {
+        &self.event
+    }
+
     pub fn uid(&self) -> &str {
         &self.uid
     }

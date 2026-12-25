@@ -2,6 +2,7 @@
 
 //! Renewable, family-scoped subscriptions. Trial routing is independent.
 
+mod origin;
 mod sender;
 mod storage;
 mod worker;
@@ -23,6 +24,7 @@ use serde_json::{Value, json};
 use super::{Endpoint, Failure, Request, now_ms, only};
 use crate::{
     appointment_reminder::ReminderLeadTime,
+    event_calendar::AppointmentField,
     http::trial_callback::{
         callback_target,
         notification::{Change, Kind},
@@ -30,7 +32,7 @@ use crate::{
     },
     stored_session::{StoredSearch, notifications::NotificationAccess},
 };
-use storage::Subscription;
+use storage::{Projection, Subscription};
 
 const ARRIVAL: &str = "ponsonby.inbox.arrived";
 const REMINDER: &str = "ponsonby.appointment.reminder";
@@ -43,6 +45,7 @@ const MAX_SUBSCRIPTIONS: usize = 32;
 #[derive(Default)]
 pub(super) struct State {
     records: Mutex<()>,
+    writing: Mutex<BTreeMap<String, usize>>,
     registering: Mutex<BTreeMap<String, Arc<()>>>,
 }
 
@@ -59,7 +62,9 @@ impl Filter {
         let args = &params["arguments"];
         match params["name"].as_str()? {
             name @ (ARRIVAL | TASK_CHANGE | APPOINTMENT_CHANGE)
-                if only(args, &[]) || params.get("arguments").is_none() =>
+                if only(args, &[])
+                    || params.get("arguments").is_none()
+                    || (name != ARRIVAL && only(args, &["origin"])) =>
             {
                 Some(match name {
                     TASK_CHANGE => Self::TaskChanges,
@@ -104,7 +109,7 @@ impl Filter {
         search: &StoredSearch<'_>,
         start: u64,
         current: impl Fn() -> bool,
-    ) -> Option<BTreeMap<String, String>> {
+    ) -> Option<Projection> {
         let runtime = tokio::runtime::Handle::current();
         match self {
             Self::TaskChanges => runtime.block_on(search.notification_tasks(current)),
@@ -115,8 +120,20 @@ impl Filter {
         }
     }
 
-    fn id(self, binding: &str, url: &str, key: &[u8; 32]) -> String {
-        let input = json!(["ponsonby/events/v1", binding, url, self.kind(), self]);
+    fn id(self, binding: &str, url: &str, pairing: Option<&str>, key: &[u8; 32]) -> String {
+        // Keep the original identity for subscriptions with no origin argument.
+        // Transport metadata is never part of the subscription arguments.
+        let input = match pairing {
+            Some(tag) => json!([
+                "ponsonby/paired-events/v1",
+                binding,
+                url,
+                self.kind(),
+                self,
+                tag
+            ]),
+            None => json!(["ponsonby/events/v1", binding, url, self.kind(), self]),
+        };
         let key = hmac::Key::new(hmac::HMAC_SHA256, key);
         BASE64_URL_SAFE_NO_PAD.encode(hmac::sign(&key, input.to_string().as_bytes()))
     }
@@ -184,13 +201,28 @@ impl Endpoint {
                 "Get changes to appointments in this calendar. No longer listed can mean an appointment moved or became inaccessible.",
             ),
         ] {
-            if allowed {
-                events.push(json!({"name":name,"description":description,"delivery":["webhook"],
-                    "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
-                    "payloadSchema":{"type":"object","properties":{"reference":{"type":"string"},
-                        "change":{"type":"string","enum":[Change::Added,Change::Revised,Change::NoLongerListed]}},
-                        "required":["reference","change"],"additionalProperties":false}}));
+            if !allowed {
+                continue;
             }
+            let mut schema = json!({"type":"object","properties":{"reference":{"type":"string"},
+                "change":{"type":"string","enum":[Change::Added,Change::Revised,Change::NoLongerListed]}},
+                "required":["reference","change"],"additionalProperties":false});
+            if name == APPOINTMENT_CHANGE {
+                schema["properties"]["changedFields"] = json!({
+                    "type":"array","items":{"type":"string","enum":AppointmentField::ALL},
+                    "minItems":1,"maxItems":AppointmentField::ALL.len(),"uniqueItems":true,
+                    "description":"Visible fields that differ from the last acknowledged version, in the listed order. Included for revisions when the comparison is available."
+                });
+                schema["if"] = json!({"required":["changedFields"]});
+                schema["then"] = json!({"properties":{"change":{"const":Change::Revised}}});
+            }
+            events.push(
+                json!({"name":name,"description":description,"delivery":["webhook"],
+                "inputSchema":{"type":"object","properties":{"origin":{"type":"string",
+                    "description":"To skip this conversation’s own confirmed changes, pass the origin from get_notification_origin in this conversation. If unavailable, omit it."}},
+                    "additionalProperties":false},
+                "payloadSchema":schema}),
+            );
         }
         if grant.reminders {
             events.push(json!({"name":REMINDER,
@@ -226,7 +258,15 @@ impl Endpoint {
         let Some(binding) = filter.authorized(search) else {
             return unavailable();
         };
-        let id = filter.id(&binding, url, &self.config.reference_key);
+        let Ok(origin) =
+            self.subscription_origin(filter, &binding, params, method == "events/subscribe")
+        else {
+            return invalid();
+        };
+        let pairing = origin
+            .as_deref()
+            .filter(|_| params["arguments"].get("origin").is_some());
+        let id = filter.id(&binding, url, pairing, &self.config.reference_key);
         if method == "events/unsubscribe" {
             if !only(params, &["name", "arguments", "delivery", "_meta"])
                 || !only(delivery, &["mode", "url"])
@@ -341,6 +381,7 @@ impl Endpoint {
             };
             Some(Subscription {
                 baseline,
+                origin: origin.clone(),
                 binding: binding.clone(),
                 filter,
                 url: url.into(),
@@ -394,6 +435,15 @@ impl Endpoint {
                             }
                             if !cached {
                                 current.verified = start;
+                            }
+                            // A callback with no origin argument can be shared. Once
+                            // hints disagree, keep notifications on until cancellation.
+                            if origin
+                                .as_ref()
+                                .is_some_and(|tag| current.origin.as_ref() != Some(tag))
+                                || (origin.is_none() && current.secret != secret)
+                            {
+                                current.origin = None;
                             }
                             if current.secret != secret {
                                 current.secret = secret.into();

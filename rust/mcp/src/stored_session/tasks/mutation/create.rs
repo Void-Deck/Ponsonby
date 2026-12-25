@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::{Acknowledgment, Cell, Failure, Saved, Success, Writer, claim_for, request::Create};
+use super::{
+    Acknowledgment, Cell, Failure, Saved, SavedEdit, Success, Writer, claim_for, request::Create,
+};
 use crate::{caldav::TaskWrite, calendar_claim::attempts::Phase, task_calendar};
 
 impl Writer<'_, '_> {
@@ -29,7 +31,7 @@ impl Writer<'_, '_> {
             .ledger
             .get(self.scope(), &reference)
             .ok_or(Failure::Unavailable)?;
-        let mut record = match prior {
+        let (mut record, acknowledged) = match prior {
             Some(record) => {
                 if record.intent != intent || record.phase == Phase::Rejected {
                     return Err(Failure::Conflict);
@@ -39,7 +41,7 @@ impl Writer<'_, '_> {
                 }
                 // A pending claim may have reached DAV. Read back
                 // its original target even when the creation acknowledgment was lost.
-                record
+                (record, false)
             }
             None => {
                 let cursor = self.mac(&["cursor", &reference])?;
@@ -102,7 +104,7 @@ impl Writer<'_, '_> {
                         .ok_or(Failure::Unavailable)?;
                     return Err(Failure::Unavailable);
                 }
-                record
+                (record, answer == Some(Acknowledgment::Accepted))
             }
         };
 
@@ -136,10 +138,17 @@ impl Writer<'_, '_> {
             })
             .ok_or(Failure::Unknown)?;
         }
+        // The creation intent leaves status and progress untouched in recovery.
+        // Attribute the observed version only if those fields also match a fresh create.
+        let edit = (acknowledged
+            && note.fields.status == task_calendar::TaskStatus::Open
+            && note.fields.progress.is_none())
+        .then_some(SavedEdit::Created);
         Ok(Success::Saved(Box::new(Saved {
             claim,
             note,
             before,
+            edit,
         })))
     }
 }

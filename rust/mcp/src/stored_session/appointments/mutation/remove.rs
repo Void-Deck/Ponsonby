@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use serde_json::{Value, json};
+use serde_json::json;
 
-use super::{Phase, Refusal, Version, Writer, request_budget};
+use super::{Applied, CalendarEdit, Phase, Refusal, Transition, Version, Writer, request_budget};
 
 impl Writer<'_> {
-    pub(super) async fn remove(&self, version: Version<'_>) -> Result<Value, Refusal> {
+    pub(super) async fn remove(&self, version: Version<'_>) -> Result<Applied, Refusal> {
         let store = self.source.store_id().ok_or(Refusal::Unavailable)?;
         // Different windows can identify the same appointment revision.
         let member = self
@@ -21,7 +21,12 @@ impl Writer<'_> {
         let deleted = json!({"status":"deleted"});
         let prior = self.ledger.cursor(&cursor).ok_or(Refusal::Unavailable)?;
         match prior.as_ref().map(|record| record.phase) {
-            Some(Phase::Confirmed) => return Ok(deleted),
+            Some(Phase::Confirmed) => {
+                return Ok(Applied {
+                    response: deleted,
+                    edit: None,
+                });
+            }
             Some(Phase::Rejected) => return Err(Refusal::Conflict),
             Some(Phase::Denied) => return Err(Refusal::Unavailable),
             Some(Phase::Reconciling) => return Err(Refusal::Unknown),
@@ -119,6 +124,14 @@ impl Writer<'_> {
         }
         self.authorized(|| self.ledger.transition(&attempt, Phase::Confirmed))
             .ok_or(Refusal::Unknown)?;
-        Ok(deleted)
+        let edit = prior.is_none().then_some(CalendarEdit {
+            name: existing.file.name,
+            transition: Transition::Deleted(existing.event),
+            location: self.location,
+        });
+        Ok(Applied {
+            response: deleted,
+            edit,
+        })
     }
 }
