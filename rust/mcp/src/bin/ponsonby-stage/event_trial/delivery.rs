@@ -3,7 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use chrono::{DateTime, SecondsFormat};
-use ponsonby_mcp::http::trial_callback::notification::{Dispatch, Kind, MAX_FRAME};
+use ponsonby_mcp::http::trial_callback::notification::{Dispatch, Kind, MAX_FRAME, Notice};
 use rustls::RootCertStore;
 use serde_json::json;
 use tokio::{
@@ -40,6 +40,25 @@ async fn receive(peer: &mut UnixStream) -> Option<Dispatch> {
     serde_json::from_slice(&bytes).ok()
 }
 
+pub(super) fn notification_body(notice: &Notice) -> Option<serde_json::Value> {
+    if !opaque(&notice.reference) || !opaque(&notice.event_id) {
+        return None;
+    }
+    let timestamp = DateTime::from_timestamp_millis(notice.occurred_ms)?
+        .to_rfc3339_opts(SecondsFormat::Millis, true);
+    let data = match (notice.kind, notice.change) {
+        (Kind::TaskChange | Kind::AppointmentChange, Some(change)) => {
+            json!({"reference":notice.reference, "change":change})
+        }
+        (Kind::Arrival | Kind::Reminder, None) => json!({"reference":notice.reference}),
+        _ => return None,
+    };
+    Some(
+        json!({"eventId":notice.event_id,"name":notice.kind,"timestamp":timestamp,
+        "data":data,"cursor":null}),
+    )
+}
+
 async fn exchange(
     peer: &mut UnixStream,
     roots: Arc<RootCertStore>,
@@ -57,20 +76,14 @@ async fn exchange(
     let Some(notice) = dispatch.notice else {
         return Some(if callback.verify().await { b'+' } else { b'-' });
     };
-    if !opaque(&notice.reference) || !opaque(&notice.event_id) {
-        return None;
-    }
-    let timestamp = DateTime::from_timestamp_millis(notice.occurred_ms)?
-        .to_rfc3339_opts(SecondsFormat::Millis, true);
-    let body = json!({"eventId":notice.event_id,"name":notice.kind,"timestamp":timestamp,
-        "data":{"reference":notice.reference},"cursor":null});
+    let body = notification_body(&notice)?;
     // A frame alone cannot release an event. The reader must still hold
     // authority when it admits this exact attempt on this connection.
     // A complete calendar recheck can use five sequential 15-second
     // provider reads. It must not consume the separate HTTPS deadline.
     let approval_limit = match notice.kind {
         Kind::Arrival => Duration::from_secs(10),
-        Kind::Reminder => Duration::from_secs(90),
+        Kind::Reminder | Kind::AppointmentChange | Kind::TaskChange => Duration::from_secs(90),
     };
     let authorize = async {
         peer.write_u8(b'?').await.ok()?;

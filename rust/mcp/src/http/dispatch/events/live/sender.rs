@@ -70,6 +70,7 @@ impl Endpoint {
                         secret: sub.secret.clone(),
                         notice: Some(Notice {
                             kind: sub.filter.kind(),
+                            change: pending.change,
                             reference: pending.reference.clone(),
                             event_id: pending.id.clone(),
                             occurred_ms: pending.occurred_ms,

@@ -23,13 +23,19 @@ use serde_json::{Value, json};
 use super::{Endpoint, Failure, Request, now_ms, only};
 use crate::{
     appointment_reminder::ReminderLeadTime,
-    http::trial_callback::{callback_target, notification::Kind, signing_key},
-    stored_session::StoredSearch,
+    http::trial_callback::{
+        callback_target,
+        notification::{Change, Kind},
+        signing_key,
+    },
+    stored_session::{StoredSearch, notifications::NotificationAccess},
 };
 use storage::Subscription;
 
 const ARRIVAL: &str = "ponsonby.inbox.arrived";
 const REMINDER: &str = "ponsonby.appointment.reminder";
+const TASK_CHANGE: &str = "ponsonby.task.changed";
+const APPOINTMENT_CHANGE: &str = "ponsonby.appointment.changed";
 const LIFETIME: u64 = 30 * 86_400_000;
 const CHALLENGE_CACHE: u64 = 300_000;
 const MAX_SUBSCRIPTIONS: usize = 32;
@@ -44,13 +50,23 @@ pub(super) struct State {
 enum Filter {
     Inbox,
     Appointment { minutes: u16 },
+    TaskChanges,
+    AppointmentChanges,
 }
 
 impl Filter {
     fn parse(params: &Value) -> Option<Self> {
         let args = &params["arguments"];
         match params["name"].as_str()? {
-            ARRIVAL if only(args, &[]) || params.get("arguments").is_none() => Some(Self::Inbox),
+            name @ (ARRIVAL | TASK_CHANGE | APPOINTMENT_CHANGE)
+                if only(args, &[]) || params.get("arguments").is_none() =>
+            {
+                Some(match name {
+                    TASK_CHANGE => Self::TaskChanges,
+                    APPOINTMENT_CHANGE => Self::AppointmentChanges,
+                    _ => Self::Inbox,
+                })
+            }
             REMINDER if only(args, &["minutesBefore"]) => {
                 let minutes = args["minutesBefore"].as_u64()?.try_into().ok()?;
                 ReminderLeadTime::new(minutes)?;
@@ -62,6 +78,8 @@ impl Filter {
 
     fn kind(self) -> Kind {
         match self {
+            Self::TaskChanges => Kind::TaskChange,
+            Self::AppointmentChanges => Kind::AppointmentChange,
             Self::Inbox => Kind::Arrival,
             Self::Appointment { .. } => Kind::Reminder,
         }
@@ -69,11 +87,32 @@ impl Filter {
 
     fn authorized(self, search: &StoredSearch<'_>) -> Option<String> {
         let grant = search.notification_access()?;
-        let allowed = match self {
+        self.permitted(&grant).then_some(grant.binding)
+    }
+
+    fn permitted(self, grant: &NotificationAccess) -> bool {
+        match self {
             Self::Inbox => grant.inbox,
-            Self::Appointment { .. } => grant.appointments,
-        };
-        allowed.then_some(grant.binding)
+            Self::Appointment { .. } => grant.reminders,
+            Self::TaskChanges => grant.tasks,
+            Self::AppointmentChanges => grant.appointment_changes,
+        }
+    }
+
+    fn snapshot(
+        self,
+        search: &StoredSearch<'_>,
+        start: u64,
+        current: impl Fn() -> bool,
+    ) -> Option<BTreeMap<String, String>> {
+        let runtime = tokio::runtime::Handle::current();
+        match self {
+            Self::TaskChanges => runtime.block_on(search.notification_tasks(current)),
+            Self::AppointmentChanges => {
+                runtime.block_on(search.notification_appointments(start.try_into().ok()?, current))
+            }
+            Self::Inbox | Self::Appointment { .. } => None,
+        }
     }
 
     fn id(self, binding: &str, url: &str, key: &[u8; 32]) -> String {
@@ -96,7 +135,10 @@ fn random_id() -> Option<String> {
 }
 
 pub(super) fn is_notification(params: &Value) -> bool {
-    matches!(params["name"].as_str(), Some(ARRIVAL | REMINDER))
+    matches!(
+        params["name"].as_str(),
+        Some(ARRIVAL | REMINDER | TASK_CHANGE | APPOINTMENT_CHANGE)
+    )
 }
 
 impl Endpoint {
@@ -109,10 +151,7 @@ impl Endpoint {
     }
 
     pub(in crate::http) fn offers_notifications(&self, search: &StoredSearch<'_>) -> bool {
-        self.notifications_enabled()
-            && search
-                .notification_access()
-                .is_some_and(|grant| grant.inbox || grant.appointments)
+        self.notifications_enabled() && search.notification_access().is_some()
     }
 
     pub(super) fn offer_catalog(&self, search: &StoredSearch<'_>, catalog: &mut Value) {
@@ -133,7 +172,27 @@ impl Endpoint {
                 "delivery":["webhook"],"inputSchema":{"type":"object","properties":{},"additionalProperties":false},
                 "payloadSchema":payload}));
         }
-        if grant.appointments {
+        for (name, allowed, description) in [
+            (
+                TASK_CHANGE,
+                grant.tasks,
+                "Get changes to managed tasks in this calendar. No longer listed can mean a task moved or became inaccessible.",
+            ),
+            (
+                APPOINTMENT_CHANGE,
+                grant.appointment_changes,
+                "Get changes to appointments in this calendar. No longer listed can mean an appointment moved or became inaccessible.",
+            ),
+        ] {
+            if allowed {
+                events.push(json!({"name":name,"description":description,"delivery":["webhook"],
+                    "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
+                    "payloadSchema":{"type":"object","properties":{"reference":{"type":"string"},
+                        "change":{"type":"string","enum":[Change::Added,Change::Revised,Change::NoLongerListed]}},
+                        "required":["reference","change"],"additionalProperties":false}}));
+            }
+        }
+        if grant.reminders {
             events.push(json!({"name":REMINDER,
                 "description":"Receive a reference before each timed appointment in the approved calendar. Choose the lead time in whole minutes. All-day appointments are excluded.",
                 "delivery":["webhook"],"inputSchema":{"type":"object","properties":{"minutesBefore":{
@@ -267,7 +326,21 @@ impl Endpoint {
             } else {
                 None
             };
+            let baseline = match filter {
+                Filter::TaskChanges | Filter::AppointmentChanges => {
+                    let Some(snapshot) = filter.snapshot(search, start, || {
+                        claim.active()
+                            && super::reply_open(request.send)
+                            && filter.authorized(search).as_deref() == Some(&binding)
+                    }) else {
+                        return request.reject(-32000, "Calendar baseline unavailable.");
+                    };
+                    Some(snapshot)
+                }
+                Filter::Inbox | Filter::Appointment { .. } => None,
+            };
             Some(Subscription {
+                baseline,
                 binding: binding.clone(),
                 filter,
                 url: url.into(),

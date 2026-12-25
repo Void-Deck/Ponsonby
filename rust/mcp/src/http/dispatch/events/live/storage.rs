@@ -35,6 +35,9 @@ pub(super) struct Subscription {
     // change a replacement subscription, even if the deterministic ID matches.
     pub generation: String,
     pub cursor: Option<Progress>,
+    // Only scoped references and keyed digests of consented fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<BTreeMap<String, String>>,
     pub waiting: Vec<Pending>,
     // Opaque occurrence key to due instant. A backwards clock step must
     // not cause a delivered reminder to fire twice within this subscription.
@@ -70,6 +73,10 @@ impl From<Progress> for InboxCursor {
 pub(super) struct Pending {
     pub id: String,
     pub reference: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<super::Change>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
     pub occurred_ms: i64,
     pub occurrence: Option<String>,
     pub attempts: u8,

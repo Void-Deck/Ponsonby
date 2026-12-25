@@ -18,7 +18,9 @@ use crate::{
 pub(crate) struct NotificationAccess {
     pub(crate) binding: String,
     pub(crate) inbox: bool,
-    pub(crate) appointments: bool,
+    pub(crate) reminders: bool,
+    pub(crate) tasks: bool,
+    pub(crate) appointment_changes: bool,
 }
 
 /// This private reference survives bearer rotation within the approved family.
@@ -135,6 +137,16 @@ impl<'a> StoredInbox<'a> {
 }
 
 impl StoredSearch<'_> {
+    pub(super) fn change_fingerprint(
+        &self,
+        reference: &str,
+        fields: &impl serde::Serialize,
+    ) -> Option<String> {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, self.session.request.inbox.reference_key);
+        let input = serde_json::to_vec(&("ponsonby/visible-change/v1", reference, fields)).ok()?;
+        Some(BASE64_URL_SAFE_NO_PAD.encode(hmac::sign(&key, &input)))
+    }
+
     pub(crate) fn notification_access(&self) -> Option<NotificationAccess> {
         self.with_current_notifications(|access| access)
     }
@@ -145,20 +157,22 @@ impl StoredSearch<'_> {
         &self,
         use_access: impl FnOnce(NotificationAccess) -> T,
     ) -> Option<T> {
-        self.with_access(|grants, _, latest| {
+        self.with_access(|grants, rights, latest| {
             let grants = grants?;
             let decision = latest?;
             let inbox = decision.notifications.inbox() && decision.grant.permissions.can_list();
-            let appointments = decision.notifications.appointments()
-                && grants.calendar.is_some()
-                && self
-                    .calendar
-                    .as_ref()
-                    .is_some_and(|source| source.policy_is_current());
+            let current = self
+                .calendar
+                .as_ref()
+                .is_some_and(|source| source.policy_is_current());
             if self.session.request.now()? >= decision.session_expires_at {
                 return None;
             }
-            if !inbox && !appointments {
+            let details = current && grants.calendar.is_some();
+            let reminders = details && decision.notifications.reminders();
+            let appointment_changes = details && decision.notifications.appointment_changes();
+            let tasks = current && rights.tasks.is_some() && decision.notifications.tasks();
+            if !inbox && !reminders && !tasks && !appointment_changes {
                 return None;
             }
             let principal = principal_key(self.session.request.principal);
@@ -171,7 +185,9 @@ impl StoredSearch<'_> {
             Some(use_access(NotificationAccess {
                 binding: format!("{principal}.{session_id}.{tag}"),
                 inbox,
-                appointments,
+                reminders,
+                tasks,
+                appointment_changes,
             }))
         })
     }

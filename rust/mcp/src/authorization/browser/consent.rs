@@ -129,8 +129,15 @@ pub(crate) fn notification_choices(
         _ => None,
     };
     let inbox = checked("notifyInbox")?;
-    let appointments = checked("notifyAppointments")?;
-    Some(NotificationChoices::from_checks(inbox, appointments))
+    let reminders = checked("notifyAppointments")?;
+    let tasks = checked("notifyTaskChanges")?;
+    let appointments = checked("notifyAppointmentChanges")?;
+    Some(NotificationChoices::from_checks(
+        inbox,
+        reminders,
+        tasks,
+        appointments,
+    ))
 }
 
 impl ConsentPost<'_> {

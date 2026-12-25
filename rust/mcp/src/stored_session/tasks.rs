@@ -2,6 +2,7 @@
 
 //! Release managed notes through the signed session and the paired claim store.
 
+mod changes;
 mod mutation;
 mod recovery;
 
@@ -250,13 +251,45 @@ impl<'a> TaskSession<'a> {
     }
 
     fn cover(&self, grant: &Grant) -> Option<(String, VerifiedInventory)> {
-        Handle::current()
-            .block_on(self.source.account.task_inventory(
-                self.source.policy,
-                self.source.collection,
-                || self.current().as_ref() == Some(grant),
+        Handle::current().block_on(self.cover_current(|| self.current().as_ref() == Some(grant)))
+    }
+
+    async fn cover_current(
+        &self,
+        current: impl Fn() -> bool,
+    ) -> Option<(String, VerifiedInventory)> {
+        self.source
+            .account
+            .task_inventory(self.source.policy, self.source.collection, current, || {
+                self.missing_collection()
+            })
+            .await
+            .ok()
+    }
+
+    async fn read_covered(
+        &self,
+        claim: &Claim,
+        etag: &str,
+        current: impl Fn() -> bool,
+    ) -> Option<File> {
+        self.source
+            .account
+            .covered_task(
+                ManagedTask {
+                    name: &claim.name,
+                    uid: &claim.uid,
+                },
+                TaskRead {
+                    policy: self.source.policy,
+                    collection: self.source.collection,
+                    etag,
+                },
+                current,
                 || self.missing_collection(),
-            ))
+                || self.missing_note(claim),
+            )
+            .await
             .ok()
     }
 
@@ -374,22 +407,9 @@ impl TaskAccess for TaskSession<'_> {
             }
             recovered
         } else {
-            Handle::current()
-                .block_on(self.source.account.covered_task(
-                    ManagedTask {
-                        name: &claim.name,
-                        uid: &claim.uid,
-                    },
-                    TaskRead {
-                        policy: self.source.policy,
-                        collection: self.source.collection,
-                        etag,
-                    },
-                    || self.confirmed(grant, &claim.reference).as_ref() == Some(claim),
-                    || self.missing_collection(),
-                    || self.missing_note(claim),
-                ))
-                .ok()?
+            Handle::current().block_on(self.read_covered(claim, etag, || {
+                self.confirmed(grant, &claim.reference).as_ref() == Some(claim)
+            }))?
         };
         self.revisions
             .borrow_mut()

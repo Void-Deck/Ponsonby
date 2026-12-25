@@ -3,6 +3,7 @@
 //! The availability grant never authorizes a detail projection, even locally.
 
 mod arguments;
+mod changes;
 mod handles;
 mod mutation;
 mod reminders;

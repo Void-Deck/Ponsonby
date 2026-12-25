@@ -267,7 +267,10 @@ impl Endpoint {
                     let calendar_details = calendars.as_ref().is_some_and(|review| {
                         review.calendars.iter().any(|calendar| calendar.ceiling.details)
                     });
-                    let options = Options::prepared(&rights, extra, calendar_details);
+                    let task_read = calendars.as_ref().is_some_and(|review| {
+                        review.calendars.iter().any(|calendar| calendar.ceiling.task_read)
+                    });
+                    let options = Options::prepared(&rights, extra, calendar_details, task_read);
                     super::page::account(
                         &self.config,
                         &connection.grants,
@@ -389,6 +392,7 @@ pub(super) struct Options {
     pub(super) prepared: bool,
     pub(super) extra: String,
     pub(super) calendar_details: bool,
+    pub(super) task_read: bool,
     pub(super) list: bool,
     pub(super) body: bool,
     pub(super) read_state: bool,
@@ -421,12 +425,18 @@ impl Options {
         options
     }
 
-    fn prepared(permissions: &Permissions, extra: String, calendar_details: bool) -> Self {
+    fn prepared(
+        permissions: &Permissions,
+        extra: String,
+        calendar_details: bool,
+        task_read: bool,
+    ) -> Self {
         Self {
             can_check: true,
             prepared: true,
             extra,
             calendar_details,
+            task_read,
             list: permissions.list,
             body: permissions.body,
             read_state: permissions.read_state,

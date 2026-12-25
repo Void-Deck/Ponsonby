@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! A baseline advances only for the reference a callback acknowledged.
+//! Other edits are coalesced against the next complete observation.
+
+use super::super::Change;
+use super::{Job, Pending, READ_PERIOD, StoredSearch, random_id};
+use crate::caldav::{CalendarChange, CalendarSnapshot};
+use std::collections::BTreeMap;
+
+type Projection = BTreeMap<String, String>;
+
+impl Job<'_> {
+    fn projection(&self, search: &StoredSearch<'_>) -> Option<Projection> {
+        self.sub
+            .filter
+            .snapshot(search, self.sub.started, || self.current(search))
+    }
+
+    pub(super) fn observe_changes(&self, search: &StoredSearch<'_>) -> Option<()> {
+        let current = self.projection(search)?;
+        let baseline = self.sub.baseline.as_ref()?;
+        // Retire old keys before adding replacements. The committed map
+        // stays within the per-observation cap even if every member moves.
+        let difference = CalendarSnapshot::compare_members(&current, baseline)
+            .into_iter()
+            .min_by_key(|item| !matches!(item, CalendarChange::NoLongerListed { .. }));
+        self.update(
+            |sub, now| {
+                if !sub.waiting.is_empty() || sub.baseline.as_ref()? != baseline {
+                    return None;
+                }
+                sub.failures = 0;
+                sub.next_check = now + READ_PERIOD;
+                if let Some(item) = difference {
+                    let (reference, change) = match item {
+                        CalendarChange::Added { member } => (member, Change::Added),
+                        CalendarChange::Revised { member } => (member, Change::Revised),
+                        CalendarChange::NoLongerListed { member } => {
+                            (member, Change::NoLongerListed)
+                        }
+                    };
+                    sub.waiting.push(Pending {
+                        id: random_id()?,
+                        reference: reference.to_owned(),
+                        occurred_ms: now.try_into().ok()?,
+                        occurrence: None,
+                        change: Some(change),
+                        fingerprint: current.get(reference).cloned(),
+                        attempts: 0,
+                        retry_ms: now,
+                    });
+                    sub.next_check = now;
+                }
+                Some(())
+            },
+            true,
+        )
+    }
+
+    pub(super) fn revalidate_change(
+        &self,
+        search: &StoredSearch<'_>,
+        pending: &Pending,
+    ) -> Option<bool> {
+        let latest = self.projection(search)?;
+        if latest.get(&pending.reference) != pending.fingerprint.as_ref() {
+            // A later edit or withdrawal superseded this frame. The next
+            // poll compares with the last acknowledged version again.
+            self.discard(pending, None)?;
+            return Some(false);
+        }
+        Some(true)
+    }
+}
+
+impl Pending {
+    pub(super) fn settle_change(&self, baseline: &mut Projection) -> Option<()> {
+        match (self.change?, self.fingerprint.as_ref()) {
+            (Change::NoLongerListed, None) => {
+                baseline.remove(&self.reference)?;
+            }
+            (Change::Added | Change::Revised, Some(tag)) => {
+                baseline.insert(self.reference.clone(), tag.clone());
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+}

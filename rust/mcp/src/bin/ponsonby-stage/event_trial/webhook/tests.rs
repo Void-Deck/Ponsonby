@@ -412,3 +412,114 @@ async fn http_delivery_acknowledges_success_without_waiting_for_the_untrusted_bo
         .expect("delivery completed at response headers");
     assert_eq!(result, Some(Vec::new()));
 }
+
+const NOTICE_ID: &str = "FictionalCalendarChangeIdentifier_314159";
+const NOTICE_REFERENCE: &str = "OpaqueFixtureReference_ABCDEFGHIJKLMNOPQRSTUVWXYZabcd";
+const NOTICE_TIME_MS: i64 = 1_800_000_000_123;
+
+fn socket_notice(kind: &str, change: Option<&str>) -> Value {
+    let mut notice = json!({
+        "kind": kind,
+        "event_id": NOTICE_ID,
+        "occurred_ms": NOTICE_TIME_MS,
+        "reference": NOTICE_REFERENCE,
+    });
+    if let Some(change) = change {
+        notice["change"] = json!(change);
+    }
+    notice
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn notification_signs_exact_change_and_existing_reference_payloads() {
+    use super::super::delivery::notification_body;
+    use ponsonby_mcp::http::trial_callback::notification::Notice;
+
+    let webhook = webhook();
+    let started = unix_seconds();
+    for (kind, change) in [
+        ("ponsonby.task.changed", Some("added")),
+        ("ponsonby.task.changed", Some("revised")),
+        ("ponsonby.task.changed", Some("noLongerListed")),
+        ("ponsonby.appointment.changed", Some("added")),
+        ("ponsonby.appointment.changed", Some("revised")),
+        ("ponsonby.appointment.changed", Some("noLongerListed")),
+        ("ponsonby.inbox.arrived", None),
+        ("ponsonby.appointment.reminder", None),
+    ] {
+        let notice: Notice = serde_json::from_value(socket_notice(kind, change))
+            .expect("valid local notification fixture");
+        let outgoing = notification_body(&notice).expect("valid callback body");
+        let request = webhook
+            .signed_request(NOTICE_ID, started, &outgoing)
+            .expect("signed callback request");
+        let (id, body) = signed_json(request, started).await;
+        assert_eq!(id, NOTICE_ID);
+        let timestamp = body["timestamp"].as_str().expect("event occurrence time");
+        let occurrence = chrono::DateTime::parse_from_rfc3339(timestamp)
+            .expect("event occurrence has a timezone");
+        assert_eq!(occurrence.timestamp_millis(), NOTICE_TIME_MS);
+        let data = match change {
+            Some(value) => json!({"reference": NOTICE_REFERENCE, "change": value}),
+            None => json!({"reference": NOTICE_REFERENCE}),
+        };
+        assert_eq!(
+            body,
+            json!({
+                "eventId": NOTICE_ID,
+                "name": kind,
+                "timestamp": timestamp,
+                "data": data,
+                "cursor": null
+            }),
+            "{kind} {change:?}"
+        );
+    }
+}
+
+#[test]
+fn notification_rejects_incompatible_change_and_unsafe_identifiers() {
+    use super::super::delivery::notification_body;
+    use ponsonby_mcp::http::trial_callback::notification::Notice;
+
+    let mut unsafe_reference = socket_notice("ponsonby.task.changed", Some("added"));
+    unsafe_reference["reference"] = json!("private\r\nreference");
+    let mut unsafe_id = socket_notice("ponsonby.appointment.changed", Some("revised"));
+    unsafe_id["event_id"] = json!("notice\r\nuntrusted");
+    let mut untyped_change = socket_notice("ponsonby.task.changed", Some("added"));
+    untyped_change["change"] = json!(2);
+
+    for (case, wire) in [
+        (
+            "inbox changed kind",
+            socket_notice("ponsonby.inbox.arrived", Some("added")),
+        ),
+        (
+            "reminder changed kind",
+            socket_notice("ponsonby.appointment.reminder", Some("revised")),
+        ),
+        (
+            "task missing change",
+            socket_notice("ponsonby.task.changed", None),
+        ),
+        (
+            "appointment missing change",
+            socket_notice("ponsonby.appointment.changed", None),
+        ),
+        (
+            "unsupported change",
+            socket_notice("ponsonby.appointment.changed", Some("deleted")),
+        ),
+        ("nonstring change", untyped_change),
+        ("unsafe reference", unsafe_reference),
+        ("unsafe event identity", unsafe_id),
+    ] {
+        let external_body = serde_json::from_value::<Notice>(wire)
+            .ok()
+            .and_then(|notice| notification_body(&notice));
+        assert!(
+            external_body.is_none(),
+            "invalid notice reached signing: {case}"
+        );
+    }
+}

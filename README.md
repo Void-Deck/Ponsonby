@@ -81,7 +81,7 @@ without mailbox credentials. They do not set up a live installation.
 ## Receive notifications
 
 On development builds, a connected assistant can subscribe to
-[new inbox messages and appointment reminders](deploy/notifications.md).
+[new mail, task changes, appointment changes and reminders](deploy/notifications.md).
 Each mailbox holder chooses what to allow. The optional delivery service
 also supports a [one-time fictional test](deploy/event-trial.md).
 

@@ -27,7 +27,11 @@ Choose the connection carefully when giving instructions.
    drafts are available. Deleting tasks or eligible appointments requires
    separate consent. The server checks for edits before deletion, but
    another client can replace an item between that check and deletion.
-5. Review the choices and select **Allow access**. Refresh the client’s
+5. For [notifications](../notifications.md), allow renewal and select each
+   alert you want. Task changes require task reading. Appointment changes
+   and reminders require appointment details. Subscribe in the intended
+   conversation after connecting.
+6. Review the choices and select **Allow access**. Refresh the client’s
    tools. Existing sessions gain no new rights. Disconnect an older
    session separately if it should lose access.
 

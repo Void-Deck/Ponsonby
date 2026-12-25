@@ -253,14 +253,16 @@ impl Connection<'_> {
         renew: bool,
         choices: NotificationChoices,
     ) -> bool {
-        choices == NotificationChoices::None
+        choices == NotificationChoices::NONE
             || (self.offers_notifications
                 && offer.offers_notifications
                 && (renew || offer.scope == super::OFFLINE))
     }
 
     fn permits_baseline_notifications(&self, choices: NotificationChoices) -> bool {
-        !choices.appointments() && (!choices.inbox() || self.grants.can_list())
+        !choices.requires_details()
+            && !choices.tasks()
+            && (!choices.inbox() || self.grants.can_list())
     }
 
     pub(super) fn clock(&self) -> Result<i64, LedgerUnavailable> {
@@ -796,7 +798,8 @@ impl Connection<'_> {
                                     && inbox.is_none_or(|reads| reads.list);
                                 let has_details = calendar_grant.as_ref().is_some_and(|grant| grant.permissions().details);
                                 if (notifications.inbox() && !can_list)
-                                    || (notifications.appointments() && !has_details)
+                                    || (notifications.requires_details() && !has_details)
+                                    || (notifications.tasks() && !calendar_grant.as_ref().is_some_and(|grant| grant.permissions().task_read))
                                 {
                                     return Ok(None);
                                 }

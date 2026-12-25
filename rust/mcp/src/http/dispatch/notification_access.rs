@@ -17,7 +17,9 @@ impl Endpoint {
         };
         let kind = match kind {
             Kind::Arrival => NotificationKind::Inbox,
-            Kind::Reminder => NotificationKind::Appointments,
+            Kind::Reminder => NotificationKind::Reminders,
+            Kind::TaskChange => NotificationKind::Tasks,
+            Kind::AppointmentChange => NotificationKind::AppointmentChanges,
         };
         let family_retired = self
             .grants
@@ -55,7 +57,7 @@ impl Endpoint {
                 return false;
             };
             account = loaded;
-            if matches!(kind, NotificationKind::Appointments)
+            if !matches!(kind, NotificationKind::Inbox)
                 && self.account_calendar_setup.as_ref().is_some_and(|setup| {
                     setup.selection_replaced(
                         &self.config.reference_key,
@@ -71,9 +73,7 @@ impl Endpoint {
             inbox.scope.mailbox_id = &account.subject;
         }
         inbox.notification_binding_mismatched(&binding, &self.now, |choice| {
-            if binding.principal != Principal::Holder
-                || !matches!(kind, NotificationKind::Appointments)
-            {
+            if binding.principal != Principal::Holder || matches!(kind, NotificationKind::Inbox) {
                 return false;
             }
             if choice.combined {

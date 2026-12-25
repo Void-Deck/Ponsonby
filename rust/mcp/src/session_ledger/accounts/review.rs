@@ -283,7 +283,13 @@ impl Connection<'_> {
                         approval.notifications,
                     )
                     || (approval.notifications.inbox() && !approval.permissions.list)
-                    || (approval.notifications.appointments()
+                    || (approval.notifications.tasks()
+                        && !approval
+                            .permissions
+                            .calendar
+                            .choice()
+                            .is_some_and(|choice| choice.task_categories.is_some()))
+                    || (approval.notifications.requires_details()
                         && !approval
                             .permissions
                             .calendar

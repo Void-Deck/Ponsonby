@@ -14,12 +14,26 @@ pub enum Kind {
     Arrival,
     #[serde(rename = "ponsonby.appointment.reminder")]
     Reminder,
+    #[serde(rename = "ponsonby.task.changed")]
+    TaskChange,
+    #[serde(rename = "ponsonby.appointment.changed")]
+    AppointmentChange,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Change {
+    Added,
+    Revised,
+    NoLongerListed,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Notice {
     pub kind: Kind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<Change>,
     pub reference: String,
     pub event_id: String,
     pub occurred_ms: i64,

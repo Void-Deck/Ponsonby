@@ -302,7 +302,7 @@ impl SessionLedger {
             };
             let session = decode_session(row)?;
             let expired = now().is_some_and(|now| now > 0 && now >= session.session_expires_at);
-            if expired || session.notifications == NotificationChoices::None {
+            if expired || session.notifications == NotificationChoices::NONE {
                 return Ok(true);
             }
 
@@ -320,10 +320,9 @@ impl SessionLedger {
             let can_list = snapshot.permissions.can_list()
                 && !matches!(consent, InboxConsent::Blocked { .. })
                 && choices.inbox.is_none_or(|reads| reads.list);
-            let can_read_appointments = choices.calendar.is_some_and(|choice| choice.details);
             Ok(!session
                 .notifications
-                .permits(kind, can_list, can_read_appointments))
+                .permits(kind, can_list, choices.calendar))
         })
     }
 
@@ -580,7 +579,7 @@ fn lookup_notification_family(
         return Ok(None);
     };
     let session = decode_session(row)?;
-    Ok((session.notifications != NotificationChoices::None).then_some(session))
+    Ok((session.notifications != NotificationChoices::NONE).then_some(session))
 }
 
 fn decode_session(row: &rusqlite::Row<'_>) -> Result<SessionMatch, LedgerUnavailable> {
@@ -608,7 +607,7 @@ fn decode_session(row: &rusqlite::Row<'_>) -> Result<SessionMatch, LedgerUnavail
     }
     let notifications = renewal::notification_scope(&scope)
         .filter(|_| has_refresh)
-        .map_or(NotificationChoices::None, |(_, choices)| choices);
+        .map_or(NotificationChoices::NONE, |(_, choices)| choices);
     Ok(SessionMatch {
         notifications,
         rolling: renewal::rolling_scope(&scope).is_some(),

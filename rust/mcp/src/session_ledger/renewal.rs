@@ -53,63 +53,110 @@ const IDLE_OFFLINE: &str = "idle-v1:ponsonby.inbox.interactive offline_access";
 const IDLE_SECONDS: i64 = 30 * 86_400;
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
-pub(crate) enum NotificationChoices {
-    #[default]
-    None,
-    Inbox,
-    Appointments,
-    Both,
-}
+pub(crate) struct NotificationChoices(u8);
 
 #[derive(Clone, Copy)]
 pub(crate) enum NotificationKind {
     Inbox,
-    Appointments,
+    Reminders,
+    Tasks,
+    AppointmentChanges,
 }
 
 impl NotificationChoices {
-    pub(crate) fn from_checks(inbox: bool, appointments: bool) -> Self {
-        match (inbox, appointments) {
-            (false, false) => Self::None,
-            (true, false) => Self::Inbox,
-            (false, true) => Self::Appointments,
-            (true, true) => Self::Both,
+    pub(crate) const NONE: Self = Self(0);
+    const INBOX: u8 = 1;
+    const REMINDERS: u8 = 2;
+    const TASKS: u8 = 4;
+    const APPOINTMENT_CHANGES: u8 = 8;
+    const ALL: u8 = Self::INBOX | Self::REMINDERS | Self::TASKS | Self::APPOINTMENT_CHANGES;
+
+    pub(crate) fn from_checks(
+        inbox: bool,
+        reminders: bool,
+        tasks: bool,
+        appointments: bool,
+    ) -> Self {
+        let mut bits = 0;
+        if inbox {
+            bits |= Self::INBOX;
         }
+        if reminders {
+            bits |= Self::REMINDERS;
+        }
+        if tasks {
+            bits |= Self::TASKS;
+        }
+        if appointments {
+            bits |= Self::APPOINTMENT_CHANGES;
+        }
+        Self(bits)
     }
 
     pub(crate) fn inbox(self) -> bool {
-        matches!(self, Self::Inbox | Self::Both)
+        self.0 & Self::INBOX != 0
+    }
+    pub(crate) fn reminders(self) -> bool {
+        self.0 & Self::REMINDERS != 0
+    }
+    pub(crate) fn tasks(self) -> bool {
+        self.0 & Self::TASKS != 0
+    }
+    pub(crate) fn appointment_changes(self) -> bool {
+        self.0 & Self::APPOINTMENT_CHANGES != 0
     }
 
-    pub(crate) fn appointments(self) -> bool {
-        matches!(self, Self::Appointments | Self::Both)
+    pub(super) fn requires_details(self) -> bool {
+        self.reminders() || self.appointment_changes()
     }
 
     pub(super) fn permits(
         self,
         kind: NotificationKind,
         can_list: bool,
-        can_read_appointments: bool,
+        calendar: Option<super::CalendarChoice<'_>>,
     ) -> bool {
+        let details = calendar.is_some_and(|choice| choice.details);
         match kind {
             NotificationKind::Inbox => self.inbox() && can_list,
-            NotificationKind::Appointments => self.appointments() && can_read_appointments,
+            NotificationKind::Reminders => self.reminders() && details,
+            NotificationKind::Tasks => {
+                self.tasks() && calendar.is_some_and(|choice| choice.task_categories.is_some())
+            }
+            NotificationKind::AppointmentChanges => self.appointment_changes() && details,
         }
     }
 
-    pub(super) const ENABLED: [Self; 3] = [Self::Inbox, Self::Appointments, Self::Both];
+    pub(super) fn enabled() -> impl Iterator<Item = Self> {
+        (1..=Self::ALL).map(Self)
+    }
 
+    // The first three keys also authenticate previously issued codes. In
+    // particular, "both" can never include a change feed.
     pub(super) fn key(self) -> &'static str {
-        match self {
-            Self::None => "",
-            Self::Inbox => "inbox",
-            Self::Appointments => "appointments",
-            Self::Both => "both",
-        }
+        const KEYS: [&str; 16] = [
+            "",
+            "inbox",
+            "appointments",
+            "both",
+            "tasks",
+            "inbox-tasks",
+            "reminders-tasks",
+            "both-tasks",
+            "events",
+            "inbox-events",
+            "reminders-events",
+            "both-events",
+            "tasks-events",
+            "inbox-tasks-events",
+            "reminders-tasks-events",
+            "both-tasks-events",
+        ];
+        KEYS[usize::from(self.0)]
     }
 
     fn stored_scope(self, rolling: &str) -> String {
-        if self == Self::None {
+        if self == Self::NONE {
             rolling.to_owned()
         } else {
             format!("{rolling}:notify-v1-{}", self.key())
@@ -122,9 +169,7 @@ pub(super) fn notification_scope(stored: &str) -> Option<(&str, NotificationChoi
     if !matches!(rolling, IDLE_INTERACTIVE | IDLE_OFFLINE) {
         return None;
     }
-    let choices = NotificationChoices::ENABLED
-        .into_iter()
-        .find(|choice| choice.key() == key)?;
+    let choices = NotificationChoices::enabled().find(|choice| choice.key() == key)?;
     Some((rolling, choices))
 }
 

@@ -124,18 +124,25 @@ must revoke just the associated session, including a rotated credential.
 The check must finish the code exchanges before the original codes expire.
 It does not advance the installed reader’s clock or measure a 30-day lifetime.
 
-## Check new mail and appointment reminders
+## Check new mail, calendar changes and appointment reminders
 
 From the repository root, use a release build of the reader and run each
 journey in turn. The peers and appointments are fictional.
 
 ```sh
 stage="$PWD/rust/target/release/ponsonby-stage"
+python3 -I -B tests/installed_upgrade/live_changes.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B tests/installed_upgrade/live_events.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B tests/installed_upgrade/retired_notifications.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B tests/installed_upgrade/retired_reminders.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B tests/installed_upgrade/live_reminders.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 ```
+
+The change journey checks separate task and appointment approvals on two
+mailboxes and a migrated mailbox without calendar setup. It covers hidden
+edits, incomplete reports, restarts, stale delivery, lost acknowledgments,
+cancellation and withdrawal. It uses a private socket peer. The signed
+request tests check the external payload separately.
 
 The inbox journey exercises separate mailbox approvals, registration,
 pending deliveries, renewal and cancellation. The capacity checks fill the
