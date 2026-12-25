@@ -123,3 +123,26 @@ an approved but unused code and replay of a spent code. The correct verifier
 must revoke just the associated session, including a rotated credential.
 The check must finish the code exchanges before the original codes expire.
 It does not advance the installed reader’s clock or measure a 30-day lifetime.
+
+## Check new mail and appointment reminders
+
+From the repository root, use a release build of the reader and run each
+journey in turn. The peers and appointments are fictional.
+
+```sh
+stage="$PWD/rust/target/release/ponsonby-stage"
+python3 -I -B tests/installed_upgrade/live_events.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
+python3 -I -B tests/installed_upgrade/retired_notifications.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
+python3 -I -B tests/installed_upgrade/retired_reminders.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
+python3 -I -B tests/installed_upgrade/live_reminders.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
+```
+
+The inbox journey exercises separate mailbox approvals, registration,
+pending deliveries, renewal and cancellation. The capacity checks fill the
+subscription limit. They verify recovery after an inbox permission change
+and after a change to the calendar time zone. The reminder journey changes
+an appointment while delivery is pending. It checks restart, rescheduling,
+recurrence, opening a renamed appointment and withdrawal.
+These journeys replace the external sender with a local socket peer.
+The sender has separate signature and delivery tests. To check wake-up
+in a hosted client, follow [the live guide](../../deploy/notifications.md).

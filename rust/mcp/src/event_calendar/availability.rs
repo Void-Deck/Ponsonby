@@ -17,6 +17,10 @@ impl EventWindow {
             .then_some(Self { start_ms, end_ms })
     }
 
+    pub(crate) fn contains_start(self, start_ms: i64) -> bool {
+        (self.start_ms..self.end_ms).contains(&start_ms)
+    }
+
     pub(super) fn overlaps(self, start_ms: i64, end_ms: i64) -> bool {
         let reaches_window = if end_ms == start_ms {
             start_ms >= self.start_ms

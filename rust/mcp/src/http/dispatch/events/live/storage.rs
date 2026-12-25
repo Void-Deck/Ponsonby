@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Small, bounded, authenticated snapshots in the existing private sessions
+//! volume. Cursor and outbox are one durable transition, even on power loss.
+
+use std::collections::BTreeMap;
+use std::num::NonZeroU32;
+
+use ring::{
+    aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
+    hkdf::{HKDF_SHA256, Salt},
+    rand::{SecureRandom, SystemRandom},
+};
+use serde::{Deserialize, Serialize};
+
+use super::{Endpoint, Filter, now_ms};
+use crate::{imap::InboxCursor, private_storage::PrivateDirectory};
+
+const FILE: &str = "notifications.v1";
+const LIMIT: usize = 8 * 1024 * 1024;
+
+pub(super) type Subscriptions = BTreeMap<String, Subscription>;
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Subscription {
+    pub binding: String,
+    pub filter: Filter,
+    pub url: String,
+    pub secret: String,
+    pub started: u64,
+    pub verified: u64,
+    pub expires: u64,
+    // New incarnation on (re)registration. Old in-flight results cannot
+    // change a replacement subscription, even if the deterministic ID matches.
+    pub generation: String,
+    pub cursor: Option<Progress>,
+    pub waiting: Vec<Pending>,
+    // Opaque occurrence key to due instant. A backwards clock step must
+    // not cause a delivered reminder to fire twice within this subscription.
+    pub delivered: BTreeMap<String, i64>,
+    pub failures: u8,
+    pub next_check: u64,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) struct Progress(NonZeroU32, NonZeroU32, NonZeroU32);
+
+impl From<InboxCursor> for Progress {
+    fn from(cursor: InboxCursor) -> Self {
+        Self(
+            cursor.uid_validity,
+            cursor.next_uid,
+            cursor.observed_uid_next,
+        )
+    }
+}
+
+impl From<Progress> for InboxCursor {
+    fn from(cursor: Progress) -> Self {
+        Self {
+            uid_validity: cursor.0,
+            next_uid: cursor.1,
+            observed_uid_next: cursor.2,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub(super) struct Pending {
+    pub id: String,
+    pub reference: String,
+    pub occurred_ms: i64,
+    pub occurrence: Option<String>,
+    pub attempts: u8,
+    pub retry_ms: u64,
+}
+
+struct Store<'a> {
+    directory: PrivateDirectory,
+    cipher: LessSafeKey,
+    context: &'a str,
+}
+
+impl<'a> Store<'a> {
+    fn open(endpoint: &'a Endpoint) -> Option<Self> {
+        let config = &endpoint.config;
+        let directory = PrivateDirectory::open(&config.session_dir, config.uid).ok()?;
+        let keys = Salt::new(HKDF_SHA256, b"ponsonby/notifications/v1").extract(&config.mail_key);
+        let context = &config.session_binding;
+        let info = [context.as_bytes()];
+        let key = keys.expand(&info, &AES_256_GCM).ok()?;
+        Some(Self {
+            directory,
+            context,
+            cipher: LessSafeKey::new(UnboundKey::from(key)),
+        })
+    }
+
+    fn load(&self) -> Option<Subscriptions> {
+        let Some(mut data) = self.directory.read_bounded(FILE, LIMIT).ok()? else {
+            return Some(Subscriptions::new());
+        };
+        let (nonce, body) = data.split_at_mut_checked(12)?;
+        let plain = self
+            .cipher
+            .open_in_place(
+                Nonce::try_assume_unique_for_key(nonce).ok()?,
+                Aad::from(self.context.as_bytes()),
+                body,
+            )
+            .ok()?;
+        serde_json::from_slice(plain).ok()
+    }
+
+    fn save(&self, entries: &Subscriptions) -> Option<()> {
+        let mut nonce = [0u8; 12];
+        SystemRandom::new().fill(&mut nonce).ok()?;
+        let mut payload = serde_json::to_vec(entries).ok()?;
+        self.cipher
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(self.context.as_bytes()),
+                &mut payload,
+            )
+            .ok()?;
+        let mut data = nonce.to_vec();
+        data.append(&mut payload);
+        if data.len() > LIMIT {
+            return None;
+        }
+        self.directory
+            .publish_record(FILE, ".notifications-pending", &data)
+            .ok()
+    }
+}
+
+impl Endpoint {
+    /// Lock order: registration (if needed), records, grant, session, calendar.
+    /// Never call a provider or wait for IPC while holding these locks.
+    pub(super) fn subscriptions<T>(
+        &self,
+        work: impl FnOnce(&mut Subscriptions, u64) -> Option<T>,
+        write: bool,
+    ) -> Option<T> {
+        let _guard = self.trial.live.records.lock().ok()?;
+        let store = Store::open(self)?;
+        let _lock = store.directory.lock_records().ok()?;
+        let mut entries = store.load()?;
+        let now = now_ms()?;
+        let count = entries.len();
+        entries.retain(|_, entry| entry.expires > now);
+        let output = work(&mut entries, now)?;
+        if write || count != entries.len() {
+            store.save(&entries)?;
+        }
+        Some(output)
+    }
+}

@@ -21,7 +21,7 @@ use crate::calendar_file::{
 pub use availability::{EventWindow, availability};
 
 const DAY_MS: i64 = 86_400_000;
-const MAX_OCCURRENCES: usize = 4096;
+pub(crate) const MAX_OCCURRENCES: usize = 4096;
 
 /// The caller selects one authorized projection for this operation.
 #[derive(Clone, Copy)]
@@ -167,6 +167,13 @@ fn parse(
 }
 
 fn event_properties(calendar: &str, component: Component) -> Evidence<EventProperties<'_>> {
+    validate_event_lines(calendar)?;
+    let mut event = EventProperties::default();
+    read_component(calendar, component, |line| event.insert(line))?;
+    Ok(event)
+}
+
+fn validate_event_lines(calendar: &str) -> Evidence<()> {
     // Unfolding preserves interior and extra trailing lines. A bare CR
     // remains a control here, while both DAV LF and CRLF have become LF.
     for (index, line) in calendar.split('\n').enumerate() {
@@ -177,9 +184,52 @@ fn event_properties(calendar: &str, component: Component) -> Evidence<EventPrope
             return Err(InvalidCalendar);
         }
     }
-    let mut event = EventProperties::default();
-    read_component(calendar, component, |line| event.insert(line))?;
-    Ok(event)
+    Ok(())
+}
+
+fn event_uid<'a>(line: &'a IcalLine<'_>) -> Evidence<std::borrow::Cow<'a, str>> {
+    let uid = text(line)?;
+    if uid.trim_matches(release_whitespace).is_empty()
+        || uid.encode_utf16().count() > 1024
+        || uid.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return Err(InvalidCalendar);
+    }
+    Ok(uid)
+}
+
+/// A series that cannot be expanded can be withheld independently only if
+/// each VEVENT in this resource identifies the same UID.
+#[cfg(unix)]
+pub(crate) fn unexpanded_event_uid(data: &str) -> Option<String> {
+    use crate::calendar_file::{ComponentItem, validate_event_parameters, visit_components};
+
+    let calendar = unfold(data)?;
+    validate_event_lines(&calendar).ok()?;
+    let mut resource_uid = None;
+    let mut component_uid = None;
+    visit_components(&calendar, Component::EventEnvelope, |item| match item {
+        ComponentItem::Property(line) if line.name.get().eq_ignore_ascii_case("UID") => {
+            if component_uid.is_some() {
+                return Err(InvalidCalendar);
+            }
+            validate_event_parameters(&line)?;
+            component_uid = Some(event_uid(&line)?.into_owned());
+            Ok(())
+        }
+        ComponentItem::Property(_) => Ok(()),
+        ComponentItem::End => {
+            let uid = component_uid.take().ok_or(InvalidCalendar)?;
+            match &resource_uid {
+                Some(previous) if previous != &uid => return Err(InvalidCalendar),
+                Some(_) => {}
+                None => resource_uid = Some(uid),
+            }
+            Ok(())
+        }
+    })
+    .ok()?;
+    resource_uid
 }
 
 struct Appointment {
@@ -248,13 +298,7 @@ impl<'a> EventProperties<'a> {
     }
 
     fn project(&self, access: EventAccess, clock: &time::Clock) -> Evidence<Appointment> {
-        let uid = text(self.uid.as_ref().ok_or(InvalidCalendar)?)?;
-        if uid.trim_matches(release_whitespace).is_empty()
-            || uid.encode_utf16().count() > 1024
-            || uid.bytes().any(|byte| byte.is_ascii_control())
-        {
-            return Err(InvalidCalendar);
-        }
+        let uid = event_uid(self.uid.as_ref().ok_or(InvalidCalendar)?)?;
 
         let timing = clock.timing(
             self.start.as_ref().ok_or(InvalidCalendar)?,

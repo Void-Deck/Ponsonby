@@ -17,7 +17,7 @@ pub(super) use exchange::ApprovedCode;
 pub(crate) use exchange::{Issuance, Redemption};
 
 use super::{
-    LedgerUnavailable, SessionLedger, hash_fields,
+    LedgerUnavailable, NotificationChoices, SessionLedger, hash_fields,
     mail_consent::{
         self, BrowserMail, CalendarEvidence, MailOffer, MailProbe, MailReview, Object, StockOffer,
         VerifiedMail,
@@ -55,6 +55,7 @@ pub(crate) struct Connection<'a> {
     pub combined: Option<CombinedCalendar<'a>>,
     pub existing: Option<crate::calendar_claim::setup::ExistingAuthority<'a>>,
     pub requires_calendar_review: bool,
+    pub offers_notifications: bool,
 }
 
 pub(crate) struct Review {
@@ -62,6 +63,7 @@ pub(crate) struct Review {
     pub csrf: String,
     pub remaining: i64,
     pub scope: &'static str,
+    pub offers_notifications: bool,
     pub mail: Option<MailReview>,
     pub draft: Option<DraftOffer>,
     pub draft_declined: bool,
@@ -86,10 +88,16 @@ pub(super) struct Offer {
     pub(super) scope: String,
     pub(super) downstream: Option<String>,
     pub(super) revision: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) offers_notifications: bool,
 }
 
 impl Offer {
-    pub(super) fn new(request: &AuthorizationRequest<'_>, revision: &str) -> Self {
+    pub(super) fn new(
+        request: &AuthorizationRequest<'_>,
+        revision: &str,
+        offers_notifications: bool,
+    ) -> Self {
         Self {
             client: request.client_id().to_owned(),
             uri: request.redirect_uri().to_owned(),
@@ -98,6 +106,7 @@ impl Offer {
             scope: request.scope().to_owned(),
             downstream: request.client_state().map(str::to_owned),
             revision: revision.to_owned(),
+            offers_notifications,
         }
     }
 }
@@ -129,7 +138,7 @@ impl RecordedReview {
                         .ok_or_else(|| de::Error::custom("incomplete INBOX consent offer"))
                 }
 
-                let offer = Offer {
+                let mut offer = Offer {
                     client: required(&mut fields)?,
                     uri: required(&mut fields)?,
                     challenge: required(&mut fields)?,
@@ -137,6 +146,7 @@ impl RecordedReview {
                     scope: required(&mut fields)?,
                     downstream: required(&mut fields)?,
                     revision: required(&mut fields)?,
+                    offers_notifications: false,
                 };
                 let Some(draft) = fields.next_element::<Option<Object<DraftOffer>>>()? else {
                     return Ok(RecordedReview {
@@ -159,6 +169,7 @@ impl RecordedReview {
                     });
                 };
                 let mail: Option<Object<MailOffer>> = required(&mut fields)?;
+                offer.offers_notifications = fields.next_element()?.unwrap_or_default();
                 if fields.next_element::<IgnoredAny>()?.is_some() {
                     return Err(S::Error::custom("extra consent fields"));
                 }
@@ -195,6 +206,7 @@ pub(crate) enum Decision<'a> {
     Deny,
     Allow {
         renew: bool,
+        notifications: NotificationChoices,
         inbox: Option<crate::inbox_grants::InboxReads>,
         requests_mark_permission: bool,
         choices: &'a BTreeMap<String, MailChoice>,
@@ -235,6 +247,22 @@ pub(super) fn nonce() -> Result<String, LedgerUnavailable> {
 }
 
 impl Connection<'_> {
+    pub(super) fn accepts_notifications(
+        &self,
+        offer: &Offer,
+        renew: bool,
+        choices: NotificationChoices,
+    ) -> bool {
+        choices == NotificationChoices::None
+            || (self.offers_notifications
+                && offer.offers_notifications
+                && (renew || offer.scope == super::OFFLINE))
+    }
+
+    fn permits_baseline_notifications(&self, choices: NotificationChoices) -> bool {
+        !choices.appointments() && (!choices.inbox() || self.grants.can_list())
+    }
+
     pub(super) fn clock(&self) -> Result<i64, LedgerUnavailable> {
         (self.now)().filter(|t| *t > 0).ok_or(LedgerUnavailable)
     }
@@ -529,6 +557,7 @@ impl Connection<'_> {
                     request,
                     Some(ConsentPayload {
                         revision: self.revision,
+                        offers_notifications: self.offers_notifications,
                         draft_offer: draft.as_ref(),
                         mail_offer: mail.as_ref().map(|mail| &mail.offer),
                         stock_offer: calendar
@@ -551,6 +580,7 @@ impl Connection<'_> {
                     csrf,
                     remaining: expires - now,
                     scope: canonical_scope(request.scope()).ok_or(LedgerUnavailable)?,
+                    offers_notifications: self.offers_notifications,
                     mail,
                     draft,
                     draft_declined: false,
@@ -619,6 +649,7 @@ impl Connection<'_> {
                     Decision::Unavailable => return Ok(None),
                     Decision::Allow {
                         renew,
+                        notifications,
                         inbox,
                         requests_mark_permission,
                         choices,
@@ -637,6 +668,9 @@ impl Connection<'_> {
                         {
                             return Ok(None);
                         }
+                        if !self.accepts_notifications(&offer, renew, notifications) {
+                            return Ok(None);
+                        }
                         let needs_draft_choice = !has_draft_choice
                             && draft_offer
                                 .as_ref()
@@ -649,27 +683,30 @@ impl Connection<'_> {
                                 if draft.is_none()
                                     && draft_offer.is_none()
                                     && !requests_mark_permission
-                                    && choices.is_empty() =>
+                                    && choices.is_empty()
+                                    && self.permits_baseline_notifications(notifications) =>
                             {
-                                Some(self.issue(db, now, self.approve_code(&offer, renew)?, None)?)
+                                Some(self.issue(db, now, self.approve_code(&offer, renew, notifications)?, None)?)
                             }
                             (MailLedger::Supported(mut mail), None)
                                 if draft.is_none()
                                     && draft_offer.is_none()
                                     && !requests_mark_permission
-                                    && choices.is_empty() =>
+                                    && choices.is_empty()
+                                    && self.permits_baseline_notifications(notifications) =>
                             {
                                 self.retire_stale_pending(db, now, &mut mail)?;
                                 if !mail.permits_baseline_sign_in(&self.grants) {
                                     return Ok(None);
                                 }
-                                Some(self.issue(db, now, self.approve_code(&offer, renew)?, None)?)
+                                Some(self.issue(db, now, self.approve_code(&offer, renew, notifications)?, None)?)
                             }
                             (MailLedger::Supported(mail), None)
                                 if draft_offer.is_some()
                                     && !requests_mark_permission
                                     && choices.is_empty()
-                                    && self.permits_draft_only(&mail) =>
+                                    && self.permits_draft_only(&mail)
+                                    && self.permits_baseline_notifications(notifications) =>
                             {
                                 if needs_draft_choice {
                                     return Ok(Some((
@@ -690,7 +727,7 @@ impl Connection<'_> {
                                         let grant = accepted
                                             .apply(db, self.declined(self.revision)?, &mut switch)?
                                             .map(|(grant, _)| grant);
-                                        self.issue(db, now, self.approve_code(&offer, renew)?, grant).map(Some)
+                                        self.issue(db, now, self.approve_code(&offer, renew, notifications)?, grant).map(Some)
                                     },
                                 )?
                             }
@@ -755,6 +792,14 @@ impl Connection<'_> {
                                     )?,
                                     (None, _) => false,
                                 };
+                                let can_list = !mail_is_off && self.grants.can_list()
+                                    && inbox.is_none_or(|reads| reads.list);
+                                let has_details = calendar_grant.as_ref().is_some_and(|grant| grant.permissions().details);
+                                if (notifications.inbox() && !can_list)
+                                    || (notifications.appointments() && !has_details)
+                                {
+                                    return Ok(None);
+                                }
                                 if !mail_is_off && needs_draft_choice {
                                     return Ok(Some((
                                         DecisionOutcome::ChooseDraftFolder,
@@ -804,7 +849,7 @@ impl Connection<'_> {
                                             None => (None, None),
                                         };
                                         mail.retire_pending(db)?;
-                                        let code = self.issue(db, now, self.approve_code(&offer, renew)?, grant)?;
+                                        let code = self.issue(db, now, self.approve_code(&offer, renew, notifications)?, grant)?;
                                         mail.confirm(
                                             current,
                                             allowed,

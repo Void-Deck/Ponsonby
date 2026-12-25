@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     authorization::{INTERACTIVE, canonical_scope},
-    session_ledger::{OFFLINE, renewal, storage::require_active_request},
+    session_ledger::{NotificationChoices, OFFLINE, renewal, storage::require_active_request},
 };
 use base64::{Engine as _, prelude::BASE64_URL_SAFE_NO_PAD as URL};
 use ring::digest::{SHA256, digest};
@@ -36,11 +36,27 @@ fn renewed_binding(binding: &str, code: &str, scope: &str) -> Result<String, Led
     super::hash_fields(&["ponsonby/idle-renewal/v1", binding, code, scope])
 }
 
+fn notification_exchange(
+    binding: &str,
+    code: &str,
+    scope: &str,
+    choices: NotificationChoices,
+) -> Result<String, LedgerUnavailable> {
+    super::hash_fields(&[
+        "ponsonby/notification-consent/v1",
+        binding,
+        code,
+        scope,
+        choices.key(),
+    ])
+}
+
 impl Connection<'_> {
     pub(in crate::session_ledger) fn approve_code(
         &self,
         offer: &super::Offer,
         renew: bool,
+        notifications: NotificationChoices,
     ) -> Result<ApprovedCode, LedgerUnavailable> {
         let scope = canonical_scope(&offer.scope).ok_or(LedgerUnavailable)?;
         let value = nonce()?;
@@ -48,7 +64,12 @@ impl Connection<'_> {
         if renew && scope != INTERACTIVE {
             return Err(LedgerUnavailable);
         }
-        let exchange = if renew || scope == OFFLINE {
+        let exchange = if notifications != NotificationChoices::None {
+            if !renew && scope != OFFLINE {
+                return Err(LedgerUnavailable);
+            }
+            notification_exchange(&binding, &value, scope, notifications)?
+        } else if renew || scope == OFFLINE {
             renewed_binding(&binding, &value, scope)?
         } else {
             binding
@@ -74,13 +95,27 @@ impl Redemption<'_> {
         let challenge = URL.encode(digest(&SHA256, self.verifier.as_bytes()));
         let binding = connection.exchange_hash(&challenge)?;
         let matches = |expected: &str| bool::from(expected.as_bytes().ct_eq(exchange.as_bytes()));
-        Ok(match scope {
-            INTERACTIVE if matches(&renewed_binding(&binding, self.code, scope)?) => {
-                Some(renewal::Grant::RenewableInteractive)
+        for notifications in NotificationChoices::ENABLED {
+            if matches(&notification_exchange(
+                &binding,
+                self.code,
+                scope,
+                notifications,
+            )?) {
+                return Ok(match scope {
+                    INTERACTIVE => Some(renewal::Grant::RenewableInteractive(notifications)),
+                    OFFLINE => Some(renewal::Grant::Offline(notifications)),
+                    _ => None,
+                });
             }
+        }
+        Ok(match scope {
+            INTERACTIVE if matches(&renewed_binding(&binding, self.code, scope)?) => Some(
+                renewal::Grant::RenewableInteractive(NotificationChoices::None),
+            ),
             INTERACTIVE if matches(&binding) => Some(renewal::Grant::Interactive),
             OFFLINE if matches(&renewed_binding(&binding, self.code, scope)?) => {
-                Some(renewal::Grant::Offline)
+                Some(renewal::Grant::Offline(NotificationChoices::None))
             }
             // A previously approved offline code keeps its fixed deadline.
             // This binding must also authenticate a replay after an upgrade.

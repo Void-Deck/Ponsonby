@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Exercise live INBOX events across two installed mailbox grants with private local peers."""
+
+from argparse import ArgumentParser
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+import errno
+import json
+import os
+from pathlib import Path
+import re
+from select import select
+import socket
+from struct import unpack
+import sys
+from tempfile import TemporaryDirectory
+from threading import Condition
+from time import sleep, time_ns
+from unittest.mock import patch
+
+SOURCE = Path(__file__).resolve().parent
+sys.path[:0] = [str(SOURCE), str(SOURCE.parent)]
+
+import event_trial as trial
+import mailbox_consent as mail
+import reconnect_forms as forms
+from mailbox_peers import MailboxPeers
+from oauth_diagnostics import exchange_rendered_approval
+from protocol import (
+    HOLDER, REDIRECT, RehearsalError, Session, basic, form_query, redirect, request, require,
+)
+from renewable_access import CheckFailed, INTERACTIVE, request_refresh, require_renewable, token_request
+
+EVENT = "ponsonby.inbox.arrived"
+ACTION = "notifyInbox"
+WAIT = 30
+POLL_WINDOW = 17
+MAX_FRAME = 64 * 1024
+UID_EPOCH = 5_318_641
+BASELINE_UID = 8_831_023
+
+
+@dataclass(frozen=True)
+class Inbox:
+    epoch: int
+    uids: tuple[int, ...]
+    offline: bool = False
+
+    @property
+    def next_uid(self):
+        return self.uids[-1] + 1
+
+
+class ArrivalPeers(MailboxPeers):
+    """An IMAP4rev1 provider with changing UID state and a read-only command surface."""
+
+    def __init__(self, context):
+        super().__init__(context)
+        self.inboxes = {
+            account.address: Inbox(UID_EPOCH, (BASELINE_UID,))
+            for account in (HOLDER, mail.BOB)
+        }
+        self.observations = []
+        self.changed = Condition()
+
+    def add(self, account, *uids):
+        with self.changed:
+            previous = self.inboxes[account.address]
+            require(uids and uids[0] >= previous.next_uid and tuple(sorted(set(uids))) == uids,
+                    "fixture arrival must advance the mailbox UID sequence")
+            self.inboxes[account.address] = replace(previous, uids=previous.uids + uids)
+
+    def set_offline(self, account, offline):
+        with self.changed:
+            previous = self.inboxes[account.address]
+            self.inboxes[account.address] = replace(previous, offline=offline)
+
+    def wait_for_selection(self, account, *, offline):
+        with self.changed:
+            def visited():
+                return (account.address, offline) in self.observations
+
+            require(self.changed.wait_for(visited, timeout=WAIT),
+                    "reader did not examine the expected synthetic inbox state")
+
+    def select_folder(self, account, verb, mailbox, tag, previous):
+        require(verb == "EXAMINE" and mailbox.upper() == "INBOX",
+                "arrival monitoring attempted to open a writable or foreign folder")
+        with self.changed:
+            inbox = self.inboxes[account.address]
+            self.observations.append((account.address, inbox.offline))
+            self.changed.notify_all()
+        if inbox.offline:
+            return f"{tag} NO [UNAVAILABLE] synthetic mailbox unavailable\r\n"
+        return (f"* FLAGS (\\Seen)\r\n* {len(inbox.uids)} EXISTS\r\n* 0 RECENT\r\n"
+                f"* OK [UIDVALIDITY {inbox.epoch}] Synthetic identity\r\n"
+                f"* OK [UIDNEXT {inbox.next_uid}] Next synthetic UID\r\n"
+                f"{tag} OK [READ-ONLY] EXAMINE\r\n")
+
+    def selected_command(self, account, selection, tag, verb, argument):
+        require(verb == "UID", "monitoring requested more than read-only UID metadata")
+        prefix = r"SEARCH\s+(?:CHARSET\s+US-ASCII\s+)?(?:ALL\s+)?UID\s+"
+        match = re.fullmatch(prefix + r"(\d+)(?::(\d+))?(?:\s+ALL)?", argument)
+        require(match is not None, "monitoring did not search an explicit UID interval")
+        first = int(match[1])
+        last = int(match[2] or match[1])
+        with self.changed:
+            inbox = self.inboxes[account.address]
+            require(BASELINE_UID < first <= last < inbox.next_uid,
+                    "arrival discovery searched old mail or unsafely searched future UIDs")
+            hits = " ".join(str(uid) for uid in inbox.uids if first <= uid <= last)
+        values = " " + hits if hits else ""
+        return f"* SEARCH{values}\r\n{tag} OK SEARCH\r\n"
+
+
+def subscription(role):
+    return {"name": EVENT, "arguments": {}, "cursor": None, "delivery": {
+        "mode": "webhook",
+        "url": f"https://chatgpt.com/fictional-ponsonby-arrivals/{role}",
+        "secret": trial.SECRET,
+    }}
+
+
+@contextmanager
+def notify_peer(directory):
+    directory.mkdir(mode=0o700)
+    endpoint = directory / "notify.sock"
+    with trial.trial_lock(directory), socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(endpoint))
+        endpoint.chmod(0o600)
+        listener.listen(16)
+        listener.settimeout(WAIT)
+        yield listener
+
+
+def read_exact(connection, length):
+    data = bytearray()
+    while len(data) < length:
+        chunk = connection.recv(length - len(data))
+        require(chunk, "notify peer got a partial frame")
+        data.extend(chunk)
+    return data
+
+
+@contextmanager
+def next_notify(listener, parameters):
+    try:
+        connection, _ = listener.accept()
+    except TimeoutError:
+        raise RehearsalError("no notification exchange reached the local peer") from None
+    with connection:
+        connection.settimeout(WAIT)
+        length, = unpack(">I", read_exact(connection, 4))
+        require(0 < length <= MAX_FRAME, "invalid notification frame length")
+        try:
+            message = json.loads(read_exact(connection, length))
+        except (ValueError, UnicodeError):
+            raise RehearsalError("notify peer did not receive JSON") from None
+        require(isinstance(message, dict) and set(message) == {"subscription", "url", "secret", "notice"},
+                "notification exchange omitted or disclosed extra fields")
+        require(message["url"] == parameters["delivery"]["url"],
+                "notification went to the wrong mailbox's webhook")
+        require(message["secret"] == parameters["delivery"]["secret"],
+                "notification used the wrong webhook verifier")
+        require(isinstance(message["subscription"], str) and message["subscription"],
+                "notification exchange omitted its subscription identity")
+        yield connection, message
+
+
+def subscribe(client, worker, listener, session, parameters, *, challenge=True):
+    pending = worker.submit(client.rpc, session, "events/subscribe", parameters)
+    with next_notify(listener, parameters) as (connection, frame):
+        require(frame["notice"] is None, "verification included arrival data")
+        require(not pending.done(), "subscribe completed before the challenge outcome")
+        connection.sendall(b"+" if challenge else b"-")
+    envelope = pending.result(timeout=WAIT)
+    if not challenge:
+        trial.require_error(envelope, "failed live challenge")
+        return None
+    response = trial.result(envelope, "verified live subscription")
+    require(response.get("id") == frame["subscription"] and "cursor" in response
+            and response["cursor"] is None and response.get("truncated") is False,
+            "verified live subscription changed its identity or baseline cursor")
+    return response
+
+
+def discover(client, session, *, expected):
+    envelope = client.rpc(session, "events/list")
+    names = set()
+    if "error" in envelope:
+        trial.require_error(envelope, "live event discovery")
+    else:
+        events = trial.result(envelope, "live event discovery").get("events")
+        require(isinstance(events, list) and all(isinstance(item, dict) for item in events),
+                "live discovery did not return an event list")
+        names = {item.get("name") for item in events}
+        for item in events:
+            if item.get("name") == EVENT:
+                require(item.get("delivery") == ["webhook"], "arrival event lacked webhook delivery")
+    require((EVENT in names) == expected, "live event discovery did not follow mailbox consent")
+
+
+def require_ineligible(client, listener, session, operation):
+    discover(client, session, expected=False)
+    trial.require_error(client.rpc(session, "events/subscribe", subscription("ineligible")), operation)
+    trial.no_callback(listener, operation)
+
+
+def check_incompatible(reader, client, listener, *, scope, listing):
+    with patch.object(mail, "SCOPE", scope):
+        review = reader.review(HOLDER, first=False)
+    choices = {ACTION: "on"}
+    if listing:
+        choices.update(mail.LISTING)
+    status, headers, _ = reader.submit(review, choices)
+    if 400 <= status < 500:
+        require(headers.get("Location") is None, "invalid monitoring consent redirected")
+        return
+    query = redirect(status, headers, REDIRECT)
+    status, tokens = token_request(reader, {
+        "grant_type": "authorization_code",
+        "code": form_query(query, "code"),
+        "code_verifier": review.verifier,
+        "redirect_uri": REDIRECT,
+    })
+    require(status == 200 and isinstance(tokens.get("access_token"), str),
+            "declining a monitoring prerequisite returned no usable OAuth outcome")
+    session = Session(tokens["access_token"], tokens.get("refresh_token"))
+    require_ineligible(client, listener, session, "missing monitoring prerequisite")
+
+
+def approve_monitoring(reader, account, *, first):
+    with patch.object(mail, "SCOPE", INTERACTIVE):
+        review = forms.open_review(reader, account, first=first)
+    form = review.controls.form
+    notify = form.control(ACTION, "checkbox")
+    require(notify.default() is None and notify.edited(True) == "on",
+            "arrival monitoring was not rendered as an unchecked choice")
+    renew = form.control("renew", "checkbox")
+    require(renew.edited(True) == "on", "renewable authorization was not available")
+    choices = {"listing": True, "renew": True, ACTION: True}
+    if first:
+        choices["password"] = account.password
+    tokens = exchange_rendered_approval(reader, review, choices)
+    require(tokens.get("scope") == INTERACTIVE, "renewing consent changed the requested scope")
+    return require_renewable(tokens, "rendered monitoring approval")
+
+
+def rotate(reader, session):
+    status, tokens = request_refresh(reader, session.refresh)
+    require(status == 200, "monitoring session rotation failed")
+    successor = require_renewable(tokens, "monitoring session rotation")
+    require(successor.access != session.access and successor.refresh != session.refresh,
+            "monitoring session did not rotate both credentials")
+    return successor
+
+
+def validate_notice(frame, response, began):
+    require(frame["subscription"] == response["id"], "arrival changed subscription identity")
+    notice = frame["notice"]
+    require(isinstance(notice, dict) and set(notice) == {"kind", "event_id", "occurred_ms", "reference"},
+            "arrival included information outside the minimal notice")
+    require(notice["kind"] == EVENT, "arrival used the wrong change kind")
+    require(type(notice["occurred_ms"]) is int and began <= notice["occurred_ms"] <= unix_ms(),
+            "arrival timestamp was not current when the fixture observed it")
+    for field in ("event_id", "reference"):
+        value = notice[field]
+        require(isinstance(value, str) and value, "arrival lacked an opaque identity or reference")
+        private = (HOLDER.address, mail.BOB.address, HOLDER.subject, mail.BOB.subject,
+                   HOLDER.body, mail.BOB.body, HOLDER.password, mail.BOB.password, trial.SECRET,
+                   str(UID_EPOCH), str(BASELINE_UID + 1), str(BASELINE_UID + 2), str(BASELINE_UID + 3))
+        require(not any(marker in value for marker in private),
+                "arrival disclosed a fictional provider coordinate, credential or message")
+    return notice
+
+
+def unix_ms():
+    return time_ns() // 1_000_000
+
+
+def authorize_delivery(connection):
+    connection.sendall(b"?")
+    require(connection.recv(1) == b"+", "reader withheld a currently authorized arrival")
+
+
+def expect_no_delivery(listener, wait, operation):
+    ready, _, _ = select([listener], [], [], wait)
+    require(not ready, f"{operation} started an unexpected notification exchange")
+
+
+def unsubscribe(client, session, parameters):
+    cancel = trial.cancellation(parameters)
+    for _ in range(2):
+        response = client.rpc(session, "events/unsubscribe", cancel)
+        require(trial.result(response, "unsubscribe") == {}, "unsubscribe was not idempotent")
+
+
+def revoke_while_waiting(client, session, connection):
+    reader = client.reader
+    status, _, _ = request(reader.issuer, "POST", "/revoke",
+                           headers={"Authorization": basic(reader.client_id, reader.client_secret)},
+                           form={"token": session.refresh, "token_type_hint": "refresh_token"})
+    require(status == 200, "session withdrawal did not succeed")
+    client.rpc(session, "events/list", authenticated=False)
+    try:
+        connection.sendall(b"?")
+        answer = connection.recv(1)
+    except OSError as error:
+        if error.errno not in {errno.EPIPE, errno.ECONNRESET}:
+            raise
+        return
+    require(answer in {b"", b"-"}, "reader authorized a delivery after its OAuth grant was revoked")
+
+
+def exercise(stage, work):
+    runtime, reader = mail.install_runtime(work, stage, legacy=True, peer_type=ArrivalPeers)
+    activation = runtime.installed(stage, "enable-multi-mailbox")
+    require(activation.get("status") == "multi-mailbox-enabled", "could not activate synthetic second mailbox")
+    peers = reader.peers
+    holder_parameters = subscription("holder")
+    other_parameters = subscription("additional")
+    directory = work / "notify"
+
+    with peers.serve(runtime.relay), notify_peer(directory) as listener, ThreadPoolExecutor(1) as worker:
+        with patch.dict(os.environ):
+            os.environ.pop(trial.TRIAL_ENV, None)
+            with runtime.listening(stage):
+                review = forms.open_review(reader, HOLDER)
+                old = forms.approve(reader, review, {"listing": True})
+                client = trial.TrialClient(reader, old, old)
+                require_ineligible(client, listener, old, "disabled installation")
+
+        with patch.dict(os.environ, {trial.TRIAL_ENV: str(directory)}):
+            with runtime.listening(stage):
+                old = reader.refresh(old)
+                require_ineligible(client, listener, old, "refresh of a pre-feature grant")
+                check_incompatible(reader, client, listener, scope=mail.SCOPE, listing=False)
+                check_incompatible(reader, client, listener, scope=INTERACTIVE, listing=True)
+                holder = approve_monitoring(reader, HOLDER, first=False)
+                other = approve_monitoring(reader, mail.BOB, first=True)
+                client = trial.TrialClient(reader, holder, other)
+                deadlines = trial.inactivity_deadlines(runtime)
+                sleep(1.1)  # Make a same-second deadline write observable.
+                discover(client, holder, expected=True)
+                discover(client, other, expected=True)
+                require_ineligible(client, listener, old, "portion of a new grant added to an old session")
+                require(subscribe(client, worker, listener, holder, holder_parameters, challenge=False) is None,
+                        "challenge rejection armed a subscription")
+                trial.no_callback(listener, "failed live challenge")
+                holder_receipt = subscribe(client, worker, listener, holder, holder_parameters)
+                other_receipt = subscribe(client, worker, listener, other, other_parameters)
+                require(holder_receipt["id"] != other_receipt["id"], "mailboxes shared a subscription identity")
+                replay = client.rpc(holder, "events/subscribe", holder_parameters)
+                repeated = trial.result(replay, "repeat live subscription")
+                require(repeated.get("id") == holder_receipt["id"],
+                        "repeat live subscription changed its identity")
+                peers.wait_for_selection(HOLDER, offline=False)
+                peers.wait_for_selection(mail.BOB, offline=False)
+                expect_no_delivery(listener, 2, "quiet baseline and duplicate subscribe")
+
+                first_arrival = unix_ms()
+                peers.add(HOLDER, BASELINE_UID + 1)
+                with next_notify(listener, holder_parameters) as (connection, frame):
+                    pending_notice = validate_notice(frame, holder_receipt, first_arrival)
+                    authorize_delivery(connection)
+                    connection.sendall(b"?")
+
+            with runtime.listening(stage):
+                with next_notify(listener, holder_parameters) as (connection, frame):
+                    retry = validate_notice(frame, holder_receipt, first_arrival)
+                    require(retry == pending_notice, "reader assigned a new event identity after restart")
+                    authorize_delivery(connection)
+                    connection.sendall(b"+")
+                require(trial.inactivity_deadlines(runtime) == deadlines,
+                        "arrival observation and retry renewed a session's inactivity deadline")
+
+                holder = rotate(reader, holder)
+                discover(client, holder, expected=True)
+                independent_arrival = unix_ms()
+                peers.add(mail.BOB, BASELINE_UID + 1, BASELINE_UID + 2)
+                distinct = set()
+                for _ in range(2):
+                    with next_notify(listener, other_parameters) as (connection, frame):
+                        notice = validate_notice(frame, other_receipt, independent_arrival)
+                        require(notice["event_id"] != pending_notice["event_id"]
+                                and notice["reference"] != pending_notice["reference"],
+                                "identical provider coordinates crossed the mailbox boundary")
+                        distinct.add((notice["event_id"], notice["reference"]))
+                        authorize_delivery(connection)
+                        connection.sendall(b"+")
+                require(len({event for event, _ in distinct}) == 2
+                        and len({reference for _, reference in distinct}) == 2,
+                        "a burst lost a distinct arrival or repeated an existing notice")
+
+                peers.set_offline(mail.BOB, True)
+                peers.wait_for_selection(mail.BOB, offline=True)
+                unsubscribe(client, other, other_parameters)
+
+            with runtime.listening(stage):
+                peers.set_offline(mail.BOB, False)
+                peers.add(mail.BOB, BASELINE_UID + 3)
+                live_arrival = unix_ms()
+                peers.add(HOLDER, BASELINE_UID + 2)
+                with next_notify(listener, holder_parameters) as (connection, frame):
+                    notice = validate_notice(frame, holder_receipt, live_arrival)
+                    require(notice["event_id"] != pending_notice["event_id"],
+                            "acknowledged arrival survived restart as pending work")
+                    authorize_delivery(connection)
+                    connection.sendall(b"+")
+                expect_no_delivery(listener, POLL_WINDOW, "offline unsubscribe followed by restart")
+
+                final_arrival = unix_ms()
+                peers.add(HOLDER, BASELINE_UID + 3)
+                with next_notify(listener, holder_parameters) as (connection, frame):
+                    validate_notice(frame, holder_receipt, final_arrival)
+                    revoke_while_waiting(client, holder, connection)
+
+
+def main():
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--candidate", required=True, type=Path, help="Absolute installed stage executable path")
+    parser.add_argument("--scratch-root", required=True, type=Path, help="Canonical temporary parent directory")
+    options = parser.parse_args()
+    if os.geteuid() == 0:
+        parser.error("Run the installed event test as an unprivileged account")
+    if not options.candidate.is_absolute() or not options.candidate.is_file():
+        parser.error("--candidate must name an existing binary by absolute path")
+    scratch = options.scratch_root
+    if not scratch.is_absolute() or scratch.resolve() != scratch or not scratch.is_dir():
+        parser.error("--scratch-root must be an existing canonical absolute directory")
+    os.umask(0o077)
+    try:
+        with TemporaryDirectory(prefix="pnav-", dir=scratch) as work:
+            exercise(options.candidate, Path(work))
+    except (RehearsalError, forms.JourneyFailure, CheckFailed) as failure:
+        print(f"Installed INBOX events failed: {failure}", file=sys.stderr)
+        return 1
+    except Exception as failure:
+        print(f"Installed INBOX event fixture failed ({type(failure).__name__})", file=sys.stderr)
+        return 1
+    print("Installed INBOX event consent, two-mailbox delivery, retry, restart and withdrawal passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

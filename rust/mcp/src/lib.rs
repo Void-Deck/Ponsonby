@@ -9,6 +9,7 @@ use std::fmt;
 
 #[cfg(unix)]
 mod account_folders;
+pub mod appointment_reminder;
 #[cfg(unix)]
 pub mod authorization;
 pub mod caldav;

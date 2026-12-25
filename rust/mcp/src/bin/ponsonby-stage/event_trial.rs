@@ -5,6 +5,7 @@ mod approval;
 #[cfg(test)]
 mod confirmation;
 mod control;
+mod delivery;
 #[cfg(test)]
 mod handoff;
 mod service;
@@ -283,8 +284,14 @@ impl SocketPath {
     fn bind_named(dir: &Path, uid: u32, name: &str) -> Option<(StdUnixListener, Self)> {
         private_directory(dir, uid)?;
         // Refuse accidental reuse of any state or configuration directory.
-        if fs::read_dir(dir).ok()?.next().is_some() {
-            return None;
+        for entry in fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            if name != "event.sock"
+                || entry.file_name() != ponsonby_mcp::http::trial_callback::notification::SOCKET
+                || !service::private_socket(&entry.path(), uid)
+            {
+                return None;
+            }
         }
 
         // The enclosing 0700 directory protects the new socket until its

@@ -44,6 +44,7 @@ pub(crate) struct BrowserProof<'a> {
 
 pub(super) struct ConsentPayload<'a> {
     pub revision: &'a str,
+    pub offers_notifications: bool,
     pub draft_offer: Option<&'a DraftOffer>,
     pub mail_offer: Option<&'a MailOffer>,
     pub stock_offer: Option<&'a StockOffer>,
@@ -106,13 +107,21 @@ impl BrowserProof<'_> {
     ) -> Result<Vec<u8>, LedgerUnavailable> {
         let ConsentPayload {
             revision,
+            offers_notifications,
             draft_offer,
             mail_offer,
             stock_offer,
         } = consent;
         fields.push(json!(revision));
-        if draft_offer.is_some() || mail_offer.is_some() || stock_offer.is_some() {
+        if draft_offer.is_some()
+            || mail_offer.is_some()
+            || stock_offer.is_some()
+            || offers_notifications
+        {
             fields.extend([json!(draft_offer), json!(stock_offer), json!(mail_offer)]);
+        }
+        if offers_notifications {
+            fields.push(json!(true));
         }
         self.seal_fields(holder, "consent", fields)
     }

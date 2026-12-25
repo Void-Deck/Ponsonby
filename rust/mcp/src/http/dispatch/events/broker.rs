@@ -46,16 +46,31 @@ impl Broker {
         })
     }
 
+    pub(super) fn sender(&self) -> Option<PathBuf> {
+        self.socket(crate::http::trial_callback::notification::SOCKET)
+    }
+
+    pub(super) fn uid(&self) -> u32 {
+        self.uid
+    }
+
     fn path(&self) -> Option<PathBuf> {
+        if !self.locked_directory(&self.dir.join("active")) {
+            return None;
+        }
+        self.socket("event.sock")
+    }
+
+    fn socket(&self, name: &str) -> Option<PathBuf> {
         let dir = &self.dir;
         if !dir.is_absolute() || dir.canonicalize().ok()?.as_os_str() != dir.as_os_str() {
             return None;
         }
         // Startup recovery owns the outer lock but never the trial lock.
-        if !self.locked_directory(dir) || !self.locked_directory(&dir.join("active")) {
+        if !self.locked_directory(dir) {
             return None;
         }
-        let path = dir.join("event.sock");
+        let path = dir.join(name);
         let info = fs::symlink_metadata(&path).ok()?;
         (info.file_type().is_socket()
             && info.uid() == self.uid

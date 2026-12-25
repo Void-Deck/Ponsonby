@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! One opt-in, non-replayable event. No provider reads or activity credit.
+//! MCP event routing. The operator trial and renewable live subscriptions
+//! have separate authorization, storage and lifetimes.
 //! The reader never connects to the callback or gives the sender a bearer.
 
 mod broker;
+mod live;
 
 use std::{
     sync::{Arc, Mutex, Weak},
@@ -43,6 +45,7 @@ fn catalog() -> Value {
 pub(in crate::http) struct Trial {
     broker: Option<broker::Broker>,
     active: Mutex<Option<Slot>>,
+    live: live::State,
 }
 
 impl Trial {
@@ -231,7 +234,7 @@ impl<'a> Target<'a> {
 impl Endpoint {
     pub(super) fn events(
         self: &Arc<Self>,
-        session: &StoredSession<'_>,
+        search: &crate::stored_session::StoredSearch<'_>,
         owner: Owner,
         route: Value,
         version: Option<&str>,
@@ -243,7 +246,7 @@ impl Endpoint {
         }
         let request = Request {
             id: request_id(&route["id"]).ok_or(Failure::Invalid)?,
-            session,
+            session: search.session,
             send,
         };
         let invalid = || request.reject(-32602, "Invalid event parameters.");
@@ -256,12 +259,16 @@ impl Endpoint {
             {
                 return invalid();
             }
-            let events = if self.trial.available() {
+            let mut events = if self.trial.available() {
                 catalog()
             } else {
                 json!({"events":[]})
             };
+            self.offer_catalog(search, &mut events);
             return request.current(|| request.enqueue("result", events));
+        }
+        if live::is_notification(params) {
+            return self.change_notification(search, &request, method, params);
         }
         let Some(broker) = &self.trial.broker else {
             return unavailable();

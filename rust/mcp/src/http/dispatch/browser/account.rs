@@ -143,6 +143,8 @@ impl Endpoint {
             mail,
             calendar: Default::default(),
         };
+        let notifications =
+            crate::authorization::consent::notification_choices(&mut fields).ok_or(Invalid)?;
         let reads = crate::inbox_grants::InboxReads {
             list: rights.list,
             body: rights.body,
@@ -262,7 +264,10 @@ impl Endpoint {
                     if extra.is_empty() {
                         extra.push_str("<p>No eligible private folders or calendars were found for this mailbox.</p>");
                     }
-                    let options = Options::prepared(&rights, extra);
+                    let calendar_details = calendars.as_ref().is_some_and(|review| {
+                        review.calendars.iter().any(|calendar| calendar.ceiling.details)
+                    });
+                    let options = Options::prepared(&rights, extra, calendar_details);
                     super::page::account(
                         &self.config,
                         &connection.grants,
@@ -301,6 +306,7 @@ impl Endpoint {
                 &review,
                 AccountApproval {
                     renew,
+                    notifications,
                     password,
                     permissions: rights,
                     calendar_offer: calendar.selection.as_ref().map(|choice| choice.id()),
@@ -382,6 +388,7 @@ pub(super) struct Options {
     pub(super) can_check: bool,
     pub(super) prepared: bool,
     pub(super) extra: String,
+    pub(super) calendar_details: bool,
     pub(super) list: bool,
     pub(super) body: bool,
     pub(super) read_state: bool,
@@ -414,11 +421,12 @@ impl Options {
         options
     }
 
-    fn prepared(permissions: &Permissions, extra: String) -> Self {
+    fn prepared(permissions: &Permissions, extra: String, calendar_details: bool) -> Self {
         Self {
             can_check: true,
             prepared: true,
             extra,
+            calendar_details,
             list: permissions.list,
             body: permissions.body,
             read_state: permissions.read_state,

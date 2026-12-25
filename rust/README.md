@@ -64,15 +64,34 @@ Run `cargo test --frozen --release --bin ponsonby-stage` for the sender
 and signature checks. These tests never contact ChatGPT. Only the hosted
 test can establish whether an idle assistant receives a receipt.
 
-## Detect changes without delivering events
+## Monitor an approved inbox or calendar
 
-The provider library can compare two observations. It has no background
-loop, saved subscription or authority to send a notification. The installed
-service still delivers only the fictional trial. Run the detector tests
+The [notification guide](../deploy/notifications.md) describes consent,
+subscription, delivery and cancellation. The reader in
+`mcp/src/http/dispatch/events/live` owns monitoring and encrypted progress.
+The isolated sender verifies callbacks and signs one approved notice at
+a time. No client bearer or provider credential goes to the sender.
+
+Run the installed journeys with synthetic providers and a private socket
+peer. They exercise browser approval and the resulting subscription.
+
+```sh
+python3 -I -B ../tests/installed_upgrade/live_events.py \
+  --candidate "$PWD/target/release/ponsonby-stage" --scratch-root "$(cd /tmp && pwd -P)"
+python3 -I -B ../tests/installed_upgrade/retired_notifications.py \
+  --candidate "$PWD/target/release/ponsonby-stage" --scratch-root "$(cd /tmp && pwd -P)"
+python3 -I -B ../tests/installed_upgrade/retired_reminders.py \
+  --candidate "$PWD/target/release/ponsonby-stage" --scratch-root "$(cd /tmp && pwd -P)"
+python3 -I -B ../tests/installed_upgrade/live_reminders.py \
+  --candidate "$PWD/target/release/ponsonby-stage" --scratch-root "$(cd /tmp && pwd -P)"
+```
+
+The provider library also compares task and appointment inventories.
+Those comparisons do not authorize alerts. Run the detector tests
 from this directory with fictional mail and calendars.
 
 ```sh
-cargo test --frozen --release --test imap_arrivals --test caldav_changes --test caldav
+cargo test --frozen --release --test imap_arrivals --test caldav_changes --test caldav --test appointment_reminders
 ```
 
 ### New mail

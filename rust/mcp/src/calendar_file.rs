@@ -73,6 +73,22 @@ pub(crate) fn read_component<'a>(
     component: Component,
     mut field: impl FnMut(IcalLine<'a>) -> Evidence<()>,
 ) -> Evidence<()> {
+    visit_components(text, component, |item| match item {
+        ComponentItem::Property(line) => field(line),
+        ComponentItem::End => Ok(()),
+    })
+}
+
+pub(crate) enum ComponentItem<'a> {
+    Property(IcalLine<'a>),
+    End,
+}
+
+pub(crate) fn visit_components<'a>(
+    text: &'a str,
+    component: Component,
+    mut visit: impl FnMut(ComponentItem<'a>) -> Evidence<()>,
+) -> Evidence<()> {
     let target = component.name();
     let (start, mut remaining) = content_line(text.as_bytes())?;
     if !start.name.get().eq_ignore_ascii_case("BEGIN")
@@ -122,11 +138,15 @@ pub(crate) fn read_component<'a>(
             }
             "END" => {
                 let begin = components.pop().ok_or(InvalidCalendar)?;
-                if !component_name(&line)?.eq_ignore_ascii_case(&begin.raw_value()) {
+                let name = component_name(&line)?;
+                if !name.eq_ignore_ascii_case(&begin.raw_value()) {
                     return Err(InvalidCalendar);
                 }
                 if components.is_empty() {
                     break;
+                }
+                if components.len() == 1 && name.eq_ignore_ascii_case(target) {
+                    visit(ComponentItem::End)?;
                 }
             }
             "VERSION" if components.len() == 1 => {
@@ -161,7 +181,7 @@ pub(crate) fn read_component<'a>(
             _ if components.len() == 2
                 && components[1].raw_value().eq_ignore_ascii_case(target) =>
             {
-                field(line)?;
+                visit(ComponentItem::Property(line))?;
             }
             _ => {}
         }
@@ -182,13 +202,7 @@ pub(crate) fn read_component<'a>(
 // The frozen appointment reader validates the envelope even on lines
 // excluded from the requested projection. Tasks have a separate contract.
 fn validate_event_line(line: &IcalLine<'_>, depth: usize, allow_series: bool) -> Evidence<()> {
-    let mut names = BTreeSet::new();
-    for param in &line.params {
-        let name = param.name.get().to_ascii_uppercase();
-        if !names.insert(name) || param.values.iter().any(|v| v.get().is_empty()) {
-            return Err(InvalidCalendar);
-        }
-    }
+    validate_event_parameters(line)?;
     // Only direct VEVENT bounds supply the occurrence. Validate stray
     // time evidence too, without treating a repeating alarm as an event.
     match line.name.get().to_ascii_uppercase().as_str() {
@@ -201,6 +215,17 @@ fn validate_event_line(line: &IcalLine<'_>, depth: usize, allow_series: bool) ->
         "DURATION" if depth == 3 => properties::alarm_duration(line)?,
         "DURATION" => return Err(InvalidCalendar),
         _ => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_event_parameters(line: &IcalLine<'_>) -> Evidence<()> {
+    let mut names = BTreeSet::new();
+    for param in &line.params {
+        let name = param.name.get().to_ascii_uppercase();
+        if !names.insert(name) || param.values.iter().any(|v| v.get().is_empty()) {
+            return Err(InvalidCalendar);
+        }
     }
     Ok(())
 }

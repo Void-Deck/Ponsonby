@@ -44,7 +44,7 @@ impl Connection<'_> {
         if !self.is_account_mailbox(mailbox) {
             return Err(LedgerUnavailable);
         }
-        let offer = Offer::new(request, self.revision);
+        let offer = Offer::new(request, self.revision, self.offers_notifications);
         if !self.matches(&offer) {
             return Ok(None);
         }
@@ -101,6 +101,7 @@ impl Connection<'_> {
                 csrf,
                 remaining: expires - now,
                 has_credential,
+                offers_notifications: self.offers_notifications,
                 suggestions,
             }))
         })
@@ -227,6 +228,8 @@ impl Connection<'_> {
                 csrf,
                 remaining,
                 has_credential: true,
+                offers_notifications: offer.request.offers_notifications
+                    && self.offers_notifications,
                 suggestions,
             }))
         })
@@ -274,6 +277,18 @@ impl Connection<'_> {
                 if !valid_review
                     || !allowed
                     || (approval.renew && offer.request.scope != crate::authorization::INTERACTIVE)
+                    || !self.accepts_notifications(
+                        &offer.request,
+                        approval.renew,
+                        approval.notifications,
+                    )
+                    || (approval.notifications.inbox() && !approval.permissions.list)
+                    || (approval.notifications.appointments()
+                        && !approval
+                            .permissions
+                            .calendar
+                            .choice()
+                            .is_some_and(|choice| choice.details))
                 {
                     return Ok(None);
                 }
@@ -326,7 +341,7 @@ impl Connection<'_> {
                     db,
                     &keys,
                     now,
-                    self.approve_code(&offer.request, approval.renew)?,
+                    self.approve_code(&offer.request, approval.renew, approval.notifications)?,
                     subject,
                     CodeApproval::new(permissions, evidence),
                 )?;

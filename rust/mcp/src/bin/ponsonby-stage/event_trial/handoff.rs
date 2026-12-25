@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder};
 use std::io::ErrorKind;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::str;
 use std::time::Duration;
@@ -240,10 +240,14 @@ impl Post {
             .expect("missing delivery signature or identity header")
     }
 
-    async fn reply(mut self, body: &Value) {
+    async fn reply(self, body: &Value) {
+        self.reply_with_status("200 OK", body).await;
+    }
+
+    async fn reply_with_status(mut self, status: &str, body: &Value) {
         let body = serde_json::to_vec(body).expect("serialize fixture HTTP response");
         let headers = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
         let stream = self.stream.get_mut();
@@ -438,5 +442,265 @@ async fn persistent_daemon_delivers_one_signed_event_and_respects_denial() {
         matches!(control_path.symlink_metadata(), Err(error) if error.kind() == ErrorKind::NotFound),
         "daemon shutdown left the control socket"
     );
+    require_no_post(&mut receiver);
+}
+
+const NOTICE_SUBSCRIPTION: &str = "fictional-notice-subscription";
+const ARRIVAL: &str = "ponsonby.inbox.arrived";
+const REMINDER: &str = "ponsonby.appointment.reminder";
+// 2025-01-02T03:04:05.678Z, with a nonzero millisecond component.
+const OCCURRED_MS: u64 = 1_735_787_045_678;
+const ARRIVAL_ID: &str = "fictional_inbox-event_01";
+const ARRIVAL_REFERENCE: &str = "fictional_inbox-reference_01";
+const REMINDER_ID: &str = "fictional_reminder-event_02";
+const REMINDER_REFERENCE: &str = "fictional_reminder-reference_02";
+
+async fn open_notify(path: &Path, notice: Value) -> Peer {
+    let mut reader = connect_peer(path).await;
+    let offer = json!({
+        "subscription": NOTICE_SUBSCRIPTION,
+        "url": CALLBACK,
+        "secret": format!("whsec_{}", STANDARD.encode(SECRET)),
+        "notice": notice,
+    });
+    let data = serde_json::to_vec(&offer).expect("serialize fictional notice offer");
+    let length = u32::try_from(data.len()).expect("fictional notice size");
+    send(&mut reader, &length.to_be_bytes()).await;
+    send(&mut reader, &data).await;
+    reader
+}
+
+fn notice(kind: &str, event_id: &str, reference: &str) -> Value {
+    json!({
+        "kind": kind,
+        "event_id": event_id,
+        "occurred_ms": OCCURRED_MS,
+        "reference": reference,
+    })
+}
+
+async fn read_code(reader: &mut Peer, expected: u8) {
+    let actual = reader.read_u8().await.expect("read private notice outcome");
+    assert!(actual == expected, "wrong private notice outcome");
+}
+
+async fn require_closed(reader: &mut Peer) {
+    let mut byte = [0];
+    assert!(
+        matches!(reader.read(&mut byte).await, Ok(0)),
+        "notice transport did not close after its terminal outcome"
+    );
+}
+
+async fn require_no_connection(receiver: &mut mpsc::Receiver<DuplexStream>) {
+    assert!(
+        timeout(Duration::from_millis(75), receiver.recv())
+            .await
+            .is_err(),
+        "an unauthorized notice reached the HTTP fixture"
+    );
+}
+
+async fn check_notify_challenge(
+    receiver: &mut mpsc::Receiver<DuplexStream>,
+    path: &Path,
+    should_echo: bool,
+) {
+    let mut reader = open_notify(path, Value::Null).await;
+    let post = Post::receive(receiver).await;
+    verify_signature(&post, NOTICE_SUBSCRIPTION);
+    let request = post.json();
+    assert!(
+        request["type"] == "verification",
+        "notice challenge was not a verification callback"
+    );
+    let challenge = request["challenge"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .expect("verification did not carry a challenge");
+    assert!(
+        timeout(Duration::from_millis(75), reader.read_u8())
+            .await
+            .is_err(),
+        "notice admission finished before the callback supplied its echo"
+    );
+    let echo = if should_echo { challenge } else { "" };
+    post.reply(&json!({"challenge": echo})).await;
+    read_code(&mut reader, if should_echo { b'+' } else { b'-' }).await;
+    require_closed(&mut reader).await;
+}
+
+async fn authorize_notify(
+    receiver: &mut mpsc::Receiver<DuplexStream>,
+    path: &Path,
+    payload: Value,
+) -> Peer {
+    let mut reader = open_notify(path, payload).await;
+    read_code(&mut reader, b'?').await;
+    require_no_connection(receiver).await;
+    send(&mut reader, b"+").await;
+    reader
+}
+
+fn verify_notice(post: &Post, kind: &str, event_id: &str, reference: &str) {
+    verify_signature(post, NOTICE_SUBSCRIPTION);
+    assert!(
+        post.header("webhook-id") == event_id,
+        "wrong signed notice ID"
+    );
+    let expected = json!({
+        "eventId": event_id,
+        "name": kind,
+        "timestamp": "2025-01-02T03:04:05.678Z",
+        "data": {"reference": reference},
+        "cursor": null,
+    });
+    assert!(
+        post.json() == expected,
+        "signed notice changed identity, format, timestamp or reference"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn private_notify_socket_verifies_and_delivers_only_authorized_signed_notices() {
+    let root = PrivateRoot::create();
+    let shared = root.directory("shared");
+    let control = root.directory("control");
+    let uid = shared.metadata().expect("inspect fixture directory").uid();
+    let notify_path = shared.join("notify.sock");
+    let event_path = shared.join("event.sock");
+    let control_path = control.join("control.sock");
+    let (_hook, mut receiver) = HttpHook::capture();
+    let (stop, stopped) = oneshot::channel();
+    let daemon = tokio::spawn(super::serve(shared, control, uid, async move {
+        let _ = stopped.await;
+    }));
+
+    timeout(LIMIT, async {
+        let (mut trial_reader, operator) =
+            arm_trial(&mut receiver, &control_path, &event_path, SUBSCRIPTION).await;
+        for path in [&event_path, &notify_path] {
+            let metadata = path.symlink_metadata().expect("inspect private socket");
+            assert!(
+                metadata.file_type().is_socket()
+                    && metadata.uid() == uid
+                    && metadata.mode() & 0o7777 == 0o600,
+                "trial and notification sockets must coexist with private permissions"
+            );
+        }
+
+        check_notify_challenge(&mut receiver, &notify_path, false).await;
+        check_notify_challenge(&mut receiver, &notify_path, true).await;
+
+        let arrival = notice(ARRIVAL, ARRIVAL_ID, ARRIVAL_REFERENCE);
+        let mut denied = open_notify(&notify_path, arrival.clone()).await;
+        read_code(&mut denied, b'?').await;
+        send(&mut denied, b"-").await;
+        require_closed(&mut denied).await;
+        require_no_connection(&mut receiver).await;
+
+        let mut first_body = None;
+        for (status, expected_code) in [
+            ("429 Too Many Requests", b'?'),
+            ("503 Service Unavailable", b'?'),
+            ("202 Accepted", b'+'),
+        ] {
+            let mut reader = authorize_notify(&mut receiver, &notify_path, arrival.clone()).await;
+            let post = Post::receive(&mut receiver).await;
+            verify_notice(&post, ARRIVAL, ARRIVAL_ID, ARRIVAL_REFERENCE);
+            if let Some(previous) = &first_body {
+                assert!(
+                    &post.body == previous,
+                    "retry changed the signed notice bytes"
+                );
+            } else {
+                first_body = Some(post.body.clone());
+            }
+            post.reply_with_status(status, &json!({})).await;
+            read_code(&mut reader, expected_code).await;
+            require_closed(&mut reader).await;
+        }
+
+        let reminder = notice(REMINDER, REMINDER_ID, REMINDER_REFERENCE);
+        let mut reader = authorize_notify(&mut receiver, &notify_path, reminder).await;
+        let post = Post::receive(&mut receiver).await;
+        verify_notice(&post, REMINDER, REMINDER_ID, REMINDER_REFERENCE);
+        post.reply_with_status("410 Gone", &json!({})).await;
+        read_code(&mut reader, b'-').await;
+        require_closed(&mut reader).await;
+
+        send(&mut trial_reader, b"deny\n").await;
+        drop((trial_reader, operator));
+        await_absent(&event_path).await;
+        require_no_post(&mut receiver);
+    })
+    .await
+    .expect("notify daemon handoff exceeded fixture deadline");
+
+    assert!(
+        stop.send(()).is_ok(),
+        "daemon stopped before fixture shutdown"
+    );
+    let outcome = timeout(LIMIT, daemon)
+        .await
+        .expect("daemon did not stop")
+        .expect("daemon task failed");
+    assert!(outcome.is_ok(), "daemon did not stop successfully");
+    assert!(
+        matches!(notify_path.symlink_metadata(), Err(error) if error.kind() == ErrorKind::NotFound),
+        "daemon shutdown left the notice socket"
+    );
+    require_no_post(&mut receiver);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn private_notify_socket_waits_for_slow_reminder_authorization() {
+    let root = PrivateRoot::create();
+    let shared = root.directory("shared");
+    let control = root.directory("control");
+    let uid = shared.metadata().expect("inspect fixture directory").uid();
+    let notify_path = shared.join("notify.sock");
+    let (_hook, mut receiver) = HttpHook::capture();
+    let (stop, stopped) = oneshot::channel();
+    let daemon = tokio::spawn(super::serve(shared, control, uid, async move {
+        let _ = stopped.await;
+    }));
+
+    let mut reader = timeout(LIMIT, async {
+        let reminder = notice(REMINDER, REMINDER_ID, REMINDER_REFERENCE);
+        let mut reader = open_notify(&notify_path, reminder).await;
+        read_code(&mut reader, b'?').await;
+        reader
+    })
+    .await
+    .expect("notify socket did not request reminder authorization");
+
+    tokio::select! {
+        () = sleep(Duration::from_secs(11)) => {}
+        _ = reader.read_u8() => panic!("notify socket ended pending reminder authorization early"),
+        _ = receiver.recv() => panic!("reminder reached the webhook before reader authorization"),
+    }
+    require_no_post(&mut receiver);
+
+    timeout(LIMIT, async {
+        send(&mut reader, b"+").await;
+        let post = Post::receive(&mut receiver).await;
+        verify_notice(&post, REMINDER, REMINDER_ID, REMINDER_REFERENCE);
+        post.reply(&json!({})).await;
+        read_code(&mut reader, b'+').await;
+        require_closed(&mut reader).await;
+    })
+    .await
+    .expect("approved reminder was not delivered after slow authorization");
+
+    assert!(
+        stop.send(()).is_ok(),
+        "daemon stopped before fixture shutdown"
+    );
+    let outcome = timeout(LIMIT, daemon)
+        .await
+        .expect("daemon did not stop")
+        .expect("daemon task failed");
+    assert!(outcome.is_ok(), "daemon did not stop successfully");
     require_no_post(&mut receiver);
 }

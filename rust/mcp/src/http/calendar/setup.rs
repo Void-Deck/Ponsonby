@@ -486,6 +486,16 @@ impl Setup {
             .collect()
     }
 
+    pub(in crate::http) fn existing_selection_replaced(
+        &self,
+        config: &super::Settings,
+        enrollment: &str,
+        collection: &str,
+    ) -> bool {
+        self.existing_enrollment(config, collection)
+            .is_some_and(|current| current != enrollment && self.existing_is_current())
+    }
+
     pub(in crate::http) fn existing_source<'a>(
         &'a self,
         config: &'a super::Settings,

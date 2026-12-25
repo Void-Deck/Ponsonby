@@ -145,14 +145,18 @@ impl Rule {
                 .div_euclid(1000),
         );
         let periods = Periods::new(&self.civil, start.local.date())?;
+        let prior_days = budget.candidate_days;
         let remaining = MAX_RULE_DAYS
-            .checked_sub(budget.candidate_days)
+            .checked_sub(prior_days)
             .ok_or(InvalidCalendar)?;
         let (budget_end, days) = periods.cover(requested, remaining)?;
+        // A reminder report can withhold a failed member and continue. Charge
+        // the bounded work before iteration so failed rules cannot reset it.
+        budget.candidate_days = prior_days + days;
         // COUNT can finish before the requested horizon. Charge only the
         // periods actually traversed, including the entire final period.
         let mut finish_count = |last| {
-            budget.candidate_days += periods.cover(last, remaining)?.1;
+            budget.candidate_days = prior_days + periods.cover(last, remaining)?.1;
             Ok(())
         };
         let count = self.civil.count.take();
@@ -193,7 +197,6 @@ impl Rule {
         // the work limit. Only a completed COUNT or the original civil
         // horizon (including UNTIL) proves we covered the whole window.
         if civil_end.div_euclid(1000) <= budget_end.seconds() {
-            budget.candidate_days += days;
             Ok(())
         } else {
             Err(InvalidCalendar)

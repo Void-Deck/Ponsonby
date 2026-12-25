@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The CLI reaches the service only through its private tmpfs. The shared
-//! directory holds the reader socket solely during an operator-initiated trial.
+//! directory holds a persistent delivery socket and, only during an
+//! operator-initiated test, a separate single-use trial socket.
 
 use std::{
     fs::{self, File},
@@ -19,7 +20,8 @@ use tokio::{
     time::timeout,
 };
 
-use super::{SocketPath, conduct, control, private_directory, system_roots};
+use super::{SocketPath, conduct, control, delivery, private_directory, system_roots};
+use ponsonby_mcp::http::trial_callback::notification::SOCKET;
 
 const ACTIVE: &str = "active";
 const EVENT: &str = "event.sock";
@@ -28,7 +30,7 @@ const START_FAILED: &str = "Event delivery could not start. Check the private so
 const UNAVAILABLE: &str = "Event delivery is unavailable.";
 const LIMIT: Duration = Duration::from_secs(1200);
 
-fn private_socket(path: &Path, uid: u32) -> bool {
+pub(super) fn private_socket(path: &Path, uid: u32) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| {
         meta.file_type().is_socket()
             && meta.uid() == uid
@@ -92,6 +94,10 @@ async fn recover(dir: &Path, name: &str, uid: u32) -> Result<(), &'static str> {
         let entry = entry.map_err(|_| START_FAILED)?.path();
         if entry == path {
             has_socket = true;
+        } else if name == EVENT && entry == dir.join(SOCKET) {
+            // A stopped daemon may leave both a trial and a sender socket.
+            inactive_socket(&entry, uid).await?;
+            fs::remove_file(entry).map_err(|_| START_FAILED)?;
         } else if name == EVENT && entry == active {
             has_marker = true;
         } else {
@@ -105,16 +111,7 @@ async fn recover(dir: &Path, name: &str, uid: u32) -> Result<(), &'static str> {
             Ok(())
         };
     }
-    // A killed bind can leave the socket at its initial mode before chmod.
-    // Only recover an inactive socket in the locked private directory.
-    let info = fs::symlink_metadata(&path).map_err(|_| START_FAILED)?;
-    if !info.file_type().is_socket() || info.uid() != uid || info.nlink() != 1 {
-        return Err(START_FAILED);
-    }
-    if !matches!(UnixStream::connect(&path).await, Err(error) if error.kind() == ErrorKind::ConnectionRefused)
-    {
-        return Err(START_FAILED);
-    }
+    inactive_socket(&path, uid).await?;
     if has_marker {
         private_directory(&active, uid).ok_or(START_FAILED)?;
         let marker = File::open(&active).map_err(|_| START_FAILED)?;
@@ -123,6 +120,20 @@ async fn recover(dir: &Path, name: &str, uid: u32) -> Result<(), &'static str> {
         fs::remove_dir(&active).map_err(|_| START_FAILED)?;
     }
     fs::remove_file(path).map_err(|_| START_FAILED)
+}
+
+async fn inactive_socket(path: &Path, uid: u32) -> Result<(), &'static str> {
+    // A killed bind can leave the socket at its initial mode before chmod.
+    // Only recover an inactive socket in the locked private directory.
+    let info = fs::symlink_metadata(path).map_err(|_| START_FAILED)?;
+    if !info.file_type().is_socket() || info.uid() != uid || info.nlink() != 1 {
+        return Err(START_FAILED);
+    }
+    if !matches!(UnixStream::connect(path).await, Err(error) if error.kind() == ErrorKind::ConnectionRefused)
+    {
+        return Err(START_FAILED);
+    }
+    Ok(())
 }
 
 pub(in super::super) async fn serve(
@@ -139,6 +150,10 @@ pub(in super::super) async fn serve(
     let (socket, _owned_path) =
         SocketPath::bind_named(&control, uid, CONTROL).ok_or(START_FAILED)?;
     let listener = UnixListener::from_std(socket).map_err(|_| START_FAILED)?;
+    let (outbound, _owned_delivery) =
+        SocketPath::bind_named(&shared, uid, SOCKET).ok_or(START_FAILED)?;
+    let outbound = UnixListener::from_std(outbound).map_err(|_| START_FAILED)?;
+    let mut deliveries = JoinSet::new();
     let mut active = JoinSet::new();
     tokio::pin!(stopping);
     loop {
@@ -146,6 +161,14 @@ pub(in super::super) async fn serve(
             biased;
             _ = &mut stopping => break,
             Some(_) = active.join_next() => continue,
+            Some(_) = deliveries.join_next() => continue,
+            accepted = outbound.accept(), if deliveries.len() < 8 => {
+                let peer = accepted.map_err(|_| UNAVAILABLE)?.0;
+                if peer.peer_cred().is_ok_and(|cred| cred.uid() == uid) {
+                    deliveries.spawn(delivery::handle(peer, Arc::clone(&roots)));
+                }
+                continue;
+            }
             accepted = listener.accept() => accepted.map_err(|_| UNAVAILABLE)?.0,
         };
         if !stream.peer_cred().is_ok_and(|cred| cred.uid() == uid) {
@@ -171,6 +194,7 @@ pub(in super::super) async fn serve(
             _ => {}
         }
     }
+    deliveries.shutdown().await;
     active.shutdown().await;
     Ok(())
 }

@@ -452,6 +452,7 @@ impl Connection<'_> {
                     csrf,
                     remaining: expires - self.clock()?,
                     scope: canonical_scope(&request.scope).ok_or(LedgerUnavailable)?,
+                    offers_notifications: request.offers_notifications && self.offers_notifications,
                     mail: Some(next),
                     draft,
                     draft_declined: edits.draft_folder.as_deref() == Some(""),
@@ -528,6 +529,7 @@ impl Connection<'_> {
             ],
             ConsentPayload {
                 revision: self.revision,
+                offers_notifications: request.offers_notifications && self.offers_notifications,
                 draft_offer: draft,
                 mail_offer: Some(mail),
                 stock_offer: stock,

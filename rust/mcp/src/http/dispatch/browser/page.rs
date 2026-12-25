@@ -75,6 +75,32 @@ pub(super) fn search_fields(grants: &InboxGrants) -> String {
     .join(", ")
 }
 
+fn notification_choices(inbox: bool, appointments: bool) -> String {
+    if !inbox && !appointments {
+        return String::new();
+    }
+    let inbox = checkbox(
+        "notifyInbox",
+        "Notify me about new inbox messages",
+        inbox,
+        false,
+        None,
+    );
+    let appointments = checkbox(
+        "notifyAppointments",
+        "Remind me about timed appointments",
+        appointments,
+        false,
+        None,
+    );
+    format!(
+        r#"<fieldset class="mail-choice calendar-choice"><legend>Notifications</legend>
+{inbox}{appointments}
+<p>Keep this mailbox connected to receive notifications. New mail requires inbox listing. Reminders require appointment details.</p>
+<p>When you subscribe in a chat, Ponsonby checks in the background and sends a reference to that chat. You choose the reminder time there.</p></fieldset>"#
+    )
+}
+
 fn connection_duration(offline: bool) -> String {
     let terms = "Renewal ends after 30 days without a successful tool call. Each successful tool call restarts the 30-day period. Automatic token renewal alone never counts as activity.";
     if offline {
@@ -590,6 +616,16 @@ pub(super) fn render(
         draft_permissions,
         review.draft_declined,
     );
+    let notifications = notification_choices(
+        review.offers_notifications && grants.can_list(),
+        review.offers_notifications
+            && combined.is_some_and(|review| {
+                review
+                    .calendars
+                    .iter()
+                    .any(|calendar| calendar.ceiling.details)
+            }),
+    );
     ConsentPage {
         settings,
         mailbox: &settings.mailbox,
@@ -599,7 +635,10 @@ pub(super) fn render(
         cookie: &review.cookie,
         remaining: review.remaining,
     }
-    .respond(format!("{inbox}{folders}{drafts}{calendar}"), true)
+    .respond(
+        format!("{inbox}{folders}{drafts}{calendar}{notifications}"),
+        true,
+    )
 }
 
 // Explain dependent choices before spending the browser review. The grant
@@ -723,7 +762,11 @@ pub(super) fn account(
             options.search,
             options.read_state,
         );
-        format!(r#"{password}{check}{inbox}{extra}"#)
+        let notifications = notification_choices(
+            review.offers_notifications && grants.can_list(),
+            review.offers_notifications && options.calendar_details,
+        );
+        format!(r#"{password}{check}{inbox}{extra}{notifications}"#)
     };
     ConsentPage {
         settings,

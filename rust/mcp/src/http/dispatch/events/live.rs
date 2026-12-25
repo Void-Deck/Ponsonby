@@ -1,0 +1,390 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Renewable, family-scoped subscriptions. Trial routing is independent.
+
+mod sender;
+mod storage;
+mod worker;
+
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
+
+use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
+use chrono::{DateTime, SecondsFormat};
+use ring::{
+    hmac,
+    rand::{SecureRandom, SystemRandom},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{Endpoint, Failure, Request, now_ms, only};
+use crate::{
+    appointment_reminder::ReminderLeadTime,
+    http::trial_callback::{callback_target, notification::Kind, signing_key},
+    stored_session::StoredSearch,
+};
+use storage::Subscription;
+
+const ARRIVAL: &str = "ponsonby.inbox.arrived";
+const REMINDER: &str = "ponsonby.appointment.reminder";
+const LIFETIME: u64 = 30 * 86_400_000;
+const CHALLENGE_CACHE: u64 = 300_000;
+const MAX_SUBSCRIPTIONS: usize = 32;
+
+#[derive(Default)]
+pub(super) struct State {
+    records: Mutex<()>,
+    registering: Mutex<BTreeMap<String, Arc<()>>>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+enum Filter {
+    Inbox,
+    Appointment { minutes: u16 },
+}
+
+impl Filter {
+    fn parse(params: &Value) -> Option<Self> {
+        let args = &params["arguments"];
+        match params["name"].as_str()? {
+            ARRIVAL if only(args, &[]) || params.get("arguments").is_none() => Some(Self::Inbox),
+            REMINDER if only(args, &["minutesBefore"]) => {
+                let minutes = args["minutesBefore"].as_u64()?.try_into().ok()?;
+                ReminderLeadTime::new(minutes)?;
+                Some(Self::Appointment { minutes })
+            }
+            _ => None,
+        }
+    }
+
+    fn kind(self) -> Kind {
+        match self {
+            Self::Inbox => Kind::Arrival,
+            Self::Appointment { .. } => Kind::Reminder,
+        }
+    }
+
+    fn authorized(self, search: &StoredSearch<'_>) -> Option<String> {
+        let grant = search.notification_access()?;
+        let allowed = match self {
+            Self::Inbox => grant.inbox,
+            Self::Appointment { .. } => grant.appointments,
+        };
+        allowed.then_some(grant.binding)
+    }
+
+    fn id(self, binding: &str, url: &str, key: &[u8; 32]) -> String {
+        let input = json!(["ponsonby/events/v1", binding, url, self.kind(), self]);
+        let key = hmac::Key::new(hmac::HMAC_SHA256, key);
+        BASE64_URL_SAFE_NO_PAD.encode(hmac::sign(&key, input.to_string().as_bytes()))
+    }
+}
+
+fn reminder_id(key: &[u8; 32], id: &str, started: u64, occurrence: &str, due: i64) -> String {
+    let input = json!(["ponsonby/reminder/v1", id, started, occurrence, due]);
+    let key = hmac::Key::new(hmac::HMAC_SHA256, key);
+    BASE64_URL_SAFE_NO_PAD.encode(hmac::sign(&key, input.to_string().as_bytes()))
+}
+
+fn random_id() -> Option<String> {
+    let mut bytes = [0u8; 24];
+    SystemRandom::new().fill(&mut bytes).ok()?;
+    Some(BASE64_URL_SAFE_NO_PAD.encode(bytes))
+}
+
+pub(super) fn is_notification(params: &Value) -> bool {
+    matches!(params["name"].as_str(), Some(ARRIVAL | REMINDER))
+}
+
+impl Endpoint {
+    pub(in crate::http) fn notifications_enabled(&self) -> bool {
+        self.trial
+            .broker
+            .as_ref()
+            .and_then(|broker| broker.sender())
+            .is_some()
+    }
+
+    pub(in crate::http) fn offers_notifications(&self, search: &StoredSearch<'_>) -> bool {
+        self.notifications_enabled()
+            && search
+                .notification_access()
+                .is_some_and(|grant| grant.inbox || grant.appointments)
+    }
+
+    pub(super) fn offer_catalog(&self, search: &StoredSearch<'_>, catalog: &mut Value) {
+        if !self.notifications_enabled() {
+            return;
+        }
+        let Some(grant) = search.notification_access() else {
+            return;
+        };
+        let Some(events) = catalog["events"].as_array_mut() else {
+            return;
+        };
+        let payload = json!({"type":"object","properties":{"reference":{"type":"string"}},
+            "required":["reference"],"additionalProperties":false});
+        if grant.inbox {
+            events.push(json!({"name":ARRIVAL,
+                "description":"Receive a reference when a new message arrives in this inbox, including a reply. Check current access before opening it.",
+                "delivery":["webhook"],"inputSchema":{"type":"object","properties":{},"additionalProperties":false},
+                "payloadSchema":payload}));
+        }
+        if grant.appointments {
+            events.push(json!({"name":REMINDER,
+                "description":"Receive a reference before each timed appointment in the approved calendar. Choose the lead time in whole minutes. All-day appointments are excluded.",
+                "delivery":["webhook"],"inputSchema":{"type":"object","properties":{"minutesBefore":{
+                    "type":"integer","minimum":1,"maximum":1440,"description":"How many minutes before the appointment to send the reminder."}},
+                    "required":["minutesBefore"],"additionalProperties":false},"payloadSchema":payload}));
+        }
+    }
+
+    pub(super) fn change_notification(
+        &self,
+        search: &StoredSearch<'_>,
+        request: &Request<'_>,
+        method: &str,
+        params: &Value,
+    ) -> Result<(), Failure> {
+        let invalid = || request.reject(-32602, "Invalid event parameters.");
+        let unavailable = || request.reject(-32601, "Event method unavailable.");
+        let delivery = &params["delivery"];
+        let Some(filter) = Filter::parse(params) else {
+            return invalid();
+        };
+        let Some(url) = delivery["url"]
+            .as_str()
+            .filter(|url| callback_target(url).is_some())
+        else {
+            return invalid();
+        };
+        if delivery["mode"] != "webhook" {
+            return invalid();
+        }
+        let Some(binding) = filter.authorized(search) else {
+            return unavailable();
+        };
+        let id = filter.id(&binding, url, &self.config.reference_key);
+        if method == "events/unsubscribe" {
+            if !only(params, &["name", "arguments", "delivery", "_meta"])
+                || !only(delivery, &["mode", "url"])
+            {
+                return invalid();
+            }
+            // No callback or provider availability is required to cancel.
+            {
+                let mut claims = self
+                    .trial
+                    .live
+                    .registering
+                    .lock()
+                    .map_err(|_| Failure::Unavailable)?;
+                claims.remove(&id);
+                self.subscriptions(
+                    |entries, _| {
+                        if filter.authorized(search)? != binding {
+                            return None;
+                        }
+                        entries.remove(&id);
+                        Some(())
+                    },
+                    true,
+                )
+                .ok_or(Failure::Unavailable)?;
+            }
+            return request.current(|| request.enqueue("result", json!({})));
+        }
+        if method != "events/subscribe" || !self.notifications_enabled() {
+            return unavailable();
+        }
+        let Some(secret) = delivery["secret"]
+            .as_str()
+            .filter(|s| signing_key(s).is_some())
+        else {
+            return invalid();
+        };
+        if !only(
+            params,
+            &["name", "arguments", "delivery", "ttlMs", "cursor", "_meta"],
+        ) || !params["cursor"].is_null()
+            || !only(delivery, &["mode", "url", "secret"])
+        {
+            return invalid();
+        }
+        let ttl = match params.get("ttlMs") {
+            None | Some(Value::Null) => LIFETIME,
+            Some(value) => match value.as_u64() {
+                Some(n @ 1..) => n.min(LIFETIME),
+                _ => return invalid(),
+            },
+        };
+        let Some(claim) = Claim::acquire(&self.trial.live, &id) else {
+            return request.reject(-32000, "Subscription update in progress.");
+        };
+        let at_capacity = || request.reject(-32000, "Notification subscription limit reached.");
+        let (start, existing, full) = self
+            .subscriptions(
+                |entries, now| {
+                    Some((
+                        now,
+                        entries.get(&id).cloned(),
+                        entries.len() >= MAX_SUBSCRIPTIONS,
+                    ))
+                },
+                false,
+            )
+            .ok_or(Failure::Unavailable)?;
+        if full && existing.is_none() {
+            return at_capacity();
+        }
+        let expires = start.checked_add(ttl).ok_or(Failure::Invalid)?;
+        let cached = existing.as_ref().is_some_and(|s| {
+            s.secret == secret
+                && start
+                    .checked_sub(s.verified)
+                    .is_some_and(|elapsed| elapsed < CHALLENGE_CACHE)
+        });
+        if !cached && !self.verify_callback(&id, url, secret) {
+            return request.enqueue(
+                "error",
+                json!({"code":-32015,"message":"Event callback unavailable.",
+                "data":{"reason":"challenge_failed"}}),
+            );
+        }
+        let generation = random_id().ok_or(Failure::Unavailable)?;
+        let fresh = if existing.is_none() {
+            if filter.authorized(search).as_deref() != Some(&binding) || !claim.active() {
+                return Err(Failure::Unauthorized);
+            }
+            let cursor = if filter == Filter::Inbox {
+                let Ok(baseline) = search.imap.baseline_inbox() else {
+                    return request.reject(-32000, "Inbox baseline unavailable.");
+                };
+                Some(baseline.into())
+            } else {
+                None
+            };
+            Some(Subscription {
+                binding: binding.clone(),
+                filter,
+                url: url.into(),
+                secret: secret.into(),
+                started: start,
+                verified: start,
+                expires,
+                generation: generation.clone(),
+                cursor,
+                waiting: vec![],
+                delivered: BTreeMap::new(),
+                failures: 0,
+                next_check: start,
+            })
+        } else {
+            None
+        };
+        let time = DateTime::from_timestamp_millis(expires as i64).ok_or(Failure::Invalid)?;
+        {
+            let claims = self
+                .trial
+                .live
+                .registering
+                .lock()
+                .map_err(|_| Failure::Unavailable)?;
+            if !claim.matches(&claims)
+                || !self.notifications_enabled()
+                || !super::reply_open(request.send)
+            {
+                return Err(Failure::Unavailable);
+            }
+            let registered = self
+                .subscriptions(
+                    |entries, now| {
+                        if now >= expires || filter.authorized(search)? != binding {
+                            return None;
+                        }
+                        if let Some(entry) = fresh {
+                            if entries.contains_key(&id) {
+                                return None;
+                            }
+                            if entries.len() >= MAX_SUBSCRIPTIONS {
+                                return Some(false);
+                            }
+                            entries.insert(id.clone(), entry);
+                        } else {
+                            // Keep any progress made while the new challenge was in flight.
+                            let current = entries.get_mut(&id)?;
+                            if current.generation != existing.as_ref()?.generation {
+                                return None;
+                            }
+                            if !cached {
+                                current.verified = start;
+                            }
+                            if current.secret != secret {
+                                current.secret = secret.into();
+                                current.generation = generation;
+                            }
+                            current.expires = expires;
+                        }
+                        Some(true)
+                    },
+                    true,
+                )
+                .ok_or(Failure::Unavailable)?;
+            if !registered {
+                drop(claims);
+                return at_capacity();
+            }
+        }
+        request.current(|| {
+            request.enqueue(
+                "result",
+                json!({"id":id, "cursor":null, "truncated":false,
+                "refreshBefore":time.to_rfc3339_opts(SecondsFormat::Millis,true)}),
+            )
+        })
+    }
+}
+
+struct Claim<'a> {
+    state: &'a State,
+    id: &'a str,
+    token: Arc<()>,
+}
+
+impl<'a> Claim<'a> {
+    fn acquire(state: &'a State, id: &'a str) -> Option<Self> {
+        let mut claims = state.registering.lock().ok()?;
+        if claims.contains_key(id) {
+            return None;
+        }
+        let token = Arc::new(());
+        claims.insert(id.to_owned(), Arc::clone(&token));
+        Some(Self { state, id, token })
+    }
+
+    fn matches(&self, claims: &BTreeMap<String, Arc<()>>) -> bool {
+        claims
+            .get(self.id)
+            .is_some_and(|token| Arc::ptr_eq(token, &self.token))
+    }
+
+    fn active(&self) -> bool {
+        self.state
+            .registering
+            .lock()
+            .is_ok_and(|claims| self.matches(&claims))
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut claims) = self.state.registering.lock()
+            && self.matches(&claims)
+        {
+            claims.remove(self.id);
+        }
+    }
+}
