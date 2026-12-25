@@ -64,7 +64,7 @@ impl Connection<'_> {
         if renew && scope != INTERACTIVE {
             return Err(LedgerUnavailable);
         }
-        let exchange = if notifications != NotificationChoices::None {
+        let exchange = if notifications != NotificationChoices::NONE {
             if !renew && scope != OFFLINE {
                 return Err(LedgerUnavailable);
             }
@@ -95,7 +95,7 @@ impl Redemption<'_> {
         let challenge = URL.encode(digest(&SHA256, self.verifier.as_bytes()));
         let binding = connection.exchange_hash(&challenge)?;
         let matches = |expected: &str| bool::from(expected.as_bytes().ct_eq(exchange.as_bytes()));
-        for notifications in NotificationChoices::ENABLED {
+        for notifications in NotificationChoices::enabled() {
             if matches(&notification_exchange(
                 &binding,
                 self.code,
@@ -111,11 +111,11 @@ impl Redemption<'_> {
         }
         Ok(match scope {
             INTERACTIVE if matches(&renewed_binding(&binding, self.code, scope)?) => Some(
-                renewal::Grant::RenewableInteractive(NotificationChoices::None),
+                renewal::Grant::RenewableInteractive(NotificationChoices::NONE),
             ),
             INTERACTIVE if matches(&binding) => Some(renewal::Grant::Interactive),
             OFFLINE if matches(&renewed_binding(&binding, self.code, scope)?) => {
-                Some(renewal::Grant::Offline(NotificationChoices::None))
+                Some(renewal::Grant::Offline(NotificationChoices::NONE))
             }
             // A previously approved offline code keeps its fixed deadline.
             // This binding must also authenticate a replay after an upgrade.

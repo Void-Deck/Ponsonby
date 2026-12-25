@@ -75,14 +75,28 @@ pub(super) fn search_fields(grants: &InboxGrants) -> String {
     .join(", ")
 }
 
-fn notification_choices(inbox: bool, appointments: bool) -> String {
-    if !inbox && !appointments {
+fn notification_choices(inbox: bool, appointments: bool, tasks: bool) -> String {
+    if !inbox && !appointments && !tasks {
         return String::new();
     }
     let inbox = checkbox(
         "notifyInbox",
         "Notify me about new inbox messages",
         inbox,
+        false,
+        None,
+    );
+    let task_changes = checkbox(
+        "notifyTaskChanges",
+        "Notify me about task changes",
+        tasks,
+        false,
+        None,
+    );
+    let appointment_changes = checkbox(
+        "notifyAppointmentChanges",
+        "Notify me about appointment changes",
+        appointments,
         false,
         None,
     );
@@ -95,9 +109,9 @@ fn notification_choices(inbox: bool, appointments: bool) -> String {
     );
     format!(
         r#"<fieldset class="mail-choice calendar-choice"><legend>Notifications</legend>
-{inbox}{appointments}
-<p>Keep this mailbox connected to receive notifications. New mail requires inbox listing. Reminders require appointment details.</p>
-<p>When you subscribe in a chat, Ponsonby checks in the background and sends a reference to that chat. You choose the reminder time there.</p></fieldset>"#
+{inbox}{task_changes}{appointment_changes}{appointments}
+<p>Keep this mailbox connected to receive notifications. New mail requires inbox listing. Task alerts require task access. Appointment alerts and reminders require appointment details.</p>
+<p>When you subscribe in a chat, Ponsonby checks in the background and sends a reference to that chat. Change alerts cover additions, edits and items that disappear. You choose the reminder time there.</p></fieldset>"#
     )
 }
 
@@ -625,6 +639,13 @@ pub(super) fn render(
                     .iter()
                     .any(|calendar| calendar.ceiling.details)
             }),
+        review.offers_notifications
+            && combined.is_some_and(|review| {
+                review
+                    .calendars
+                    .iter()
+                    .any(|calendar| calendar.ceiling.task_read)
+            }),
     );
     ConsentPage {
         settings,
@@ -765,6 +786,7 @@ pub(super) fn account(
         let notifications = notification_choices(
             review.offers_notifications && grants.can_list(),
             review.offers_notifications && options.calendar_details,
+            review.offers_notifications && options.task_read,
         );
         format!(r#"{password}{check}{inbox}{extra}{notifications}"#)
     };

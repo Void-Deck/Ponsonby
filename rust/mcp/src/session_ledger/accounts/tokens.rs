@@ -598,11 +598,7 @@ impl SessionLedger {
                 return Err(LedgerUnavailable);
             }
             let can_list = permissions.list && operator_grants.can_list();
-            let can_read_appointments = permissions
-                .calendar
-                .choice()
-                .is_some_and(|choice| choice.details);
-            Ok(!choices.permits(kind, can_list, can_read_appointments))
+            Ok(!choices.permits(kind, can_list, permissions.calendar.choice()))
         })
     }
 
@@ -676,12 +672,12 @@ impl SessionLedger {
                             }
                             choices
                         }
-                        None => NotificationChoices::None,
+                        None => NotificationChoices::NONE,
                     }
                 } else {
-                    NotificationChoices::None
+                    NotificationChoices::NONE
                 };
-            if bearer_expiry.is_none() && notifications == NotificationChoices::None {
+            if bearer_expiry.is_none() && notifications == NotificationChoices::NONE {
                 return Ok(None);
             }
             let account = Account::by_subject(db, &keys, session.subject)?;

@@ -76,6 +76,12 @@ Run the installed journeys with synthetic providers and a private socket
 peer. They exercise browser approval and the resulting subscription.
 
 ```sh
+python3 -I -B ../tests/installed_upgrade/live_holder_changes.py \
+  --candidate "$PWD/target/release/ponsonby-stage" --scratch-root "$(cd /tmp && pwd -P)"
+python3 -I -B ../tests/installed_upgrade/live_change_crash.py \
+  --candidate "$PWD/target/release/ponsonby-stage" --scratch-root "$(cd /tmp && pwd -P)"
+python3 -I -B ../tests/installed_upgrade/live_changes.py \
+  --candidate "$PWD/target/release/ponsonby-stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B ../tests/installed_upgrade/live_events.py \
   --candidate "$PWD/target/release/ponsonby-stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B ../tests/installed_upgrade/retired_notifications.py \
@@ -85,6 +91,14 @@ python3 -I -B ../tests/installed_upgrade/retired_reminders.py \
 python3 -I -B ../tests/installed_upgrade/live_reminders.py \
   --candidate "$PWD/target/release/ponsonby-stage" --scratch-root "$(cd /tmp && pwd -P)"
 ```
+
+The change feeds keep one encrypted baseline per subscription. Each entry
+pairs a scoped reference with a keyed digest of the visible fields. The
+worker compares complete projections, repeats the provider check before
+delivery and advances one entry only on acknowledgment. An unavailable
+provider leaves the previous baseline intact. A verified missing or replaced
+identity still triggers the same local retirement as an interactive read.
+Polling never advances the user's task progress checkpoint.
 
 The provider library also compares task and appointment inventories.
 Those comparisons do not authorize alerts. Run the detector tests

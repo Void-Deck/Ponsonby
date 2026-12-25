@@ -149,7 +149,7 @@ pub(super) struct EventRights {
     pub available: bool,
     pub write: bool,
     pub delete: bool,
-    tasks: Option<TaskRights>,
+    pub(super) tasks: Option<TaskRights>,
 }
 impl StoredSearch<'_> {
     /// Lock order is grant, sign-in, then the calendar creation claim.

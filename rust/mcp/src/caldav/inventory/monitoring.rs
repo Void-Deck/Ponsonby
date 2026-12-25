@@ -73,21 +73,29 @@ impl CalendarSnapshot {
             return CalendarObservation::Baseline;
         };
 
+        CalendarObservation::Changes(Self::compare_members(&self.members, &previous.members))
+    }
+
+    /// Diff either verified DAV metadata or its authorized projection.
+    pub(crate) fn compare_members<'a>(
+        current: &'a BTreeMap<String, String>,
+        previous: &'a BTreeMap<String, String>,
+    ) -> Vec<CalendarChange<'a>> {
         let mut changes = Vec::new();
-        for (member, etag) in &self.members {
-            match previous.members.get(member) {
+        for (member, etag) in current {
+            match previous.get(member) {
                 Some(prior) if prior != etag => changes.push(CalendarChange::Revised { member }),
                 Some(_) => {}
                 None => changes.push(CalendarChange::Added { member }),
             }
         }
-        for member in previous.members.keys() {
-            if !self.members.contains_key(member) {
+        for member in previous.keys() {
+            if !current.contains_key(member) {
                 changes.push(CalendarChange::NoLongerListed { member });
             }
         }
         changes.sort_unstable_by_key(CalendarChange::member);
-        CalendarObservation::Changes(changes)
+        changes
     }
 }
 

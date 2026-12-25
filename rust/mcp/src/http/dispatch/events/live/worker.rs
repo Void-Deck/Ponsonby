@@ -3,6 +3,8 @@
 //! Provider I/O never holds the subscription lock. Before each handoff
 //! the same generation and current authorization must still exist.
 
+mod changes;
+
 use std::{
     collections::BTreeSet,
     sync::{
@@ -179,6 +181,9 @@ impl Job<'_> {
                 if self.sub.waiting.is_empty() {
                     return match self.sub.filter {
                         Filter::Inbox => self.observe_inbox(search),
+                        Filter::TaskChanges | Filter::AppointmentChanges => {
+                            self.observe_changes(search)
+                        }
                         Filter::Appointment { minutes } => {
                             self.queue_reminder(self.reminders(search, minutes)?)
                         }
@@ -188,17 +193,20 @@ impl Job<'_> {
                 if !self.check_pending(search, pending)? {
                     return Some(());
                 }
-                // Make an uncertain attempt retryable under its original ID before
-                // handing anything to a process that can reach the network.
                 if pending.attempts >= 12 {
                     return self.terminate();
                 }
-                let attempt = self.reserve(pending)?;
                 let mut socket = self.reader.prepare_delivery(self.id, self.sub, pending)?;
                 // The callback may have taken time to prepare. Check the actual
                 // occurrence again before releasing the final authorization.
                 let due = match self.sub.filter {
                     Filter::Inbox => None,
+                    Filter::TaskChanges | Filter::AppointmentChanges => {
+                        if !self.revalidate_change(search, pending)? {
+                            return Some(());
+                        }
+                        None
+                    }
                     Filter::Appointment { minutes } => {
                         let Some(item) =
                             self.revalidate_pending_reminder(search, pending, minutes)?
@@ -211,6 +219,10 @@ impl Job<'_> {
                 if !self.current(search) {
                     return None;
                 }
+                // The isolated sender cannot send without the release byte.
+                // Reserve before releasing it, after the final provider read.
+                // An inconclusive check must not exhaust callback retries.
+                let attempt = self.reserve(pending)?;
                 self.update(
                     |sub, _| {
                         let first = sub.waiting.first()?;
@@ -221,10 +233,7 @@ impl Job<'_> {
                         // the subscription and the effective permission are current.
                         search.with_current_notifications(|access| {
                             let now = now_ms()?;
-                            let permitted = match sub.filter {
-                                Filter::Inbox => access.inbox,
-                                Filter::Appointment { .. } => access.appointments,
-                            };
+                            let permitted = sub.filter.permitted(&access);
                             if !permitted
                                 || access.binding != sub.binding
                                 || now >= sub.expires
@@ -289,6 +298,9 @@ impl Job<'_> {
 
     fn check_pending(&self, search: &StoredSearch<'_>, pending: &Pending) -> Option<bool> {
         match self.sub.filter {
+            // Change feeds perform their full provider read after the sender
+            // is ready and before releasing any bytes to the callback.
+            Filter::TaskChanges | Filter::AppointmentChanges => {}
             Filter::Inbox => {
                 // Backlogged mail must not cross an INBOX replacement.
                 let saved = InboxCursor::from(self.sub.cursor?);
@@ -342,6 +354,8 @@ impl Job<'_> {
                         reference: search.notification_inbox_reference(key)?,
                         occurred_ms: now as i64,
                         occurrence: None,
+                        change: None,
+                        fingerprint: None,
                         attempts: 0,
                         retry_ms: now,
                     });
@@ -396,6 +410,8 @@ impl Job<'_> {
                         reference: event.reference,
                         occurred_ms: event.due_ms,
                         occurrence: Some(event.occurrence_id),
+                        change: None,
+                        fingerprint: None,
                         attempts: 0,
                         retry_ms: now,
                     });
@@ -440,6 +456,9 @@ impl Job<'_> {
                 if let Some(attempt) = accepted {
                     if first.attempts != attempt {
                         return None;
+                    }
+                    if pending.change.is_some() {
+                        pending.settle_change(sub.baseline.as_mut()?)?;
                     }
                     if let Some(occurrence) = &pending.occurrence {
                         sub.delivered
