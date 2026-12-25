@@ -104,6 +104,23 @@ impl AccountSetup {
         })
     }
 
+    /// Compare an approved selection with verified local configuration only.
+    /// A missing profile, unavailable store or failed policy read proves nothing.
+    pub(in crate::http) fn selection_replaced(
+        &self,
+        reference_key: &[u8; 32],
+        mailbox: &str,
+        password: &str,
+        grant: &AccountCalendarGrant,
+    ) -> bool {
+        let Some(target) = grant.selected.as_ref().filter(|target| target.is_valid()) else {
+            return false;
+        };
+        self.account(reference_key, mailbox, password)
+            .and_then(|account| account.enrollment(&target.collection, target.combined))
+            .is_some_and(|current| current != target.enrollment && self.installation_current())
+    }
+
     pub(in crate::http) fn access<'a>(
         &'a self,
         reference_key: &[u8; 32],

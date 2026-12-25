@@ -200,7 +200,9 @@ impl Job<'_> {
                 let due = match self.sub.filter {
                     Filter::Inbox => None,
                     Filter::Appointment { minutes } => {
-                        let Some(item) = self.pending_reminder(search, pending, minutes)? else {
+                        let Some(item) =
+                            self.revalidate_pending_reminder(search, pending, minutes)?
+                        else {
                             return Some(());
                         };
                         Some(item)
@@ -250,7 +252,7 @@ impl Job<'_> {
         Handle::current().block_on(search.due_appointments(window, || self.current(search)))
     }
 
-    fn pending_reminder(
+    fn revalidate_pending_reminder(
         &self,
         search: &StoredSearch<'_>,
         pending: &Pending,
@@ -307,7 +309,10 @@ impl Job<'_> {
                 }
             }
             Filter::Appointment { minutes } => {
-                if self.pending_reminder(search, pending, minutes)?.is_none() {
+                if self
+                    .revalidate_pending_reminder(search, pending, minutes)?
+                    .is_none()
+                {
                     return Some(false);
                 }
             }

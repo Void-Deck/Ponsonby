@@ -88,11 +88,21 @@ impl<'a> Binding<'a> {
     }
 }
 
+impl super::CalendarSource<'_> {
+    pub(crate) fn replaces_combined_calendar(
+        &self,
+        choice: crate::session_ledger::CalendarChoice<'_>,
+    ) -> bool {
+        self.with_current(|current| current && choice.combined && !self.matches(choice))
+    }
+}
+
 impl<'a> StoredInbox<'a> {
     pub(crate) fn notification_binding_mismatched(
         self,
         binding: &'a Binding<'a>,
         now: &'a dyn Fn() -> Option<i64>,
+        calendar_replaced: impl FnOnce(crate::session_ledger::CalendarChoice<'_>) -> bool,
     ) -> bool {
         if !self.scope.has_identifiers() {
             return false;
@@ -104,7 +114,10 @@ impl<'a> StoredInbox<'a> {
             authority: RequestAuthority::Notification(binding),
             current_time: now,
         };
-        request.inspect_binding(|_| Some(false), || Some(true)) == Some(true)
+        request.inspect_binding(
+            |decision| Some(decision.calendar.is_some_and(calendar_replaced)),
+            || Some(true),
+        ) == Some(true)
     }
 
     pub(crate) fn bind_notification(

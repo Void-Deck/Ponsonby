@@ -48,7 +48,9 @@ appointment you control. Do not post callback details or private records.
   changes. A UTC appointment stays at its UTC instant. A floating time uses
   the approved calendar zone. Travelling with your device does not move the
   appointment. Review the calendar and subscribe again after changing its
-  configured zone.
+  configured zone. Once the reader verifies the new policy, it retires
+  reminders tied to the previous calendar selection. A temporary outage
+  does not establish a policy change.
 - A reschedule before delivery changes the reminder time. A cancellation
   removes it. The reader skips all-day appointments and does not replay
   reminders due before subscription. It can catch up for up to five minutes,

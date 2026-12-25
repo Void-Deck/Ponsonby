@@ -55,10 +55,40 @@ impl Endpoint {
                 return false;
             };
             account = loaded;
+            if matches!(kind, NotificationKind::Appointments)
+                && self.account_calendar_setup.as_ref().is_some_and(|setup| {
+                    setup.selection_replaced(
+                        &self.config.reference_key,
+                        &account.mailbox,
+                        &account.password,
+                        &account.permissions.calendar,
+                    )
+                })
+            {
+                return true;
+            }
             inbox.scope.owner_id = &account.subject;
             inbox.scope.mailbox_id = &account.subject;
         }
-        inbox.notification_binding_mismatched(&binding, &self.now)
+        inbox.notification_binding_mismatched(&binding, &self.now, |choice| {
+            if binding.principal != Principal::Holder
+                || !matches!(kind, NotificationKind::Appointments)
+            {
+                return false;
+            }
+            if choice.combined {
+                return self
+                    .calendar()
+                    .is_some_and(|source| source.replaces_combined_calendar(choice));
+            }
+            self.calendar_setup.as_ref().is_some_and(|setup| {
+                setup.existing_selection_replaced(
+                    &self.config,
+                    choice.enrollment,
+                    choice.collection,
+                )
+            })
+        })
     }
 
     pub(super) fn with_notification_access<T>(

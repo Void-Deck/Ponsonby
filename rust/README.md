@@ -80,6 +80,8 @@ python3 -I -B ../tests/installed_upgrade/live_events.py \
   --candidate "$PWD/target/release/ponsonby-stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B ../tests/installed_upgrade/retired_notifications.py \
   --candidate "$PWD/target/release/ponsonby-stage" --scratch-root "$(cd /tmp && pwd -P)"
+python3 -I -B ../tests/installed_upgrade/retired_reminders.py \
+  --candidate "$PWD/target/release/ponsonby-stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B ../tests/installed_upgrade/live_reminders.py \
   --candidate "$PWD/target/release/ponsonby-stage" --scratch-root "$(cd /tmp && pwd -P)"
 ```
