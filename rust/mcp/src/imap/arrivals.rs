@@ -90,11 +90,17 @@ impl ImapAccount<'_> {
             return Ok(InboxObservation::Reset { cursor: selected });
         }
         if selected.next_uid == cursor.next_uid {
-            if !supports_idle(&mut session)? {
-                return Ok(InboxObservation::Unchanged);
+            let mut notices = MailboxNotices::new(selected);
+            let idle = supports_idle(&mut session, &mut notices)?;
+            // A notice during CAPABILITY already warrants a fresh EXAMINE.
+            if !notices.changed {
+                if !idle {
+                    return Ok(InboxObservation::Unchanged);
+                }
+                session.idle(|reply| notices.observe(reply))?;
             }
-            session.idle(notification_hint)?;
             selected = inspect(&mut session, true)?;
+            notices.confirm(selected)?;
             if !selected.continues_epoch(cursor)? {
                 return Ok(InboxObservation::Reset { cursor: selected });
             }
@@ -108,13 +114,12 @@ impl ImapAccount<'_> {
         // An explicit upper bound prevents an IMAP asterisk or reversed range
         // from matching the last pre-subscription message.
         let last = NonZeroU32::new(next.get() - 1).ok_or(MessageUnavailable)?;
-        let (uids, epoch_changed) = search_window(&mut session, first, last, cursor.uid_validity)?;
+        let mut notices = MailboxNotices::new(selected);
+        let uids = search_window(&mut session, first, last, &mut notices)?;
         let confirmed = inspect(&mut session, true)?;
+        notices.confirm(confirmed)?;
         if !confirmed.continues_epoch(selected)? {
             return Ok(InboxObservation::Reset { cursor: confirmed });
-        }
-        if epoch_changed {
-            return Err(MessageUnavailable);
         }
         Ok(InboxObservation::Advanced {
             cursor: InboxCursor {
@@ -145,14 +150,17 @@ fn inspect(
     })
 }
 
-fn supports_idle(session: &mut Session) -> Result<bool, MessageUnavailable> {
+fn supports_idle(
+    session: &mut Session,
+    notices: &mut MailboxNotices,
+) -> Result<bool, MessageUnavailable> {
     let mut supported = None;
     session.notification_command(CommandBody::Capability, |reply| match reply {
         Reply::Data(Data::Capability(list)) if supported.is_none() => {
             supported = Some(list.as_ref().contains(&Capability::Idle));
             Ok(())
         }
-        other => notification_hint(other).map(drop),
+        other => notices.observe(other).map(drop),
     })?;
     supported.ok_or(MessageUnavailable)
 }
@@ -161,11 +169,10 @@ fn search_window(
     session: &mut Session,
     first: NonZeroU32,
     last: NonZeroU32,
-    validity: NonZeroU32,
-) -> Result<(Vec<NonZeroU32>, bool), MessageUnavailable> {
+    notices: &mut MailboxNotices,
+) -> Result<Vec<NonZeroU32>, MessageUnavailable> {
     let command = CommandBody::search(None, Vec1::from(SearchKey::uid(first..=last)), true);
     let mut found = None;
-    let mut epoch_changed = false;
     session.notification_command(command, |reply| match reply {
         Reply::Data(Data::Search(mut uids)) if found.is_none() => {
             if uids.len() > UID_WINDOW as usize
@@ -178,23 +185,68 @@ fn search_window(
             found = Some(uids);
             Ok(())
         }
-        Reply::Untagged(Some(Code::UidValidity(actual))) => {
-            epoch_changed |= actual != validity;
-            Ok(())
-        }
-        other => notification_hint(other).map(drop),
+        other => notices.observe(other).map(drop),
     })?;
-    Ok((found.ok_or(MessageUnavailable)?, epoch_changed))
+    found.ok_or(MessageUnavailable)
 }
 
-fn notification_hint(reply: Reply) -> Result<bool, MessageUnavailable> {
-    match reply {
-        Reply::Untagged(Some(Code::UidNext(_) | Code::UidValidity(_))) => Ok(true),
-        Reply::Untagged(code) | Reply::Complete(code) if stays_read_only(code.as_ref()) => {
-            Ok(false)
+// An unsolicited update can prompt an EXAMINE but cannot establish a new
+// cursor. A later selection must agree with the evidence already received.
+struct MailboxNotices {
+    original: NonZeroU32,
+    replacement: Option<NonZeroU32>,
+    minimum_next: NonZeroU32,
+    changed: bool,
+}
+
+impl MailboxNotices {
+    fn new(selected: InboxCursor) -> Self {
+        Self {
+            original: selected.uid_validity,
+            replacement: None,
+            minimum_next: selected.observed_uid_next,
+            changed: false,
         }
-        Reply::Data(data) => mailbox_notice(data),
-        _ => Err(MessageUnavailable),
+    }
+
+    fn observe(&mut self, reply: Reply) -> Result<bool, MessageUnavailable> {
+        let changed = match reply {
+            Reply::Untagged(Some(code)) | Reply::Complete(Some(code)) => match code {
+                Code::UidValidity(epoch) => {
+                    if self.replacement.is_some_and(|prior| prior != epoch) {
+                        return Err(MessageUnavailable);
+                    }
+                    if self.replacement.is_none() && epoch != self.original {
+                        self.replacement = Some(epoch);
+                        self.minimum_next = NonZeroU32::MIN;
+                    }
+                    true
+                }
+                Code::UidNext(next) if next >= self.minimum_next => {
+                    self.minimum_next = next;
+                    true
+                }
+                Code::UidNext(_) => return Err(MessageUnavailable),
+                other if stays_read_only(Some(&other)) => false,
+                _ => return Err(MessageUnavailable),
+            },
+            Reply::Untagged(None) | Reply::Complete(None) => false,
+            Reply::Data(data) => mailbox_notice(data)?,
+        };
+        self.changed |= changed;
+        Ok(changed)
+    }
+
+    fn confirm(&self, selection: InboxCursor) -> Result<(), MessageUnavailable> {
+        if self
+            .replacement
+            .is_some_and(|epoch| epoch != selection.uid_validity)
+            || (selection.uid_validity == self.original || self.replacement.is_some())
+                && selection.observed_uid_next < self.minimum_next
+        {
+            return Err(MessageUnavailable);
+        }
+        Ok(())
     }
 }
 

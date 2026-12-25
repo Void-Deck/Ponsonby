@@ -238,6 +238,94 @@ fn a_rejected_idle_rechecks_the_mailbox_without_sending_done() {
 }
 
 #[test]
+fn quiet_idle_sends_done_after_its_deadline_and_rechecks_unchanged() {
+    let peer = Peer {
+        idle: IdleReply::Quiet,
+        ..Peer::at(100)
+    };
+    let (result, wire) = watch(peer, cursor(EPOCH, 100, 100));
+    assert!(matches!(
+        result.expect("quiet IDLE"),
+        InboxObservation::Unchanged
+    ));
+    assert!(wire.ended_idle && wire.sent_idle_completion && wire.checked_after_idle);
+    let wait = wire.idle_wait.expect("observed quiet IDLE wait");
+    assert!(
+        (Duration::from_secs(7)..Duration::from_secs(18)).contains(&wait),
+        "quiet IDLE did not end near its eight-second deadline: {wait:?}"
+    );
+}
+
+#[test]
+fn epoch_change_on_idle_recheck_resets_without_searching() {
+    let peer = Peer {
+        idle: IdleReply::Notified {
+            notice: "* 6 EXISTS\r\n",
+            confirmed: (EPOCH + 1, 14),
+        },
+        ..Peer::at(100)
+    };
+    let (result, wire) = watch(peer, cursor(EPOCH, 100, 100));
+    assert_reset(result, EPOCH + 1, 14);
+    assert!(wire.ended_idle && wire.checked_after_idle);
+    assert!(wire.searches.is_empty());
+}
+
+#[test]
+fn epoch_change_on_search_recheck_resets_without_releasing_search_hits() {
+    let peer = Peer {
+        after_search: Some((EPOCH + 1, 14)),
+        ..Peer::at(104).searching(100, &[102])
+    };
+    let (result, wire) = watch(peer, cursor(EPOCH, 100, 100));
+    assert_reset(result, EPOCH + 1, 14);
+    assert!(!wire.searches.is_empty() && wire.checked_after_search);
+}
+
+#[test]
+fn contradictory_idle_metadata_cannot_be_hidden_by_a_later_recheck() {
+    for (label, notice) in [
+        (
+            "different epoch",
+            "* OK [UIDVALIDITY 304] metadata\r\n* 6 EXISTS\r\n",
+        ),
+        (
+            "regressed UIDNEXT",
+            "* OK [UIDNEXT 99] metadata\r\n* 6 EXISTS\r\n",
+        ),
+    ] {
+        let peer = Peer {
+            idle: IdleReply::Notified {
+                notice,
+                confirmed: (EPOCH, 104),
+            },
+            ..Peer::at(100)
+        };
+        let (result, wire) = watch(peer, cursor(EPOCH, 100, 100));
+        assert!(wire.sent_idle_notice, "fixture did not send {label}");
+        assert!(result.is_err(), "accepted {label} during IDLE");
+    }
+}
+
+#[test]
+fn contradictory_capability_epoch_cannot_be_hidden_by_examine() {
+    let peer = Peer {
+        capability_epoch: Some(EPOCH + 1),
+        ..Peer::at(100)
+    };
+    let (result, wire) = watch(peer, cursor(EPOCH, 100, 100));
+    assert!(wire.sent_capability_notice);
+    assert!(result.is_err(), "accepted contradictory CAPABILITY epoch");
+}
+
+fn assert_reset(result: Result<InboxObservation, MessageUnavailable>, epoch: u32, uid_next: u32) {
+    let InboxObservation::Reset { cursor } = result.expect("valid new epoch") else {
+        panic!("expected the new epoch to reset the cursor");
+    };
+    assert_cursor(&cursor, epoch, uid_next, uid_next);
+}
+
+#[test]
 fn debug_output_redacts_cursor_metadata_and_arrival_uids() {
     let epoch = 5_318_641;
     let first_uid = 8_831_024;
@@ -350,6 +438,8 @@ struct Peer<'a> {
     search_uids: &'a [u32],
     extra_uid: Option<u32>,
     drop_search: bool,
+    after_search: Option<(u32, u32)>,
+    capability_epoch: Option<u32>,
     idle: IdleReply,
 }
 
@@ -357,6 +447,11 @@ struct Peer<'a> {
 enum IdleReply {
     NotAdvertised,
     Arrival(u32),
+    Quiet,
+    Notified {
+        notice: &'static str,
+        confirmed: (u32, u32),
+    },
     Rejected,
 }
 
@@ -366,6 +461,11 @@ struct WireObservation {
     idled: bool,
     ended_idle: bool,
     checked_after_idle: bool,
+    checked_after_search: bool,
+    sent_idle_completion: bool,
+    sent_idle_notice: bool,
+    sent_capability_notice: bool,
+    idle_wait: Option<Duration>,
     searches: Vec<(u32, u32)>,
 }
 
@@ -381,6 +481,8 @@ impl<'a> Peer<'a> {
             search_uids: &[],
             extra_uid: None,
             drop_search: false,
+            after_search: None,
+            capability_epoch: None,
             idle: IdleReply::NotAdvertised,
         }
     }
@@ -402,12 +504,17 @@ impl<'a> Peer<'a> {
         let mut authenticated = false;
         let capabilities = match self.idle {
             IdleReply::NotAdvertised => "IMAP4rev1",
-            IdleReply::Arrival(_) | IdleReply::Rejected => "IMAP4rev1 IDLE",
+            IdleReply::Arrival(_)
+            | IdleReply::Quiet
+            | IdleReply::Notified { .. }
+            | IdleReply::Rejected => "IMAP4rev1 IDLE",
         };
-        send(
-            &mut wire,
-            &format!("* OK [CAPABILITY {capabilities}] welcome\r\n"),
-        );
+        let capability_hint = if self.capability_epoch.is_none() {
+            format!(" [CAPABILITY {capabilities}]")
+        } else {
+            String::new()
+        };
+        send(&mut wire, &format!("* OK{capability_hint} welcome\r\n"));
 
         for _ in 0..32 {
             let Some(line) = command(&mut wire) else {
@@ -417,7 +524,14 @@ impl<'a> Peer<'a> {
             let mut words = command.split_ascii_whitespace();
             let verb = words.next().expect("command verb").to_ascii_uppercase();
             let reply = match verb.as_str() {
-                "CAPABILITY" => format!("* CAPABILITY {capabilities}\r\n{tag} OK capability\r\n"),
+                "CAPABILITY" => {
+                    let notice = self.capability_epoch.map_or_else(String::new, |epoch| {
+                        self.uid_next = Some(104);
+                        format!("* OK [UIDVALIDITY {epoch}] metadata\r\n")
+                    });
+                    observed.sent_capability_notice |= !notice.is_empty();
+                    format!("{notice}* CAPABILITY {capabilities}\r\n{tag} OK capability\r\n")
+                }
                 "LOGIN" => {
                     assert!(!authenticated, "repeated LOGIN");
                     assert!(
@@ -427,7 +541,7 @@ impl<'a> Peer<'a> {
                         "fixture credentials differ"
                     );
                     authenticated = true;
-                    format!("{tag} OK [CAPABILITY {capabilities}] authenticated\r\n")
+                    format!("{tag} OK{capability_hint} authenticated\r\n")
                 }
                 "EXAMINE" => {
                     assert!(authenticated);
@@ -439,6 +553,7 @@ impl<'a> Peer<'a> {
                     assert!(words.next().is_none());
                     observed.selected = true;
                     observed.checked_after_idle |= observed.idled;
+                    observed.checked_after_search |= !observed.searches.is_empty();
                     let untagged_mode = if self.selection_code.is_empty() {
                         "* OK [READ-ONLY] mailbox mode\r\n"
                     } else {
@@ -452,6 +567,7 @@ impl<'a> Peer<'a> {
                 }
                 "NOOP" => {
                     observed.checked_after_idle |= observed.idled;
+                    observed.checked_after_search |= !observed.searches.is_empty();
                     format!("{}{tag} OK polled\r\n", self.metadata())
                 }
                 "UID" => {
@@ -472,6 +588,9 @@ impl<'a> Peer<'a> {
                         send(&mut wire, &format!("* SEARCH{hits}\r\n"));
                         return observed;
                     }
+                    if let Some((epoch, uid_next)) = self.after_search.take() {
+                        self.reconfirm(epoch, uid_next);
+                    }
                     format!("* SEARCH{hits}\r\n{tag} OK search completed\r\n")
                 }
                 "IDLE" => {
@@ -480,13 +599,58 @@ impl<'a> Peer<'a> {
                     match self.idle {
                         IdleReply::NotAdvertised => panic!("IDLE must be advertised"),
                         IdleReply::Rejected => format!("{tag} BAD IDLE unavailable\r\n"),
-                        IdleReply::Arrival(uid_next) => {
-                            self.uid_next = Some(uid_next);
-                            send(&mut wire, "+ idling\r\n* 6 EXISTS\r\n");
-                            let done = self::command(&mut wire).expect("IDLE termination");
+                        IdleReply::Arrival(_) | IdleReply::Quiet | IdleReply::Notified { .. } => {
+                            let notice = match self.idle {
+                                IdleReply::Arrival(uid_next) => {
+                                    self.uid_next = Some(uid_next);
+                                    "* 6 EXISTS\r\n"
+                                }
+                                IdleReply::Notified { notice, .. } => notice,
+                                IdleReply::Quiet => "",
+                                IdleReply::NotAdvertised | IdleReply::Rejected => {
+                                    unreachable!("accepted IDLE")
+                                }
+                            };
+                            let quiet = matches!(self.idle, IdleReply::Quiet);
+                            if quiet {
+                                wire.get_ref()
+                                    .sock
+                                    .set_read_timeout(Some(Duration::from_secs(20)))
+                                    .expect(
+                                        "allow queued CI time beyond the client's quiet deadline",
+                                    );
+                            }
+                            let began = Instant::now();
+                            send(&mut wire, &format!("+ idling\r\n{notice}"));
+                            observed.sent_idle_notice = !notice.is_empty();
+                            let Some(done) = self::command(&mut wire) else {
+                                return observed;
+                            };
                             assert!(done.trim_end().eq_ignore_ascii_case("DONE"));
                             observed.ended_idle = true;
-                            format!("{}{tag} OK idle completed\r\n", self.metadata())
+                            observed.idle_wait = Some(began.elapsed());
+                            if quiet {
+                                wire.get_ref()
+                                    .sock
+                                    .set_read_timeout(Some(LIMIT))
+                                    .expect("restore ordinary command timeout");
+                            }
+                            match self.idle {
+                                IdleReply::Arrival(_) => {
+                                    format!("{}{tag} OK idle completed\r\n", self.metadata())
+                                }
+                                IdleReply::Notified {
+                                    confirmed: (epoch, uid_next),
+                                    ..
+                                } => {
+                                    self.reconfirm(epoch, uid_next);
+                                    format!("{tag} OK idle completed\r\n")
+                                }
+                                IdleReply::Quiet => format!("{tag} OK idle completed\r\n"),
+                                IdleReply::NotAdvertised | IdleReply::Rejected => {
+                                    unreachable!("completed IDLE")
+                                }
+                            }
                         }
                     }
                 }
@@ -499,8 +663,16 @@ impl<'a> Peer<'a> {
                 _ => panic!("arrival watch used a non-metadata command"),
             };
             send(&mut wire, &reply);
+            if verb == "IDLE" && observed.ended_idle {
+                observed.sent_idle_completion = true;
+            }
         }
         panic!("watch exceeded the fixture command limit");
+    }
+
+    fn reconfirm(&mut self, epoch: u32, uid_next: u32) {
+        self.epoch = Some(epoch);
+        self.uid_next = Some(uid_next);
     }
 
     fn metadata(self) -> String {
