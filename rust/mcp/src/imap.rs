@@ -2,6 +2,7 @@
 
 //! Read approved mail and change individual INBOX read flags over verified IMAPS.
 
+mod arrivals;
 mod body;
 mod draft;
 mod listing;
@@ -15,6 +16,7 @@ pub(crate) trait AppendAuthority {
     fn enqueue(&self, write: Box<dyn FnOnce() -> Option<()> + '_>) -> Option<()>;
 }
 
+pub use arrivals::{InboxCursor, InboxObservation};
 pub use listing::search::{SearchPage, SearchRequest};
 pub use read_state::ReadStateError;
 
@@ -389,10 +391,12 @@ impl InboxSection for SelectedSection<'_> {
 enum Examination {
     Initial,
     AfterRead { minimum_count: Option<u32> },
+    Monitor { previously_selected: bool },
 }
 
 struct MailboxSelection {
     uid_validity: NonZeroU32,
+    uid_next: Option<NonZeroU32>,
     count: Option<u32>,
     provider_id: Option<String>,
 }
@@ -423,16 +427,24 @@ fn examine_folder_with_identity(
     discover_identity: bool,
     phase: Examination,
 ) -> Result<MailboxSelection, MessageUnavailable> {
-    let mut may_close_previous = matches!(phase, Examination::AfterRead { .. });
+    let monitor = matches!(phase, Examination::Monitor { .. });
+    let mut may_close_previous = matches!(
+        phase,
+        Examination::AfterRead { .. }
+            | Examination::Monitor {
+                previously_selected: true
+            }
+    );
     let minimum_count = match phase {
-        Examination::Initial => None,
+        Examination::Initial | Examination::Monitor { .. } => None,
         Examination::AfterRead { minimum_count } => minimum_count,
     };
     let mut observed = None;
+    let mut uid_next = None;
     let mut observed_id = None;
     let mut count = None;
     let command = CommandBody::examine(path.to_owned()).map_err(|_| MessageUnavailable)?;
-    session.command(command, |reply| {
+    let on_reply = |reply| {
         // Dovecot announces the close of the previous selection first.
         // This never replaces proof of the new read-only selection.
         let allow_closed = mem::take(&mut may_close_previous);
@@ -447,6 +459,12 @@ fn examine_folder_with_identity(
                     return Err(MessageUnavailable);
                 }
                 observed = Some(validity);
+                Ok(())
+            }
+            Reply::Untagged(Some(Code::UidNext(next))) if monitor => {
+                if uid_next.replace(next).is_some() {
+                    return Err(MessageUnavailable);
+                }
                 Ok(())
             }
             Reply::Complete(Some(Code::ReadOnly)) if observed.is_some() => Ok(()),
@@ -488,14 +506,21 @@ fn examine_folder_with_identity(
             {
                 Ok(())
             }
+            Reply::Data(data) if monitor => arrivals::mailbox_notice(data).map(drop),
             _ => Err(MessageUnavailable),
         }
-    })?;
+    };
+    if monitor {
+        session.notification_command(command, on_reply)?;
+    } else {
+        session.command(command, on_reply)?;
+    }
     if (provider_id.is_some() || discover_identity) && observed_id.is_none() {
         return Err(MessageUnavailable);
     }
     Ok(MailboxSelection {
         uid_validity: observed.ok_or(MessageUnavailable)?,
+        uid_next,
         count,
         provider_id: observed_id,
     })

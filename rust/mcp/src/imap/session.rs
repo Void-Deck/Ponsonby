@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod idle;
+
 use std::{
     io::{self, Read, Write},
     net::{SocketAddr, TcpStream},
@@ -82,7 +84,7 @@ impl Session {
     ) -> Result<Self, MessageUnavailable> {
         Self::authenticate(server_name, roots, username, password, deadline, || {
             let deadline = request_budget::before(deadline).ok_or(io::ErrorKind::TimedOut)?;
-            let remaining = remaining_socket_time(deadline)?;
+            let remaining = remaining_socket_time(deadline, IO_TIMEOUT)?;
             TcpStream::connect_timeout(&address, remaining).map(Transport::Tcp)
         })
     }
@@ -140,6 +142,7 @@ impl Session {
             deadline,
             remaining: MAX_RECEIVED_WIRE_BYTES,
             settling_mutation: false,
+            idle_read_until: None,
         };
         let mut options = Options::default();
         options.max_response_size = MAX_FRAME_BYTES;
@@ -195,6 +198,15 @@ impl Session {
         on_reply: impl FnMut(Reply) -> Result<(), MessageUnavailable>,
     ) -> Result<(), MessageUnavailable> {
         self.exchange(response_literal_limit(&body), body, None, on_reply)
+    }
+
+    /// Notification commands never accept message literals.
+    pub(super) fn notification_command(
+        &mut self,
+        body: CommandBody<'static>,
+        on_reply: impl FnMut(Reply) -> Result<(), MessageUnavailable>,
+    ) -> Result<(), MessageUnavailable> {
+        self.exchange(0, body, None, on_reply)
     }
 
     pub(super) fn authorized_append(
@@ -307,14 +319,17 @@ impl Session {
         if self.require_clean_selection {
             self.require_no_pending_response()?;
         }
-        self.last_tag = self.last_tag.checked_add(1).ok_or(MessageUnavailable)?;
-        let tag = Tag::try_from(format!("P{}", self.last_tag)).map_err(|_| MessageUnavailable)?;
+        let tag = self.next_tag()?;
         let handle = self.client.enqueue_command(Command {
             tag: tag.clone(),
             body,
         });
         let mut sent = false;
-        let mut literal_limit = MAX_METADATA_LITERAL_BYTES;
+        let mut literal_limit = if command_literal_limit == 0 {
+            0
+        } else {
+            MAX_METADATA_LITERAL_BYTES
+        };
         for _ in 0..MAX_COMMAND_EVENTS {
             match self.next_event(&mut literal_limit, append)? {
                 Event::CommandSent {
@@ -344,17 +359,32 @@ impl Session {
         Err(MessageUnavailable)
     }
 
+    fn next_tag(&mut self) -> Result<Tag<'static>, MessageUnavailable> {
+        self.last_tag = self.last_tag.checked_add(1).ok_or(MessageUnavailable)?;
+        Tag::try_from(format!("P{}", self.last_tag)).map_err(|_| MessageUnavailable)
+    }
+
     fn next_event(
         &mut self,
         literal_limit: &mut u32,
         append: Option<&dyn super::AppendAuthority>,
     ) -> Result<Event, MessageUnavailable> {
+        self.next_event_before(literal_limit, append, None)?
+            .ok_or(MessageUnavailable)
+    }
+
+    fn next_event_before(
+        &mut self,
+        literal_limit: &mut u32,
+        append: Option<&dyn super::AppendAuthority>,
+        idle_read_until: Option<Instant>,
+    ) -> Result<Option<Event>, MessageUnavailable> {
         // Upstream traces raw command and response fragments.
         with_default(&Dispatch::none(), || {
             loop {
                 self.stream.sock.timeout().map_err(|_| MessageUnavailable)?;
                 match self.client.next() {
-                    Ok(event) => return Ok(event),
+                    Ok(event) => return Ok(Some(event)),
                     Err(Interrupt::Io(Io::Output(bytes))) => {
                         if let Some(authority) = append {
                             // The client may prioritize the literal over additional
@@ -375,20 +405,27 @@ impl Session {
                         }
                         self.stream.flush().map_err(|_| MessageUnavailable)?;
                     }
-                    Err(Interrupt::Io(Io::NeedMoreInput)) => self.enqueue_frame(literal_limit)?,
+                    Err(Interrupt::Io(Io::NeedMoreInput)) => {
+                        if !self.read_frame_before(literal_limit, idle_read_until)? {
+                            return Ok(None);
+                        }
+                        self.client.enqueue_input(self.inbound.message_bytes());
+                    }
                     Err(Interrupt::Error(_)) => return Err(MessageUnavailable),
                 }
             }
         })
     }
 
-    fn enqueue_frame(&mut self, literal_limit: &mut u32) -> Result<(), MessageUnavailable> {
-        self.read_frame(literal_limit)?;
-        self.client.enqueue_input(self.inbound.message_bytes());
-        Ok(())
+    fn read_frame(&mut self, literal_limit: &mut u32) -> Result<(), MessageUnavailable> {
+        self.read_frame_before(literal_limit, None).map(|_| ())
     }
 
-    fn read_frame(&mut self, literal_limit: &mut u32) -> Result<(), MessageUnavailable> {
+    fn read_frame_before(
+        &mut self,
+        literal_limit: &mut u32,
+        idle_read_until: Option<Instant>,
+    ) -> Result<bool, MessageUnavailable> {
         let mut body_structure = None;
         loop {
             let fragment = self.inbound.progress();
@@ -418,10 +455,12 @@ impl Session {
                         syntax.check_line(bytes)?;
                     }
                     let Some(literal) = announcement else {
-                        return Ok(());
+                        return Ok(true);
                     };
                     let projected_size = end.saturating_add(literal.length as usize);
-                    if literal.length > *literal_limit || projected_size > MAX_FRAME_BYTES as usize
+                    if *literal_limit == 0
+                        || literal.length > *literal_limit
+                        || projected_size > MAX_FRAME_BYTES as usize
                     {
                         return Err(MessageUnavailable);
                     }
@@ -433,10 +472,24 @@ impl Session {
                 None => {
                     self.stream.sock.timeout().map_err(|_| MessageUnavailable)?;
                     let mut chunk = [0; 4096];
-                    let length = self
-                        .stream
-                        .read(&mut chunk)
-                        .map_err(|_| MessageUnavailable)?;
+                    self.stream.sock.idle_read_until = idle_read_until;
+                    let read = self.stream.read(&mut chunk);
+                    self.stream.sock.idle_read_until = None;
+                    let length = match read {
+                        Ok(length) => length,
+                        Err(error)
+                            if idle_read_until.is_some()
+                                && matches!(
+                                    error.kind(),
+                                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                                ) =>
+                        {
+                            // A frame may complete while DONE is in flight. The framer
+                            // keeps any partial bytes, and IDLE allows no literals.
+                            return Ok(false);
+                        }
+                        Err(_) => return Err(MessageUnavailable),
+                    };
                     if length == 0 {
                         return Err(MessageUnavailable);
                     }
@@ -575,25 +628,29 @@ struct BoundedSocket {
     deadline: Instant,
     remaining: usize,
     settling_mutation: bool,
+    idle_read_until: Option<Instant>,
 }
 
 impl BoundedSocket {
     fn timeout(&self) -> io::Result<Duration> {
-        let deadline = if self.settling_mutation {
-            self.deadline
+        remaining_socket_time(self.deadline()?, IO_TIMEOUT)
+    }
+
+    fn deadline(&self) -> io::Result<Instant> {
+        if self.settling_mutation {
+            Ok(self.deadline)
         } else {
-            request_budget::before(self.deadline).ok_or(io::ErrorKind::TimedOut)?
-        };
-        remaining_socket_time(deadline)
+            request_budget::before(self.deadline).ok_or(io::ErrorKind::TimedOut.into())
+        }
     }
 }
 
-fn remaining_socket_time(deadline: Instant) -> io::Result<Duration> {
+fn remaining_socket_time(deadline: Instant, limit: Duration) -> io::Result<Duration> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(io::ErrorKind::TimedOut.into());
     }
-    Ok(remaining.min(IO_TIMEOUT))
+    Ok(remaining.min(limit))
 }
 
 impl Read for BoundedSocket {
@@ -601,7 +658,11 @@ impl Read for BoundedSocket {
         if self.remaining == 0 {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let deadline = Some(self.timeout()?);
+        let timeout = match self.idle_read_until {
+            Some(until) => remaining_socket_time(self.deadline()?.min(until), idle::WAIT_LIMIT)?,
+            None => self.timeout()?,
+        };
+        let deadline = Some(timeout);
         let limit = self.remaining.min(output.len());
         let input: &mut dyn Read = match &mut self.socket {
             Transport::Tcp(stream) => {

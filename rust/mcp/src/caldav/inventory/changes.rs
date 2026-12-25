@@ -129,7 +129,7 @@ impl EventTarget<'_> {
             if !matches(&rows) {
                 return Some(Acknowledgment::Conflict);
             }
-        } else if coverage.membership.0.contains_key(name) {
+        } else if coverage.membership.member(name).is_some() {
             return Some(Acknowledgment::Conflict);
         }
         let path = path + name;
@@ -168,7 +168,7 @@ impl EventTarget<'_> {
             )
             .await
             .ok()?;
-        if coverage.membership.0.contains_key(name) {
+        if coverage.membership.member(name).is_some() {
             return None;
         }
         let path = format!("{}{}/{name}", home.path, self.collection);
