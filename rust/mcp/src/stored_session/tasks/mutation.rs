@@ -185,7 +185,7 @@ impl TaskSession<'_> {
     ) -> Result<Success, Failure> {
         // The marker outlives the provider work and the final enqueue.
         self.observation
-            .replace(Some(self.claim.begin_read().ok_or(Failure::Unknown)?));
+            .replace(Some(self.claim.begin_write().ok_or(Failure::Unknown)?));
         let ledger = self.claim.lock_attempts().ok_or(Failure::Unknown)?;
         let current = || self.mutation_grant(deleting).as_ref() == Some(grant);
         let missing = || self.missing_collection();

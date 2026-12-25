@@ -17,7 +17,10 @@ use super::super::CalendarSource;
 use super::{Handles, StoredSearch};
 use crate::{
     caldav::{Acknowledgment, EventTarget, MemberFile},
-    calendar_claim::attempts::{Attempts, Phase, Record},
+    calendar_claim::{
+        CalendarOperation,
+        attempts::{Attempts, Phase, Record},
+    },
     calendar_file::{Component, read_component, unfold},
     event_calendar::change::Editable,
     mail_page::PageCall,
@@ -104,8 +107,11 @@ impl StoredSearch<'_> {
         if matches!(&change,Change::Write{save,..} if save.location.is_some() && !location) {
             return Err(Refusal::Unavailable);
         }
-        let observation = source.begin_read().ok_or(Refusal::Unavailable)?;
         let current = || authorized() == Some(location);
+        let observation = source
+            .wait_for_observation(CalendarOperation::Write, current)
+            .await
+            .ok_or(Refusal::Unavailable)?;
         let missing = || observation.retire();
         let mut policy = source.policy;
         policy.write = true;

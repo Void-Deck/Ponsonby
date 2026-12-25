@@ -211,12 +211,13 @@ class ConsentReader(Reader):
         require(self.peers.checked_events(start) == [] and self.peers.imap_connections == connections,
                 "Deny contacted IMAP")
 
-    def call_envelope(self, session, tool, arguments):
+    def call_envelope(self, session, tool, arguments, *, on_sent=None):
         headers = {"Content-Type": "application/json", "Authorization": "Bearer " + session.access,
                    "Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2025-11-25"}
         payload = {"jsonrpc": "2.0", "id": 9, "method": "tools/call",
                    "params": {"name": tool, "arguments": arguments}}
-        status, _, data = request(self.mcp, "POST", "/mcp", headers=headers, body=json.dumps(payload))
+        status, _, data = request(self.mcp, "POST", "/mcp", headers=headers, body=json.dumps(payload),
+                                  on_sent=on_sent)
         require(status == 200, f"{tool} returned HTTP {status}")
         reply = json.loads(data)
         require(reply.get("jsonrpc") == "2.0" and reply.get("id") == 9,

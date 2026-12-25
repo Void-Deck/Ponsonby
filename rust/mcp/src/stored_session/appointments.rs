@@ -10,6 +10,7 @@ mod reminders;
 use super::StoredSearch;
 use crate::event_calendar::change::Editable;
 use crate::{
+    calendar_claim::CalendarOperation,
     calendar_file::{Component, read_component, unfold},
     event_calendar::{EventAccess, EventWindow, ReportBudget, availability},
     mail_page::PageCall,
@@ -101,7 +102,9 @@ impl StoredSearch<'_> {
         if !current() {
             return None;
         }
-        let observation = source.begin_read()?;
+        let observation = source
+            .wait_for_observation(CalendarOperation::Read, current)
+            .await?;
         let mut budget = ReportBudget::default();
         let mut seen = BTreeSet::new();
         let mut events = Vec::new();
@@ -144,7 +147,9 @@ impl StoredSearch<'_> {
         let window = EventWindow::new(request.start_ms, request.end_ms)?;
         let mut budget = ReportBudget::default();
         let handles = Handles::for_session(self)?;
-        let observation = source.begin_read()?;
+        let observation = source
+            .wait_for_observation(CalendarOperation::Read, &still_current)
+            .await?;
         request
             .read_series(
                 &source.account,
@@ -243,20 +248,23 @@ impl StoredSearch<'_> {
         let calendar = self.current()?.calendar?;
         let mut budget = ReportBudget::default();
         let mut found = None;
-        let write = self.with_access(|grants, rights, _| grants.is_some() && rights.write);
         let mut editable = false;
         let access = if calendar.location {
             EventAccess::DetailsWithLocation
         } else {
             EventAccess::Details
         };
-        let observation = source.begin_read()?;
+        let current = || self.current().and_then(|g| g.calendar) == Some(calendar);
+        let observation = source
+            .wait_for_observation(CalendarOperation::Read, current)
+            .await?;
+        let write = self.with_access(|grants, rights, _| grants.is_some() && rights.write);
         source
             .account
             .event_report_observing(
                 source.policy,
                 source.collection,
-                || self.current().and_then(|g| g.calendar) == Some(calendar),
+                current,
                 || observation.retire(),
                 |name, etag, data| {
                     // A covered member must really be an event even when

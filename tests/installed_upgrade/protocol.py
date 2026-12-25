@@ -76,13 +76,15 @@ class UnixHTTP(HTTPConnection):
         self.sock.connect(str(self.address))
 
 
-def request(address, method, path, *, headers=None, body=None, form=None):
+def request(address, method, path, *, headers=None, body=None, form=None, on_sent=None):
     headers = {"Connection": "close", **(headers or {})}
     if form is not None:
         body = urlencode(form).encode("ascii")
         headers["Content-Type"] = "application/x-www-form-urlencoded"
     with request_connection(address) as connection:
         connection.request(method, path, body=body, headers=headers)
+        if on_sent is not None:
+            on_sent(connection.sock)
         response = connection.getresponse()
         data = response.read(MAX_HTTP + 1)
         require(len(data) <= MAX_HTTP, "oversized reader HTTP response")

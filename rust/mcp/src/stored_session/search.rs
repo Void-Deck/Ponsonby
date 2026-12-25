@@ -5,7 +5,10 @@
 use super::{Decision, DraftSource, StoredSession, TaskIdentity, tasks::TaskRights};
 use crate::{
     caldav::{CalDavAccount, DiscoveryPolicy},
-    calendar_claim::{CalendarClaim, CalendarRead, attempts::Attempts, setup::ExistingAuthority},
+    calendar_claim::{
+        CalendarClaim, CalendarOperation, CalendarRead, attempts::Attempts,
+        setup::ExistingAuthority,
+    },
     discovery::{InventoryAccess, ToolSet},
     imap::{ImapAccount, SearchPage},
     inbox_grants::InboxGrants,
@@ -77,6 +80,20 @@ impl CalendarSource<'_> {
             return claim.begin_read().map(CalendarObservation::Anchored);
         }
         self.with_current(|active| active.then_some(CalendarObservation::Unclaimed))
+    }
+
+    pub(super) async fn wait_for_observation(
+        &self,
+        operation: CalendarOperation,
+        current: impl Fn() -> bool,
+    ) -> Option<CalendarObservation<'_>> {
+        if let Some(claim) = self.claim() {
+            return claim
+                .wait_for_observation(operation, current)
+                .await
+                .map(CalendarObservation::Anchored);
+        }
+        self.begin_read()
     }
 
     pub(super) fn policy_is_current(&self) -> bool {
