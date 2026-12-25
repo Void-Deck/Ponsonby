@@ -142,7 +142,12 @@ python3 -I -B tests/installed_upgrade/retired_notifications.py --candidate "$sta
 python3 -I -B tests/installed_upgrade/retired_reminders.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B tests/installed_upgrade/live_reminders.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B tests/installed_upgrade/calendar_reminder_overlap.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
+python3 -I -B tests/installed_upgrade/task_progress.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 ```
+
+The task progress check holds a calendar read open during a save. It verifies
+that the writer waits, sends one conditional update and can reopen the
+revision from the notification. A lost save response must not replay the write.
 
 The original mailbox journey checks a migrated calendar, a previous
 approval without notification access and delivery after token rotation.

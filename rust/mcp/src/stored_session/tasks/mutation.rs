@@ -14,7 +14,10 @@ use serde_json::{Value, json};
 use super::{Grant, StoredSearch, TaskSession};
 use crate::{
     caldav::{Acknowledgment, TaskLookup, TaskTarget},
-    calendar_claim::attempts::{Attempts, Record},
+    calendar_claim::{
+        CalendarOperation,
+        attempts::{Attempts, Record},
+    },
     mail_page::PageCall,
     mailcow_https::Enqueue,
     protocol::Revision,
@@ -183,11 +186,15 @@ impl TaskSession<'_> {
         deleting: bool,
         mutation: Mutation<'_>,
     ) -> Result<Success, Failure> {
-        // The marker outlives the provider work and the final enqueue.
-        self.observation
-            .replace(Some(self.claim.begin_write().ok_or(Failure::Unknown)?));
-        let ledger = self.claim.lock_attempts().ok_or(Failure::Unknown)?;
         let current = || self.mutation_grant(deleting).as_ref() == Some(grant);
+        let observation = self
+            .claim
+            .wait_for_observation(CalendarOperation::Write, current)
+            .await
+            .ok_or(Failure::Unknown)?;
+        // The marker outlives the provider work and the final enqueue.
+        self.observation.replace(Some(observation));
+        let ledger = self.claim.lock_attempts().ok_or(Failure::Unknown)?;
         let missing = || self.missing_collection();
         let mut policy = self.source.policy;
         policy.write = true;
