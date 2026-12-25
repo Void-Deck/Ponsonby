@@ -111,7 +111,7 @@ struct CombinedAttempts<'a> {
 impl CalendarClaim {
     pub(crate) fn lock_attempts(&self) -> Option<Attempts<'_>> {
         let state = self.observation.lock().ok()?;
-        let Observation::Reading(marker) = &*state else {
+        let Observation::Active { marker, .. } = &*state else {
             return None;
         };
         marker.verify(&self.anchor).ok()?;
@@ -307,7 +307,7 @@ impl<'a> Attempts<'a> {
 
 impl CombinedAttempts<'_> {
     fn check_observation(&self, state: &Observation) -> Option<()> {
-        let Observation::Reading(marker) = state else {
+        let Observation::Active { marker, .. } = state else {
             return None;
         };
         if !self.marker.ptr_eq(&Arc::downgrade(marker)) {

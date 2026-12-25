@@ -135,6 +135,7 @@ python3 -I -B tests/installed_upgrade/live_events.py --candidate "$stage" --scra
 python3 -I -B tests/installed_upgrade/retired_notifications.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B tests/installed_upgrade/retired_reminders.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B tests/installed_upgrade/live_reminders.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
+python3 -I -B tests/installed_upgrade/calendar_reminder_overlap.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 ```
 
 The inbox journey exercises separate mailbox approvals, registration,
@@ -143,6 +144,12 @@ subscription limit. They verify recovery after an inbox permission change
 and after a change to the calendar time zone. The reminder journey changes
 an appointment while delivery is pending. It checks restart, rescheduling,
 recurrence, opening a renamed appointment and withdrawal.
+The overlap journey holds a background calendar read while the client
+opens or deletes an appointment. It checks the saved revision before and
+after reminder delivery, an intervening edit and a lost response after
+the provider commits a deletion. Only the original operation may issue a
+delete. The peer also distinguishes a temporary provider error from a
+denied request that must stop before any calendar traffic.
 These journeys replace the external sender with a local socket peer.
 The sender has separate signature and delivery tests. To check wake-up
 in a hosted client, follow [the live guide](../../deploy/notifications.md).
