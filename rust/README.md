@@ -58,16 +58,20 @@ cargo test --frozen --release --lib replay_observes_four_feeds_and_recovers_the_
 The test schedules 16 days of activity twice from fresh state and compares
 the ordered decisions. The schedule in `worker/replay/observation.rs`
 supplies fictional IMAP and CalDAV observations, callback outcomes and
-logical times. The worker uses its normal subscription, delivery and
-acknowledgment rules. It reopens the encrypted store after a missed receipt
-and checks that the retry keeps the same event ID. The trace compares
-observable outcomes. Random storage keys and ciphertext can differ.
+logical times. The scenario invokes the same subscription,
+observation, retry and acknowledgment decisions as the worker. It reopens
+the encrypted store after a missed receipt and checks that the retry keeps
+the same event ID. It supplies the result of an unsubscribe as an input.
+The trace compares logical times and observable outcomes across runs.
+Random storage keys and ciphertext can differ.
 
 Other cases cover cursor resets, incomplete reads, appointment moves and
 cancellations across a daylight saving change, withdrawal and expiry.
-The calendar tests hold a reminder read open while foreground work waits.
-They distinguish clean release from interruption and check that an uncertain
-write stays recorded. These replays require no network services or sleeps.
+The calendar tests hold the reminder worker’s claim on the calendar while
+foreground work waits. They distinguish clean release from interruption
+and check that an uncertain write stays recorded. These replays use no
+network services or sleeps. The installed tests separately exercise the
+worker loop, provider transport and cancellation requests.
 
 Use the consent and renewal journeys above for the access deadline and
 the installed journeys below for protocol checks against fictional peers.

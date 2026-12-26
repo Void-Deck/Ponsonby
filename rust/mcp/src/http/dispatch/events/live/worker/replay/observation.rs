@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
+use super::super::{InboxBatch, changes::CalendarObservation};
 use super::{PrivateStoreDirectory, due_subscriptions, queue::Scheduler};
 use crate::appointment_reminder::{DueAppointment, ReminderLeadTime, ReminderWindow};
 use crate::event_calendar::{EventAccess, EventWindow, parse_occurrences};
@@ -15,10 +16,15 @@ use crate::stored_session::notifications::ChangeFingerprint;
 const MINUTE_MS: u64 = 60_000;
 const DAY_MS: u64 = 24 * 60 * MINUTE_MS;
 const LEAD: u16 = 15;
+const QUIET_COMMIT_OFFSET_MS: u64 = 2_300;
 // March 8, 2026 at 03:30 EDT (07:30 UTC).
 const APPOINTMENT_START_MS: u64 = 1_772_955_000_000;
 const REMINDER_DUE_MS: u64 = APPOINTMENT_START_MS - 15 * MINUTE_MS;
 const SUBSCRIBED_MS: u64 = REMINDER_DUE_MS - 14 * DAY_MS;
+const BETA_INBOX: &str = "beta-inbox";
+const ALPHA_TASKS: &str = "alpha-tasks";
+const BETA_APPOINTMENTS: &str = "beta-appointments";
+const BETA_REMINDERS: &str = "beta-reminders";
 
 fn cursor(epoch: u32, next: u32) -> InboxCursor {
     InboxCursor {
@@ -115,7 +121,8 @@ fn observe(
     id: &str,
 ) -> Option<()> {
     let baseline = subscription.baseline.clone().expect("change-feed baseline");
-    subscription.observe_changes(&baseline, snapshot, now_ms, || Some(id.into()))
+    let observation = CalendarObservation::compare(&baseline, snapshot)?;
+    subscription.observe_changes(observation, now_ms, || Some(id.into()))
 }
 
 fn attempt(
@@ -125,7 +132,7 @@ fn attempt(
     latest: Option<&Projection>,
     due: Option<&DueAppointment>,
     acknowledge: bool,
-) -> String {
+) -> (String, usize) {
     let original = subscription.clone();
     let mut pending = original.waiting[0].clone();
     if let Some(latest) = latest {
@@ -134,10 +141,10 @@ fn attempt(
             "current calendar change"
         );
     }
-    assert!(subscription.permits_delivery(grant, now_ms, due));
     let attempt = subscription
         .reserve_attempt(&pending, now_ms)
         .expect("reserve one callback");
+    assert!(subscription.permits_delivery(grant, now_ms, due));
     // The synthetic receiver records the event ID even when the receipt is lost.
     let id = pending.id.clone();
     if acknowledge {
@@ -149,7 +156,7 @@ fn attempt(
             "acknowledged queue is quiet"
         );
     }
-    id
+    (id, subscription.waiting.len())
 }
 
 #[derive(Clone, Copy)]
@@ -161,29 +168,161 @@ enum Action {
     Retire,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Feed {
+    Inbox,
+    Tasks,
+    AppointmentChanges,
+    Reminders,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Observed {
+    NextInboxPoll {
+        after_commit_ms: u64,
+    },
+    Queues {
+        inbox: usize,
+        tasks: usize,
+        appointments: usize,
+        reminders: usize,
+    },
+    Callback {
+        feed: Feed,
+        pending: usize,
+    },
+    Restart {
+        same_inbox_event: bool,
+        unchanged_task_pending: usize,
+        delivered_reminders: usize,
+    },
+    Permissions {
+        alpha_tasks_allowed: bool,
+        beta_appointments_allowed: bool,
+    },
+    Retirement {
+        removed_task_pending: usize,
+        task_selected: bool,
+        expired_appointment_selected: bool,
+        beta_inbox_selected: bool,
+    },
+}
+
+fn queues(subscriptions: &BTreeMap<String, Subscription>) -> Observed {
+    Observed::Queues {
+        inbox: subscriptions[BETA_INBOX].waiting.len(),
+        tasks: subscriptions[ALPHA_TASKS].waiting.len(),
+        appointments: subscriptions[BETA_APPOINTMENTS].waiting.len(),
+        reminders: subscriptions[BETA_REMINDERS].waiting.len(),
+    }
+}
+
 #[test]
 fn replay_observes_four_feeds_and_recovers_the_same_callback_after_a_gap() {
+    let observed_ms = 14 * DAY_MS;
+    let restarted_ms = 15 * DAY_MS;
+    let retired_ms = 16 * DAY_MS;
     let expected = [
-        "quiet baselines",
-        "staged four feeds",
-        "mail receipt lost",
-        "task revision accepted",
-        "appointment addition accepted",
-        "reminder accepted",
-        "mail retry accepted",
-        "stale task grant withheld",
-        "pending subscriptions retired",
-        "other connection still eligible",
+        (
+            QUIET_COMMIT_OFFSET_MS,
+            Observed::NextInboxPoll {
+                after_commit_ms: 15_000,
+            },
+        ),
+        (
+            QUIET_COMMIT_OFFSET_MS,
+            Observed::Queues {
+                inbox: 0,
+                tasks: 0,
+                appointments: 0,
+                reminders: 0,
+            },
+        ),
+        (
+            observed_ms,
+            Observed::Queues {
+                inbox: 1,
+                tasks: 1,
+                appointments: 1,
+                reminders: 1,
+            },
+        ),
+        (
+            observed_ms,
+            Observed::Callback {
+                feed: Feed::Inbox,
+                pending: 1,
+            },
+        ),
+        (
+            observed_ms,
+            Observed::Callback {
+                feed: Feed::Tasks,
+                pending: 0,
+            },
+        ),
+        (
+            observed_ms,
+            Observed::Callback {
+                feed: Feed::AppointmentChanges,
+                pending: 0,
+            },
+        ),
+        (
+            observed_ms,
+            Observed::Callback {
+                feed: Feed::Reminders,
+                pending: 0,
+            },
+        ),
+        (
+            restarted_ms,
+            Observed::Callback {
+                feed: Feed::Inbox,
+                pending: 0,
+            },
+        ),
+        (
+            restarted_ms,
+            Observed::Restart {
+                same_inbox_event: true,
+                unchanged_task_pending: 0,
+                delivered_reminders: 1,
+            },
+        ),
+        (
+            restarted_ms,
+            Observed::Permissions {
+                alpha_tasks_allowed: false,
+                beta_appointments_allowed: true,
+            },
+        ),
+        (
+            retired_ms,
+            Observed::Retirement {
+                removed_task_pending: 1,
+                task_selected: false,
+                expired_appointment_selected: false,
+                beta_inbox_selected: true,
+            },
+        ),
+        (
+            retired_ms,
+            Observed::Callback {
+                feed: Feed::Inbox,
+                pending: 0,
+            },
+        ),
     ];
     let first = replay();
     assert_eq!(first, expected);
     assert_eq!(replay(), first, "fresh runs must replay the same decisions");
 }
 
-fn replay() -> Vec<&'static str> {
+fn replay() -> Vec<(u64, Observed)> {
     let store = PrivateStoreDirectory::new();
     let mut schedule = Scheduler::new(8);
-    schedule.schedule(0, Action::Quiet);
+    schedule.schedule(QUIET_COMMIT_OFFSET_MS, Action::Quiet);
     schedule.schedule(14 * DAY_MS, Action::Observe);
     schedule.schedule(14 * DAY_MS, Action::Release);
     schedule.schedule(15 * DAY_MS, Action::Restart);
@@ -199,17 +338,17 @@ fn replay() -> Vec<&'static str> {
     let control_deadline = deadline + DAY_MS;
     let mut subscriptions = BTreeMap::from([
         (
-            "mail".into(),
+            BETA_INBOX.into(),
             register(
                 Filter::Inbox,
-                "alpha",
+                "beta",
                 control_deadline,
                 Some(cursor(1, 40)),
                 None,
             ),
         ),
         (
-            "task".into(),
+            ALPHA_TASKS.into(),
             register(
                 Filter::TaskChanges,
                 "alpha",
@@ -219,7 +358,7 @@ fn replay() -> Vec<&'static str> {
             ),
         ),
         (
-            "appointment".into(),
+            BETA_APPOINTMENTS.into(),
             register(
                 Filter::AppointmentChanges,
                 "beta",
@@ -229,7 +368,7 @@ fn replay() -> Vec<&'static str> {
             ),
         ),
         (
-            "reminder".into(),
+            BETA_REMINDERS.into(),
             register(
                 Filter::Appointment { minutes: LEAD },
                 "beta",
@@ -243,37 +382,44 @@ fn replay() -> Vec<&'static str> {
         let now_ms = SUBSCRIBED_MS + offset_ms;
         match action {
             Action::Quiet => {
-                let mail = subscriptions.get_mut("mail").unwrap();
+                let mail = subscriptions.get_mut(BETA_INBOX).unwrap();
                 assert!(mail.waiting.is_empty());
-                mail.observe_inbox(
+                let batch = InboxBatch::prepare(
                     cursor(1, 40),
                     InboxObservation::Reset {
                         cursor: cursor(2, 5),
                     },
-                    now_ms,
+                    SUBSCRIBED_MS,
                     |_| panic!("IMAP identity reset must stay quiet"),
                 )
-                .expect("record new IMAP baseline");
+                .expect("valid IMAP reset");
+                mail.observe_inbox(batch, now_ms)
+                    .expect("record new IMAP baseline");
+                trace.push((
+                    offset_ms,
+                    Observed::NextInboxPoll {
+                        after_commit_ms: mail.next_check - now_ms,
+                    },
+                ));
                 let saved: InboxCursor = mail.cursor.unwrap().into();
                 assert_eq!(saved.uid_validity.get(), 2);
                 assert_eq!(saved.next_uid.get(), 5);
 
-                let task = subscriptions.get_mut("task").unwrap();
+                let task = subscriptions.get_mut(ALPHA_TASKS).unwrap();
                 assert!(observe(task, None, now_ms, "incomplete").is_none());
                 observe(task, Some(&task_initial), now_ms, "same-task").unwrap();
                 observe(
-                    subscriptions.get_mut("appointment").unwrap(),
+                    subscriptions.get_mut(BETA_APPOINTMENTS).unwrap(),
                     Some(&appointments_initial),
                     now_ms,
                     "same-appointment",
                 )
                 .unwrap();
-                assert!(subscriptions.values().all(|sub| sub.waiting.is_empty()));
-                trace.push("quiet baselines");
+                trace.push((offset_ms, queues(&subscriptions)));
             }
             Action::Observe => {
-                let mail = subscriptions.get_mut("mail").unwrap();
-                mail.observe_inbox(
+                let mail = subscriptions.get_mut(BETA_INBOX).unwrap();
+                let batch = InboxBatch::prepare(
                     cursor(2, 5),
                     InboxObservation::Advanced {
                         cursor: cursor(2, 6),
@@ -282,13 +428,14 @@ fn replay() -> Vec<&'static str> {
                     now_ms,
                     |_| Some(("arrival".into(), "message-ref".into())),
                 )
-                .unwrap();
+                .expect("prepare a new IMAP message");
+                mail.observe_inbox(batch, now_ms).unwrap();
 
-                let task = subscriptions.get_mut("task").unwrap();
+                let task = subscriptions.get_mut(ALPHA_TASKS).unwrap();
                 observe(task, Some(&task_edited), now_ms, "task-revision").unwrap();
                 assert!(task.waiting[0].change == Some(Change::Revised));
 
-                let appointments = subscriptions.get_mut("appointment").unwrap();
+                let appointments = subscriptions.get_mut(BETA_APPOINTMENTS).unwrap();
                 observe(
                     appointments,
                     Some(&appointments_added),
@@ -300,17 +447,16 @@ fn replay() -> Vec<&'static str> {
 
                 let due = reminder(now_ms, timed_start("20260308T033000")).unwrap();
                 subscriptions
-                    .get_mut("reminder")
+                    .get_mut(BETA_REMINDERS)
                     .unwrap()
                     .queue_reminder(vec![due], now_ms, |_| "first-reminder".into())
                     .unwrap();
 
-                assert!(subscriptions.values().all(|sub| sub.waiting.len() == 1));
                 store
                     .open()
                     .save(&subscriptions)
                     .expect("persist all staged effects");
-                trace.push("staged four feeds");
+                trace.push((offset_ms, queues(&subscriptions)));
             }
             Action::Release => {
                 subscriptions = store
@@ -319,36 +465,61 @@ fn replay() -> Vec<&'static str> {
                     .expect("reload staged effects before release");
                 let alpha = access("alpha");
                 let beta = access("beta");
-                let mail = subscriptions.get_mut("mail").unwrap();
-                assert!(!mail.permits_delivery(&beta, now_ms, None));
-                first_mail_receipt = Some(attempt(mail, &alpha, now_ms, None, None, false));
-                trace.push("mail receipt lost");
-                attempt(
-                    subscriptions.get_mut("task").unwrap(),
+                let mail = subscriptions.get_mut(BETA_INBOX).unwrap();
+                assert!(!mail.permits_delivery(&alpha, now_ms, None));
+                let (event_id, pending) = attempt(mail, &beta, now_ms, None, None, false);
+                first_mail_receipt = Some(event_id);
+                trace.push((
+                    offset_ms,
+                    Observed::Callback {
+                        feed: Feed::Inbox,
+                        pending,
+                    },
+                ));
+                let (_, pending) = attempt(
+                    subscriptions.get_mut(ALPHA_TASKS).unwrap(),
                     &alpha,
                     now_ms,
                     Some(&task_edited),
                     None,
                     true,
                 );
-                trace.push("task revision accepted");
-                attempt(
-                    subscriptions.get_mut("appointment").unwrap(),
+                trace.push((
+                    offset_ms,
+                    Observed::Callback {
+                        feed: Feed::Tasks,
+                        pending,
+                    },
+                ));
+                let (_, pending) = attempt(
+                    subscriptions.get_mut(BETA_APPOINTMENTS).unwrap(),
                     &beta,
                     now_ms,
                     Some(&appointments_added),
                     None,
                     true,
                 );
-                trace.push("appointment addition accepted");
-                let reminder_subscription = subscriptions.get_mut("reminder").unwrap();
+                trace.push((
+                    offset_ms,
+                    Observed::Callback {
+                        feed: Feed::AppointmentChanges,
+                        pending,
+                    },
+                ));
+                let reminder_subscription = subscriptions.get_mut(BETA_REMINDERS).unwrap();
                 let fresh = reminder(now_ms, timed_start("20260308T033000")).unwrap();
                 let due = reminder_subscription.waiting[0]
                     .current_reminder(vec![fresh])
                     .expect("recheck timed appointment before release");
-                attempt(reminder_subscription, &beta, now_ms, None, Some(&due), true);
-                assert_eq!(reminder_subscription.delivered.len(), 1);
-                trace.push("reminder accepted");
+                let (_, pending) =
+                    attempt(reminder_subscription, &beta, now_ms, None, Some(&due), true);
+                trace.push((
+                    offset_ms,
+                    Observed::Callback {
+                        feed: Feed::Reminders,
+                        pending,
+                    },
+                ));
                 store
                     .open()
                     .save(&subscriptions)
@@ -357,30 +528,42 @@ fn replay() -> Vec<&'static str> {
             Action::Restart => {
                 subscriptions = store.open().load().expect("restore after receiver outage");
                 let alpha = access("alpha");
-                let mail = subscriptions.get_mut("mail").unwrap();
+                let beta = access("beta");
+                let mail = subscriptions.get_mut(BETA_INBOX).unwrap();
                 assert!(mail.waiting[0].attempts > 0, "attempt survived restart");
-                let retry = attempt(mail, &alpha, now_ms, None, None, true);
-                assert!(
-                    Some(retry) == first_mail_receipt,
-                    "retry keeps the event ID"
-                );
-                trace.push("mail retry accepted");
+                let (retry, pending) = attempt(mail, &beta, now_ms, None, None, true);
+                trace.push((
+                    offset_ms,
+                    Observed::Callback {
+                        feed: Feed::Inbox,
+                        pending,
+                    },
+                ));
 
-                assert!(subscriptions["reminder"].waiting.is_empty());
-                assert_eq!(subscriptions["reminder"].delivered.len(), 1);
-                let task = subscriptions.get_mut("task").unwrap();
+                assert!(subscriptions[BETA_REMINDERS].waiting.is_empty());
+                let delivered_reminders = subscriptions[BETA_REMINDERS].delivered.len();
+                let task = subscriptions.get_mut(ALPHA_TASKS).unwrap();
                 observe(task, Some(&task_edited), now_ms, "unchanged-after-restart").unwrap();
-                assert!(task.waiting.is_empty(), "acknowledged task did not replay");
+                trace.push((
+                    offset_ms,
+                    Observed::Restart {
+                        same_inbox_event: Some(retry) == first_mail_receipt,
+                        unchanged_task_pending: task.waiting.len(),
+                        delivered_reminders,
+                    },
+                ));
                 observe(task, Some(&task_edited_again), now_ms, "pending-task").unwrap();
                 assert!(task.permits_delivery(&alpha, now_ms, None));
+                let pending = task.waiting[0].clone();
+                task.reserve_attempt(&pending, now_ms)
+                    .expect("reserve before grant withdrawal");
                 let withdrawn = NotificationAccess {
                     tasks: false,
                     ..alpha
                 };
-                assert!(!task.permits_delivery(&withdrawn, now_ms, None));
-                trace.push("stale task grant withheld");
+                let alpha_tasks_allowed = task.permits_delivery(&withdrawn, now_ms, None);
 
-                let appointments = subscriptions.get_mut("appointment").unwrap();
+                let appointments = subscriptions.get_mut(BETA_APPOINTMENTS).unwrap();
                 observe(
                     appointments,
                     Some(&appointments_initial),
@@ -389,7 +572,14 @@ fn replay() -> Vec<&'static str> {
                 )
                 .unwrap();
                 assert!(appointments.waiting[0].change == Some(Change::NoLongerListed));
-                assert!(appointments.permits_delivery(&access("beta"), now_ms, None));
+                trace.push((
+                    offset_ms,
+                    Observed::Permissions {
+                        alpha_tasks_allowed,
+                        beta_appointments_allowed: appointments
+                            .permits_delivery(&beta, now_ms, None),
+                    },
+                ));
                 store
                     .open()
                     .save(&subscriptions)
@@ -397,28 +587,61 @@ fn replay() -> Vec<&'static str> {
             }
             Action::Retire => {
                 subscriptions = store.open().load().expect("reload pending notifications");
-                assert_eq!(subscriptions["appointment"].expires, deadline);
-                assert!(!subscriptions["appointment"].permits_delivery(
+                assert_eq!(subscriptions[BETA_APPOINTMENTS].expires, deadline);
+                assert!(!subscriptions[BETA_APPOINTMENTS].permits_delivery(
                     &access("beta"),
                     now_ms,
                     None
                 ));
-                // Apply the unsubscribe result while the provider stays offline.
-                assert!(!subscriptions.remove("task").unwrap().waiting.is_empty());
+                // The fixture supplies the result of an unsubscribe during provider downtime.
+                let removed_task_pending = subscriptions.remove(ALPHA_TASKS).unwrap().waiting.len();
                 store
                     .open()
                     .save(&subscriptions)
-                    .expect("persist unsubscribe");
-                let subscriptions = store.open().load().expect("reopen after unsubscribe");
+                    .expect("persist unsubscribe fixture");
+                subscriptions = store
+                    .open()
+                    .load()
+                    .expect("reopen after unsubscribe fixture");
                 let eligible = due_subscriptions(&subscriptions, &BTreeSet::new(), 4, now_ms);
-                assert!(
-                    eligible
-                        .iter()
-                        .all(|(key, _)| key != "task" && key != "appointment")
-                );
-                trace.push("pending subscriptions retired");
-                assert!(eligible.iter().any(|(key, _)| key == "mail"));
-                trace.push("other connection still eligible");
+                let selected = |feed: &str| eligible.iter().any(|(key, _)| key == feed);
+                trace.push((
+                    offset_ms,
+                    Observed::Retirement {
+                        removed_task_pending,
+                        task_selected: selected(ALPHA_TASKS),
+                        expired_appointment_selected: selected(BETA_APPOINTMENTS),
+                        beta_inbox_selected: selected(BETA_INBOX),
+                    },
+                ));
+                let inbox = subscriptions.get_mut(BETA_INBOX).unwrap();
+                let cursor_before: InboxCursor = inbox.cursor.unwrap().into();
+                let batch = InboxBatch::prepare(
+                    cursor_before,
+                    InboxObservation::Advanced {
+                        cursor: cursor(2, 7),
+                        uids: vec![NonZeroU32::new(6).unwrap()],
+                    },
+                    now_ms,
+                    |_| {
+                        Some((
+                            "post-withdrawal-arrival".into(),
+                            "second-message-ref".into(),
+                        ))
+                    },
+                )
+                .expect("prepare an independent IMAP arrival");
+                inbox
+                    .observe_inbox(batch, now_ms)
+                    .expect("the independent connection still observes new mail");
+                let (_, pending) = attempt(inbox, &access("beta"), now_ms, None, None, true);
+                trace.push((
+                    offset_ms,
+                    Observed::Callback {
+                        feed: Feed::Inbox,
+                        pending,
+                    },
+                ));
             }
         }
     }

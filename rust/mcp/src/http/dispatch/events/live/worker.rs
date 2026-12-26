@@ -355,23 +355,10 @@ impl Job<'_> {
         }
         // Seal each reference outside the subscription lock. The same cursor
         // must still be current when the whole observation is published.
-        let mut observed_sub = self.sub.clone();
-        observed_sub.observe_inbox(cursor, observed, now_ms()?, |key| {
+        let batch = InboxBatch::prepare(cursor, observed, now_ms()?, |key| {
             Some((random_id()?, search.notification_inbox_reference(key)?))
         })?;
-        self.update(
-            |sub, _| {
-                if !sub.waiting.is_empty() || InboxCursor::from(sub.cursor?) != cursor {
-                    return None;
-                }
-                sub.cursor = observed_sub.cursor;
-                sub.failures = 0;
-                sub.next_check = observed_sub.next_check;
-                sub.waiting = observed_sub.waiting;
-                Some(())
-            },
-            true,
-        )
+        self.update(|sub, now| sub.observe_inbox(batch, now), true)
     }
 
     fn queue_reminder(&self, due: Vec<DueAppointment>) -> Option<()> {
@@ -431,6 +418,53 @@ impl Pending {
     }
 }
 
+/// References are ready for storage, but still belong to the cursor that
+/// was observed. Reject a stale batch before moving that cursor forward.
+struct InboxBatch {
+    expected: InboxCursor,
+    next: InboxCursor,
+    waiting: Vec<Pending>,
+}
+
+impl InboxBatch {
+    fn prepare(
+        expected: InboxCursor,
+        observed: InboxObservation,
+        observed_ms: u64,
+        mut identify: impl FnMut(MessageKey) -> Option<(String, String)>,
+    ) -> Option<Self> {
+        let mut waiting = Vec::new();
+        let next = match observed {
+            InboxObservation::Unchanged => expected,
+            InboxObservation::Reset { cursor } => cursor,
+            InboxObservation::Advanced { cursor, uids } => {
+                for uid in uids {
+                    let (id, reference) = identify(MessageKey {
+                        uid_validity: cursor.uid_validity,
+                        uid,
+                    })?;
+                    waiting.push(Pending {
+                        id,
+                        reference,
+                        occurred_ms: observed_ms.try_into().ok()?,
+                        occurrence: None,
+                        change: None,
+                        fingerprint: None,
+                        attempts: 0,
+                        retry_ms: observed_ms,
+                    });
+                }
+                cursor
+            }
+        };
+        Some(Self {
+            expected,
+            next,
+            waiting,
+        })
+    }
+}
+
 impl Subscription {
     fn permits_delivery(
         &self,
@@ -448,48 +482,20 @@ impl Subscription {
             && timely
     }
 
-    fn observe_inbox(
-        &mut self,
-        expected: InboxCursor,
-        observed: InboxObservation,
-        now: u64,
-        mut identify: impl FnMut(MessageKey) -> Option<(String, String)>,
-    ) -> Option<()> {
-        if !self.waiting.is_empty() || InboxCursor::from(self.cursor?) != expected {
+    fn observe_inbox(&mut self, batch: InboxBatch, committed_ms: u64) -> Option<()> {
+        if !self.waiting.is_empty() || InboxCursor::from(self.cursor?) != batch.expected {
             return None;
         }
-        let mut waiting = Vec::new();
-        let next = match observed {
-            InboxObservation::Unchanged => expected,
-            InboxObservation::Reset { cursor } => cursor,
-            InboxObservation::Advanced { cursor, uids } => {
-                for uid in uids {
-                    let (id, reference) = identify(MessageKey {
-                        uid_validity: cursor.uid_validity,
-                        uid,
-                    })?;
-                    waiting.push(Pending {
-                        id,
-                        reference,
-                        occurred_ms: now.try_into().ok()?,
-                        occurrence: None,
-                        change: None,
-                        fingerprint: None,
-                        attempts: 0,
-                        retry_ms: now,
-                    });
-                }
-                cursor
-            }
-        };
-        self.cursor = Some(next.into());
+        let caught_up =
+            batch.waiting.is_empty() && batch.next.next_uid == batch.next.observed_uid_next;
+        self.cursor = Some(batch.next.into());
         self.failures = 0;
-        self.next_check = if waiting.is_empty() && next.next_uid == next.observed_uid_next {
-            now + READ_PERIOD
+        self.next_check = if caught_up {
+            committed_ms + READ_PERIOD
         } else {
-            now
+            committed_ms
         };
-        self.waiting = waiting;
+        self.waiting = batch.waiting;
         Some(())
     }
 

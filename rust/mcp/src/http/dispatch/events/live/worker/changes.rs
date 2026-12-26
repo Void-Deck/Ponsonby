@@ -20,14 +20,15 @@ impl Job<'_> {
     }
 
     pub(super) fn observe_changes(&self, search: &StoredSearch<'_>) -> Option<()> {
-        let current = self.projection(search)?;
-        let baseline = self.sub.baseline.as_ref()?;
+        let current = self.projection(search);
+        let observation =
+            CalendarObservation::compare(self.sub.baseline.as_ref()?, current.as_ref())?;
         self.update(
             |sub, now| {
                 if self.reader.origin_writing(sub) {
                     return None;
                 }
-                sub.observe_changes(baseline, Some(&current), now, random_id)
+                sub.observe_changes(observation, now, random_id)
             },
             true,
         )
@@ -49,26 +50,47 @@ impl Job<'_> {
     }
 }
 
-impl Subscription {
-    pub(super) fn observe_changes(
-        &mut self,
-        baseline: &Projection,
-        observation: Option<&Projection>,
-        now: u64,
-        identify: impl FnOnce() -> Option<String>,
-    ) -> Option<()> {
-        let current = observation?;
-        let saved = self.baseline.as_mut()?;
-        if !self.waiting.is_empty() || saved != baseline {
-            return None;
-        }
+/// Compare an entire snapshot before taking the subscription lock. Keep the
+/// result together with the baseline that the commit must still match.
+pub(super) struct CalendarObservation<'a> {
+    baseline: &'a Projection,
+    current: &'a Projection,
+    difference: Option<CalendarChange<'a>>,
+}
+
+impl<'a> CalendarObservation<'a> {
+    pub(super) fn compare(
+        baseline: &'a Projection,
+        snapshot: Option<&'a Projection>,
+    ) -> Option<Self> {
+        let current = snapshot?;
         // Retire old keys before adding replacements so a move cannot
         // overflow the per-observation cap.
         let difference =
             CalendarSnapshot::compare_members(current, baseline, ChangeFingerprint::same_revision)
                 .into_iter()
                 .min_by_key(|item| !matches!(item, CalendarChange::NoLongerListed { .. }));
-        if let Some(item) = difference {
+        Some(Self {
+            baseline,
+            current,
+            difference,
+        })
+    }
+}
+
+impl Subscription {
+    pub(super) fn observe_changes(
+        &mut self,
+        observation: CalendarObservation<'_>,
+        now: u64,
+        identify: impl FnOnce() -> Option<String>,
+    ) -> Option<()> {
+        let saved = self.baseline.as_mut()?;
+        if !self.waiting.is_empty() || saved != observation.baseline {
+            return None;
+        }
+        let current = observation.current;
+        if let Some(item) = observation.difference {
             let (reference, change) = match item {
                 CalendarChange::Added { member } => (member, Change::Added),
                 CalendarChange::Revised { member } => (member, Change::Revised),
