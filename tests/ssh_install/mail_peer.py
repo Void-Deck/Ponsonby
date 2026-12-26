@@ -1,15 +1,21 @@
 """Serve a TLS connection without accessing any mailbox or account."""
 
+from collections import Counter
+from pathlib import Path
 import socket
 import ssl
+import struct
 import sys
 import time
 
 
 PEER_EVENTS = (
-    "ready", "tcp-accepted", "tls-ok", "tls-closed", "tls-timeout",
-    "tls-certificate-alert", "tls-error", "peer-unavailable",
+    "ready", "tcp-accepted", "tls-handshake-ok", "tls-handshake-abrupt",
+    "tls-handshake-timeout", "tls-handshake-certificate-alert", "tls-handshake-error",
+    "tls-close-notify-received", "tls-close-ok", "tls-close-abrupt",
+    "tls-close-timeout", "tls-close-unexpected-data", "tls-close-error", "peer-unavailable",
 )
+PEER_COUNTS = struct.Struct("!" + "I" * len(PEER_EVENTS))
 
 
 def server_context(certificate, key):
@@ -20,47 +26,87 @@ def server_context(certificate, key):
     return context
 
 
-def handshake(context, connection):
+def _close_events(tls):
+    tls.settimeout(1)
     try:
-        with context.wrap_socket(connection, server_side=True):
-            return "tls-ok"
-    except ssl.SSLEOFError:
-        return "tls-closed"
-    except TimeoutError:
-        return "tls-timeout"
+        # With ragged EOF suppression disabled, an empty read means close-notify.
+        if tls.recv(1):
+            yield "tls-close-unexpected-data"
+            return
+        yield "tls-close-notify-received"
+        with tls.unwrap():
+            yield "tls-close-ok"
+    except (ssl.SSLEOFError, ConnectionResetError, BrokenPipeError):
+        yield "tls-close-abrupt"
+    except (TimeoutError, socket.timeout):
+        yield "tls-close-timeout"
+    except OSError:
+        yield "tls-close-error"
+
+
+def connection_events(context, connection):
+    try:
+        tls = context.wrap_socket(connection, server_side=True, suppress_ragged_eofs=False)
+    except (ssl.SSLEOFError, ConnectionResetError):
+        yield "tls-handshake-abrupt"
+    except (TimeoutError, socket.timeout):
+        yield "tls-handshake-timeout"
     except ssl.SSLError as error:
         if error.reason in (
             "TLSV1_ALERT_UNKNOWN_CA", "SSLV3_ALERT_BAD_CERTIFICATE",
             "SSLV3_ALERT_CERTIFICATE_UNKNOWN", "SSLV3_ALERT_CERTIFICATE_EXPIRED",
         ):
-            return "tls-certificate-alert"
-        return "tls-error"
+            yield "tls-handshake-certificate-alert"
+        else:
+            yield "tls-handshake-error"
     except OSError:
-        return "tls-error"
+        yield "tls-handshake-error"
+    else:
+        with tls:
+            yield "tls-handshake-ok"
+            yield from _close_events(tls)
 
 
-def serve(port):
+def _record(directory, counts, event):
+    counts[event] = min(counts[event] + 1, 0xFFFFFFFF)
+    pending = directory / "counts.pending"
+    pending.write_bytes(PEER_COUNTS.pack(*(counts[name] for name in PEER_EVENTS)))
+    pending.chmod(0o600)
+    pending.replace(directory / "counts")
+
+
+def serve(port, observations, counts):
     context = server_context("/fixture/server.pem", "/fixture/server.key")
     with socket.create_server(("0.0.0.0", port)) as listener:
-        print("ready", flush=True)
+        _record(observations, counts, "ready")
         while True:
             connection, _ = listener.accept()
             with connection:
-                print("tcp-accepted", flush=True)
+                _record(observations, counts, "tcp-accepted")
                 connection.settimeout(3)
-                print(handshake(context, connection), flush=True)
+                for event in connection_events(context, connection):
+                    _record(observations, counts, event)
 
 
 def probe(ca, endpoints):
     context = ssl.create_default_context(cafile=ca)
     deadline = time.monotonic() + 10
     for endpoint in endpoints:
-        hostname, port = endpoint.split(":")
+        hostname, port, address = endpoint.split(":")
         while True:
             try:
-                with socket.create_connection((hostname, int(port)), timeout=2) as connection:
-                    with context.wrap_socket(connection, server_hostname="mail.example.org"):
-                        break
+                resolved = {
+                    endpoint[4][0]
+                    for endpoint in socket.getaddrinfo(
+                        hostname, int(port), family=socket.AF_INET, type=socket.SOCK_STREAM,
+                    )
+                }
+                if resolved != {address}:
+                    return 1
+                with socket.create_connection((address, int(port)), timeout=2) as connection:
+                    with context.wrap_socket(connection, server_hostname="mail.example.org") as tls:
+                        with tls.unwrap():
+                            break
             except OSError:
                 if time.monotonic() >= deadline:
                     return 1
@@ -71,8 +117,13 @@ def probe(ca, endpoints):
 if __name__ == "__main__":
     if sys.argv[1] == "probe":
         raise SystemExit(probe(sys.argv[2], sys.argv[3:]))
+    observations = Path("/observations")
+    counts = Counter()
     try:
-        serve(int(sys.argv[1]))
+        serve(int(sys.argv[1]), observations, counts)
     except (OSError, ValueError):
-        print("peer-unavailable", flush=True)
+        try:
+            _record(observations, counts, "peer-unavailable")
+        except OSError:
+            pass
         raise SystemExit(1) from None

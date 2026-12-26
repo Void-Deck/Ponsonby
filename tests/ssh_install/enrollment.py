@@ -59,12 +59,17 @@ def confirm_healthy_services(text, *, with_events):
     require(re.search(rf"\b{count}\s+services\s+are\s+healthy\b", text, re.I),
             "display the installed healthy service count in the browser")
     if with_events:
-        allow_access = re.search(r"\ballow access\b", text, re.I)
-        mailbox_approval = re.search(r"\bmailbox(?:es)?\b", text, re.I) and re.search(
-            r"\bapprov(?:al|e[ds]?|ing)\b", text, re.I)
-        require(re.search(r"\bsubscribe\b", text, re.I) and re.search(r"\bnotifications\b", text, re.I)
-                and (allow_access or mailbox_approval),
-                "remind the operator to approve and subscribe to mailbox notifications separately")
+        approval = re.search(
+            r"\b(?:to\s+receive\s+notifications[,\s]+approve\s+them|approve\s+notifications)"
+            r"\s+on\s+allow\s+access\b", text, re.I,
+        )
+        require(approval, "explain notification approval on Allow access")
+        subscription = re.search(
+            r"\bsubscribe\s+(?:to\s+notifications\s+)?(?:separately\s+)?"
+            r"(?:for\s+(?:each|every)\s+mailbox|per\s+mailbox)\b",
+            text[approval.end():], re.I,
+        )
+        require(subscription, "advise a separate notification subscription for each mailbox")
 
 
 def enrollment_failure(before, after):
