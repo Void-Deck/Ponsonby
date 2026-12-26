@@ -11,7 +11,7 @@ from pathlib import Path
 from select import select
 import sys
 from tempfile import TemporaryDirectory
-from threading import Event, Timer
+from threading import Event
 from time import monotonic
 from unittest.mock import patch
 
@@ -21,7 +21,9 @@ sys.path[:0] = [str(SOURCE), str(SOURCE.parent)]
 import account_calendar as calendar
 import event_trial as trial
 from live_change_crash import reader_process
-from live_change_origins import CONTROL, OriginPeers, create, open_connection, preserve_failure
+from live_change_origins import (
+    CONTROL, OriginPeers, Subscription, create, open_connection, preserve_failure, receive,
+)
 from live_change_peers import CALDAV, DAV
 import live_changes as changes
 import live_events as live
@@ -30,11 +32,10 @@ from mailbox_peers import BOB
 from protocol import RehearsalError, require
 
 OVERLAP_SECONDS = 0.4
-CHALLENGE_HOLD_LIMIT = 2
-CALLBACK_DEADLINE = 6
+CHALLENGE_DEADLINE = 3
+RECEIPT_DEADLINE = 6
 POLL_SECONDS = 0.05
-FEEDS = {"task": (changes.TASK, "VTODO"), "appointment": (changes.APPOINTMENT, "VEVENT")}
-BASELINE_READS = {(f"changes-report-{kind}", BOB.address) for _, kind in FEEDS.values()}
+FEEDS = {"task": (changes.TASK, "VTODO"), "event": (changes.APPOINTMENT, "VEVENT")}
 
 
 class OverlappingCalendarPeers(OriginPeers):
@@ -68,7 +69,9 @@ class OverlappingCalendarPeers(OriginPeers):
                 self.require_calendar_query(query, kind, properties)
                 self.refresh_gate = None
                 reached.set()
-                require(release.wait(4), "fixture did not release the held refresh within its bound")
+                if not release.wait(6):
+                    release.set()
+                    raise RehearsalError("fixture did not release the held refresh within its bound")
                 super().respond(tls, method, path, headers, query, address)
                 replied.set()
                 return
@@ -101,10 +104,8 @@ def subscribe_during_refresh(client, worker, listener, session, request, release
     def observe_request(*args, **kwargs):
         return fixture_request(*args, **kwargs, on_sent=lambda _: sent.set())
 
-    deadline = monotonic() + CALLBACK_DEADLINE
     with patch.object(trial, "request", observe_request):
         pending = worker.submit(client.rpc, session, "events/subscribe", request)
-        challenge_limit = None
         try:
             if not sent.wait(1):
                 require_running(process)
@@ -112,10 +113,8 @@ def subscribe_during_refresh(client, worker, listener, session, request, release
                     subscription_result(pending, process, label, challenge_answered=False)
                 raise RehearsalError(f"{label} was not sent during the held refresh")
             require(not release.is_set(), f"{label} was sent after the held refresh ended")
-            # The fictional HTTPS peer serves one request at a time. Allow a challenge that needs DAV to progress.
-            challenge_limit = Timer(CHALLENGE_HOLD_LIMIT, release.set)
-            challenge_limit.start()
             challenge_id = None
+            deadline = monotonic() + CHALLENGE_DEADLINE
             while monotonic() < deadline:
                 require_running(process)
                 if pending.done():
@@ -124,35 +123,31 @@ def subscribe_during_refresh(client, worker, listener, session, request, release
                             and response["cursor"] is None and response.get("truncated") is False,
                             f"{label} changed its challenge identity or baseline cursor")
                     return response
-                if select([listener], [], [], POLL_SECONDS)[0]:
+                if select([listener], [], [], max(0, min(POLL_SECONDS, deadline - monotonic())))[0]:
                     require(challenge_id is None, f"{label} started a duplicate callback exchange")
                     with live.next_notify(listener, request) as (connection, frame):
                         require(frame["notice"] is None, f"{label} callback challenge carried notification data")
                         if pending.done():
                             subscription_result(pending, process, label, challenge_answered=False)
+                        require(not release.is_set(), f"{label} challenge reached an already released DAV read")
                         challenge_id = frame["subscription"]
                         connection.sendall(b"+")
-                    challenge_limit.cancel()
-                    challenge_limit.join()
                     # Give the reader time to act on the confirmation while the first read is still pending.
-                    release.wait(OVERLAP_SECONDS)
+                    require(not release.wait(OVERLAP_SECONDS), f"{label} lost the held DAV read after confirmation")
                     release.set()
+                    deadline = monotonic() + RECEIPT_DEADLINE
             if challenge_id is None:
                 raise RehearsalError(f"{label} was sent but reached neither a challenge nor a reply")
             raise RehearsalError(f"{label} callback challenge was answered but subscribe never replied")
         finally:
             release.set()
-            if challenge_limit is not None:
-                challenge_limit.cancel()
-                challenge_limit.join()
 
 
-def check_overlap(client, worker, listener, session, peers, process, first, second):
+def check_overlap(client, worker, listener, session, peers, process, list_ref, titles, first, second):
     first_feed, first_component = FEEDS[first]
     second_feed, _ = FEEDS[second]
     first_request = changes.parameters(first_feed, f"{first}-before-{second}")
     second_request = changes.parameters(second_feed, f"{second}-during-{first}")
-    since = len(peers.events)
     first_receipt = live.subscribe(client, worker, listener, session, first_request)
     # The first receipt follows its initial baseline. Hold the next read without a settling delay.
     with preserve_failure(peers.hold_next_refresh(first_component)) as ((reached, release),):
@@ -165,8 +160,21 @@ def check_overlap(client, worker, listener, session, peers, process, first, seco
         second_receipt = subscribe_during_refresh(client, worker, listener, session, second_request, release,
                                                   process, f"{second} subscribe during {first} refresh")
         require(second_receipt["id"] != first_receipt["id"], "the two callbacks shared a subscription identity")
-    # Both component reports are expected across the two established feeds, in either order.
-    changes.wait_for_reads(peers, listener, since, BASELINE_READS, f"quiet baselines for {first} then {second}")
+    baseline = f"quiet baselines for {first} then {second}"
+    live.expect_no_delivery(listener, changes.QUIET_GRACE, baseline)
+    updated = {item: f"{title} revised" for item, title in titles.items()}
+    for item, title in titles.items():
+        peers.revise_title(title, updated[item])
+    subscriptions = {
+        first_receipt["id"]: Subscription(first, "overlap", first_request, first_receipt),
+        second_receipt["id"]: Subscription(second, "overlap", second_request, second_receipt),
+    }
+    private = (BOB.address, BOB.password, trial.SECRET, peers.created, *titles.values(), *updated.values())
+    revisions = f"control revisions for {first} then {second}"
+    receive(listener, subscriptions, client, session, list_ref, private, label=revisions, kind="revised",
+            roles=("overlap",), titles=updated, appointment_fields=["title"])
+    live.expect_no_delivery(listener, changes.QUIET_GRACE, revisions)
+    titles.update(updated)
     live.unsubscribe(client, session, second_request)
     live.unsubscribe(client, session, first_request)
     require_running(process)
@@ -184,9 +192,11 @@ def exercise(stage, work):
         session = open_connection(reader, notify=True)
         client = trial.TrialClient(reader, unapproved, session)
         changes.require_discovery(client, session, {changes.TASK, changes.APPOINTMENT})
-        create(client, session, calendar.native_task_list_ref(reader, session), CONTROL)
-        check_overlap(client, worker, listener, session, peers, process, "task", "appointment")
-        check_overlap(client, worker, listener, session, peers, process, "appointment", "task")
+        list_ref = calendar.native_task_list_ref(reader, session)
+        titles = dict(CONTROL)
+        create(client, session, list_ref, titles)
+        check_overlap(client, worker, listener, session, peers, process, list_ref, titles, "task", "event")
+        check_overlap(client, worker, listener, session, peers, process, list_ref, titles, "event", "task")
 
 
 def main():
