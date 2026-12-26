@@ -74,9 +74,10 @@ It checks renewal and revocation on a single-mailbox installation before
 activation of additional mailboxes. In multi-mailbox mode it submits
 the displayed choices after a restart, then changes just one
 search setting. It checks optional renewal on reconnect, clearing it and
-declining a change. A code that has not been exchanged must leave saved
-choices intact. It checks what each mailbox can do through MCP, including
-which provider received a fictional draft. After activation of additional
+declining a change. An unexchanged approval that adds search for an
+additional mailbox leaves its prior search choice in place. It checks what
+each mailbox can do through MCP, including which provider received a
+fictional draft. After activation of additional
 mailboxes, it checks that both mailbox roles retain subject search, renewal
 and new mail alerts when submitted unchanged. Choosing No search must
 remove the search tools without removing listing, including after refresh.

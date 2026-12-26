@@ -56,9 +56,10 @@ connection. Existing connections retain their own approval.
 All mailboxes on a multi-mailbox installation use the same inbox controls.
 You can grant listing and opening message text independently. To allow
 subject search, turn on **List inbox messages** and choose **Search listed
-fields** or **Search fields and bodies** under **Search INBOX**. The hint
-must include subject. Listing, calendar access and notification choices
-alone grant no search access. Clearing listing also requires turning off
+fields** or **Search fields and bodies** under **Search INBOX**. The second
+option also requires **Open message text**. Check that the hint includes
+subject. Listing, calendar access and notification choices alone grant
+no search access. Clearing listing also requires turning off
 search and read status changes. Turn off body search before clearing
 access to message text.
 

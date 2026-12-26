@@ -551,7 +551,7 @@ def after_restart(reader, bob_original):
         expect_renewal_choice(open_interactive_review(reader, mail.ALICE), selected=False)
 
 
-def single_mailbox_reconnect(stage, work):
+def reconnect_across_multi_mailbox_activation(stage, work):
     from event_trial import TRIAL_ENV
     from live_events import ACTION as inbox_alert, notify_peer
 
@@ -675,7 +675,7 @@ def main():
                         after_restart(reader, bob_session)
         with phase('reconnect before and after multi-mailbox activation'):
             with TemporaryDirectory(prefix='pcs-', dir=scratch) as directory:
-                single_mailbox_reconnect(stage, Path(directory))
+                reconnect_across_multi_mailbox_activation(stage, Path(directory))
     except JourneyFailure as error:
         print(f'Reconnect consent journey failed: {error}', file=sys.stderr)
         return 1
