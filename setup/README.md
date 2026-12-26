@@ -48,10 +48,17 @@ printf '%s  ponsonby-setup\n' "$EXPECTED_SHA256" | sha256sum --check - &&
 
 ## Finish in your own browser
 
-Use the arrow keys and Enter, or run `./ponsonby-setup --plain` for simple
-prompts. Check the suggested Mailcow location and networks. Enter both
-public names without `https://`. Use **Edit advanced settings** to change
-the folder, project name or Traefik settings. Review the plan before continuing.
+Run `./ponsonby-setup` in a terminal for guided setup. The step count follows
+the options available on this host. Use the arrow keys and Enter to choose.
+Press Ctrl+C to cancel before browser setup. For simple prompts, use
+`./ponsonby-setup --plain`. Setup uses simple prompts automatically on very small
+terminals or when a compact menu cannot fit a network name.
+
+Enter both public names without `https://`. Check the Mailcow location and
+network names beside the mail safety question. Verify the mail policy yourself.
+Scroll up at **Review setup** to check all the settings. Choose an edit option
+to correct an answer, or **Edit advanced settings** to change the folder,
+project name or Traefik settings. Choose **Continue to browser setup** when ready.
 
 1. Leave the installer running. Give it the SSH nickname or `user@host` you
    use from your computer. If setup missed your SSH connection, choose

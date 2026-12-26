@@ -11,17 +11,19 @@ import (
 	"unicode"
 
 	"charm.land/huh/v2"
-	"github.com/charmbracelet/x/ansi"
+	"charm.land/lipgloss/v2"
 	"golang.org/x/term"
 )
 
 var errSetupCanceled = errors.New("setup canceled before opening the setup page")
 
 type setupPrompt struct {
-	plain  bool
-	width  int
-	height int
-	input  *bufio.Reader
+	plain            bool
+	width            int
+	height           int
+	input            *bufio.Reader
+	step, total      int
+	section, summary string
 }
 
 type setupChoice struct {
@@ -40,24 +42,36 @@ func guided(host Inventory, plain bool, makePlan func(Config) (Plan, error)) (Pl
 	width, height, _ := term.GetSize(int(os.Stdout.Fd()))
 	prompt := setupPrompt{
 		plain:  plain || (height > 0 && height < 14) || (width > 0 && width < 36),
-		width:  width,
+		width:  min(width, 76),
 		height: height,
 		input:  bufio.NewReader(os.Stdin),
+	}
+	if prompt.width == 0 {
+		prompt.width = 76
+	}
+	// In a short menu a wrapped bridge name can scroll its selection
+	// marker out of view. Use one consistent prompt style for the whole run.
+	if prompt.compact() {
+		for _, network := range host.Networks {
+			if lipgloss.Width(network) > prompt.width-4 {
+				prompt.plain = true
+				break
+			}
+		}
 	}
 	config := host.Config
 	config.RelayChecked = false
 	config.EventsChecked = false
 
-	prompt.heading("Ponsonby setup")
-	prompt.line("Connect Ponsonby to Mailcow and check the settings before setup.")
-	prompt.line("After review, open the setup page in your own browser. Enter OAuth credentials and choose permissions there.")
 	if prompt.plain {
+		prompt.heading("Ponsonby setup")
+		prompt.line("Check the host settings here, then finish in your browser.")
 		prompt.line("Press Ctrl+C to cancel setup.")
-	} else {
-		prompt.line("Use the arrow keys to choose, Enter to continue, and Ctrl+C to cancel. Use --plain for line-by-line prompts.")
 	}
-	for _, warning := range host.Warnings {
-		prompt.line("Check: " + warning)
+	if prompt.plain || len(host.Networks) < 2 {
+		for _, warning := range host.Warnings {
+			prompt.line(warning)
+		}
 	}
 	if len(host.Networks) < 2 {
 		return Plan{}, errors.New("setup needs existing local Docker bridges for Traefik and Mailcow")
@@ -69,22 +83,26 @@ func guided(host Inventory, plain bool, makePlan func(Config) (Plan, error)) (Pl
 	if config.Location != "" {
 		mailEndpoints[config.Location] = [2]string{config.IMAPS, config.HTTPS}
 	}
-	if err := prompt.publicNames(&config); err != nil {
-		return Plan{}, err
-	}
-	if err := prompt.mailcow(&config, mailEndpoints, false); err != nil {
-		return Plan{}, err
-	}
-	if err := prompt.networks(&config, host.Networks, false); err != nil {
-		return Plan{}, err
+	steps := []func() error{
+		func() error { return prompt.publicNames(&config, host.Warnings) },
+		func() error {
+			if err := prompt.mailcow(&config, mailEndpoints, false); err != nil {
+				return err
+			}
+			return prompt.networks(&config, host.Networks, false)
+		},
 	}
 	if len(host.Networks) > 2 || config.EventNetwork != "" {
-		if err := prompt.events(&config, host.Networks); err != nil {
-			return Plan{}, err
-		}
+		steps = append(steps, func() error { return prompt.events(&config, host.Networks) })
 	}
 	if os.Getenv("SSH_CONNECTION") != "" || os.Getenv("SSH_TTY") != "" {
-		if err := prompt.browser(&config); err != nil {
+		steps = append(steps, func() error { return prompt.browser(&config) })
+	}
+
+	prompt.total = len(steps) + 1 // Include review, even if some steps did not apply.
+	for i, step := range steps {
+		prompt.step = i + 1
+		if err := step(); err != nil {
 			return Plan{}, err
 		}
 	}
@@ -94,7 +112,7 @@ func guided(host Inventory, plain bool, makePlan func(Config) (Plan, error)) (Pl
 		edit  func() error
 	}{
 		{"public names", func() error {
-			return prompt.publicNames(&config)
+			return prompt.publicNames(&config, nil)
 		}},
 		{"Mailcow connection", func() error {
 			hadRelayCheck := config.RelayChecked
@@ -121,11 +139,12 @@ func guided(host Inventory, plain bool, makePlan func(Config) (Plan, error)) (Pl
 	}
 
 	for {
-		prompt.line("Checking the setup settings…")
+		prompt.step = prompt.total
+		prompt.line("Checking your settings…")
 		plan, err := makePlan(config)
 		var next setupChoice
 		if err != nil {
-			prompt.heading("Settings need attention")
+			prompt.reviewHeading("Settings need attention")
 			prompt.line(err.Error())
 			next = setupChoice{label: "Check again", value: "check"}
 		} else {
@@ -153,6 +172,7 @@ func guided(host Inventory, plain bool, makePlan func(Config) (Plan, error)) (Pl
 		case action == "continue":
 			return plan, nil
 		default:
+			prompt.step = 0 // Editing a section from review.
 			index, _ := strconv.Atoi(action)
 			if err := sections[index].edit(); err != nil {
 				return Plan{}, err
@@ -161,16 +181,22 @@ func guided(host Inventory, plain bool, makePlan func(Config) (Plan, error)) (Pl
 	}
 }
 
-func (p setupPrompt) publicNames(config *Config) error {
-	p.heading("Public addresses")
+func (p setupPrompt) publicNames(config *Config, warnings []string) error {
+	p = p.stage("Public addresses")
+	if !p.plain {
+		p.summary = "Point both domains at Traefik. Finish setup in your own browser."
+		for _, warning := range warnings {
+			p.summary += "\n" + safeTerminalText(warning)
+		}
+	}
 	return p.fields(
-		setupInput{"Ponsonby name", "Enter the DNS name your assistant will use, such as mcp.example.org.", &config.MCP, false},
-		setupInput{"Sign-in name", "Enter a different DNS name, such as login.example.org. Point both names at Traefik.", &config.Issuer, false},
+		setupInput{"Ponsonby name", "Enter the domain your assistant will use, such as mcp.example.org.", &config.MCP, false},
+		setupInput{"Sign-in name", "Enter a different domain for sign-in, such as login.example.org.", &config.Issuer, false},
 	)
 }
 
 func (p setupPrompt) advanced(config *Config) error {
-	p.heading("Advanced settings")
+	p = p.stage("Advanced settings")
 	return p.fields(
 		setupInput{"Install directory", "Use a new absolute path under an existing directory you can write to.", &config.Directory, false},
 		setupInput{"Compose project", "Use a new name for Ponsonby's Docker services.", &config.Project, false},
@@ -180,7 +206,7 @@ func (p setupPrompt) advanced(config *Config) error {
 }
 
 func (p setupPrompt) mailcow(config *Config, endpoints map[string][2]string, edit bool) error {
-	p.heading("Mailcow connection")
+	p = p.stage("Mailcow connection")
 	location := config.Location
 	if edit || location == "" {
 		var err error
@@ -197,7 +223,9 @@ func (p setupPrompt) mailcow(config *Config, endpoints map[string][2]string, edi
 	saved := endpoints[location]
 	config.IMAPS, config.HTTPS = saved[0], saved[1]
 	if location == "local" && !edit {
-		p.line("Using Mailcow on this Docker host. You can change its addresses in the review menu.")
+		if p.plain {
+			p.line("Using Mailcow on this Docker host. You can change its addresses in the review menu.")
+		}
 		return nil
 	}
 	imapsHelp := "Use the private Mailcow alias or another host name the relay can reach on port 993."
@@ -215,7 +243,7 @@ func (p setupPrompt) mailcow(config *Config, endpoints map[string][2]string, edi
 }
 
 func (p setupPrompt) networks(config *Config, networks []string, edit bool) error {
-	p.heading("Docker networks and mail safety")
+	p = p.stage("Docker networks")
 	if edit || config.ProxyNetwork == "" {
 		var err error
 		config.ProxyNetwork, err = p.choose("Traefik network", "Choose the Docker network Traefik uses to reach applications.", config.ProxyNetwork,
@@ -223,7 +251,7 @@ func (p setupPrompt) networks(config *Config, networks []string, edit bool) erro
 		if err != nil {
 			return err
 		}
-	} else {
+	} else if p.plain {
 		p.line("Detected Traefik network: " + config.ProxyNetwork)
 	}
 	if edit || config.MailNetwork == "" || config.MailNetwork == config.ProxyNetwork {
@@ -233,23 +261,29 @@ func (p setupPrompt) networks(config *Config, networks []string, edit bool) erro
 		if err != nil {
 			return err
 		}
-	} else {
+	} else if p.plain {
 		p.line("Detected Mailcow network: " + config.MailNetwork)
 	}
 	return p.relayCheck(config)
 }
 
 func (p setupPrompt) relayCheck(config *Config) error {
-	answer, err := p.choose("Mailcow safety check", "On the selected network, check that Mailcow requires sign-in before it will send mail.", "no", []setupChoice{
+	if !p.plain {
+		p.section = "Mailcow connection"
+		p.summary = p.setting("Mailcow", mailcowLocation(*config)) + "\n" +
+			p.setting("Traefik network", config.ProxyNetwork) + "\n" +
+			p.setting("Mailcow network", config.MailNetwork)
+	}
+	answer, err := p.choose("Mail safety check", "Check that Mailcow requires sign-in to send mail from this network.", "no", []setupChoice{
 		{"I still need to check", "no"},
-		{"I checked that this network cannot send mail without signing in", "yes"},
+		{"I verified that sending mail requires sign-in", "yes"},
 	})
 	config.RelayChecked = answer == "yes"
 	return err
 }
 
 func (p setupPrompt) events(config *Config, networks []string) error {
-	p.heading("Event notifications")
+	p = p.stage("Notifications")
 	const notificationsOff = "/"
 	choices := []setupChoice{{"Leave notifications off", notificationsOff}}
 	for _, name := range networks {
@@ -271,6 +305,9 @@ func (p setupPrompt) events(config *Config, networks []string) error {
 		return nil
 	}
 	config.EventNetwork = selected
+	if !p.plain {
+		p.summary = p.setting("Network", selected)
+	}
 	answer, err := p.choose("Notification network safety check",
 		"Check that the network can look up names and open public HTTPS connections. Keep it separate from Mailcow, Traefik, Docker and other private services.",
 		"no", []setupChoice{{"I still need to check", "no"}, {"I checked the network is dedicated and isolated", "yes"}})
@@ -279,11 +316,15 @@ func (p setupPrompt) events(config *Config, networks []string) error {
 }
 
 func (p setupPrompt) browser(config *Config) error {
-	p.heading("Browser connection")
-	p.line("Keep this terminal open during setup. On a remote Docker host, open the page in a browser on your own computer through SSH port forwarding.")
+	p = p.stage("Browser connection")
+	if p.plain {
+		p.line("Keep this terminal open during setup. On a remote Docker host, open the page in a browser on your own computer through SSH port forwarding.")
+	} else {
+		p.summary = "You’ll finish on your own computer. Keep this terminal open."
+	}
 	return p.fields(setupInput{
 		"SSH destination (optional)",
-		"Enter your SSH host alias or user@host to see a forwarding command. Leave blank if you already have a forward or are using this computer.",
+		"Enter your SSH nickname or user@host for a forwarding command. Leave blank for local setup or an existing tunnel.",
 		&config.SSH,
 		true,
 	})
@@ -331,7 +372,8 @@ func (p setupPrompt) fields(fields ...setupInput) error {
 	for _, field := range fields {
 		groups = append(groups, huh.NewGroup(huh.NewInput().
 			Title(field.label).
-			Description(p.wrapForm(field.description)).
+			Description(field.description).
+			Prompt("› ").
 			Value(field.value)))
 	}
 	return p.run(huh.NewForm(groups...))
@@ -377,17 +419,23 @@ func (p setupPrompt) choose(title, description, initial string, choices []setupC
 	}
 
 	options := make([]huh.Option[string], 0, len(choices))
+	needsScroll := len(choices) > 6
 	for _, choice := range choices {
-		options = append(options, huh.NewOption(safeTerminalText(choice.label), choice.value))
+		label := safeTerminalText(choice.label)
+		options = append(options, huh.NewOption(label, choice.value))
+		// Long network names wrap onto additional rows in the menu.
+		if lipgloss.Width(label) > p.width-8 {
+			needsScroll = true
+		}
 	}
-	height := 12
-	if p.height > 0 {
-		height = min(height, p.height-3)
+	height := 0
+	if needsScroll && len(choices) > 2 {
+		height = 10
+		if p.height > 0 {
+			height = min(height, p.height-8)
+		}
 	}
-	if len(choices) < 5 {
-		height = 0
-	}
-	field := huh.NewSelect[string]().Title(title).Description(p.wrapForm(description)).
+	field := huh.NewSelect[string]().Title(title).Description(description).
 		Height(height).Options(options...).Value(&selected).
 		Validate(func(value string) error {
 			if value == "" {
@@ -400,10 +448,7 @@ func (p setupPrompt) choose(title, description, initial string, choices []setupC
 }
 
 func (p setupPrompt) run(form *huh.Form) error {
-	form.WithInput(os.Stdin).WithOutput(os.Stdout).WithShowHelp(true)
-	if p.width > 0 {
-		form.WithWidth(min(p.width, 78))
-	}
+	p.styleForm(form.WithInput(os.Stdin).WithOutput(os.Stdout))
 	err := form.Run()
 	switch {
 	case errors.Is(err, huh.ErrUserAborted):
@@ -422,13 +467,6 @@ func (p setupPrompt) readLine(label string) (string, error) {
 		return "", errSetupCanceled
 	}
 	return strings.TrimSpace(line), nil
-}
-
-func (p setupPrompt) wrapForm(value string) string {
-	if p.width == 0 {
-		return value
-	}
-	return ansi.Wrap(value, min(p.width-5, 73), "")
 }
 
 func safeTerminalText(value string) string {

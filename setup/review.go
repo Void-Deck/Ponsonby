@@ -10,72 +10,82 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
+func mailcowLocation(config Config) string {
+	if config.Location == "local" {
+		return "On this Docker host"
+	}
+	return "On a different host"
+}
+
 func (p setupPrompt) review(plan Plan) {
-	p.heading("Review setup")
-	p.line("Confirm these settings before opening the setup page. Setup starts the services only after you complete the browser steps.")
+	p.reviewHeading("Review setup")
+	p.line("Services start only after you finish setup in your browser.")
 	config := plan.Config
-	p.heading("Public addresses and install settings")
-	p.line("Install directory: " + config.Directory)
-	p.line("Compose project: " + config.Project)
-	p.line("Services: " + strings.Join(plan.Services, ", "))
-	p.line(plan.Storage)
-	p.line("Ponsonby image: " + plan.Image)
-	p.line("Assistant address: https://" + config.MCP + "/mcp")
-	p.line("Sign-in host: " + config.Issuer)
-	p.line("Traefik entry point: " + config.Entrypoint)
+	p.heading("Public addresses")
+	p.row("Assistant", "https://"+config.MCP+"/mcp")
+	p.row("Sign-in host", config.Issuer)
+	p.row("Traefik entry point", config.Entrypoint)
 	if config.Resolver == "" {
-		p.line("HTTPS certificates: use existing Traefik certificates")
+		p.row("Certificates", "Use existing Traefik certificates")
 	} else {
-		p.line("Certificate resolver: " + config.Resolver)
+		p.row("Certificate resolver", config.Resolver)
 	}
 
-	p.heading("Mailcow and network safety")
-	if config.Location == "local" {
-		p.line("Mailcow runs on this Docker host.")
-	} else {
-		p.line("Mailcow runs on a different host.")
-	}
-	p.line("Traefik network: " + config.ProxyNetwork)
-	p.line("Mailcow network: " + config.MailNetwork)
-	p.line("Mailcow IMAPS on port 993: " + config.IMAPS)
-	p.line("Mailcow HTTPS on port 443: " + config.HTTPS)
-	p.line("You checked that this network cannot send mail without signing in.")
+	p.heading("Mailcow and networks")
+	p.row("Mailcow", mailcowLocation(config))
+	p.row("Traefik network", config.ProxyNetwork)
+	p.row("Mailcow network", config.MailNetwork)
+	p.row("Inbox · IMAPS 993", config.IMAPS)
+	p.row("Web · HTTPS 443", config.HTTPS)
+	p.line("You confirmed that sending mail requires sign-in.")
 	if config.EventNetwork == "" {
-		p.line("Event notifications are off.")
+		p.row("Notifications", "Off")
 	} else {
-		p.line("Notification network: " + config.EventNetwork)
-		p.line("You checked that the notification network is dedicated and isolated from private services.")
+		p.row("Notifications", config.EventNetwork)
+		p.line("You confirmed the notification network is dedicated and isolated from private services.")
 	}
+
+	p.heading("Installation")
+	p.row("Install directory", config.Directory)
+	p.row("Compose project", config.Project)
+	p.row("Services", strings.Join(plan.Services, ", "))
+	p.row("Ponsonby image", plan.Image)
+	p.line(plan.Storage)
 
 	p.heading("Browser setup")
-	p.line("The setup page listens on 127.0.0.1:8766 on this Docker host.")
+	p.row("On this host", "127.0.0.1:8766")
 	if config.SSH != "" {
-		p.line("Show an SSH forwarding command for " + config.SSH + " after you continue.")
+		p.row("SSH destination", config.SSH)
+		p.line("Continue to see the SSH forwarding command.")
 	} else {
-		p.line("If the Docker host is remote, use SSH port forwarding to reach the page from your computer.")
+		p.line("For a remote host, use SSH port forwarding to open setup on your computer.")
 	}
 	for _, warning := range plan.Warnings {
-		p.line("Check: " + warning)
+		p.line("• " + warning)
+	}
+}
+
+func (p setupPrompt) reviewHeading(title string) {
+	if p.plain {
+		p.heading(title)
+	} else {
+		lipgloss.Fprintln(os.Stdout, "\n"+p.banner(title))
 	}
 }
 
 func (p setupPrompt) heading(text string) {
 	fmt.Fprintln(os.Stdout)
-	if p.plain || os.Getenv("TERM") == "dumb" {
+	if p.plain {
 		p.line(text)
-		return
+	} else {
+		lipgloss.Fprintln(os.Stdout, badge.Render(" "+text+" "))
 	}
-	style := lipgloss.NewStyle().Bold(true)
-	if _, noColor := os.LookupEnv("NO_COLOR"); !noColor {
-		style = style.Foreground(lipgloss.Color("6"))
-	}
-	lipgloss.Fprintln(os.Stdout, style.Render(text))
+}
+
+func (p setupPrompt) row(label, value string) {
+	lipgloss.Fprintln(os.Stdout, p.setting(label, value))
 }
 
 func (p setupPrompt) line(text string) {
-	width := 76
-	if p.width > 0 {
-		width = min(p.width, width)
-	}
-	fmt.Fprintln(os.Stdout, ansi.Wrap(safeTerminalText(text), width, ""))
+	fmt.Fprintln(os.Stdout, ansi.Wrap(safeTerminalText(text), p.width, ""))
 }

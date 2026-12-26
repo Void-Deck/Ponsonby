@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import contextmanager
+import errno
 import fcntl
 from html.parser import HTMLParser
 import http.client
@@ -189,40 +190,81 @@ def claim_controlling_terminal():
     fcntl.ioctl(0, termios.TIOCSCTTY)
 
 
+TERMINAL_CSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
+TERMINAL_SGR = re.compile(rb"\x1b\[([\d;:]*)m")
+SAFE_MAIL_CHOICE = "I still need to check"
+
+
+def terminal_text(content):
+    return TERMINAL_CSI.sub(b"", content).decode("utf-8", errors="replace")
+
+
 def has_setup_question(content):
-    rendered = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", content)
-    recent_lines = rendered.split(b"\n")[-6:]
+    recent_lines = terminal_text(content).split("\n")[-6:]
     prompt = recent_lines[-1].strip()
-    if not re.search(rb"(?:[?:>]|\[[^\[\]]+\])$", prompt):
+    if not re.search(r"(?:[?:>]|\[[^\[\]]+\])$", prompt):
         return False
 
     # Plain prompts may put the field label and example above the input marker.
-    label = b" ".join(recent_lines)
+    label = " ".join(recent_lines)
     return re.search(
-        rb"\b(?:hostname|host name|domain|dns|mcp|issuer|mailcow|docker host|"
-        rb"installation|directory|project|network|local|remote)\b"
-        rb"|\b(?:[a-z0-9][a-z0-9-]*\.)+[a-z][a-z0-9-]*\b",
+        r"\b(?:hostname|host name|domain|dns|mcp|issuer|mailcow|docker host|"
+        r"installation|directory|project|network|local|remote)\b"
+        r"|\b(?:[a-z0-9][a-z0-9-]*\.)+[a-z][a-z0-9-]*\b",
         label,
         flags=re.IGNORECASE,
     ) is not None
 
 
-def wait_for_setup_question(terminal):
-    deadline = time.monotonic() + 10
+def read_terminal(terminal, *, ready=None, expected=None, timeout=10):
+    deadline = time.monotonic() + timeout
     content = bytearray()
     with selectors.DefaultSelector() as selector:
         selector.register(terminal, selectors.EVENT_READ)
-        while len(content) < 8192:
-            remaining = max(0, deadline - time.monotonic())
-            if not selector.select(remaining):
+        while time.monotonic() < deadline and len(content) < 131072:
+            remaining = deadline - time.monotonic()
+            # Finish reading the redraw before sending the next key.
+            frame_ready = ready is not None and ready(bytes(content))
+            if not selector.select(min(remaining, 0.08) if frame_ready else remaining):
+                if frame_ready:
+                    return bytes(content)
                 break
-            fragment = os.read(terminal, 1024)
+            try:
+                fragment = os.read(terminal, 4096)
+            except OSError as error:
+                if error.errno != errno.EIO:  # Linux signals a closed PTY this way.
+                    raise
+                fragment = b""
             if not fragment:
+                if ready is None:
+                    return bytes(content)
                 break
             content.extend(fragment)
-            if has_setup_question(content):
-                return
-    raise AssertionError("The narrow terminal did not show a setup field and input prompt")
+    if expected is None:
+        return bytes(content)
+    raise AssertionError(f"Terminal did not show {expected}")
+
+
+def has_terminal_color(content):
+    foreground_or_background = set(range(30, 39)) | set(range(40, 49))
+    foreground_or_background |= set(range(90, 98)) | set(range(100, 108))
+    for match in TERMINAL_SGR.finditer(content):
+        for parameter in match[1].split(b";"):
+            code = parameter.split(b":", maxsplit=1)[0]
+            if code and int(code) in foreground_or_background:
+                return True
+    return False
+
+
+def rendered_safe_mail_choice(content):
+    # Preserve text markers and non-color styling for the choice, independent of cursor moves.
+    without_cursor_controls = TERMINAL_CSI.sub(
+        lambda match: match[0] if match[0].endswith(b"m") else b"", content,
+    )
+    for line in reversed(without_cursor_controls.splitlines()):
+        if SAFE_MAIL_CHOICE in terminal_text(line):
+            return line.strip()
+    return None
 
 
 class SetupCLI(unittest.TestCase):
@@ -635,33 +677,138 @@ class SetupCLI(unittest.TestCase):
             self.assertNotEqual(first.wait(timeout=8), 0)
             self.assertFalse(self.code.exists())
 
-    def test_plain_prompts_and_cancels_in_a_narrow_terminal(self):
+    @contextmanager
+    def start_interactive(self, *args, columns=80, rows=24, no_color=False):
         terminal, child_terminal = os.openpty()
         try:
-            size = struct.pack("HHHH", 24, 32, 0, 0)
+            size = struct.pack("HHHH", rows, columns, 0, 0)
             fcntl.ioctl(child_terminal, termios.TIOCSWINSZ, size)
+            env = self.env | {"LANG": "en_US.UTF-8", "TERM": "xterm-256color"}
+            if no_color:
+                env["NO_COLOR"] = "1"
             with subprocess.Popen(
-                [BINARY, "--plain"], env=self.env | {"TERM": "xterm"}, cwd=self.root,
+                [BINARY, *args], env=env, cwd=self.root,
                 stdin=child_terminal, stdout=child_terminal, stderr=child_terminal,
                 start_new_session=True, preexec_fn=claim_controlling_terminal,
             ) as process:
+                os.close(child_terminal)
+                child_terminal = None
                 try:
-                    wait_for_setup_question(terminal)
-                    self.assertIsNone(process.poll(), "The wizard exited before taking an answer")
-                    with self.assertRaises(ConnectionRefusedError):
-                        socket.create_connection(("127.0.0.1", 8766), timeout=2)
-                    process.send_signal(signal.SIGINT)
-                    process.wait(timeout=5)
+                    yield terminal, process
                 finally:
                     if process.poll() is None:
-                        process.kill()
+                        os.killpg(process.pid, signal.SIGKILL)
                         process.wait(timeout=5)
         finally:
-            os.close(child_terminal)
+            if child_terminal is not None:
+                os.close(child_terminal)
             os.close(terminal)
+
+    def assert_setup_not_started(self):
         self.assertFalse(self.installation.exists())
+        self.assertFalse((self.root / "home" / "ponsonby").exists())
         self.assertEqual(list(self.private.iterdir()), [])
         self.assert_docker_calls_read_only()
+        with self.assertRaises(ConnectionRefusedError):
+            socket.create_connection(("127.0.0.1", 8766), timeout=2)
+
+    def test_guided_setup_at_ssh_terminal_size(self):
+        for no_color in (False, True):
+            with (
+                self.subTest(no_color=no_color),
+                self.start_interactive(no_color=no_color) as (terminal, process),
+            ):
+                first = read_terminal(
+                    terminal, ready=lambda content: "Ponsonby name" in terminal_text(content),
+                    expected="the Ponsonby name field",
+                )
+                screen = " ".join(terminal_text(first).split())
+                self.assertRegex(screen, r"(?i)\bPonsonby\s+setup\b")
+                self.assertRegex(screen, r"(?i)\b(?:(?:step|stage)\s+\d+|\d+\s*(?:of|/)\s*\d+)\b")
+                self.assertRegex(screen, r"(?i)\b(?:dns|host ?name|domain)\b")
+                self.assertRegex(screen, r"(?i)\b(?:assistant|mcp)\b")
+                self.assertRegex(
+                    screen, r"(?i)\b(?:press\s+enter|enter\b.{0,20}\b(?:continue|next|submit))\b",
+                )
+
+                os.write(terminal, self.config["mcp"].encode() + b"\r")
+                sign_in = read_terminal(
+                    terminal, ready=lambda content: "Sign-in name" in terminal_text(content),
+                    expected="the Sign-in name field after Enter",
+                )
+                os.write(terminal, self.config["issuer"].encode() + b"\r")
+                safety = read_terminal(
+                    terminal, ready=lambda content: all(
+                        label in terminal_text(content) for label in (
+                            SAFE_MAIL_CHOICE, self.config["proxyNetwork"], self.config["mailNetwork"],
+                        )
+                    ),
+                    expected="the mail safety choice and detected networks after Enter",
+                )
+                self.assertRegex(terminal_text(safety), r"(?i)\bmail\s+safety\b")
+                selection = b""
+                if no_color:
+                    initial_choice = rendered_safe_mail_choice(safety)
+
+                    def choice_appearance_changed(content):
+                        current_choice = rendered_safe_mail_choice(content)
+                        return current_choice is not None and current_choice != initial_choice
+
+                    # Either arrow can be blocked when the initial choice is at a list boundary.
+                    os.write(terminal, b"\x1b[B")
+                    selection = read_terminal(terminal, ready=choice_appearance_changed, timeout=1)
+                    if not choice_appearance_changed(selection):
+                        os.write(terminal, b"\x1b[A")
+                        selection += read_terminal(
+                            terminal, ready=choice_appearance_changed,
+                            expected="a visible change in the mail safety choice after an arrow key",
+                        )
+
+                self.assertIsNone(process.poll(), "The wizard exited before cancellation")
+                self.assert_setup_not_started()
+                os.write(terminal, b"\x03")
+                cancelled = read_terminal(terminal, expected="the terminal to close after Ctrl+C")
+                process.wait(timeout=5)
+                if no_color:
+                    self.assertFalse(
+                        has_terminal_color(first + sign_in + safety + selection + cancelled),
+                        "NO_COLOR allowed ANSI foreground or background color",
+                    )
+                self.assert_setup_not_started()
+
+    def assert_plain_prompt_and_cancellation(self, *args, columns, rows=24):
+        with self.start_interactive(*args, columns=columns, rows=rows) as (terminal, process):
+            prompt = read_terminal(
+                terminal, ready=has_setup_question, expected="a setup field and plain input prompt",
+            )
+            self.assertEqual(TERMINAL_CSI.sub(b"", prompt), TERMINAL_SGR.sub(b"", prompt))
+            self.assertIsNone(process.poll(), "The wizard exited before taking an answer")
+            self.assert_setup_not_started()
+            os.write(terminal, b"\x03")
+            process.wait(timeout=5)
+            self.assert_setup_not_started()
+
+    def test_plain_prompts_with_flag_or_narrow_terminal(self):
+        for args, columns in ((["--plain"], 80), ([], 32)):
+            with self.subTest(args=args, columns=columns):
+                self.assert_plain_prompt_and_cancellation(*args, columns=columns)
+
+    def test_long_offered_network_uses_plain_prompts_in_compact_terminal(self):
+        old_name = self.config["mailNetwork"]
+        long_name = "mail-client-".ljust(128, "a")
+        networks = self.observations["networks"]
+        networks[long_name] = networks.pop(old_name)
+        networks[long_name]["Name"] = long_name
+        for container in self.observations["containers"]:
+            container["Networks"] = ",".join(
+                long_name if name == old_name else name for name in container["Networks"].split(",")
+            )
+        self.save_docker_observations()
+
+        detected = self.machine_response(self.command("inspect"))
+        self.assertEqual(detected["config"]["mailNetwork"], long_name)
+        self.assertGreaterEqual(len(detected["networks"]), 3)
+        self.assert_plain_prompt_and_cancellation(columns=36, rows=14)
 
     def docker_log(self):
         return (self.root / "docker.calls").read_bytes()
