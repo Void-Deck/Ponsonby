@@ -168,34 +168,60 @@ def expect_draft_conflict(reader, session, arguments, message):
             "draft conflict did not return an MCP tool error")
     require(reader.tool_json(result) == {"status": "conflict", "message": message},
             "draft conflict did not give the guidance for the requested operation")
-    require(("imap-append-draft", ALICE.address) not in reader.peers.checked_events(start),
+    require(all(verb != "imap-append-draft" for verb, _ in reader.peers.checked_events(start)),
             "a conflicting request appended a draft")
 
 
-def exercise_draft_conflicts(reader, session):
-    request_id = "fictional-draft-original"
+def create_fixture_draft(reader, session, account, request_id):
     start = len(reader.peers.events)
     saved = reader.call_json(session, "save_draft", {"requestId": request_id, "draft": DRAFT})
     reference, revision = saved.get("reference"), saved.get("revision")
     require(saved.get("status") == "saved" and isinstance(reference, str) and reference
             and isinstance(revision, str) and revision, "fictional draft did not return a save receipt")
-    require(reader.peers.checked_events(start).count(("imap-append-draft", ALICE.address)) == 1,
-            "initial draft creation did not append exactly once")
+    appends = [(verb, address) for verb, address in reader.peers.checked_events(start) if verb == "imap-append-draft"]
+    require(appends == [("imap-append-draft", account.address)],
+            "initial draft creation did not append exactly once in the approved mailbox")
+    return reference, revision
 
-    replacement = {**DRAFT, "subject": "Fictional updated timetable"}
-    expect_draft_conflict(reader, session, {"requestId": request_id, "draft": replacement},
-                          "Check the original request before creating another draft.")
 
+def stale_draft_edit(reference, revision):
     # Alter one hex digit to present a well-formed revision that cannot match the saved draft.
     stale_revision = ("1" if revision[0] == "0" else "0") + revision[1:]
-    expect_draft_conflict(reader, session, {
-        "requestId": "fictional-draft-stale-edit", "reference": reference,
-        "expectedRevision": stale_revision, "draft": replacement,
-    }, "Reopen the draft and check its revision before editing.")
+    return {
+        "requestId": str(uuid4()), "reference": reference,
+        "expectedRevision": stale_revision, "draft": {**DRAFT, "subject": "Fictional updated timetable"},
+    }
+
+
+def exercise_draft_conflicts(reader, session):
+    request_id = "fictional-draft-original"
+    reference, revision = create_fixture_draft(reader, session, ALICE, request_id)
+    edit = stale_draft_edit(reference, revision)
+    expect_draft_conflict(reader, session, {"requestId": request_id, "draft": edit["draft"]},
+                          "Check the original request before creating another draft.")
+    expect_draft_conflict(reader, session, edit, "Reopen the draft and check its revision before editing.")
 
     reopened = reader.call_json(session, "get_draft", {"reference": reference})
     require(reopened.get("status") == "found" and reopened.get("draft") == DRAFT
             and reopened.get("revision") == revision, "a draft conflict changed the original draft or revision")
+
+
+def exercise_write_only_draft_conflict(reader):
+    _, prepared = reader.prepare(BOB, password=BOB.password)
+    require(prepared.controls.offers("account-drafts", "0-write"),
+            "draft consent did not offer a write-only choice")
+    session = reader.finish_prepared(BOB, prepared, {**LISTING, "account-drafts": "0-write"})
+    tools = {tool.get("name") for tool in reader.rpc(session.access, "tools/list").get("tools", [])}
+    require("save_draft" in tools and "get_draft" not in tools,
+            "write-only approval did not expose saving without opening drafts")
+
+    reference, revision = create_fixture_draft(reader, session, BOB, "fictional-write-only-draft")
+    original = reader.peers.drafts[BOB.address]
+    expect_unavailable(reader, session, "get_draft", {"reference": reference}, "Draft unavailable.",
+                       private_text=(reference, revision, BOB.address, BOB.password, DRAFT["subject"], DRAFT["body"]))
+    expect_draft_conflict(reader, session, stale_draft_edit(reference, revision),
+                          "Ask the mailbox holder to check the draft before editing again.")
+    require(reader.peers.drafts[BOB.address] == original, "write-only conflict changed the original draft bytes")
 
 
 def exercise_draft(stage, work):
@@ -211,6 +237,7 @@ def exercise_draft(stage, work):
                            private_text=(reference, ALICE.address, ALICE.password, DRAFT["subject"], DRAFT["body"]))
         expect_invalid_arguments(reader, session, "get_draft", {"reference": "not a valid reference"})
         exercise_draft_conflicts(reader, session)
+        exercise_write_only_draft_conflict(reader)
 
 
 def main():

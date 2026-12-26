@@ -520,10 +520,12 @@ impl StoredSession<'_> {
                         json!({"reference":reference,"revision":revision}),
                     ),
                     SaveOutcome::Conflict => {
-                        let message = if args.reference.is_some() {
+                        let message = if args.reference.is_none() {
+                            "Check the original request before creating another draft."
+                        } else if authority.initial.read_drafts {
                             "Reopen the draft and check its revision before editing."
                         } else {
-                            "Check the original request before creating another draft."
+                            "Ask the mailbox holder to check the draft before editing again."
                         };
                         reply(&id, "conflict", json!({"message":message}))
                     }
