@@ -54,9 +54,14 @@ Review the suggested notifications and connection length, then click
 connection. Existing connections retain their own approval.
 
 All mailboxes on a multi-mailbox installation use the same inbox controls.
-You can grant listing and opening message text independently. Clearing
-listing also requires turning off search and read status changes. Turn off
-body search before clearing access to message text.
+You can grant listing and opening message text independently. To allow
+subject search, turn on **List inbox messages** and choose **Search listed
+fields** or **Search fields and bodies** under **Search INBOX**. The second
+option also requires **Open message text**. Check that the hint includes
+subject. Listing, calendar access and notification choices alone grant
+no search access. Clearing listing also requires turning off
+search and read status changes. Turn off body search before clearing
+access to message text.
 
 **Permanent deletion** always starts unchecked. Look for **Previously
 granted** beside each separate permission for tasks or appointments.
@@ -94,6 +99,41 @@ receives the restored access. Renewing an older token keeps its limits.
 Revocations made before this upgrade may be indistinguishable from expired
 sessions in the original mailbox’s record. Check suggestions carefully on
 its first reconnect. A suggestion alone never restores access.
+
+### Diagnose inbox search after reconnecting
+
+Use fictional mailboxes and reconnect one at a time.
+
+1. On the final **Allow access** page, note the **Search INBOX** selection
+   and whether the hint includes subject. If the selector or subject is
+   missing, check the operator's [inbox limits](#existing-installations).
+2. Check that the client exchanged the new authorization code. The
+   [private OAuth watch](#diagnose-renewal) can confirm the server issued
+   a credential. It cannot show which credential the client uses or
+   which search choice the holder approved. Select the new connection
+   in the client and refresh its tools. An older connection to the
+   migrated original mailbox can still list messages after a new approval
+   has replaced its search access. Waiting for the old access token to
+   expire is insufficient if the client continues renewing that connection.
+3. Check for `search_messages`, then run a subject search in `INBOX` with
+   a fictional string known to be absent and a limit of one. Omit the
+   cursor and date filters. An empty `messages` array is a successful
+   page. Search can appear in the client if another folder or search
+   field was approved. Its presence alone cannot establish subject
+   access in INBOX.
+4. If renewal was approved, repeat the same checks after renewal, using
+   the same connection. As a separate control, reconnect with **No
+   search**, complete the exchange and confirm that listing still works
+   if you allowed it. On a two-mailbox installation, repeat the subject
+   search on the other mailbox as a comparison.
+
+Ponsonby returns **Inbox unavailable.** for both a refused search and a
+search it cannot complete. If the new connection has subject search
+approved and the query still fails, investigate the provider separately
+with a fictional mailbox. Successful listing can coexist with a failed
+search because search makes additional IMAP reads. Share only the selection
+category and results. Keep mailbox identifiers, query text, tokens and
+private diagnostics out of reports.
 
 ### How long a connection lasts
 

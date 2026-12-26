@@ -879,7 +879,7 @@ impl BrowserMail {
             })
             .collect();
         // Withdrawals affect the old session now. Additions need the new token.
-        let retained: Vec<_> = current
+        let mut retained: Vec<_> = current
             .selected
             .iter()
             .filter_map(|item| {
@@ -898,6 +898,18 @@ impl BrowserMail {
                 }
             })
             .collect();
+        // An unchanged INBOX choice can remain a suggestion after the old
+        // session expires, even if the replacement code is never exchanged.
+        if !current.has_live_prior_link
+            && let Some(session) = self.suggestion_session(revision)
+            && !self.blocks_mail(session)
+            && let Some(inbox) = self
+                .selected
+                .iter()
+                .find(|item| item.key == "INBOX" && selected.contains(item))
+        {
+            retained.push(inbox.clone());
+        }
         if retained != self.selected {
             self.epoch = nonce()?;
         }

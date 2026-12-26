@@ -74,10 +74,17 @@ It checks renewal and revocation on a single-mailbox installation before
 activation of additional mailboxes. In multi-mailbox mode it submits
 the displayed choices after a restart, then changes just one
 search setting. It checks optional renewal on reconnect, clearing it and
-declining a change. A code that has not been exchanged must leave saved
-choices intact. It checks what each mailbox can do through MCP, including
-which provider received a fictional draft. This checks the form submission
-and the service response. It cannot check layout or browser interaction.
+declining a change. An unexchanged approval that adds search for an
+additional mailbox leaves its prior search choice in place. It checks what
+each mailbox can do through MCP, including which provider received a
+fictional draft. After activation of additional
+mailboxes, it checks that both mailbox roles retain subject search, renewal
+and new mail alerts when submitted unchanged. Choosing No search must
+remove the search tools without removing listing, including after refresh.
+An allowed subject query with no matches returns an empty page. The test
+also checks that a provider refusal and a search denied by consent have the
+same public response. Only the provider refusal reaches the IMAP peer.
+These checks exercise form submission and service responses.
 
 `unified_consent.py` compares the migrated original mailbox with an
 additional mailbox. It verifies that narrowing and later restoring inbox
@@ -103,8 +110,10 @@ even when the two differ. That fixture does not issue a credential.
 The last check waits just over ten minutes
 with the reader stopped. After restart it distinguishes a signed expired
 bearer from an anonymous request in the challenge and private watch.
-It also checks the expired tokens,
-renewal without a new sign-in and remembered choices. Its optional
+It also checks renewal without a new sign-in. After an approval is left
+unexchanged and the reader restarts, the last exchanged holder approval
+still supplies the subject search choice. Exchanging a new approval
+restores working search while the old bearer remains expired. The optional
 `--previous` accepts a prior stage that supports interactive sign-in and
 inbox field search for the original holder.
 These local clients cannot establish which scopes a hosted app requests.
