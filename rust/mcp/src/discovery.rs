@@ -253,6 +253,11 @@ pub(crate) fn discover(
                         visible.extend(additional);
                     }
                 }
+                visible.retain(|tool| {
+                    tool["name"]
+                        .as_str()
+                        .is_some_and(crate::session_ledger::tool_review::registered)
+                });
                 send(reply(id, json!({"tools": visible})));
             });
         }

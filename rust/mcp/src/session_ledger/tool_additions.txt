@@ -1,0 +1,2 @@
+# Append only. Format each new entry as tool_name | Plain-language access summary.
+# To retire a tool, keep its name and replace its summary with a single -.

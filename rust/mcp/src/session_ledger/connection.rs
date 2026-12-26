@@ -521,7 +521,7 @@ impl Connection<'_> {
     pub(super) fn exchange_hash(&self, challenge: &str) -> Result<String, LedgerUnavailable> {
         hash_fields(&[
             &self.ledger.holder,
-            "code-exchange",
+            &super::tool_review::bind("code-exchange"),
             &self.grant(self.revision)?,
             self.client.redirect_uri,
             challenge,
@@ -533,7 +533,11 @@ impl Connection<'_> {
     }
 
     pub(super) fn cookie(&self, token: &str) -> Result<String, LedgerUnavailable> {
-        hash_fields(&[&self.ledger.holder, "consent-cookie/idle-v1", token])
+        hash_fields(&[
+            &self.ledger.holder,
+            &super::tool_review::bind("consent-cookie/idle-v1"),
+            token,
+        ])
     }
 
     pub(crate) fn review(

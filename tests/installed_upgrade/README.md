@@ -189,6 +189,57 @@ python3 -I -B tests/installed_upgrade/appointment_change_upgrade.py --consent-on
   --previous "$previous_stage" --candidate "$stage" --scratch-root /tmp
 ```
 
+## Check tool review across an upgrade
+
+Use native release builds from separate build directories. Build the previous
+reader with the current catalog. Build the same source again with
+`search_messages` added to the set of shipped tools that require review.
+The two builds should otherwise match. Pass both stage executable paths.
+
+```sh
+python3 -I -B tests/installed_upgrade/tool_review_upgrade.py \
+  --previous "$previous_stage" --candidate "$review_stage" --scratch-root /tmp
+```
+
+The journey starts with a migrated installation and connects the original
+mailbox and an additional mailbox with distinct approved permissions.
+It replaces the reader on the same installation and tests the old bearer and
+refresh credentials, including a call copied from discovery before the upgrade.
+It also submits an earlier consent form and attempts to exchange an already
+approved code within its original lifetime.
+
+On **Allow access**, both holders see the name of the added tool and what it
+can search. They can keep their previous choices. The original holder leaves
+search off. The additional holder opts in. The journey checks each holder's
+refreshed tool list and calls against the corresponding fictional mailbox.
+It repeats these checks with rotated tokens after restarting the same candidate.
+
+This exercises the native reader with local peers and one OAuth app.
+Hosted reconnect prompts and browser rendering require separate verification.
+See the [tool-review contract](https://github.com/Void-Deck/Ponsonby/issues/44).
+
+### Check notification subscriptions and pairing
+
+Run the notification journey with the same two native executables.
+
+```sh
+python3 -I -B tests/installed_upgrade/tool_review_notifications.py \
+  --previous "$previous_stage" --candidate "$review_stage" --scratch-root /tmp
+```
+
+The local peer acknowledges a fictional task change from the previous
+reader's paired subscription. Changes after the upgrade produce no callbacks while
+the connection needs review, while the consent form is open, or after
+approval without a new subscription. The journey verifies that the old
+bearer, refresh token and pairing cannot control delivery.
+
+After pairing and subscribing again, the reader delivers two distinct
+provider changes on the new subscription. Repeating the subscription does
+not create another delivery. The paired conversation's own confirmed write
+stays quiet. This checks one task feed with local Unix-socket peers and healthy
+acknowledgments. It leaves actual webhook delivery, lost acknowledgments and
+hosted conversation behavior to their own checks.
+
 ## Check new mail, calendar changes and appointment reminders
 
 From the repository root, use a release build of the reader and run each

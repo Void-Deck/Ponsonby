@@ -9,7 +9,7 @@ use std::cell::Cell;
 
 use super::{
     LedgerUnavailable, SessionLedger, hash_fields, opaque_id, sha256_hex,
-    storage::require_active_request,
+    storage::require_active_request, tool_review,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 
@@ -36,11 +36,12 @@ impl Grant {
     // Only session rows carry this policy marker. Unmarked families keep
     // the fixed deadline displayed by older consent screens.
     pub(super) fn stored_scope(self) -> String {
-        match self {
+        let scope = match self {
             Self::Interactive | Self::FixedOffline => self.scope().to_owned(),
             Self::RenewableInteractive(choices) => choices.stored_scope(IDLE_INTERACTIVE),
             Self::Offline(choices) => choices.stored_scope(IDLE_OFFLINE),
-        }
+        };
+        tool_review::bind(&scope)
     }
 
     pub(super) fn renewable(self) -> bool {
@@ -52,6 +53,7 @@ impl Grant {
 /// A required offline scope was never a choice on the interactive form.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ConnectionChoices {
+    pub(crate) reviewed_tools: usize,
     pub(crate) renew: bool,
     pub(crate) notifications: NotificationChoices,
 }
@@ -59,6 +61,7 @@ pub(crate) struct ConnectionChoices {
 impl ConnectionChoices {
     pub(super) fn from_previous_scope(scope: &str) -> Self {
         Self {
+            reviewed_tools: tool_review::reviewed_count(scope),
             renew: rolling_scope(scope) == Some(crate::authorization::INTERACTIVE),
             notifications: notification_scope(scope)
                 .map_or(NotificationChoices::NONE, |(_, choices)| choices),
@@ -184,7 +187,10 @@ impl NotificationChoices {
 
 pub(super) fn notification_scope(stored: &str) -> Option<(&str, NotificationChoices)> {
     let (rolling, key) = stored.split_once(":notify-v1-")?;
-    if !matches!(rolling, IDLE_INTERACTIVE | IDLE_OFFLINE) {
+    if !matches!(
+        tool_review::unmarked(rolling),
+        IDLE_INTERACTIVE | IDLE_OFFLINE
+    ) {
         return None;
     }
     let choices = NotificationChoices::enabled().find(|choice| choice.key() == key)?;
@@ -193,7 +199,7 @@ pub(super) fn notification_scope(stored: &str) -> Option<(&str, NotificationChoi
 
 pub(super) fn rolling_scope(stored: &str) -> Option<&'static str> {
     let rolling = notification_scope(stored).map_or(stored, |(rolling, _)| rolling);
-    match rolling {
+    match tool_review::unmarked(rolling) {
         IDLE_INTERACTIVE => Some(crate::authorization::INTERACTIVE),
         IDLE_OFFLINE => Some(OFFLINE),
         _ => None,
@@ -203,8 +209,10 @@ pub(super) fn rolling_scope(stored: &str) -> Option<&'static str> {
 // Only call after looking up a matching refresh credential. The presence
 // of an interactive session alone never authorizes rotation.
 pub(super) fn refresh_scope(stored: &str) -> Option<&'static str> {
-    rolling_scope(stored)
-        .or_else(|| crate::authorization::canonical_scope(stored).filter(|scope| *scope == stored))
+    rolling_scope(stored).or_else(|| {
+        let scope = tool_review::unmarked(stored);
+        crate::authorization::canonical_scope(scope).filter(|wire| *wire == scope)
+    })
 }
 
 /// A successful response was enqueued under the final authorization locks.
@@ -353,9 +361,10 @@ impl SessionLedger {
                 accepted_replay.set(true);
                 return Ok(ReplayRejected);
             }
-            if request
-                .requested_scope
-                .is_some_and(|requested| requested != scope)
+            if !tool_review::current(&family.scope)
+                || request
+                    .requested_scope
+                    .is_some_and(|requested| requested != scope)
             {
                 return Ok(Rejected);
             }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::session_ledger::tool_review;
 use std::cell::Cell;
 
 use rusqlite::{OptionalExtension, Transaction, params};
@@ -576,7 +577,8 @@ impl SessionLedger {
             let permissions = session.permissions(&keys)?;
             let account = Account::by_subject(db, &keys, session.subject)?;
             let expired = now().is_some_and(|now| now > 0 && now >= session.expires);
-            if expired
+            if !tool_review::current(&session.scope)
+                || expired
                 || account
                     .credential
                     .mailbox
@@ -647,6 +649,9 @@ impl SessionLedger {
             };
             let session = AccountSession::load(db, session_id)?;
             let permissions = session.permissions(&keys)?;
+            if !tool_review::current(&session.scope) {
+                return Ok(None);
+            }
             let notifications =
                 if let Some((_, choices)) = renewal::notification_scope(&session.scope) {
                     let refresh: Option<String> = db
@@ -770,7 +775,8 @@ impl SessionLedger {
                     accepted_replay.set(true);
                     return Ok(ReplayRejected);
                 }
-                if request.requested_scope.is_some_and(|s| s != scope)
+                if !tool_review::current(&session.scope)
+                    || request.requested_scope.is_some_and(|s| s != scope)
                     || !is_canonical_32_byte_base64url(request.nonce)
                 {
                     return Ok(Rejected);
