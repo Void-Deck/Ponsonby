@@ -1,0 +1,238 @@
+"""Private OpenSSH server, session and forwarding adapter for the rehearsal."""
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+import errno
+import fcntl
+import os
+from pathlib import Path
+import pwd
+import re
+import select
+import shlex
+import struct
+import subprocess
+import termios
+from time import monotonic, sleep
+
+SSH_ALIAS = "ponsonby-rehearsal"
+FORWARD = "127.0.0.1:8766:127.0.0.1:8766"
+SETUP_URL = "http://127.0.0.1:8766/"
+OUTPUT_LIMIT = 256 * 1024
+
+
+class RehearsalError(Exception):
+    """A fixed, public diagnostic without captured output or input values."""
+
+
+def require(condition, stage):
+    if not condition:
+        raise RehearsalError(stage)
+
+
+def run(argv, stage, *, data=None, timeout=30, cwd=None):
+    try:
+        result = subprocess.run(argv, input=data or b"", stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=timeout, cwd=cwd)
+    except (OSError, subprocess.TimeoutExpired):
+        raise RehearsalError(stage) from None
+    require(result.returncode == 0 and len(result.stdout) <= OUTPUT_LIMIT, stage)
+    return result.stdout
+
+
+@contextmanager
+def running(argv, **streams):
+    process = subprocess.Popen(argv, **streams)
+    try:
+        yield process
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+
+
+@dataclass(frozen=True)
+class Operator:
+    client_config: Path
+    home: Path
+    ca: Path
+
+    def ssh(self, *args):
+        return ["ssh", "-F", str(self.client_config), *args]
+
+    def command(self, *args, tty=False):
+        # Only the SSH facts and explicitly named fixture settings reach the installer.
+        private_env = shlex.join([
+            "env", "-i", f"HOME={self.home}", f"USER={pwd.getpwuid(os.getuid()).pw_name}",
+            f"SSL_CERT_FILE={self.ca}", "PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "TERM=xterm", "LANG=C.UTF-8", "NO_COLOR=1",
+            *[f"{key}={os.environ[key]}" for key in
+              ("GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "RUNNER_OS", "RUNNER_ARCH")],
+        ])
+        command = shlex.join([str(arg) for arg in args])
+        remote = (
+            f"umask 077 && cd {shlex.quote(str(self.home))} && exec {private_env} "
+            f'SSH_CONNECTION="$SSH_CONNECTION" SSH_CLIENT="$SSH_CLIENT" '
+            f'SSH_TTY="$SSH_TTY" {command}'
+        )
+        return self.ssh("-tt" if tty else "-T", SSH_ALIAS, remote)
+
+
+@contextmanager
+def operator(root, network, edge, ca):
+    require(os.getuid() != 0, "SSH operator must be nonroot")
+    folder = root / "ssh"
+    folder.mkdir(mode=0o700)
+    home = root / "home"
+    home.mkdir(mode=0o700)
+    host_key = folder / "host-key"
+    client_key = folder / "client-key"
+    for key in (host_key, client_key):
+        run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+            "generate temporary SSH keys")
+    authorized_keys = client_key.with_suffix(".pub")
+    known_hosts = folder / "known-hosts"
+    known_hosts.write_text(f"{SSH_ALIAS} {host_key.with_suffix('.pub').read_text()}")
+    hosts = folder / "hosts"
+    hosts.write_text(f"127.0.0.1 localhost\n{edge} mcp.example.org login.example.org\n")
+    user = pwd.getpwuid(os.getuid()).pw_name
+    port = 2222
+    server_config = folder / "sshd_config"
+    server_config.write_text(
+        f"HostKey {host_key}\nPidFile none\nListenAddress 127.0.0.1:{port}\n"
+        f"AuthorizedKeysCommand /usr/bin/cat {authorized_keys}\nAllowUsers {user}\n"
+        "AuthorizedKeysFile none\nAuthorizedKeysCommandUser root\n"
+        "StrictModes yes\nPermitRootLogin no\nAuthenticationMethods publickey\n"
+        "PasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM yes\n"
+        "AllowTcpForwarding local\nPermitOpen 127.0.0.1:8766\n"
+        "AllowAgentForwarding no\nX11Forwarding no\nPermitUserRC no\n"
+    )
+    namespace = ["sudo", "-n", "nsenter", f"--net={network}"]
+    proxy = shlex.join([*namespace, "nc", "127.0.0.1", str(port)])
+    client_config = folder / "ssh_config"
+    client_config.write_text(
+        f"Host {SSH_ALIAS}\nHostName {SSH_ALIAS}\nUser {user}\n"
+        f"ProxyCommand {proxy}\nIdentityFile {client_key}\n"
+        f"UserKnownHostsFile {known_hosts}\nGlobalKnownHostsFile /dev/null\n"
+        "StrictHostKeyChecking yes\nIdentitiesOnly yes\nIdentityAgent none\n"
+        "BatchMode yes\nControlMaster no\nConnectTimeout 3\n"
+    )
+    service = [
+        *namespace, "unshare", "--mount", "--propagation", "private",
+        "/bin/sh", "-eu", "-c",
+        'mount --bind "$1" /etc/hosts && exec /usr/sbin/sshd -D -e -f "$2"',
+        "rehearsal-sshd", str(hosts), str(server_config),
+    ]
+    login = Operator(client_config, home, ca)
+    with running(service, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                 stderr=subprocess.DEVNULL) as server:
+        deadline = monotonic() + 12
+        while monotonic() < deadline:
+            require(server.poll() is None, "start private SSH server")
+            try:
+                identity = run(login.command("id", "-u"), "open pinned SSH session", timeout=4)
+            except RehearsalError:
+                sleep(0.2)
+                continue
+            require(identity.strip() == str(os.getuid()).encode(), "check SSH operator identity")
+            break
+        else:
+            raise RehearsalError("open pinned SSH session")
+        yield login
+
+
+@contextmanager
+def terminal(operator, binary):
+    master, slave = os.openpty()
+    try:
+        size = struct.pack("HHHH", 28, 100, 0, 0)
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, size)
+        with running(operator.command(binary, "--plain", tty=True),
+                     stdin=slave, stdout=slave, stderr=slave) as process:
+            os.close(slave)
+            slave = None
+            try:
+                yield Terminal(master, process)
+            finally:
+                if process.poll() is None:
+                    try:
+                        os.write(master, b"\x03")
+                        process.wait(timeout=5)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+    finally:
+        os.close(master)
+        if slave is not None:
+            os.close(slave)
+
+
+class Terminal:
+    def __init__(self, fd, process):
+        self.fd = fd
+        self.process = process
+        self.pending = ""
+
+    def read(self, deadline, stage):
+        if not select.select([self.fd], [], [], max(0, deadline - monotonic()))[0]:
+            raise RehearsalError(stage)
+        try:
+            data = os.read(self.fd, 8192)
+        except OSError as error:
+            if error.errno != errno.EIO:
+                raise
+            data = b""
+        return data.decode("utf-8", errors="replace").replace("\r", "")
+
+    def expect(self, pattern, stage, timeout=25):
+        deadline = monotonic() + timeout
+        while monotonic() < deadline:
+            found = re.search(pattern, self.pending, flags=re.I | re.M)
+            if found:
+                self.pending = self.pending[found.end():]
+                return found
+            part = self.read(deadline, stage)
+            require(part and len(self.pending) < OUTPUT_LIMIT, stage)
+            self.pending += part
+        raise RehearsalError(stage)
+
+    def handoff(self, code_shape):
+        deadline = monotonic() + 25
+        stage = "show the private SSH forward and one-time code"
+        while monotonic() < deadline:
+            command = re.search(r"^[ \t]*(ssh -N [^\n]+)$", self.pending, re.M)
+            code = re.search(r"^[ \t]+(" + code_shape + r")[ \t]*$", self.pending, re.M)
+            if command and code:
+                self.pending = self.pending[max(command.end(), code.end()):]
+                return command.group(1).strip(), code.group(1)
+            part = self.read(deadline, stage)
+            require(part and len(self.pending) < OUTPUT_LIMIT, stage)
+            self.pending += part
+        raise RehearsalError(stage)
+
+    def answer(self, text):
+        os.write(self.fd, text.encode() + b"\r")
+
+    def finish(self):
+        stage = "guided installer exits successfully"
+        deadline = monotonic() + 15
+        while self.read(deadline, stage):
+            require(monotonic() < deadline, stage)
+        require(self.process.wait(timeout=5) == 0, stage)
+
+
+@contextmanager
+def forward(operator, prompted):
+    # Tokenize the displayed command, then use only the expected options and target.
+    tokens = shlex.split(prompted)
+    require(tokens in (
+        ["ssh", "-N", "-o", "ExitOnForwardFailure=yes", "-L", FORWARD, SSH_ALIAS],
+        ["ssh", "-N", "-L", FORWARD, SSH_ALIAS],
+    ), "verify prompted SSH forwarding command")
+    with running(operator.ssh("-o", "ExitOnForwardFailure=yes", *tokens[1:]),
+                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                 stderr=subprocess.DEVNULL) as connection:
+        yield connection

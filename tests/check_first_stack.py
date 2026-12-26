@@ -26,7 +26,7 @@ sys.path.insert(0, str(SOURCE))
 sys.path.insert(0, str(SOURCE.parent / "deploy"))
 
 from check_setup_browser import Page, REGISTRATION_FIELDS
-from first_install.enrollment import MailcowRegistration, Registration
+from first_install.enrollment import CheckFailed, CheckStage, MailcowRegistration, Registration
 from first_install.stack import Host, SetupError, Stack
 from first_install.wizard import open_wizard
 
@@ -666,8 +666,9 @@ fi
         prepared_files = set(self.host.directory.iterdir())
         prepared_containers = set(self.project_containers())
         # The fake backend aliases have no provider on the isolated mail network.
-        with self.assertRaises(SetupError):
+        with self.assertRaises(CheckFailed) as error:
             Registration.generate(self.host, mailcow).check(stack)
+        self.assertIs(error.exception.stage, CheckStage.PROVIDERS)
         self.assertEqual(stack.run_private("set -eu\n" + EMPTY_DURABLE_STORAGE, b"", temporary=False), b"")
         self.assertEqual(set(self.host.directory.iterdir()), prepared_files)
         self.assertTrue(compose_path.read_bytes() == prepared_compose, "provider check changed Compose configuration")
@@ -834,6 +835,52 @@ cat /var/lib/ponsonby/config/account-calendars.json
         stack.stop_link()
         self.assertEqual(self.running_services(), {})
         self.assertTrue(object_inspect("container", outsider)["State"]["Running"])
+
+    def test_activation_refuses_recreated_proxy_network(self):
+        unrelated_network = self.host.proxy_network
+        unrelated_id = object_inspect("network", unrelated_network)["Id"]
+        outsider = docker(
+            "container", "create", "--network", unrelated_id,
+            "--label", f"{TEST_LABEL}={self.host.project}", "--entrypoint", "/bin/sh",
+            self.host.image, "-c", "sleep 300",
+        ).decode().strip()
+        self.addCleanup(docker, "container", "rm", "--force", outsider)
+        docker("container", "start", outsider)
+
+        proxy_network = f"{self.host.project}-reviewed-proxy"
+        self.host = replace(self.host, proxy_network=proxy_network)
+        reviewed_cleanup = self.network_cleanup.enter_context(ExitStack())
+        reviewed_id = docker(
+            "network", "create", "--internal", "--label", f"{TEST_LABEL}={self.host.project}", proxy_network,
+        ).decode().strip()
+        reviewed_cleanup.callback(docker, "network", "rm", reviewed_id)
+        stack = Stack(self.host)
+        stack.prepare()
+        try:
+            mailcow = MailcowRegistration(client_id="upstream", client_secret="fictional-secret",
+                                          listing=True, body=True)
+            Registration.generate(self.host, mailcow).install(stack)
+            self.assertEqual(json.loads(self.compose("run", "--rm", "--no-deps", "owner", "doctor-local")),
+                             {"listEnabled": True, "plainTextBody": True})
+            self.assertEqual(set(self.running_services()), {"mail-link"})
+            self.assertFalse(object_inspect("network", reviewed_id)["Containers"])
+            docker("network", "rm", reviewed_id)
+            reviewed_cleanup.pop_all()
+            self.create_network(proxy_network, "--internal")
+            replacement_id = object_inspect("network", proxy_network)["Id"]
+            self.assertNotEqual(replacement_id, reviewed_id)
+
+            with self.assertRaises(SetupError):
+                stack.start()
+            self.assertLessEqual(set(self.running_services()), {"mail-link"})
+        finally:
+            stack.stop_link()
+
+        self.assertEqual(self.running_services(), {})
+        self.assertFalse(object_inspect("network", replacement_id)["Containers"])
+        unrelated = object_inspect("container", outsider)
+        self.assertTrue(unrelated["State"]["Running"])
+        self.assertEqual(unrelated["NetworkSettings"]["Networks"][unrelated_network]["NetworkID"], unrelated_id)
 
 
 if __name__ == "__main__":

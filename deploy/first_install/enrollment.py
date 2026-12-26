@@ -2,6 +2,7 @@
 """Translate one reviewed browser submission into the installed Rust profiles."""
 
 from dataclasses import dataclass, field
+from enum import Enum
 import hashlib
 import io
 import json
@@ -57,6 +58,21 @@ def _check_callback(value: str) -> None:
 
 class RegistrationRefused(SetupError):
     """The owner rejected the registration before any provider check."""
+
+
+class CheckStage(Enum):
+    FILES = b"files"
+    PERMISSIONS = b"permissions"
+    LOCAL = b"local"
+    PROVIDERS = b"providers"
+
+
+class CheckFailed(SetupError):
+    """Report a fixed stage only. Never pass process output to the browser."""
+
+    def __init__(self, stage: CheckStage):
+        super().__init__("The temporary enrollment failed.")
+        self.stage = stage
 
 
 @dataclass(frozen=True)
@@ -162,6 +178,9 @@ class Registration:
         receipt = stack.run_private(_STAGE + _BOOTSTRAP + _PROVIDERS, self.payload, temporary=True)
         if receipt == b'{"status":"registration-refused"}\n':
             raise RegistrationRefused("The registration could not be initialized.")
+        for stage in CheckStage:
+            if receipt == b"check-failed " + stage.value + b"\n":
+                raise CheckFailed(stage)
         if receipt != b'{"status":"providers-verified"}\n':
             raise SetupError("Mailcow verification was incomplete.")
 
@@ -176,7 +195,11 @@ class Registration:
 
 
 # Static shell input only. The isolated process receives an in-memory archive via stdin.
-_STAGE = """umask 077
+_STAGE = r"""umask 077
+# Only disposable checks return a fixed failure receipt. The caller accepts
+# exactly one success receipt, emitted by the provider verifier itself.
+check=files
+trap 'if test "$?" -ne 0; then printf "check-failed %s\n" "$check"; exit 0; fi' EXIT
 cd /var/lib/ponsonby
 mkdir config key reader grants anchor sessions
 disposable=yes
@@ -203,6 +226,7 @@ if ! "$stage" owner /work/owner.json initialize > /dev/null; then
     printf '%s\n' '{"status":"registration-refused"}'
     exit 0
 fi
+check=permissions
 status=$("$stage" owner-installed "$PWD" inbox-access --status)
 revision=$(printf '%s\n' "$status" | sed -n 's/^.*"revision":"\([a-f0-9]\{32\}\)".*$/\1/p')
 test "${#revision}" = 32
@@ -229,9 +253,11 @@ if test -f "$calendar"; then
         cat "$calendar" > config/account-calendars.json
     fi
 fi
+check=local
 "$stage" verify-upgrade "$PWD" > /dev/null
 """
 _READBACK = '"$stage" owner-installed "$PWD" doctor-local'
 _PROVIDERS = """
+check=providers
 "$stage" verify-server-install "$PWD" /run/ponsonby-mail-link /etc/ssl/certs/ca-certificates.crt
 """

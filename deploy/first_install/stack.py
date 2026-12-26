@@ -10,6 +10,7 @@ import re
 import secrets
 import stat
 import subprocess
+import time
 from tempfile import TemporaryDirectory
 
 
@@ -85,23 +86,26 @@ class Host:
         directory = self.directory
         if (not isinstance(directory, Path) or directory.anchor != "/" or not directory.name
                 or ".." in directory.parts or not str(directory).isprintable()):
-            raise SetupError(_HOST_SETTINGS_ERROR)
+            raise SetupError("Use an absolute path to a new folder without parent references.")
         if not isinstance(self.project, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", self.project):
-            raise SetupError(_HOST_SETTINGS_ERROR)
+            raise SetupError("Start the project name with a lowercase letter or digit. Use up to 63 lowercase letters, digits, underscores or hyphens.")
         hostnames = (self.mcp, self.issuer) if system_only else (self.mcp, self.issuer, self.mailcow)
         if not all(_is_dns_name(name) for name in hostnames) or len(set(hostnames)) != len(hostnames):
             raise SetupError(_HOST_SETTINGS_ERROR)
         if not all(_is_dns_name(alias) for alias in (self.imaps, self.https)):
-            raise SetupError(_HOST_SETTINGS_ERROR)
-        for name in (self.proxy_network, self.mail_network, self.event_network, self.entrypoint, self.resolver):
-            if not isinstance(name, str) or (not _DOCKER_NAME.fullmatch(name) and name != ""):
-                raise SetupError(_HOST_SETTINGS_ERROR)
+            raise SetupError("Check both Mailcow server names. Omit the protocol, port and path.")
+        for field, name in (("Traefik network", self.proxy_network), ("Mailcow network", self.mail_network),
+                            ("notification network", self.event_network), ("Traefik entry point", self.entrypoint),
+                            ("certificate resolver", self.resolver)):
+            if not isinstance(name, str) or (name and not _DOCKER_NAME.fullmatch(name)):
+                raise SetupError(f"Check the {field} name. Use letters, digits, dots, underscores or hyphens.")
         networks = (self.proxy_network, self.mail_network)
         if self.event_network:
             networks += (self.event_network,)
-        if (not self.entrypoint or len(set(networks)) != len(networks)
-                or any(name in ("", "bridge", "host", "none") for name in networks)):
-            raise SetupError(_HOST_SETTINGS_ERROR)
+        if not self.entrypoint:
+            raise SetupError("Enter the Traefik entry point for HTTPS.")
+        if len(set(networks)) != len(networks) or any(name in ("", "bridge", "host", "none") for name in networks):
+            raise SetupError("Choose a different custom Docker network for each connection.")
 
 
 def _docker(*arguments: str, error: str, timeout: int = 15,
@@ -166,7 +170,7 @@ class Stack:
     def __init__(self, host: Host):
         self.host = host
         self._services = _SERVICES | {_EVENT_SERVICE} if host.event_network else _SERVICES
-        self._event_network_id = ""
+        self._network_ids: dict[str, str] = {}
         self._calendar_volumes = ("task-state", "task-anchor") if host.calendar_storage else ()
         self._state_volumes = _STATE_VOLUMES + self._calendar_volumes
         self._volumes = {**_VOLUMES, **dict.fromkeys(self._calendar_volumes, ("62070:62070", "0700"))}
@@ -174,6 +178,7 @@ class Stack:
         self._compose_bytes = b""
         self._image_id = ""
         self._link_requested = False
+        self._gateway_services: tuple[str, ...] = ()
         self._prepared = False
         self._activation_requested = False
 
@@ -331,8 +336,10 @@ class Stack:
         item = _json_object(raw, error)
         network_id = item.get("Id")
         if (item.get("Name") != name or item.get("Driver") != "bridge" or item.get("Scope") != "local"
-                or not isinstance(network_id, str) or not _ID.fullmatch(network_id)):
+                or item.get("ConfigOnly") or not isinstance(network_id, str) or not _ID.fullmatch(network_id)):
             raise SetupError(error)
+        if self._network_ids.setdefault(name, network_id) != network_id:
+            raise SetupError("A Docker network was replaced. Check your network settings before continuing.")
         return item
 
     def _event_bridge(self, container: str = "") -> str:
@@ -341,8 +348,6 @@ class Stack:
         network_id = item["Id"]
         if item.get("Internal") is not False or item.get("Ingress") or item.get("ConfigOnly"):
             raise SetupError(error)
-        if self._event_network_id and network_id != self._event_network_id:
-            raise SetupError("The event egress network changed before installation completed.")
         if "Containers" not in item:
             raise SetupError(error)
         endpoints = item["Containers"]
@@ -358,20 +363,23 @@ class Stack:
             raise SetupError(error)
         return network_id
 
-    def _preflight(self) -> None:
+    def preflight(self) -> tuple[str, ...]:
         error = "First install requires the local Linux amd64 Docker engine and system Compose plugin."
         if _docker("version", "--format", "{{.Server.Os}}/{{.Server.Arch}}", error=error).strip() != b"linux/amd64":
             raise SetupError(error)
         _docker("compose", "version", error=error)
         self._check_empty_project()
+        return self.check_networks()
+
+    def check_networks(self) -> tuple[str, ...]:
         error = "The selected Docker networks must be existing, distinct local bridges."
         names = (self.host.proxy_network, self.host.mail_network)
         network_ids = [self._inspect_bridge(name, error)["Id"] for name in names]
         if self.host.event_network:
-            self._event_network_id = self._event_bridge()
-            network_ids.append(self._event_network_id)
+            network_ids.append(self._event_bridge())
         if len(set(network_ids)) != len(network_ids):
             raise SetupError(error)
+        return tuple(network_ids)
 
     def _prepare_image(self) -> None:
         reference = self.host.image
@@ -498,7 +506,10 @@ class Stack:
     def _owned_project(self) -> dict[str, str]:
         error = "The Docker project has an unexpected container."
         services = {}
-        view = '{"labels":{{json .Config.Labels}},"image":{{json .Image}}}'
+        view = ('{"labels":{{json .Config.Labels}},"image":{{json .Image}},'
+                '"networks":{{json .NetworkSettings.Networks}},"running":{{json .State.Running}}}')
+        bridges = {"mail-link": self.host.mail_network, "mcp": self.host.proxy_network,
+                   "sign-in": self.host.proxy_network, _EVENT_SERVICE: self.host.event_network}
         for container in self._containers():
             item = _json_object(_docker("container", "inspect", "--format", view, container, error=error), error)
             labels = item.get("labels")
@@ -506,9 +517,17 @@ class Stack:
                 raise SetupError(error)
             service = labels.get("com.docker.compose.service")
             if (labels.get(_RUN_LABEL) != self._run or labels.get(_PROJECT_LABEL) != self.host.project
-                    or item.get("image") != self._image_id or not isinstance(service, str)
+                    or item.get("image") != self._image_id or item.get("running") is not True
+                    or not isinstance(service, str)
                     or service not in self._services or service in services):
                 raise SetupError(error)
+            if service in bridges:
+                name = bridges[service]
+                networks = item.get("networks")
+                if (not isinstance(networks, dict) or networks.keys() != {name}
+                        or not isinstance(networks[name], dict) or name not in self._network_ids
+                        or networks[name].get("NetworkID") != self._network_ids[name]):
+                    raise SetupError("A service joined an unexpected Docker network. Check the installation.")
             services[service] = container
         return services
 
@@ -522,9 +541,13 @@ class Stack:
                     pass
                 else:
                     raise SetupError("The installation directory already exists.")
-                self._preflight()
+                self.preflight()
                 self._prepare_image()
                 self._compose_bytes = self._render()
+                # A pull can take minutes. Recheck the reviewed networks and
+                # project before writing anything into the installation.
+                self._check_empty_project()
+                self.check_networks()
                 self._write_configuration(parent)
         except FileExistsError:
             raise SetupError("The installation directory already exists.") from None
@@ -535,6 +558,7 @@ class Stack:
         self._provision()
         if self._containers():
             raise SetupError("The Docker project already has containers.")
+        self.check_networks()
         self._link_requested = True
         self._installed_compose("up", "--detach", "--no-deps", "--no-recreate", "--wait", "--wait-timeout", "45", "mail-link",
                                 timeout=60, error="The private Mailcow link did not become healthy.")
@@ -564,37 +588,76 @@ class Stack:
         self._check_volume_ownership()
         if self._owned_project().keys() != {"mail-link"}:
             raise SetupError("The Docker project changed before activation.")
-        services = ("ponsonby", "mcp", "sign-in")
+        self.check_networks()
+        # Only the reader can create the fresh ingress sockets. Until it starts,
+        # both proxies close requests and cannot pass health checks. Start the
+        # networked services without dependencies and verify their actual
+        # attachments before allowing either socket to become available.
+        self._gateway_services = ("mcp", "sign-in")
         if self.host.event_network:
-            self._event_bridge()
-            services += (_EVENT_SERVICE,)
-        self._activation_requested = True
-        self._installed_compose("up", "--detach", "--no-recreate", "--wait", "--wait-timeout", "90", *services,
-                                timeout=110, error="The installed services did not become healthy.")
-        installed = self._owned_project()
-        if installed.keys() != {"mail-link", *services}:
-            raise SetupError("Could not verify the installed Docker services.")
+            self._gateway_services += (_EVENT_SERVICE,)
+        self._installed_compose("up", "--detach", "--no-deps", "--no-recreate", *self._gateway_services,
+                                timeout=60, error="Could not prepare the network connections.")
+        staged = self._owned_project()
+        if staged.keys() != {"mail-link", *self._gateway_services}:
+            raise SetupError("The Docker project changed while preparing network connections.")
         if self.host.event_network:
             self._check_volume_ownership(require_event=True)
-            self._event_bridge(installed[_EVENT_SERVICE])
+            self._event_bridge(staged[_EVENT_SERVICE])
+
+        # Never let a second compose up implicitly create a missing gateway.
+        self._activation_requested = True
+        try:
+            self._installed_compose("up", "--detach", "--no-deps", "--no-recreate", "--wait",
+                                    "--wait-timeout", "90", "ponsonby", timeout=110,
+                                    error="The installed reader did not become healthy.")
+            self._wait_for_connections(staged)
+            if self.host.event_network:
+                self._check_volume_ownership(require_event=True)
+                self._event_bridge(staged[_EVENT_SERVICE])
+        except (SetupError, KeyboardInterrupt):
+            # Preserve the reader, its private mail link and all durable state.
+            self._stop_connections(set(self._gateway_services))
+            raise
+
+    def _wait_for_connections(self, staged: dict[str, str]) -> None:
+        error = "The installed network services did not become healthy."
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            installed = self._owned_project()
+            if installed.keys() != {"ponsonby", *staged} or not staged.items() <= installed.items():
+                raise SetupError("The network services changed during startup.")
+            # The socket probes can fail while no reader is listening. Allow
+            # the next health checks to observe the newly started reader.
+            states = _docker("container", "inspect", "--format", "{{.State.Health.Status}}",
+                             *staged.values(), error=error, timeout=5).splitlines()
+            if states == [b"healthy"] * len(staged):
+                return
+            time.sleep(1)
+        raise SetupError(error)
+
+    def _stop_connections(self, allowed: set[str]) -> None:
+        # Check the attempt, project and service before stopping exact IDs.
+        error = "Could not establish ownership of the temporary network services."
+        selected = {}
+        for container in _container_ids(f"{_RUN_LABEL}={self._run}"):
+            raw = _docker("container", "inspect", "--format", "{{json .Config.Labels}}", container, error=error)
+            labels = _json_object(raw, error)
+            service = labels.get("com.docker.compose.service")
+            if (labels.get(_RUN_LABEL) != self._run or labels.get(_PROJECT_LABEL) != self.host.project
+                    or not isinstance(service, str) or service not in self._services):
+                raise SetupError(error)
+            if service in allowed:
+                if service in selected:
+                    raise SetupError(error)
+                selected[service] = container
+        if selected:
+            _docker("container", "stop", "--time", "10", *selected.values(), timeout=60,
+                    error="Could not stop the temporary network services.")
 
     def stop_link(self) -> None:
         if self._link_requested and not self._activation_requested:
-            # Select by the random label, verify both Compose labels, then stop only the exact ID.
-            error = "Could not establish private Mailcow link ownership."
-            containers = _container_ids(f"{_RUN_LABEL}={self._run}")
-            if len(containers) > 1:
-                raise SetupError(error)
-            if containers:
-                container = containers[0]
-                raw = _docker("container", "inspect", "--format", "{{json .Config.Labels}}", container, error=error)
-                expected = {_RUN_LABEL: self._run, _PROJECT_LABEL: self.host.project,
-                            "com.docker.compose.service": "mail-link"}
-                labels = _json_object(raw, error)
-                if any(labels.get(key) != value for key, value in expected.items()):
-                    raise SetupError(error)
-                _docker("container", "stop", "--time", "10", container, timeout=20,
-                        error="Could not stop the private Mailcow link.")
+            self._stop_connections({"mail-link", *self._gateway_services})
             self._link_requested = False
             self._prepared = False
 

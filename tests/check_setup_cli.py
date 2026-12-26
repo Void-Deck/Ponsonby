@@ -1,0 +1,822 @@
+"""Black-box tests for ponsonby-setup using disposable Docker observations."""
+
+import argparse
+from contextlib import contextmanager
+import errno
+import fcntl
+from html.parser import HTMLParser
+import http.client
+from http.cookies import SimpleCookie
+import json
+import os
+from pathlib import Path
+import re
+import selectors
+import shlex
+import shutil
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import unittest
+from urllib.parse import urlencode
+
+
+DOCKER_FIXTURE = r'''
+import json
+from pathlib import Path
+import sys
+
+root = Path(__file__).resolve().parent.parent
+state = json.loads((root / "docker.json").read_text())
+args = sys.argv[1:]
+with (root / "docker.calls").open("a") as log:
+    print(json.dumps(args), file=log)
+
+if args == ["version", "--format", "{{.Server.Os}}/{{.Server.Arch}}"]:
+    print(state["platform"])
+elif args == ["info", "--format", "{{.ID}}"]:
+    print(state["machine"])
+elif args[:2] == ["compose", "version"]:
+    print("Docker Compose version v2.32.4")
+elif args == ["network", "ls", "--format", "{{.Name}}"]:
+    print(*state["networks"], sep="\n")
+elif args[:4] == ["network", "inspect", "--format", "{{json .}}"] and len(args) == 5:
+    name = args[4]
+    if name not in state["networks"]:
+        sys.exit("Fixture network does not exist")
+    network = state["networks"][name]
+    replacement = root / f"replace-network-{name}"
+    if replacement.exists():
+        network["Id"] = replacement.read_text()
+        (root / "docker.json").write_text(json.dumps(state))
+        replacement.unlink()
+    print(json.dumps(network))
+elif args[:2] in (["container", "ls"], ["volume", "ls"]) or args[:1] == ["ps"]:
+    project_filter = "label=com.docker.compose.project=setup-fixture"
+    if project_filter in args or f"--filter={project_filter}" in args:
+        kind = "volume" if args[0] == "volume" else "container"
+        if state["occupied"] == kind:
+            print("setup-fixture-old")
+    elif any(arg.startswith(("network=", "--filter=network=")) for arg in args):
+        for arg in args:
+            network = arg.removeprefix("--filter=").removeprefix("network=")
+            if network in state["networks"]:
+                print(*state["networks"][network]["Containers"], sep="\n", end="")
+    elif args[0] != "volume":
+        for container in state["containers"]:
+            print(json.dumps(container))
+else:
+    (root / "unsupported.docker").write_text(json.dumps(args))
+    sys.exit("Docker call outside fixture contract")
+'''
+
+
+def docker_observations():
+    networks = {}
+    for index, name in enumerate((
+        "bridge", "ingress-client", "mailcow-network", "mail-client",
+        "mail-spare", "events-client", "overlay-test",
+    ), start=1):
+        networks[name] = {
+            "Name": name,
+            "Id": f"{index:064x}",
+            "Driver": "overlay" if name == "overlay-test" else "bridge",
+            "Scope": "swarm" if name == "overlay-test" else "local",
+            "Internal": False,
+            "Containers": {},
+            "Labels": {"fixture-private": "PRIVATE-DOCKER-METADATA"},
+        }
+
+    edge = {"Names": "fixture-edge", "Image": "traefik:v3.3", "Networks": "bridge,ingress-client"}
+    mailcow = [
+        {
+            "Names": f"mailcowdockerized-{service}-mailcow-1",
+            "Image": f"mailcow/{service}:fixture",
+            "Networks": "bridge,mailcow-network,mail-client",
+        }
+        for service in ("dovecot", "nginx")
+    ]
+    containers = [edge, *mailcow]
+    for index, container in enumerate(containers, start=1):
+        for name in container["Networks"].split(","):
+            networks[name]["Containers"][f"{index:064x}"] = {"Name": container["Names"]}
+
+    return {
+        "platform": "linux/amd64",
+        "machine": "48900699-6a1b-4abc-8f91-4341cd10ec56",
+        "occupied": "",
+        "networks": networks,
+        "containers": containers,
+    }
+
+
+def first_line(pipe, timeout):
+    deadline = time.monotonic() + timeout
+    content = bytearray()
+    with selectors.DefaultSelector() as selector:
+        selector.register(pipe, selectors.EVENT_READ)
+        while len(content) < 65536:
+            remaining = max(0, deadline - time.monotonic())
+            if not selector.select(remaining):
+                raise AssertionError("No waiting line before deadline")
+            fragment = os.read(pipe.fileno(), 4096)
+            if not fragment:
+                raise AssertionError("The installer exited before reporting waiting")
+            content.extend(fragment)
+            if b"\n" in content:
+                return bytes(content).split(b"\n", maxsplit=1)
+    raise AssertionError("Waiting line exceeds fixture capture limit")
+
+
+def setup_page():
+    connection = http.client.HTTPConnection("127.0.0.1", 8766, timeout=3)
+    try:
+        connection.request("GET", "/")
+        response = connection.getresponse()
+        return response.status, response.read(65536)
+    finally:
+        connection.close()
+
+
+class WizardInstallForm(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.inside_install = False
+        self.token = None
+
+    def handle_starttag(self, tag, attributes):
+        attributes = dict(attributes)
+        if tag == "form":
+            self.inside_install = attributes.get("action") == "/install"
+        if self.inside_install and tag == "input" and attributes.get("name") == "token":
+            self.token = attributes.get("value")
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self.inside_install = False
+
+
+def wizard_request(path, cookies, fields=None):
+    connection = http.client.HTTPConnection("127.0.0.1", 8766, timeout=5)
+    headers = {}
+    if cookies:
+        headers["Cookie"] = "; ".join(f"{name}={cookie.coded_value}" for name, cookie in cookies.items())
+    try:
+        if fields is None:
+            connection.request("GET", path, headers=headers)
+        else:
+            headers.update({
+                "Origin": "http://127.0.0.1:8766",
+                "Referer": "http://127.0.0.1:8766/",
+                "Content-Type": "application/x-www-form-urlencoded",
+            })
+            connection.request("POST", path, urlencode(fields), headers)
+        response = connection.getresponse()
+        for name, value in response.getheaders():
+            if name.lower() == "set-cookie":
+                cookies.load(value)
+        return response.status, response.getheader("Location"), response.read(65536)
+    finally:
+        connection.close()
+
+
+def claim_controlling_terminal():
+    fcntl.ioctl(0, termios.TIOCSCTTY)
+
+
+TERMINAL_CSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
+TERMINAL_SGR = re.compile(rb"\x1b\[([\d;:]*)m")
+SAFE_MAIL_CHOICE = "I still need to check"
+
+
+def terminal_text(content):
+    return TERMINAL_CSI.sub(b"", content).decode("utf-8", errors="replace")
+
+
+def has_setup_question(content):
+    recent_lines = terminal_text(content).split("\n")[-6:]
+    prompt = recent_lines[-1].strip()
+    if not re.search(r"(?:[?:>]|\[[^\[\]]+\])$", prompt):
+        return False
+
+    # Plain prompts may put the field label and example above the input marker.
+    label = " ".join(recent_lines)
+    return re.search(
+        r"\b(?:hostname|host name|domain|dns|mcp|issuer|mailcow|docker host|"
+        r"installation|directory|project|network|local|remote)\b"
+        r"|\b(?:[a-z0-9][a-z0-9-]*\.)+[a-z][a-z0-9-]*\b",
+        label,
+        flags=re.IGNORECASE,
+    ) is not None
+
+
+def read_terminal(terminal, *, ready=None, expected=None, timeout=10):
+    deadline = time.monotonic() + timeout
+    content = bytearray()
+    with selectors.DefaultSelector() as selector:
+        selector.register(terminal, selectors.EVENT_READ)
+        while time.monotonic() < deadline and len(content) < 131072:
+            remaining = deadline - time.monotonic()
+            # Finish reading the redraw before sending the next key.
+            frame_ready = ready is not None and ready(bytes(content))
+            if not selector.select(min(remaining, 0.08) if frame_ready else remaining):
+                if frame_ready:
+                    return bytes(content)
+                break
+            try:
+                fragment = os.read(terminal, 4096)
+            except OSError as error:
+                if error.errno != errno.EIO:  # Linux signals a closed PTY this way.
+                    raise
+                fragment = b""
+            if not fragment:
+                if ready is None:
+                    return bytes(content)
+                break
+            content.extend(fragment)
+    if expected is None:
+        return bytes(content)
+    raise AssertionError(f"Terminal did not show {expected}")
+
+
+def has_terminal_color(content):
+    foreground_or_background = set(range(30, 39)) | set(range(40, 49))
+    foreground_or_background |= set(range(90, 98)) | set(range(100, 108))
+    for match in TERMINAL_SGR.finditer(content):
+        for parameter in match[1].split(b";"):
+            code = parameter.split(b":", maxsplit=1)[0]
+            if code and int(code) in foreground_or_background:
+                return True
+    return False
+
+
+def rendered_safe_mail_choice(content):
+    # Preserve text markers and non-color styling for the choice, independent of cursor moves.
+    without_cursor_controls = TERMINAL_CSI.sub(
+        lambda match: match[0] if match[0].endswith(b"m") else b"", content,
+    )
+    for line in reversed(without_cursor_controls.splitlines()):
+        if SAFE_MAIL_CHOICE in terminal_text(line):
+            return line.strip()
+    return None
+
+
+class SetupCLI(unittest.TestCase):
+    def setUp(self):
+        workspace = tempfile.TemporaryDirectory(prefix="ponsonby-setup-")
+        self.addCleanup(workspace.cleanup)
+        self.root = Path(workspace.name).resolve()
+        tools = self.root / "bin"
+        tools.mkdir()
+        for name, executable in (
+            ("python3", sys.executable), ("openssl", shutil.which("openssl")),
+        ):
+            if executable is None:
+                self.fail(f"Install the CLI prerequisite {name} before running this suite")
+            (tools / name).symlink_to(executable)
+        docker = tools / "docker"
+        docker.write_text("#!/usr/bin/env python3\n" + DOCKER_FIXTURE, encoding="utf-8")
+        docker.chmod(0o755)
+        home = self.root / "home"
+        home.mkdir(mode=0o700)
+        self.env = {
+            "HOME": str(home),
+            "PATH": str(tools),
+            "LANG": "C",
+            "TERM": "dumb",
+        }
+        self.observations = docker_observations()
+        self.save_docker_observations()
+        self.installation = self.root / "install"
+        self.private = self.root / "private"
+        self.private.mkdir(mode=0o700)
+        self.code = self.private / "setup-code"
+        self.config = {
+            "location": "local",
+            "directory": str(self.installation),
+            "project": "setup-fixture",
+            "mcp": "mcp.example.invalid",
+            "issuer": "login.example.invalid",
+            "proxyNetwork": "ingress-client",
+            "mailNetwork": "mail-client",
+            "relayChecked": True,
+        }
+
+    def save_docker_observations(self):
+        (self.root / "docker.json").write_text(json.dumps(self.observations), encoding="utf-8")
+
+    def assert_docker_calls_read_only(self):
+        unsupported = self.root / "unsupported.docker"
+        self.assertFalse(unsupported.exists(), "The CLI made an undocumented Docker call")
+        log = self.root / "docker.calls"
+        for line in log.read_text(encoding="utf-8").splitlines() if log.exists() else []:
+            args = json.loads(line)
+            self.assertTrue(
+                args[:1] in (["version"], ["info"], ["ps"])
+                or args[:2] in (
+                    ["compose", "version"], ["network", "ls"], ["network", "inspect"],
+                    ["container", "ls"], ["volume", "ls"],
+                ),
+                "The CLI attempted a Docker mutation",
+            )
+
+    def command(self, *args, input=None):
+        result = subprocess.run(
+            [BINARY, *args], input=b"" if input is None else input.encode(),
+            capture_output=True, env=self.env, cwd=self.root, timeout=15,
+        )
+        self.assert_docker_calls_read_only()
+        return result
+
+    def machine_response(self, result, *, error=False):
+        if error:
+            self.assertNotEqual(result.returncode, 0, "Expected a structured refusal")
+        else:
+            self.assertEqual(result.returncode, 0, "Expected the CLI command to succeed")
+        response = json.loads(result.stdout)
+        self.assertIsInstance(response, dict)
+        if error:
+            self.assertEqual(response.get("status"), "error")
+        return response
+
+    def plan(self, config=None):
+        result = self.command("plan", "--config", "-", input=json.dumps(config or self.config))
+        response = self.machine_response(result)
+        self.assertEqual(response.get("status"), "ready")
+        self.assertRegex(response["approval"], r"^[a-f0-9]{64}$")
+        self.assertFalse(self.installation.exists(), "Planning created the installation")
+        self.assertFalse(self.code.exists(), "Planning wrote a one-time code")
+        return response
+
+    def apply_args(self, approval, code=None):
+        config_file = self.root / "setup.json"
+        config_file.write_text(json.dumps(self.config), encoding="utf-8")
+        return [
+            "apply", "--config", str(config_file), "--approve", approval,
+            "--code-file", str(self.code if code is None else code),
+        ]
+
+    @contextmanager
+    def start_apply(self, approval, code=None):
+        with subprocess.Popen(
+            [BINARY, *self.apply_args(approval, code)], env=self.env, cwd=self.root,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True,
+        ) as process:
+            try:
+                yield process
+            finally:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait(timeout=5)
+
+    def test_help_and_noninteractive_default(self):
+        help_result = self.command("--help")
+        self.assertEqual(help_result.returncode, 0)
+        for command in (b"inspect", b"plan", b"apply"):
+            self.assertIn(command, help_result.stdout + help_result.stderr)
+        default_result = self.command()
+        self.assertNotEqual(default_result.returncode, 0)
+        self.assertTrue((default_result.stdout + default_result.stderr).strip())
+
+    def test_inspect_suggests_only_unambiguous_local_settings(self):
+        result = self.command("inspect")
+        response = self.machine_response(result)
+        config = response["config"]
+        self.assertEqual(config["project"], "ponsonby")
+        self.assertEqual(config["entrypoint"], "websecure")
+        directory = Path(config["directory"])
+        self.assertTrue(directory.is_relative_to(self.root / "home") or directory == Path("/opt/ponsonby"))
+        self.assertEqual(config["location"], "local")
+        self.assertEqual(config["imaps"], "dovecot-mailcow")
+        self.assertEqual(config["https"], "nginx-mailcow")
+        self.assertEqual(config["proxyNetwork"], "ingress-client")
+        self.assertEqual(config["mailNetwork"], "mail-client")
+        self.assertIsNot(config.get("relayChecked"), True)
+        self.assertIsNot(config.get("eventsChecked"), True)
+        for field in ("mcp", "issuer"):
+            self.assertFalse(config.get(field))
+            self.assertIn(field, response["missing"])
+        self.assertFalse(config.get("ssh"))
+        self.assertIn("mail-client", response["networks"])
+        self.assertNotIn("overlay-test", response["networks"])
+        self.assertNotIn(b"PRIVATE-DOCKER-METADATA", result.stdout + result.stderr)
+
+        for container in self.observations["containers"][1:]:
+            container["Networks"] += ",mail-spare"
+        self.observations["networks"]["mail-spare"]["Containers"] = (
+            self.observations["networks"]["mail-client"]["Containers"].copy()
+        )
+        self.save_docker_observations()
+        ambiguous = self.machine_response(self.command("inspect"))
+        self.assertFalse(ambiguous["config"].get("mailNetwork"))
+        self.assertIn("mailNetwork", ambiguous["missing"])
+
+        for container in self.observations["containers"][1:]:
+            container["Networks"] = "bridge,mailcow-network"
+        for name in ("mail-client", "mail-spare"):
+            self.observations["networks"][name]["Containers"] = {}
+        self.save_docker_observations()
+        unsafe = self.machine_response(self.command("inspect"))
+        self.assertFalse(unsafe["config"].get("mailNetwork"))
+
+    def test_inspect_refuses_unsupported_host(self):
+        self.observations["platform"] = "linux/arm64"
+        self.save_docker_observations()
+        self.machine_response(self.command("inspect"), error=True)
+
+    def test_plan_resolves_defaults_and_preserves_operator_choices(self):
+        config = dict(self.config, mailNetwork="mail-spare")
+        response = self.plan(config)
+        resolved = response["config"]
+        self.assertEqual(resolved["imaps"], "dovecot-mailcow")
+        self.assertEqual(resolved["https"], "nginx-mailcow")
+        self.assertEqual(resolved["entrypoint"], "websecure")
+        self.assertEqual(resolved["mailNetwork"], "mail-spare")
+        from_file = self.root / "ordered.json"
+        from_file.write_text(json.dumps(dict(reversed(list(config.items())))), encoding="utf-8")
+        reordered = self.machine_response(self.command("plan", "--config", str(from_file)))
+        self.assertEqual(reordered["approval"], response["approval"])
+
+        remote = dict(
+            config, location="remote", imaps="imap.example.invalid", https="webmail.example.invalid",
+            eventNetwork="events-client", eventsChecked=True,
+        )
+        self.assertEqual(self.plan(remote)["config"]["eventNetwork"], "events-client")
+
+    def test_plan_rejects_invalid_config_without_echoing_it(self):
+        cases = {
+            "unknown field": {"unknown": "PRIVATE-FIXTURE-VALUE"},
+            "wrong type": {"relayChecked": "PRIVATE-FIXTURE-VALUE"},
+            "relay not confirmed": {"relayChecked": False},
+            "untrusted SSH destination": {"ssh": "-oProxyCommand=PRIVATE-FIXTURE-VALUE"},
+            "same public names": {"mcp": self.config["issuer"]},
+            "remote aliases": {"location": "remote", "imaps": "alias", "https": "alias"},
+            "remote hosts omitted": {"location": "remote"},
+            "overlapping networks": {"mailNetwork": self.config["proxyNetwork"]},
+            "nonbridge network": {"mailNetwork": "overlay-test"},
+            "notification isolation not confirmed": {"eventNetwork": "events-client"},
+            "notification bridge overlaps": {"eventNetwork": "mail-client", "eventsChecked": True},
+        }
+        for label, changes in cases.items():
+            with self.subTest(case=label):
+                given = json.dumps(dict(self.config, **changes))
+                rejected = self.command("plan", "--config", "-", input=given)
+                self.machine_response(rejected, error=True)
+                self.assertNotIn(b"PRIVATE-FIXTURE-VALUE", rejected.stdout + rejected.stderr)
+        duplicate = json.dumps(self.config)[:-1] + ', "relayChecked": true}'
+        self.machine_response(self.command("plan", "--config", "-", input=duplicate), error=True)
+
+        self.observations["networks"]["events-client"]["Containers"] = {
+            "f" * 64: {"Name": "foreign-container"}
+        }
+        self.save_docker_observations()
+        occupied_event = dict(self.config, eventNetwork="events-client", eventsChecked=True)
+        self.machine_response(
+            self.command("plan", "--config", "-", input=json.dumps(occupied_event)), error=True,
+        )
+        self.assertFalse(self.installation.exists())
+
+    def test_plan_rejects_public_dns_names_with_no_letter_in_the_last_label(self):
+        for field in ("mcp", "issuer"):
+            for final_label in ("123456", "123-456"):
+                with self.subTest(field=field, final_label=final_label):
+                    hostname = f"service.example.{final_label}"
+                    config = dict(self.config, **{field: hostname})
+                    refused = self.command("plan", "--config", "-", input=json.dumps(config))
+                    self.machine_response(refused, error=True)
+                    self.assertNotIn(hostname.encode(), refused.stdout + refused.stderr)
+        self.assertFalse(self.installation.exists())
+
+    def test_plan_rejects_existing_installation_or_compose_project(self):
+        for kind in ("container", "volume"):
+            with self.subTest(kind=kind):
+                self.observations["occupied"] = kind
+                self.save_docker_observations()
+                self.machine_response(
+                    self.command("plan", "--config", "-", input=json.dumps(self.config)), error=True,
+                )
+        self.observations["occupied"] = ""
+        self.save_docker_observations()
+        self.installation.mkdir()
+        marker = self.installation / "keep"
+        marker.write_text("existing state", encoding="utf-8")
+        self.machine_response(
+            self.command("plan", "--config", "-", input=json.dumps(self.config)), error=True,
+        )
+        self.assertEqual(marker.read_text(encoding="utf-8"), "existing state")
+
+    def test_apply_refuses_plan_after_settings_network_or_machine_change(self):
+        approval = self.plan()["approval"]
+        original_network = self.observations["networks"]["mail-client"]["Id"]
+        original_machine = self.observations["machine"]
+        original_mcp = self.config["mcp"]
+        for changed in ("settings", "network", "machine"):
+            with self.subTest(changed=changed):
+                self.config["mcp"] = "changed.example.invalid" if changed == "settings" else original_mcp
+                self.observations["networks"]["mail-client"]["Id"] = (
+                    "f" * 64 if changed == "network" else original_network
+                )
+                self.observations["machine"] = (
+                    "3da7e8de-6c67-445f-81b9-a58ed5590287" if changed == "machine" else original_machine
+                )
+                self.save_docker_observations()
+                self.assertNotEqual(self.plan()["approval"], approval)
+                refused = self.command(*self.apply_args(approval))
+                self.machine_response(refused, error=True)
+                self.assertFalse(self.code.exists())
+                self.assertFalse(self.installation.exists())
+
+    def test_apply_refuses_a_network_id_changed_on_preflight_inspection(self):
+        approval = self.plan()["approval"]
+        # The fake daemon replaces the bridge at the next inspect, inside apply.
+        replacement = self.root / "replace-network-mail-client"
+        replacement.write_text("f" * 64, encoding="utf-8")
+
+        refused = self.command(*self.apply_args(approval))
+
+        self.assertFalse(replacement.exists(), "Apply did not inspect the selected bridge")
+        self.machine_response(refused, error=True)
+        self.assertFalse(self.code.exists())
+        self.assertFalse(self.installation.exists())
+
+    def test_apply_refuses_unsafe_code_paths_without_overwriting(self):
+        approval = self.plan()["approval"]
+        existing = self.private / "existing"
+        existing.write_text("keep", encoding="utf-8")
+        link = self.private / "link"
+        link.symlink_to(self.code)
+        open_directory = self.root / "shared"
+        open_directory.mkdir()
+        open_directory.chmod(0o755)
+        for unsafe_path in (existing, link, open_directory / "code", Path("relative")):
+            with self.subTest(path=unsafe_path.name):
+                self.machine_response(self.command(*self.apply_args(approval, unsafe_path)), error=True)
+                self.assertFalse(self.code.exists())
+        self.assertEqual(existing.read_text(encoding="utf-8"), "keep")
+        self.assertTrue(link.is_symlink())
+        self.assertFalse((open_directory / "code").exists())
+        self.assertFalse((self.root / "relative").exists())
+        self.assertFalse(self.installation.exists())
+
+    def test_apply_opens_loopback_with_private_code_and_cancels(self):
+        self.config["ssh"] = "operator@relay.example.invalid"
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signum=signum), self.start_apply(self.plan()["approval"]) as process:
+                waiting_line, buffered = first_line(process.stdout, 15)
+                waiting = json.loads(waiting_line)
+                self.assertEqual(waiting["status"], "waiting")
+                self.assertEqual(waiting["url"], "http://127.0.0.1:8766/")
+                command = shlex.split(waiting["forward"])
+                self.assertEqual(command[0], "ssh")
+                self.assertIn("-N", command)
+                self.assertIn("operator@relay.example.invalid", command)
+                self.assertIn("127.0.0.1:8766:127.0.0.1:8766", command)
+                self.assertTrue(stat.S_ISREG(self.code.lstat().st_mode))
+                self.assertEqual(stat.S_IMODE(self.code.stat().st_mode), 0o600)
+                self.assertEqual(self.code.stat().st_uid, os.geteuid())
+                one_time_code = self.code.read_bytes().strip()
+                self.assertTrue(one_time_code, "Waiting requires a one-time code")
+                status, page = setup_page()
+                self.assertEqual(status, 200)
+                self.assertTrue(page, "The setup page returned an empty response")
+                self.assertIsNone(process.poll(), "The installer stopped while awaiting the operator")
+                self.assertFalse(self.installation.exists())
+                process.send_signal(signum)
+                stdout, stderr = process.communicate(timeout=8)
+                self.assertNotEqual(process.returncode, 0)
+                self.assertFalse(self.code.exists())
+                for line in (buffered + stdout).splitlines():
+                    self.assertIsInstance(json.loads(line), dict)
+                for observed in (waiting_line, buffered + stdout, stderr, page, self.docker_log()):
+                    self.assertFalse(one_time_code in observed, "The one-time code escaped its private file")
+                self.assert_docker_calls_read_only()
+                self.assertFalse(self.installation.exists())
+                with self.assertRaises(ConnectionRefusedError):
+                    socket.create_connection(("127.0.0.1", 8766), timeout=2)
+
+    def test_wizard_refuses_a_selected_bridge_replaced_after_waiting(self):
+        approval = self.plan()["approval"]
+        cookies = SimpleCookie()
+        with self.start_apply(approval) as process:
+            waiting_line, buffered = first_line(process.stdout, 15)
+            self.assertEqual(json.loads(waiting_line)["status"], "waiting")
+
+            status, _, _ = wizard_request("/", cookies)
+            self.assertEqual(status, 200)
+            status, location, unlocked = wizard_request(
+                "/unlock", cookies, {"code": self.code.read_text(encoding="utf-8").strip()},
+            )
+            if status == 303 and location == "/":
+                status, _, unlocked = wizard_request("/", cookies)
+            self.assertEqual(status, 200)
+            form = WizardInstallForm()
+            form.feed(unlocked.decode("utf-8"))
+            self.assertTrue(form.token, "Unlock did not expose an install form token")
+
+            self.observations["networks"]["mail-client"]["Id"] = "f" * 64
+            self.save_docker_observations()
+            log_before_submit = self.docker_log()
+            try:
+                wizard_request("/install", cookies, {
+                    "token": form.token,
+                    "mailcow": "mailcow.localhost",
+                    "client_id": "fixtureclient1234",
+                    "client_secret": "fictional-local-fixture-secret",
+                    "redirect": f"https://{self.config['issuer']}/callback",
+                    "saved": "on",
+                })
+            except http.client.RemoteDisconnected:
+                pass  # The launcher can close the browser socket while reporting its error.
+
+            stdout, _ = process.communicate(timeout=8)
+            self.assertNotEqual(process.returncode, 0)
+            messages = [json.loads(line) for line in (buffered + stdout).splitlines()]
+            self.assertTrue(messages, "Install did not report a terminal outcome")
+            self.assertEqual(messages[-1]["status"], "error")
+            inspected = [
+                json.loads(line) for line in self.docker_log()[len(log_before_submit):].splitlines()
+            ]
+            self.assertIn(["network", "inspect", "--format", "{{json .}}", "mail-client"], inspected)
+            self.assert_docker_calls_read_only()
+            self.assertFalse(self.installation.exists())
+            self.assertFalse(self.code.exists())
+
+    def test_apply_refuses_a_second_session_on_the_active_setup_port(self):
+        approval = self.plan()["approval"]
+        contender_code = self.private / "contender-code"
+        with self.start_apply(approval) as first:
+            waiting_line, _ = first_line(first.stdout, 15)
+            self.assertEqual(json.loads(waiting_line)["status"], "waiting")
+            self.assertEqual(setup_page()[0], 200)
+            live_file = self.code.stat()
+            live_code = self.code.read_bytes()
+            self.assertTrue(live_code.strip(), "The active session did not write a code")
+
+            # A different valid code path ensures the refusal is about the listener.
+            with self.start_apply(approval, contender_code) as second:
+                stdout, stderr = second.communicate(timeout=8)
+                self.assertNotEqual(second.returncode, 0)
+                self.assertEqual(json.loads(stdout)["status"], "error")
+                self.assertFalse(live_code.strip() in stdout + stderr, "The active code was exposed")
+            self.assertFalse(contender_code.exists())
+            self.assertEqual(self.code.stat().st_ino, live_file.st_ino)
+            self.assertTrue(self.code.read_bytes() == live_code, "The active code was replaced")
+            self.assertIsNone(first.poll(), "The second apply interrupted the active session")
+            self.assertEqual(setup_page()[0], 200)
+            self.assertFalse(self.installation.exists())
+            self.assert_docker_calls_read_only()
+
+            first.send_signal(signal.SIGINT)
+            self.assertNotEqual(first.wait(timeout=8), 0)
+            self.assertFalse(self.code.exists())
+
+    @contextmanager
+    def start_interactive(self, *args, columns=80, rows=24, no_color=False):
+        terminal, child_terminal = os.openpty()
+        try:
+            size = struct.pack("HHHH", rows, columns, 0, 0)
+            fcntl.ioctl(child_terminal, termios.TIOCSWINSZ, size)
+            env = self.env | {"LANG": "en_US.UTF-8", "TERM": "xterm-256color"}
+            if no_color:
+                env["NO_COLOR"] = "1"
+            with subprocess.Popen(
+                [BINARY, *args], env=env, cwd=self.root,
+                stdin=child_terminal, stdout=child_terminal, stderr=child_terminal,
+                start_new_session=True, preexec_fn=claim_controlling_terminal,
+            ) as process:
+                os.close(child_terminal)
+                child_terminal = None
+                try:
+                    yield terminal, process
+                finally:
+                    if process.poll() is None:
+                        os.killpg(process.pid, signal.SIGKILL)
+                        process.wait(timeout=5)
+        finally:
+            if child_terminal is not None:
+                os.close(child_terminal)
+            os.close(terminal)
+
+    def assert_setup_not_started(self):
+        self.assertFalse(self.installation.exists())
+        self.assertFalse((self.root / "home" / "ponsonby").exists())
+        self.assertEqual(list(self.private.iterdir()), [])
+        self.assert_docker_calls_read_only()
+        with self.assertRaises(ConnectionRefusedError):
+            socket.create_connection(("127.0.0.1", 8766), timeout=2)
+
+    def test_guided_setup_at_ssh_terminal_size(self):
+        for no_color in (False, True):
+            with (
+                self.subTest(no_color=no_color),
+                self.start_interactive(no_color=no_color) as (terminal, process),
+            ):
+                first = read_terminal(
+                    terminal, ready=lambda content: "Ponsonby name" in terminal_text(content),
+                    expected="the Ponsonby name field",
+                )
+                screen = " ".join(terminal_text(first).split())
+                self.assertRegex(screen, r"(?i)\bPonsonby\s+setup\b")
+                self.assertRegex(screen, r"(?i)\b(?:(?:step|stage)\s+\d+|\d+\s*(?:of|/)\s*\d+)\b")
+                self.assertRegex(screen, r"(?i)\b(?:dns|host ?name|domain)\b")
+                self.assertRegex(screen, r"(?i)\b(?:assistant|mcp)\b")
+                self.assertRegex(
+                    screen, r"(?i)\b(?:press\s+enter|enter\b.{0,20}\b(?:continue|next|submit))\b",
+                )
+
+                os.write(terminal, self.config["mcp"].encode() + b"\r")
+                sign_in = read_terminal(
+                    terminal, ready=lambda content: "Sign-in name" in terminal_text(content),
+                    expected="the Sign-in name field after Enter",
+                )
+                os.write(terminal, self.config["issuer"].encode() + b"\r")
+                safety = read_terminal(
+                    terminal, ready=lambda content: all(
+                        label in terminal_text(content) for label in (
+                            SAFE_MAIL_CHOICE, self.config["proxyNetwork"], self.config["mailNetwork"],
+                        )
+                    ),
+                    expected="the mail safety choice and detected networks after Enter",
+                )
+                self.assertRegex(terminal_text(safety), r"(?i)\bmail\s+safety\b")
+                selection = b""
+                if no_color:
+                    initial_choice = rendered_safe_mail_choice(safety)
+
+                    def choice_appearance_changed(content):
+                        current_choice = rendered_safe_mail_choice(content)
+                        return current_choice is not None and current_choice != initial_choice
+
+                    # Either arrow can be blocked when the initial choice is at a list boundary.
+                    os.write(terminal, b"\x1b[B")
+                    selection = read_terminal(terminal, ready=choice_appearance_changed, timeout=1)
+                    if not choice_appearance_changed(selection):
+                        os.write(terminal, b"\x1b[A")
+                        selection += read_terminal(
+                            terminal, ready=choice_appearance_changed,
+                            expected="a visible change in the mail safety choice after an arrow key",
+                        )
+
+                self.assertIsNone(process.poll(), "The wizard exited before cancellation")
+                self.assert_setup_not_started()
+                os.write(terminal, b"\x03")
+                cancelled = read_terminal(terminal, expected="the terminal to close after Ctrl+C")
+                process.wait(timeout=5)
+                if no_color:
+                    self.assertFalse(
+                        has_terminal_color(first + sign_in + safety + selection + cancelled),
+                        "NO_COLOR allowed ANSI foreground or background color",
+                    )
+                self.assert_setup_not_started()
+
+    def assert_plain_prompt_and_cancellation(self, *args, columns, rows=24):
+        with self.start_interactive(*args, columns=columns, rows=rows) as (terminal, process):
+            prompt = read_terminal(
+                terminal, ready=has_setup_question, expected="a setup field and plain input prompt",
+            )
+            self.assertEqual(TERMINAL_CSI.sub(b"", prompt), TERMINAL_SGR.sub(b"", prompt))
+            self.assertIsNone(process.poll(), "The wizard exited before taking an answer")
+            self.assert_setup_not_started()
+            os.write(terminal, b"\x03")
+            process.wait(timeout=5)
+            self.assert_setup_not_started()
+
+    def test_plain_prompts_with_flag_or_narrow_terminal(self):
+        for args, columns in ((["--plain"], 80), ([], 32)):
+            with self.subTest(args=args, columns=columns):
+                self.assert_plain_prompt_and_cancellation(*args, columns=columns)
+
+    def test_long_offered_network_uses_plain_prompts_in_compact_terminal(self):
+        old_name = self.config["mailNetwork"]
+        long_name = "mail-client-".ljust(128, "a")
+        networks = self.observations["networks"]
+        networks[long_name] = networks.pop(old_name)
+        networks[long_name]["Name"] = long_name
+        for container in self.observations["containers"]:
+            container["Networks"] = ",".join(
+                long_name if name == old_name else name for name in container["Networks"].split(",")
+            )
+        self.save_docker_observations()
+
+        detected = self.machine_response(self.command("inspect"))
+        self.assertEqual(detected["config"]["mailNetwork"], long_name)
+        self.assertGreaterEqual(len(detected["networks"]), 3)
+        self.assert_plain_prompt_and_cancellation(columns=36, rows=14)
+
+    def docker_log(self):
+        return (self.root / "docker.calls").read_bytes()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    binary = parser.parse_args().binary.resolve(strict=True)
+    BINARY = str(binary)
+    unittest.main(argv=[sys.argv[0]], verbosity=2)
