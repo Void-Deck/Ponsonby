@@ -50,16 +50,17 @@ impl Mailbox {
         }
     }
 
-    fn fields(self, review: &Review) -> Vec<(&'static str, &str)> {
-        match self {
-            Self::Enrolled => {
-                let mut fields = allow_fields(review, LISTING_AND_BODY, None);
-                fields.push(("inboxChoices", "explicit"));
-                fields.push(("inboxReadState", "on"));
-                fields
-            }
-            Self::Added => allow_fields(review, LISTING_AND_BODY, Some(BOB.password)),
+    fn fields<'a>(
+        self,
+        review: &'a Review,
+        password: Option<&'static str>,
+    ) -> Vec<(&'static str, &'a str)> {
+        let mut fields = allow_fields(review, LISTING_AND_BODY, password);
+        if matches!(self, Self::Enrolled) {
+            fields.push(("inboxChoices", "explicit"));
+            fields.push(("inboxReadState", "on"));
         }
+        fields
     }
 }
 
@@ -74,7 +75,7 @@ async fn journey_interactive_renewal_keeps_migrated_and_added_mailboxes_isolated
             let holder = exchange_renewable(&fixture, &holder_review, &holder_code).await;
 
             let duplicate = interactive_review(&fixture, Mailbox::Added, 124, false).await;
-            let mut fields = Mailbox::Added.fields(&duplicate);
+            let mut fields = Mailbox::Added.fields(&duplicate, Some(BOB.password));
             fields.extend([("renew", "on"), ("renew", "on")]);
             let denied = with_optional_imap(
                 &fixture,
@@ -207,7 +208,7 @@ async fn journey_interactive_renewal_is_opt_in_and_idle_sessions_expire_from_con
                 (136, &["on", "off"][..]),
             ] {
                 let review = interactive_review(&fixture, Mailbox::Enrolled, proof, true).await;
-                let mut fields = Mailbox::Enrolled.fields(&review);
+                let mut fields = Mailbox::Enrolled.fields(&review, None);
                 fields.extend(values.iter().map(|value| ("renew", *value)));
                 assert_no_code(&post_review(fixture.issuer, &review.cookie, &fields).await);
                 fixture.assert_no_imap();
@@ -219,7 +220,8 @@ async fn journey_interactive_renewal_is_opt_in_and_idle_sessions_expire_from_con
                 (Mailbox::Added, 138, LISTING_AND_BODY),
             ] {
                 let review = interactive_review(&fixture, mailbox, proof, true).await;
-                let code = approve(&fixture, mailbox, &review, false).await;
+                let fields = mailbox.fields(&review, None);
+                let code = approve_fields(&fixture, mailbox.account(), &review, &fields).await;
                 let reply = exchange(fixture.issuer, &code, &review.verifier).await;
                 let (bearer, _) = interactive_access(&reply);
                 assert!(reply.json().get("refresh_token").is_none());
@@ -325,26 +327,33 @@ async fn approve(
     review: &Review,
     renew: bool,
 ) -> String {
-    let mut fields = mailbox.fields(review);
+    let password = match mailbox {
+        Mailbox::Enrolled => None,
+        Mailbox::Added => Some(BOB.password),
+    };
+    let mut fields = mailbox.fields(review, password);
     if renew {
         fields.push(("renew", "on"));
     }
-    let post = post_review(fixture.issuer, &review.cookie, &fields);
-    let reply = match mailbox {
-        Mailbox::Enrolled => post.await,
-        Mailbox::Added => {
-            with_imap(
-                fixture,
-                BOB,
-                Exchange::Credential {
-                    password: BOB.password,
-                    accepted: true,
-                },
-                post,
-            )
-            .await
-        }
-    };
+    approve_fields(fixture, mailbox.account(), review, &fields).await
+}
+
+async fn approve_fields(
+    fixture: &BrowserFixture,
+    account: Account,
+    review: &Review,
+    fields: &[(&str, &str)],
+) -> String {
+    let reply = with_imap(
+        fixture,
+        account,
+        Exchange::Credential {
+            password: account.password,
+            accepted: true,
+        },
+        post_review(fixture.issuer, &review.cookie, fields),
+    )
+    .await;
     assert_private_cache(&reply);
     let location = redirect(&reply);
     assert!(!location.query_pairs().any(|(name, _)| name == "error"));

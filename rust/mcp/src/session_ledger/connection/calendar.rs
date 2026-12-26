@@ -2,7 +2,10 @@
 
 //! Bind the live combined-calendar observation to an authenticated holder review.
 
-use super::{Connection, LedgerUnavailable, MailLedger, Offer, RecordedReview, Review, nonce};
+use super::{
+    Connection, LedgerUnavailable, MailLedger, Offer, OriginalReviewRestart, RecordedReview,
+    Review, nonce,
+};
 use crate::{
     authorization::{
         canonical_scope,
@@ -20,7 +23,6 @@ use crate::{
     },
 };
 use rusqlite::{Transaction, params};
-use serde_json::json;
 
 pub(crate) struct CombinedCalendar<'a> {
     pub(crate) claim: &'a CalendarClaim,
@@ -332,7 +334,7 @@ impl Connection<'_> {
             {
                 return Ok(None);
             }
-            self.rotate_picker_review(
+            self.rotate_mail_review(
                 db,
                 proof,
                 &request,
@@ -425,9 +427,10 @@ impl Connection<'_> {
                 }
                 next.offer
                     .review_selection(&choices, selected.map(|(_, id)| id.as_str()));
+                next.offer.prepared_password = offer.prepared_password;
                 next.show_edits(&edits.folders, edits.read_state);
                 next.inbox = edits.inbox.unwrap_or_default();
-                let Some(cookie) = self.rotate_picker_review(
+                let Some(cookie) = self.rotate_mail_review(
                     db,
                     proof,
                     &request,
@@ -442,6 +445,7 @@ impl Connection<'_> {
                 else {
                     return Ok(None);
                 };
+                next.offer.prepared_password = None;
                 let next_proof = BrowserProof {
                     state: proof.state,
                     token: &cookie,
@@ -472,6 +476,15 @@ impl Connection<'_> {
         if !self.requires_calendar_review {
             return Ok(None);
         }
+        self.current_review(db, proof, now)
+    }
+
+    fn current_review(
+        &self,
+        db: &Transaction<'_>,
+        proof: &BrowserProof<'_>,
+        now: i64,
+    ) -> Result<Option<(RecordedReview, i64, BrowserMail)>, LedgerUnavailable> {
         let state = self.state(proof.state)?;
         let Some(mut record) = self.review_record(db, proof, &state, now)? else {
             return Ok(None);
@@ -485,7 +498,7 @@ impl Connection<'_> {
         };
         if !self.matches(&review.request)
             || review.request.revision != self.revision
-            || !offer.has_calendar_picker()
+            || offer.has_calendar_picker() != self.requires_calendar_review
         {
             return Ok(None);
         }
@@ -499,8 +512,151 @@ impl Connection<'_> {
         Ok(Some((review, record.expires_at, *mail)))
     }
 
+    /// Reuse the original OAuth request for provider discovery on a fresh
+    /// spent-login proof. Only the existing review's deadline is available.
+    pub(crate) fn restart_original_review(
+        &self,
+        proof: &BrowserProof<'_>,
+    ) -> Result<Option<(Offer, String, i64)>, LedgerUnavailable> {
+        if !self.ledger.is_migrated() {
+            return Ok(None);
+        }
+        self.ledger.file.write_request(&self.ledger.holder, |db| {
+            let now = self.clock()?;
+            let Some((record, expires, mail)) = self.current_review(db, proof, now)? else {
+                return Ok(None);
+            };
+            let cookie = nonce()?;
+            let browser_hash = sha256_hex(cookie.as_bytes())?;
+            let current = mail.probe(db, now, self.revision, |_| false)?;
+            let mut request = record.request;
+            request.restart = Some(OriginalReviewRestart {
+                browser_hash: browser_hash.clone(),
+                mail_version: current.review_version,
+            });
+            if expires <= self.clock()? {
+                return Ok(None);
+            }
+            let changed = db.execute(
+                "UPDATE browser_authorization SET browser_hash=?, request=NULL
+                 WHERE state_hash=? AND browser_hash=? AND request IS NOT NULL AND expires_at=?
+                   AND account_review IS NULL",
+                params![
+                    browser_hash,
+                    self.state(proof.state)?,
+                    self.cookie(proof.token)?,
+                    expires,
+                ],
+            )?;
+            Ok((changed == 1).then_some((request, cookie, expires)))
+        })
+    }
+
+    pub(crate) fn prepared_original_password(
+        &self,
+        proof: &BrowserProof<'_>,
+    ) -> Result<Option<String>, LedgerUnavailable> {
+        if !self.ledger.is_migrated() {
+            return Ok(None);
+        }
+        self.ledger.file.read(&self.ledger.holder, |db| {
+            let now = self.clock()?;
+            Ok(self
+                .current_review(db, proof, now)?
+                .and_then(|(record, _, _)| record.mail?.prepared_password))
+        })
+    }
+
+    /// Redisplay the authenticated offer after a rejected login. Provider
+    /// evidence is still required when the fresh proof is submitted.
+    pub(crate) fn retry_original_review(
+        &self,
+        proof: &BrowserProof<'_>,
+    ) -> Result<Option<Review>, LedgerUnavailable> {
+        if !self.ledger.is_migrated() {
+            return Ok(None);
+        }
+        self.ledger.file.write_request(&self.ledger.holder, |db| {
+            let now = self.clock()?;
+            let Some((record, expires, mail)) = self.current_review(db, proof, now)? else {
+                return Ok(None);
+            };
+            let RecordedReview {
+                request,
+                draft,
+                stock,
+                mail: Some(mut offer),
+            } = record
+            else {
+                return Ok(None);
+            };
+            if let Some(draft) = &draft
+                && !self.draft_review_is_current(draft)?
+            {
+                return Ok(None);
+            }
+            offer.prepared_password = None;
+            let keys = offer.eligible_keys();
+            // These are display choices from the sealed offer. Approval
+            // still verifies the requested folders with the provider.
+            let verified = VerifiedMail {
+                probe: mail.probe(db, now, self.revision, |key| {
+                    keys.iter().any(|id| id == key)
+                })?,
+                keys: keys.to_vec(),
+            };
+            self.with_verified_mail(db, verified, |db, verified| {
+                let mut next = mail.review(db, now, self.revision, &self.grants, verified)?;
+                if next.offer.eligible_keys() != offer.eligible_keys() {
+                    return Ok(None);
+                }
+                let connection = self.holder_connection_choices(db, &mail)?;
+                mail.suggest_previous_choices(&mut next, self.revision, &self.grants);
+                next.calendar = mail.offered_calendars(self.revision, &offer, stock.as_ref());
+                let calendar_setup = CalendarSetupReview {
+                    offer: offer.calendar_creation.clone(),
+                    ..CalendarSetupReview::default()
+                };
+                let Some(cookie) = self.rotate_mail_review(
+                    db,
+                    proof,
+                    &request,
+                    expires,
+                    draft.as_ref(),
+                    &offer,
+                    stock.as_ref(),
+                )?
+                else {
+                    return Ok(None);
+                };
+                let remaining = expires - self.clock()?;
+                if remaining <= 0 {
+                    return Ok(None);
+                }
+                let next_proof = BrowserProof {
+                    state: proof.state,
+                    token: &cookie,
+                };
+                let csrf = next_proof.csrf()?;
+                next.offer = offer;
+                Ok(Some(Review {
+                    cookie,
+                    csrf,
+                    remaining,
+                    scope: canonical_scope(&request.scope).ok_or(LedgerUnavailable)?,
+                    offers_notifications: request.offers_notifications && self.offers_notifications,
+                    connection,
+                    mail: Some(next),
+                    draft,
+                    draft_declined: false,
+                    calendar_setup,
+                }))
+            })
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn rotate_picker_review(
+    fn rotate_mail_review(
         &self,
         db: &Transaction<'_>,
         proof: &BrowserProof<'_>,
@@ -520,14 +676,7 @@ impl Connection<'_> {
         };
         let sealed = next.seal_review(
             &self.ledger.holder,
-            vec![
-                json!(request.client),
-                json!(request.uri),
-                json!(request.challenge),
-                json!(request.resource),
-                json!(request.scope),
-                json!(request.downstream),
-            ],
+            request.browser_fields(),
             ConsentPayload {
                 revision: self.revision,
                 offers_notifications: request.offers_notifications && self.offers_notifications,

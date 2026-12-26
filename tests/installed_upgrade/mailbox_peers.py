@@ -16,6 +16,7 @@ ALICE = Account(
 )
 BOB = OTHER
 REPLACEMENT = "replacement-app-credential-alice-fictional"
+HOLDER_REPLACEMENT = "fixture-replacement-original-app-password"
 MIME_HEADERS = {
     "CONTENT-TYPE": "text/plain; charset=UTF-8",
     "CONTENT-TRANSFER-ENCODING": "8bit",
@@ -49,14 +50,9 @@ class MailboxPeers(SyntheticPeers):
                 if verb == "CAPABILITY":
                     reply = f"* CAPABILITY {self.capabilities}\r\n{tag} OK CAPABILITY\r\n"
                 elif verb == "LOGIN":
+                    require(account is None, "IMAP logged in twice on the same connection")
                     login, secret = shlex.split(argument)
-                    fixture_account = self.accounts.get(login)
-                    require(account is None and fixture_account is not None and
-                            compare_digest(secret, fixture_account.password),
-                            "IMAP selected the wrong fictional account or credential")
-                    account = fixture_account
-                    self.events.append(("imap-login", account.address))
-                    reply = f"{tag} OK LOGIN\r\n"
+                    account, reply = self.login(login, secret, tag)
                 elif verb in {"EXAMINE", "SELECT"}:
                     require(account is not None, "IMAP selected a folder before authenticating")
                     mailbox, = shlex.split(argument)
@@ -72,6 +68,13 @@ class MailboxPeers(SyntheticPeers):
                     reply = self.mailbox_command(tls, stream, account, selection, tag, verb, argument)
                 tls.sendall(reply.encode("ascii"))
         require(False, "too many commands in a consent fixture IMAP exchange")
+
+    def login(self, address, password, tag):
+        account = self.accounts.get(address)
+        require(account is not None and compare_digest(password, account.password),
+                "IMAP selected the wrong fictional account or credential")
+        self.events.append(("imap-login", address))
+        return account, f"{tag} OK LOGIN\r\n"
 
     def select_folder(self, account, verb, mailbox, tag, previous):
         require(mailbox.upper() == "INBOX", "IMAP selected an unexpected mailbox")
@@ -159,3 +162,20 @@ class MailboxPeers(SyntheticPeers):
             literal = literal[:int(maximum)]
             origin = "<0>"
         return f"BODY[{section}]{origin} {{{len(literal)}}}\r\n{literal}"
+
+
+class CredentialPeers(MailboxPeers):
+    def __init__(self, context):
+        super().__init__(context)
+        self.login_failures = {}
+
+    def login(self, address, password, tag):
+        failure = self.login_failures.get((address, password))
+        if failure is None:
+            return super().login(address, password, tag)
+        self.events.append((failure, address))
+        responses = {
+            "imap-authentication-failed": "AUTHENTICATIONFAILED",
+            "imap-unavailable": "UNAVAILABLE",
+        }
+        return None, f"{tag} NO [{responses[failure]}] Synthetic provider response\r\n"

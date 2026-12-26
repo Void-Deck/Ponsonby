@@ -33,6 +33,8 @@ use crate::{
     request_budget,
 };
 
+use super::LoginFailure;
+
 const SESSION_TIMEOUT: Duration = Duration::from_secs(15);
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_RECEIVED_WIRE_BYTES: usize = 1024 * 1024;
@@ -56,6 +58,12 @@ pub(super) enum Reply {
     Complete(Option<Code<'static>>),
 }
 
+impl From<MessageUnavailable> for LoginFailure {
+    fn from(_: MessageUnavailable) -> Self {
+        Self::Unavailable
+    }
+}
+
 impl Session {
     pub(super) fn login(
         address: SocketAddr,
@@ -63,8 +71,8 @@ impl Session {
         roots: &RootCertStore,
         username: &str,
         password: &str,
-    ) -> Result<Self, MessageUnavailable> {
-        Self::login_before(
+    ) -> Result<Self, LoginFailure> {
+        Self::login_tcp_before(
             address,
             server_name,
             roots,
@@ -82,6 +90,18 @@ impl Session {
         password: &str,
         deadline: Instant,
     ) -> Result<Self, MessageUnavailable> {
+        Self::login_tcp_before(address, server_name, roots, username, password, deadline)
+            .map_err(|_| MessageUnavailable)
+    }
+
+    fn login_tcp_before(
+        address: SocketAddr,
+        server_name: &str,
+        roots: &RootCertStore,
+        username: &str,
+        password: &str,
+        deadline: Instant,
+    ) -> Result<Self, LoginFailure> {
         Self::authenticate(server_name, roots, username, password, deadline, || {
             let deadline = request_budget::before(deadline).ok_or(io::ErrorKind::TimedOut)?;
             let remaining = remaining_socket_time(deadline, IO_TIMEOUT)?;
@@ -103,6 +123,7 @@ impl Session {
             Ok(Transport::Relay(socket))
         })
         .map(drop)
+        .map_err(|_| MessageUnavailable)
     }
 
     fn authenticate(
@@ -112,18 +133,18 @@ impl Session {
         password: &str,
         deadline: Instant,
         connect: impl FnOnce() -> io::Result<Transport>,
-    ) -> Result<Self, MessageUnavailable> {
+    ) -> Result<Self, LoginFailure> {
         for credential in [username, password] {
             if credential.is_empty() || credential.len() > MAX_CREDENTIAL_BYTES {
-                return Err(MessageUnavailable);
+                return Err(LoginFailure::Unavailable);
             }
         }
         let login = CommandBody::login(username.to_owned(), password.to_owned())
-            .map_err(|_| MessageUnavailable)?;
+            .map_err(|_| LoginFailure::Unavailable)?;
         let server_name =
-            ServerName::try_from(server_name.to_owned()).map_err(|_| MessageUnavailable)?;
+            ServerName::try_from(server_name.to_owned()).map_err(|_| LoginFailure::Unavailable)?;
         if roots.is_empty() {
-            return Err(MessageUnavailable);
+            return Err(LoginFailure::Unavailable);
         }
         // Select this provider explicitly even if a caller installed another global provider.
         // The ring deprecation concerns post-quantum algorithms.
@@ -131,12 +152,12 @@ impl Session {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
-            .map_err(|_| MessageUnavailable)?
+            .map_err(|_| LoginFailure::Unavailable)?
             .with_root_certificates(roots.clone())
             .with_no_client_auth();
-        let connection =
-            ClientConnection::new(Arc::new(config), server_name).map_err(|_| MessageUnavailable)?;
-        let socket = connect().map_err(|_| MessageUnavailable)?;
+        let connection = ClientConnection::new(Arc::new(config), server_name)
+            .map_err(|_| LoginFailure::Unavailable)?;
+        let socket = connect().map_err(|_| LoginFailure::Unavailable)?;
         let socket = BoundedSocket {
             socket,
             deadline,
@@ -156,24 +177,29 @@ impl Session {
         let mut literal_limit = MAX_METADATA_LITERAL_BYTES;
         let Event::GreetingReceived { greeting } = session.next_event(&mut literal_limit, None)?
         else {
-            return Err(MessageUnavailable);
+            return Err(LoginFailure::Unavailable);
         };
         // PREAUTH cannot attest the dedicated account supplied by the caller.
         if greeting.kind != GreetingKind::Ok {
-            return Err(MessageUnavailable);
+            return Err(LoginFailure::Unavailable);
         }
         let capabilities = match greeting.code {
             Some(Code::Capability(capabilities)) => capabilities,
             _ => session.capabilities()?,
         };
         if capabilities.as_ref().contains(&Capability::LoginDisabled) {
-            return Err(MessageUnavailable);
+            return Err(LoginFailure::Unavailable);
         }
-        session.command(login, |reply| match reply {
-            Reply::Untagged(None | Some(Code::Capability(_)))
-            | Reply::Complete(None | Some(Code::Capability(_))) => Ok(()),
-            _ => Err(MessageUnavailable),
-        })?;
+        session.exchange(
+            response_literal_limit(&login),
+            login,
+            None,
+            |reply| match reply {
+                Reply::Untagged(None | Some(Code::Capability(_)))
+                | Reply::Complete(None | Some(Code::Capability(_))) => Ok(()),
+                _ => Err(MessageUnavailable),
+            },
+        )?;
         Ok(session)
     }
 
@@ -198,6 +224,7 @@ impl Session {
         on_reply: impl FnMut(Reply) -> Result<(), MessageUnavailable>,
     ) -> Result<(), MessageUnavailable> {
         self.exchange(response_literal_limit(&body), body, None, on_reply)
+            .map_err(|_| MessageUnavailable)
     }
 
     /// Notification commands never accept message literals.
@@ -207,6 +234,7 @@ impl Session {
         on_reply: impl FnMut(Reply) -> Result<(), MessageUnavailable>,
     ) -> Result<(), MessageUnavailable> {
         self.exchange(0, body, None, on_reply)
+            .map_err(|_| MessageUnavailable)
     }
 
     pub(super) fn authorized_append(
@@ -223,6 +251,7 @@ impl Session {
             .conn
             .set_buffer_limit(Some(crate::outbox::MAX_MESSAGE_BYTES + 16384));
         self.exchange(MAX_METADATA_LITERAL_BYTES, body, Some(authority), on_reply)
+            .map_err(|_| MessageUnavailable)
     }
 
     pub(super) fn guard_private_selection(&mut self) {
@@ -307,6 +336,7 @@ impl Session {
             _ => response_literal_limit(&body),
         };
         self.exchange(limit, body, None, on_reply)
+            .map_err(|_| MessageUnavailable)
     }
 
     fn exchange(
@@ -315,11 +345,12 @@ impl Session {
         body: CommandBody<'static>,
         append: Option<&dyn super::AppendAuthority>,
         mut on_reply: impl FnMut(Reply) -> Result<(), MessageUnavailable>,
-    ) -> Result<(), MessageUnavailable> {
+    ) -> Result<(), LoginFailure> {
         if self.require_clean_selection {
             self.require_no_pending_response()?;
         }
         let tag = self.next_tag()?;
+        let is_login = matches!(body, CommandBody::Login { .. });
         let handle = self.client.enqueue_command(Command {
             tag: tag.clone(),
             body,
@@ -340,8 +371,23 @@ impl Session {
                 }
                 Event::StatusReceived {
                     status: Status::Tagged(status),
-                } if sent && status.tag == tag && status.body.kind == StatusKind::Ok => {
-                    return on_reply(Reply::Complete(status.body.code));
+                } if sent && status.tag == tag => {
+                    let code = status.body.code;
+                    // The codec parses the bracketed code separately from the response text.
+                    let is_authentication_failure = matches!(
+                        code.as_ref(),
+                        Some(Code::Other(code))
+                            if code.inner().eq_ignore_ascii_case(b"AUTHENTICATIONFAILED")
+                    );
+                    return match status.body.kind {
+                        StatusKind::Ok => {
+                            on_reply(Reply::Complete(code)).map_err(LoginFailure::from)
+                        }
+                        StatusKind::No if is_login && is_authentication_failure => {
+                            Err(LoginFailure::Rejected)
+                        }
+                        StatusKind::No | StatusKind::Bad => Err(LoginFailure::Unavailable),
+                    };
                 }
                 Event::StatusReceived {
                     status: Status::Untagged(status),
@@ -353,10 +399,10 @@ impl Session {
                     // Each accepted FETCH row starts a fresh literal budget.
                     literal_limit = command_literal_limit;
                 }
-                _ => return Err(MessageUnavailable),
+                _ => return Err(LoginFailure::Unavailable),
             }
         }
-        Err(MessageUnavailable)
+        Err(LoginFailure::Unavailable)
     }
 
     fn next_tag(&mut self) -> Result<Tag<'static>, MessageUnavailable> {

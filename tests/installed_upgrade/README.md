@@ -88,8 +88,17 @@ These checks exercise form submission and service responses.
 
 `unified_consent.py` compares the migrated original mailbox with an
 additional mailbox. It verifies that narrowing and later restoring inbox
-access leaves older sessions restricted through restart and renewal. It
-also checks both permanent deletion reminders on an additional mailbox,
+access leaves older sessions restricted through restart and renewal. It checks
+first use, blank reconnect and explicit app password replacement on fresh and
+migrated installations. It compares a temporary provider failure with a
+confirmed credential rejection. It also checks that rejected or canceled
+changes preserve the saved credential, that successful changes disconnect
+only the affected mailbox, and that the replacement persists through restart.
+On the migrated original mailbox it also rediscovers a calendar with the
+replacement and checks that only Allow access applies the change.
+It covers a 1,024-byte password with thirteen calendar choices and refuses
+an oversized password before contacting Mailcow. The same
+check covers both permanent deletion reminders on an additional mailbox,
 including the tools available after each approval.
 
 `oauth_diagnostics.py` starts a [private OAuth watch](../../deploy/first_install/permissions.md#diagnose-renewal)
@@ -157,6 +166,8 @@ appointments are fictional.
 ```sh
 stage="$PWD/rust/target/release/ponsonby-stage"
 python3 -I -B tests/installed_upgrade/live_holder_changes.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
+python3 -I -B tests/installed_upgrade/live_holder_replacement.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
+python3 -I -B tests/installed_upgrade/holder_appointment_replay.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B tests/installed_upgrade/live_change_crash.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B tests/installed_upgrade/live_changes.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B tests/installed_upgrade/live_change_origins.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
@@ -174,6 +185,11 @@ revision from the notification. A lost save response must not replay the write.
 
 The original mailbox journey checks a migrated calendar, a previous
 approval without notification access and delivery after token rotation.
+The replacement journey changes the original mailbox's app password.
+A new subscription must still deliver an appointment after a temporary
+calendar outage. The appointment replay check resubmits a save with the
+same request ID after replacing the password. The provider must receive
+only one write.
 The change journey covers an original mailbox without calendar setup
 and independent task and appointment approvals on two additional mailboxes.
 It rechecks the consent form after an unavailable calendar returns and

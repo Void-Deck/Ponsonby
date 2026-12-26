@@ -619,6 +619,69 @@ fn calendar_review(
     )
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum PasswordPrompt {
+    Managed,
+    First,
+    Saved,
+    Verified,
+    Rejected { saved: bool },
+}
+
+impl PasswordPrompt {
+    pub(super) fn original(migrated: bool) -> Self {
+        if migrated { Self::Saved } else { Self::Managed }
+    }
+
+    fn render(self, mailcow: &super::Registration, include_discovery: bool) -> String {
+        let (saved, rejected) = match self {
+            Self::Managed => return String::new(),
+            Self::Verified => return "<p>App password verified. If you entered a replacement, choosing Allow access will save it and disconnect other sessions for this mailbox. To enter a different password, restart sign-in.</p>".into(),
+            Self::First => (false, false),
+            Self::Saved => (true, false),
+            Self::Rejected { saved } => (saved, true),
+        };
+        let error = if rejected {
+            "<p role=\"alert\"><strong>Mailcow rejected the app password.</strong> Check the password for this mailbox, then review your choices again. Nothing was saved.</p>"
+        } else {
+            ""
+        };
+        // Use the same validated HTTPS origin as Mailcow sign-in. Never
+        // include the mailbox, OAuth request or browser proof in this link.
+        let origin = text(&mailcow.origin).replace('"', "&quot;");
+        let required = if !saved { " required" } else { "" };
+        let field = format!(
+            r#"<label for="password">Mailcow app password</label>
+<p><a href="{origin}/user#AppPasswds" target="_blank" rel="noopener noreferrer">Open Mailcow app passwords (new tab)</a></p>
+<p id="password-help">Create an app password for this mailbox with IMAP access. Include CalDAV for calendars and tasks. Paste it here. Ponsonby saves it encrypted when you allow access. The connected app never receives it.</p>
+<input type="password" id="password" name="password" autocomplete="new-password" maxlength="1024" aria-describedby="password-help"{required}>"#
+        );
+        if !saved {
+            return format!(r#"<div class="mail-choice">{error}{field}</div>"#);
+        }
+        let discovery = if include_discovery {
+            r#"<p>Check which folders and calendars the new password can open. This refreshes your choices and discards unsaved edits.</p>
+<button type="submit" name="decision" value="checkAccess">Check folders and calendars</button>"#
+        } else {
+            ""
+        };
+        let open = if rejected { " open" } else { "" };
+        let status = if rejected {
+            "Your saved app password has not changed."
+        } else {
+            "<strong>App password saved</strong>. You can reconnect without entering it again."
+        };
+        format!(
+            r#"<div class="mail-choice">{error}<p>{status}</p>
+<details{open}><summary>Change app password</summary>
+{field}
+<p id="replace-help">Replacing the saved password disconnects other sessions for this mailbox. Other mailboxes stay connected.</p>
+<label><input name="replacePassword" type="checkbox" value="on" aria-describedby="replace-help"> Replace the saved app password when I allow access</label>
+{discovery}</details></div>"#
+        )
+    }
+}
+
 pub(super) fn render(
     settings: &Settings,
     grants: &InboxGrants,
@@ -626,6 +689,7 @@ pub(super) fn render(
     review: Review,
     draft_permissions: Option<(bool, bool)>,
     issues: &CalendarIssues,
+    prompt: PasswordPrompt,
 ) -> Result<Reply, Failure> {
     let combined = review.mail.as_ref().and_then(|mail| mail.calendar.as_ref());
     let connection = review.connection;
@@ -695,7 +759,10 @@ pub(super) fn render(
         remaining: review.remaining,
     }
     .respond(
-        format!("{inbox}{folders}{drafts}{calendar}{notifications}"),
+        format!(
+            "{}{inbox}{folders}{drafts}{calendar}{notifications}",
+            prompt.render(settings.browser.as_ref().ok_or(Failure::Unavailable)?, true)
+        ),
         true,
     )
 }
@@ -771,28 +838,21 @@ pub(super) fn account(
         "<p>The administrator has disabled inbox access. Contact them before connecting.</p>"
             .to_owned()
     } else {
-        let (label, required, hint) = if review.has_credential {
-            (
-                "Replace saved app password (optional)",
-                "",
-                "Leave this blank to reuse your saved password. Replacing it disconnects other sessions for this mailbox.",
-            )
+        let password = if options.rejected_password {
+            PasswordPrompt::Rejected {
+                saved: review.has_credential,
+            }
+        } else if options.prepared {
+            PasswordPrompt::Verified
+        } else if review.has_credential {
+            PasswordPrompt::Saved
         } else {
-            (
-                "Mailcow app password",
-                " required",
-                "Create an app password for IMAP in Mailcow. Include CalDAV for calendars and tasks. Keep your regular login password private.",
-            )
-        };
-        let password = if options.prepared {
-            "<p>App password verified for this review. Restart sign-in to use a different password.</p>".to_owned()
-        } else {
-            format!(
-                r#"<div class="mail-choice"><label for="password">{label}</label>
-<p id="password-help">{hint} Ponsonby encrypts the password during review and saves it when you allow access. The connected app never receives it.</p>
-<input type="password" id="password" name="password" autocomplete="off" maxlength="1024" aria-describedby="password-help"{required}></div>"#
-            )
-        };
+            PasswordPrompt::First
+        }
+        .render(
+            settings.browser.as_ref().ok_or(Failure::Unavailable)?,
+            false,
+        );
         let check = if options.can_check {
             let hint = if options.prepared {
                 "Checking again replaces unsaved folder and calendar choices with eligible saved choices."
@@ -896,6 +956,12 @@ impl ConsentPage<'_> {
         .header(header::CONTENT_SECURITY_POLICY,format!("default-src 'none'; frame-ancestors 'none'; base-uri 'none'; style-src 'sha256-{hash}'"))
         .body(Full::from(document)).map_err(|_|Failure::Unavailable)
     }
+}
+
+pub(super) fn login_unavailable() -> Result<Reply, Failure> {
+    account_error(
+        "Ponsonby couldn’t check the mailbox connection. Nothing was saved. Try again later.",
+    )
 }
 
 pub(super) fn account_error(reason: &'static str) -> Result<Reply, Failure> {

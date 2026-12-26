@@ -78,7 +78,7 @@ impl Endpoint {
             }
             if choice.combined {
                 return self
-                    .calendar()
+                    .calendar(None)
                     .is_some_and(|source| source.replaces_combined_calendar(choice));
             }
             self.calendar_setup.as_ref().is_some_and(|setup| {
@@ -106,7 +106,6 @@ impl Endpoint {
                 .flatten()
         };
         let mut inbox = self.inbox();
-        let mut imap = self.provider();
         let account = match binding.principal {
             Principal::Holder => None,
             Principal::Account => Some(
@@ -119,6 +118,20 @@ impl Endpoint {
                     .ok()??,
             ),
         };
+        let replacement = if account.is_none() {
+            self.sessions
+                .original_credential(&self.config.mail_key)
+                .ok()?
+        } else {
+            None
+        };
+        let password = replacement
+            .as_ref()
+            .map(|credential| credential.password.as_str());
+        let reference_id = replacement
+            .as_ref()
+            .map(|credential| credential.reference_id.as_str());
+        let mut imap = self.provider(password);
         if let Some(account) = &account {
             if account.mailbox.eq_ignore_ascii_case(&self.config.mailbox) {
                 return None;
@@ -128,7 +141,9 @@ impl Endpoint {
             imap.username = &account.mailbox;
             imap.password = &account.password;
         }
-        let session = inbox.bind_notification(&binding, &now)?;
+        let session = inbox
+            .bind_notification(&binding, &now)?
+            .with_mail_reference_id(reference_id);
         let target;
         let account_calendar;
         let calendar = match &account {
@@ -148,10 +163,10 @@ impl Endpoint {
                 match &target {
                     Some((enrollment, collection)) => {
                         self.calendar_setup.as_ref().and_then(|setup| {
-                            setup.existing_source(&self.config, enrollment, collection)
+                            setup.existing_source(&self.config, password, enrollment, collection)
                         })
                     }
-                    None => self.calendar(),
+                    None => self.calendar(password),
                 }
             }
         };

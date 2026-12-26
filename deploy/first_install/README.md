@@ -132,9 +132,21 @@ sessions volume. IMAP checks whether the credential works. It cannot tell
 whether you entered your primary password, so use a dedicated app password.
 Revoke that password in Mailcow to block further reads. A client disconnect
 can withdraw a session while leaving the saved password available for a
-future sign-in. To replace it, reconnect and enter a new app password.
-This disconnects existing sessions for that mailbox and invalidates its
-message references. Other mailboxes stay connected.
+future sign-in. On reconnect, leave **Change app password** closed to
+reuse it. [Change a saved password](permissions.md#change-an-app-password)
+only when you intend to disconnect the other sessions for that mailbox.
+
+On installations upgraded from a single mailbox, keep the original
+credential mount and configuration intact. The original mailbox uses
+that credential until the holder confirms a replacement. Ponsonby then
+uses the encrypted replacement in the sessions volume for IMAP and
+CalDAV. It never falls back to the mounted password after a failed login.
+
+Before upgrading, stop the services and back up the complete installation,
+including the sessions volume. An older version may not understand the
+replacement record. For rollback, stop the services and restore the complete
+pre-upgrade backup with its matching image. This restores earlier approvals
+and sessions. It cannot restore a password revoked in Mailcow.
 
 The preview stores up to 4,096 accounts and permits up to 256 sessions
 across the installation. Run separate connections for separate mailboxes.

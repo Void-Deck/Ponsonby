@@ -206,6 +206,10 @@ impl CalendarOption {
         requested: CalendarPermissions,
         stock: Option<&StockOffer>,
     ) -> bool {
+        self.ceiling(stock).permits(requested)
+    }
+
+    pub(super) fn ceiling(&self, stock: Option<&StockOffer>) -> CalendarPermissions {
         let mut offered = self.grant.0.permissions();
         if let Some(stock) = stock.filter(|_| self.grant.0.is_combined()) {
             offered.task_read = true;
@@ -213,7 +217,13 @@ impl CalendarOption {
             offered.task_write = stock.write;
             offered.task_delete = stock.delete.is_some();
         }
-        offered.permits(requested)
+        offered
+    }
+
+    pub(super) fn matches_grant(&self, grant: &CalendarGrant) -> bool {
+        self.grant.0.enrollment == grant.enrollment
+            && self.grant.0.collection == grant.collection
+            && self.grant.0.is_combined() == grant.is_combined()
     }
 
     pub(in crate::session_ledger) fn is_supported(&self) -> bool {

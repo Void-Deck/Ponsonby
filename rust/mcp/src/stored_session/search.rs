@@ -12,7 +12,6 @@ use crate::{
     discovery::{InventoryAccess, ToolSet},
     imap::{ImapAccount, SearchPage},
     inbox_grants::InboxGrants,
-    inbox_reference::InboxScope,
     universal_search::{
         self, Appointment, CalendarGrant, CalendarRequest, Folder, Grants, MailGrant, SearchAccess,
         TextRequest,
@@ -165,9 +164,7 @@ impl StoredSearch<'_> {
             // Keep the INBOX decision even if it carries zero search
             // permissions. Discovery needs its independent mail grants.
             let mut grants = Grants {
-                scope: InboxScope {
-                    ..self.session.request.inbox.scope
-                },
+                scope: self.session.request.mail_scope(),
                 revision: &self.session.authorization_revision,
                 mail: vec![MailGrant {
                     folder: Folder::Inbox,

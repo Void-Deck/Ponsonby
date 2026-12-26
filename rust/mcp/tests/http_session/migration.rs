@@ -153,7 +153,19 @@ async fn upgraded_installation_keeps_holder_sessions_and_isolates_new_accounts()
             // Explicit holder consent transfers marking to the newly consented session.
             let mixed_case_holder = MAILBOX.to_ascii_uppercase();
             let holder_review = holder_review(&fixture, 117, &mixed_case_holder).await;
-            let holder_reconnected = connect_holder(&fixture, &holder_review).await;
+            let holder_code = with_imap(
+                &fixture,
+                HOLDER,
+                Exchange::Credential {
+                    password: HOLDER.password,
+                    accepted: true,
+                },
+                approve_holder(fixture.issuer, &holder_review, true),
+            )
+            .await;
+            let holder_reconnected = Session::issued(
+                exchange(fixture.issuer, &holder_code, &holder_review.verifier).await,
+            );
             assert_holder_access(&fixture, &holder_reconnected, &original_reference).await;
             assert_tools(&fixture, &holder_refreshed, LISTING_AND_BODY).await;
             assert_body(&fixture, &holder_refreshed, HOLDER, &original_reference).await;

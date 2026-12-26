@@ -416,6 +416,6 @@ fn valid_mailbox(value: &str) -> bool {
     crate::imap::mailbox_login(value) && !value.bytes().any(|b| b.is_ascii_uppercase())
 }
 
-fn valid_password(value: &str) -> bool {
+pub(super) fn valid_password(value: &str) -> bool {
     !value.is_empty() && value.len() <= PASSWORD_LIMIT && !value.chars().any(char::is_control)
 }

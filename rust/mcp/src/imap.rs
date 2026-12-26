@@ -66,6 +66,12 @@ const ROOT_FIELDS: [&str; 3] = [
     "CONTENT-TRANSFER-ENCODING",
 ];
 
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum LoginFailure {
+    Rejected,
+    Unavailable,
+}
+
 /// Account details must come from the verified grant's trusted configuration.
 /// The address is a configured endpoint, and the name is checked against its TLS certificate.
 pub struct ImapAccount<'a> {
@@ -78,7 +84,7 @@ pub struct ImapAccount<'a> {
 
 impl ImapAccount<'_> {
     /// Check only the supplied mailbox login, without selecting a folder.
-    pub(crate) fn check_login(&self) -> Result<(), MessageUnavailable> {
+    pub(crate) fn check_login(&self) -> Result<(), LoginFailure> {
         Session::login(
             self.address,
             self.server_name,
@@ -218,6 +224,7 @@ impl ImapAccount<'_> {
             self.username,
             self.password,
         )
+        .map_err(|_| MessageUnavailable)
     }
 
     pub fn open_body(

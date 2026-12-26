@@ -23,6 +23,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use super::{
     CalendarChoice, HolderChoices, InboxConsent, LedgerUnavailable, SearchChoice,
+    accounts::valid_password,
     calendar_consent::CalendarPermissions,
     opaque_id,
     storage::{EXTENDED_MIXED, MIXED_SCHEMA},
@@ -63,15 +64,30 @@ pub(super) fn read(
     let text = std::str::from_utf8(plaintext).map_err(|_| LedgerUnavailable)?;
     let Object(saved) =
         serde_json::from_str::<Object<SavedMail>>(text).map_err(|_| LedgerUnavailable)?;
-    if !saved.is_supported() {
+    if !saved.is_supported() || (version == 3 && saved.replacement_credential.is_some()) {
         return Err(LedgerUnavailable);
     }
     Ok(Some(saved))
 }
 
+/// A new password retires old message references, even when a holder
+/// reuses the same password later. The installation binding stays unchanged.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ReplacementCredential {
+    pub(crate) password: String,
+    pub(crate) reference_id: String,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct SavedMail {
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(super) replacement_credential: Option<Object<ReplacementCredential>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     inbox_limits: Vec<Object<SessionReads>>,
     #[serde(
@@ -275,7 +291,17 @@ impl SavedMail {
     }
 
     fn is_supported(&self) -> bool {
-        self.inbox_limits.len() <= 257
+        self.replacement_credential
+            .as_ref()
+            .is_none_or(|Object(credential)| {
+                valid_password(&credential.password)
+                    && credential.reference_id.len() == 32
+                    && credential
+                        .reference_id
+                        .bytes()
+                        .all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+            })
+            && self.inbox_limits.len() <= 257
             && self.inbox_limits.iter().enumerate().all(|(index, limit)| {
                 (1..=255).contains(&limit.0.session.len())
                     && opaque_id(&limit.0.session)

@@ -6,7 +6,6 @@ use crate::{
     imap::{SearchPage, SearchRequest},
     inbox_grants::InboxGrants,
     inbox_listing::{InboxPage, ListingGrant, ListingSource, PageRequest},
-    inbox_reference::InboxScope,
     list_messages::ListAccess,
     search_messages::{FolderSearchAccess, SearchFolder, SearchSnapshot},
     universal_search::Folder,
@@ -36,9 +35,7 @@ impl StoredSearch<'_> {
 impl StoredListing<'_> {
     fn grant(&self, permissions: InboxGrants) -> ListingGrant<'_> {
         ListingGrant {
-            scope: InboxScope {
-                ..self.access.session.request.inbox.scope
-            },
+            scope: self.access.session.request.mail_scope(),
             revision: self
                 .private
                 .map_or(&self.access.session.operator_revision, |folder| {
@@ -78,9 +75,7 @@ impl StoredSearch<'_> {
                 return check(None);
             };
             let mut snapshot = SearchSnapshot {
-                scope: InboxScope {
-                    ..self.session.request.inbox.scope
-                },
+                scope: self.session.request.mail_scope(),
                 folders: Vec::new(),
             };
             if matches!(selection, "INBOX" | "all")

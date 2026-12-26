@@ -35,8 +35,9 @@ fieldset.mail-choice { border: 1px solid #d3dbd6; border-radius: .5rem; padding:
 .mail-choice .history { display: block; font-weight: 500; font-size: .94rem; color: #804410; margin-block-start: .25rem; }
 .duration { color: #244838; font-weight: 600; }
 .mail-access details { margin: .375rem 0 .875rem; }
+.mail-choice a { color: #165740; text-underline-offset: .15em; }
+.mail-choice a:focus-visible, .mail-choice summary:focus-visible { outline: .2rem solid #1b65ba; outline-offset: .2rem; }
 .mail-access summary { cursor: pointer; color: #165740; }
-.mail-access summary:focus-visible { outline: .2rem solid #1b65ba; outline-offset: .2rem; }
 .listing-needed, .text-needed { display: none; color: #883b17; font-weight: 600; }
 .mail-access:has([name=listing]:not(:checked)):has([name=inboxReadState]:checked, select option:not([value=off]):checked) .listing-needed,
 .mail-access:has([name=body]:not(:checked)):has(option[value=full]:checked) .text-needed { display: block; }

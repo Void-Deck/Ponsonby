@@ -40,6 +40,7 @@ use serde::{
     Deserialize, Deserializer, Serialize,
     de::{self, Error as _, IgnoredAny, SeqAccess, Visitor},
 };
+use serde_json::{Value, json};
 use std::{collections::BTreeMap, fmt};
 
 /// All operations run under the current grant lock. No network calls here.
@@ -81,7 +82,7 @@ pub(crate) struct ConsentEvidence {
 // Ponsonby appends the draft, task and mail offers after these seven slots.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Offer {
+pub(crate) struct Offer {
     client: String,
     uri: String,
     pub(super) challenge: String,
@@ -91,6 +92,13 @@ pub(super) struct Offer {
     pub(super) revision: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) offers_notifications: bool,
+    #[serde(skip)]
+    restart: Option<OriginalReviewRestart>,
+}
+
+struct OriginalReviewRestart {
+    browser_hash: String,
+    mail_version: String,
 }
 
 impl Offer {
@@ -108,7 +116,19 @@ impl Offer {
             downstream: request.client_state().map(str::to_owned),
             revision: revision.to_owned(),
             offers_notifications,
+            restart: None,
         }
+    }
+
+    fn browser_fields(&self) -> Vec<Value> {
+        vec![
+            json!(self.client),
+            json!(self.uri),
+            json!(self.challenge),
+            json!(self.resource),
+            json!(self.scope),
+            json!(self.downstream),
+        ]
     }
 }
 
@@ -148,6 +168,7 @@ impl RecordedReview {
                     downstream: required(&mut fields)?,
                     revision: required(&mut fields)?,
                     offers_notifications: false,
+                    restart: None,
                 };
                 let Some(draft) = fields.next_element::<Option<Object<DraftOffer>>>()? else {
                     return Ok(RecordedReview {
@@ -199,7 +220,7 @@ impl RecordedReview {
         let mut decoder = serde_json::Deserializer::from_slice(clear);
         let offer = decoder.deserialize_seq(OfferVisitor).ok()?;
         decoder.end().ok()?;
-        Some(offer)
+        (clear.len() <= pending::review_limit(offer.mail.as_ref())).then_some(offer)
     }
 }
 
@@ -208,6 +229,7 @@ pub(crate) enum Decision<'a> {
     Allow {
         renew: bool,
         notifications: NotificationChoices,
+        replacement_password: Option<&'a str>,
         inbox: Option<crate::inbox_grants::InboxReads>,
         requests_mark_permission: bool,
         choices: &'a BTreeMap<String, MailChoice>,
@@ -522,6 +544,31 @@ impl Connection<'_> {
         evidence: ConsentEvidence,
         calendar_setup: CalendarSetupReview,
     ) -> Result<Option<Review>, LedgerUnavailable> {
+        let offer = Offer::new(request, self.revision, self.offers_notifications);
+        self.review_original(login, &offer, expires, evidence, calendar_setup, None)
+    }
+
+    /// A replacement has already passed the provider login check for this proof.
+    pub(crate) fn review_original(
+        &self,
+        login: &BrowserProof<'_>,
+        request: &Offer,
+        expires: i64,
+        evidence: ConsentEvidence,
+        calendar_setup: CalendarSetupReview,
+        replacement: Option<&str>,
+    ) -> Result<Option<Review>, LedgerUnavailable> {
+        if !self.matches(request) || request.revision != self.revision {
+            return Ok(None);
+        }
+        let restarting = request.restart.as_ref();
+        if restarting.is_some() != replacement.is_some()
+            || replacement.is_some_and(|password| {
+                !self.ledger.is_migrated() || !super::accounts::valid_password(password)
+            })
+        {
+            return Ok(None);
+        }
         let cookie = nonce()?;
         let holder = &self.ledger.holder;
         let ConsentEvidence {
@@ -539,6 +586,9 @@ impl Connection<'_> {
                 pending::purge_expired(db, now)?;
                 let state = self.state(login.state)?;
                 let browser = sha256_hex(login.token.as_bytes())?;
+                if restarting.is_some_and(|restart| restart.browser_hash != browser) {
+                    return Ok(None);
+                }
                 if !self.is_login_current(db, &state, &browser, expires, now)? {
                     return Ok(None);
                 }
@@ -554,17 +604,25 @@ impl Connection<'_> {
                     _ => None,
                 };
                 let mut connection = super::ConnectionChoices::default();
-                let mail = match ledger {
-                    MailLedger::Legacy if self.requires_calendar_review => return Ok(None),
+                let mut mail = match ledger {
+                    MailLedger::Legacy if self.requires_calendar_review || restarting.is_some() => {
+                        return Ok(None);
+                    }
                     MailLedger::Legacy => None,
                     MailLedger::Unsupported => return Ok(None),
                     MailLedger::Supported(mut mail) => {
                         let prior = mail.probe(db, now, self.revision, |_| true)?;
-                        if !prior.folders.is_empty() && verified.probe != prior {
+                        let is_current_restart = restarting
+                            .is_none_or(|restart| restart.mail_version == prior.review_version);
+                        if !is_current_restart
+                            || (!prior.folders.is_empty() && verified.probe != prior)
+                        {
                             return Ok(None);
                         }
-                        self.retire_stale_pending(db, now, &mut mail)?;
-                        self.retire_replaced_draft_pending(db, &mut mail)?;
+                        if restarting.is_none() {
+                            self.retire_stale_pending(db, now, &mut mail)?;
+                            self.retire_replaced_draft_pending(db, &mut mail)?;
+                        }
                         connection = self.holder_connection_choices(db, &mail)?;
                         if !self.ledger.is_migrated()
                             && !self.requires_calendar_review
@@ -602,12 +660,17 @@ impl Connection<'_> {
                     token: &cookie,
                 };
                 let csrf = proof.csrf()?;
-                let sealed = proof.seal(
+                if let Some(mail) = &mut mail {
+                    mail.offer.prepared_password = replacement.map(str::to_owned);
+                }
+                let offers_notifications =
+                    request.offers_notifications && self.offers_notifications;
+                let sealed = proof.seal_review(
                     holder,
-                    request,
-                    Some(ConsentPayload {
+                    request.browser_fields(),
+                    ConsentPayload {
                         revision: self.revision,
-                        offers_notifications: self.offers_notifications,
+                        offers_notifications,
                         draft_offer: draft.as_ref(),
                         mail_offer: mail.as_ref().map(|mail| &mail.offer),
                         stock_offer: calendar
@@ -617,8 +680,11 @@ impl Connection<'_> {
                                 mail.as_ref()
                                     .is_some_and(|mail| mail.offer.has_calendar_categories())
                             }),
-                    }),
+                    },
                 )?;
+                if let Some(mail) = &mut mail {
+                    mail.offer.prepared_password = None;
+                }
                 require_active_request()?;
                 let changed = db.execute(
                     "UPDATE browser_authorization SET browser_hash=?,request=?
@@ -629,8 +695,8 @@ impl Connection<'_> {
                     cookie,
                     csrf,
                     remaining: expires - now,
-                    scope: canonical_scope(request.scope()).ok_or(LedgerUnavailable)?,
-                    offers_notifications: self.offers_notifications,
+                    scope: canonical_scope(&request.scope).ok_or(LedgerUnavailable)?,
+                    offers_notifications,
                     connection,
                     mail,
                     draft,
@@ -701,6 +767,7 @@ impl Connection<'_> {
                     Decision::Allow {
                         renew,
                         notifications,
+                        replacement_password,
                         inbox,
                         requests_mark_permission,
                         choices,
@@ -708,6 +775,22 @@ impl Connection<'_> {
                         draft,
                         has_draft_choice,
                     } => {
+                        let can_replace_password = replacement_password.is_none_or(|password| {
+                            self.ledger.is_migrated()
+                                && mail_offer.is_some()
+                                && inbox.is_some()
+                                && super::accounts::valid_password(password)
+                        });
+                        if !can_replace_password {
+                            return Ok(None);
+                        }
+                        if let Some(staged) = mail_offer
+                            .as_ref()
+                            .and_then(|offer| offer.prepared_password.as_deref())
+                            && replacement_password != Some(staged)
+                        {
+                            return Ok(None);
+                        }
                         if (renew && offer.scope != crate::authorization::INTERACTIVE)
                             || offer.revision != self.revision
                             || (inbox.is_some() && mail_offer.is_none())
@@ -901,15 +984,19 @@ impl Connection<'_> {
                                             None => (None, None),
                                         };
                                         mail.retire_pending(db)?;
-                                        let code = self.issue(db, now, self.approve_code(&offer, renew, notifications)?, grant)?;
+                                        let approval = self.approve_code(&offer, renew, notifications)?;
                                         mail.confirm(
                                             current,
                                             allowed,
                                             !mail_is_off && requests_mark_permission,
                                             self.revision,
-                                            sha256_hex(code.as_bytes())?,
+                                            sha256_hex(approval.value.as_bytes())?,
                                             destination,
                                         )?;
+                                        if let Some(password) = replacement_password {
+                                            mail.replace_password(db, password)?;
+                                        }
+                                        let code = self.issue(db, now, approval, grant)?;
                                         if let Some(reads) = inbox {
                                             mail.confirm_inbox(db, now, reads)?;
                                         }

@@ -145,14 +145,14 @@ class CalendarPeers(MailboxPeers):
             headers[key.lower()] = value.strip()
         else:
             require(False, "too many synthetic CalDAV headers")
-        account = next((account for account in self.accounts.values()
-                        if compare_digest(headers.get("authorization", ""), basic(account.address, account.password))),
-                       None)
-        require(account is not None and account.address in OWN_CALENDAR,
-                "CalDAV did not authenticate with the signed-in mailbox's fixture app password")
         length = int(headers.get("content-length", "0"))
         require(0 <= length <= 8192, "oversized CalDAV request body")
         body = stream.read(length)
+        account = self.dav_account(headers.get("authorization", ""))
+        if account is None:
+            tls.sendall(b'HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm="fixture"\r\n'
+                        b'Content-Length: 0\r\nConnection: close\r\n\r\n')
+            return
         if method in {"GET", "HEAD", "PUT", "DELETE"}:
             self.respond_member(tls, method, path, headers, body, account.address)
             return
@@ -162,6 +162,13 @@ class CalendarPeers(MailboxPeers):
         except ElementTree.ParseError:
             require(False, "CalDAV consent did not send a valid property request")
         self.respond(tls, method, path, headers, query, account.address)
+
+    def dav_account(self, authorization):
+        account = next((account for account in self.accounts.values()
+                        if compare_digest(authorization, basic(account.address, account.password))), None)
+        require(account is not None and account.address in OWN_CALENDAR,
+                "CalDAV did not authenticate with the signed-in mailbox's fixture app password")
+        return account
 
     def respond_member(self, tls, method, path, headers, body, address):
         require(False, "unexpected member operation at a synthetic calendar without writes")
