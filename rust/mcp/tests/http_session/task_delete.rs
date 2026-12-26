@@ -88,7 +88,10 @@ async fn dispatched_task_deletion_finishes_acknowledgment_and_absence_check_afte
             let opened = receive(call(reader.mcp, bearer, "get_task", reopen).await)
                 .await
                 .tool_result();
-            assert_eq!(opened, json!({"status": "unavailable"}));
+            assert_eq!(
+                opened,
+                json!({"status": "unavailable", "message": "Task unavailable."})
+            );
             let replay = receive(call(reader.mcp, bearer, "delete_task", args).await).await;
             assert_eq!(
                 replay.status, 200,

@@ -407,24 +407,30 @@ impl StoredSession<'_> {
         provider: &ImapAccount<'_>,
         protocol: Option<&str>,
         request: &Value,
-        send: impl FnOnce(Vec<u8>),
+        send: impl FnOnce(Vec<u8>, bool),
     ) -> Option<()> {
         Revision::subsequent(protocol).ok()?;
         let id = request_id(&request["id"])?;
         let Some(call) = Call::parse(request) else {
-            send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"Invalid draft arguments."}}).to_string().into_bytes());
+            send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"Invalid draft arguments."}}).to_string().into_bytes(), false);
             return Some(());
         };
-        let denied = || reply(&id, "unavailable", json!({}));
+        let access = call.access();
+        let denied = || match access {
+            Access::Read => {
+                let outcome = json!({"status":"unavailable","message":"Draft unavailable."});
+                json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":outcome.to_string()}]}}).to_string().into_bytes()
+            }
+            Access::Write => reply(&id, "unavailable", json!({})),
+        };
         // Ponsonby validates the two optional identifiers separately.
         // An incomplete pair is a refused edit, never a create.
         if let Call::Save(input) = &call
             && input.reference.is_some() != input.expected_revision.is_some()
         {
-            send(denied());
+            send(denied(), false);
             return Some(());
         }
-        let access = call.access();
         let authority = source.and_then(|source| {
             self.with_decision(|decision| {
                 let decision = decision?;
@@ -456,7 +462,7 @@ impl StoredSession<'_> {
             })
         });
         let Some(authority) = authority else {
-            send(denied());
+            send(denied(), false);
             return Some(());
         };
         let current = || authority.current_grant().is_some();
@@ -472,7 +478,7 @@ impl StoredSession<'_> {
             authority.initial.enrollment_id.clone(),
             &authority,
         ) else {
-            send(denied());
+            send(denied(), false);
             return Some(());
         };
         let mut send = Some(send);
@@ -490,7 +496,7 @@ impl StoredSession<'_> {
                                 && self.request.now().is_some()
                                 && let Some(send) = send.take()
                             {
-                                send(response);
+                                send(response, true);
                             }
                         })
                     });
@@ -513,19 +519,23 @@ impl StoredSession<'_> {
                         "saved",
                         json!({"reference":reference,"revision":revision}),
                     ),
-                    SaveOutcome::Conflict => reply(&id, "conflict", json!({})),
+                    SaveOutcome::Conflict => reply(
+                        &id,
+                        "conflict",
+                        json!({"message":"The draft changed. Reopen it before editing."}),
+                    ),
                     SaveOutcome::Unknown => reply(&id, "unknown", json!({})),
                     SaveOutcome::Unavailable => denied(),
                 };
                 authority.with_grant(&authority.initial, || {
                     self.request.now()?;
-                    send.take()?(response);
+                    send.take()?(response, true);
                     Some(())
                 });
             }
         }
         if let Some(send) = send {
-            send(denied());
+            send(denied(), false);
         }
         Some(())
     }
