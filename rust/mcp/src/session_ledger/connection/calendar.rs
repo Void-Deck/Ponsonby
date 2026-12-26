@@ -453,6 +453,7 @@ impl Connection<'_> {
                     remaining: expires - self.clock()?,
                     scope: canonical_scope(&request.scope).ok_or(LedgerUnavailable)?,
                     offers_notifications: request.offers_notifications && self.offers_notifications,
+                    connection: Default::default(),
                     mail: Some(next),
                     draft,
                     draft_declined: edits.draft_folder.as_deref() == Some(""),

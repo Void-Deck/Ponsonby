@@ -18,6 +18,7 @@ sys.path[:0] = [str(SOURCE), str(SOURCE.parent)]
 
 import mailbox_consent as mail
 import protocol
+import renewable_access as renewal
 
 
 INBOX_SEARCH = 'mail-INBOX'
@@ -240,6 +241,17 @@ def open_review(reader, account, *, first=False):
         return reader.review(account, first=first)
 
 
+def open_interactive_review(reader, account, *, first=False):
+    with patch.object(mail, 'SCOPE', renewal.INTERACTIVE):
+        return open_review(reader, account, first=first)
+
+
+def expect_renewal_choice(review, *, selected):
+    control = review.controls.form.control('renew', 'checkbox')
+    require(control.attrs.get('value') == 'on', 'renewal checkbox did not offer renewal')
+    require((control.default() is not None) == selected, 'wrong optional renewal default')
+
+
 def post_review(reader, review, decision, edits=()):
     form = review.controls.form
     entries = form.payload(decision, edits)
@@ -279,6 +291,34 @@ def approve(reader, review, edits=()):
         'code_verifier': review.verifier,
         'redirect_uri': protocol.REDIRECT,
     }, 'reconnect form code exchange')
+
+
+def exchange_interactive(reader, review, edits=()):
+    query = review_result(reader, review, 'allow', edits)
+    status, tokens = renewal.token_request(reader, {
+        'grant_type': 'authorization_code',
+        'code': protocol.form_query(query, 'code'),
+        'code_verifier': review.verifier,
+        'redirect_uri': protocol.REDIRECT,
+    })
+    require(status == 200, 'interactive authorization code exchange failed')
+    require(tokens.get('scope') == renewal.INTERACTIVE, 'approval changed the interactive scope')
+    return tokens
+
+
+def approve_interactive_renewal(reader, review, edits=()):
+    return renewal.require_renewable(
+        exchange_interactive(reader, review, edits), 'Interactive renewal approval'
+    )
+
+
+def refresh_interactive(reader, session):
+    status, tokens = renewal.request_refresh(reader, session.refresh)
+    require(status == 200, 'interactive refresh failed')
+    require(tokens.get('scope') == renewal.INTERACTIVE, 'refresh changed the interactive scope')
+    renewed = renewal.require_renewable(tokens, 'Interactive refresh')
+    require(renewed.refresh != session.refresh, 'interactive refresh did not rotate the credential')
+    return renewed
 
 
 def expect_inbox(review, *, search, bodies):
@@ -332,13 +372,15 @@ def expect_bob_access(reader, session):
 
 
 def seed_connections(reader):
-    alice = discover(reader, open_review(reader, mail.ALICE, first=True), {
-        'password': mail.ALICE.password,
-    })
-    alice_session = approve(reader, alice, {
-        'listing': True, 'body': False, INBOX_SEARCH: 'search',
+    alice = open_interactive_review(reader, mail.ALICE, first=True)
+    expect_renewal_choice(alice, selected=False)
+    alice = discover(reader, alice, {'password': mail.ALICE.password})
+    expect_renewal_choice(alice, selected=False)
+    alice_session = approve_interactive_renewal(reader, alice, {
+        'listing': True, 'body': False, INBOX_SEARCH: 'search', 'renew': True,
         PRIVATE_FOLDER: 'read', DRAFT_DESTINATION: '0-both',
     })
+    expect_renewal_choice(open_interactive_review(reader, mail.BOB, first=True), selected=False)
     bob = open_review(reader, mail.BOB, first=True)
     bob_session = approve(reader, bob, {
         'password': mail.BOB.password, 'listing': True, 'body': True, INBOX_SEARCH: 'off',
@@ -350,12 +392,14 @@ def seed_connections(reader):
 
 def after_restart(reader, bob_original):
     with phase('accept rendered Alice choices unchanged'):
-        review = open_review(reader, mail.ALICE)
+        review = open_interactive_review(reader, mail.ALICE)
         expect_inbox(review, search='search', bodies=False)
+        expect_renewal_choice(review, selected=True)
         prepared = discover(reader, review)
         expect_inbox(prepared, search='search', bodies=False)
         expect_private_choices(prepared)
-        alice_unchanged = approve(reader, prepared)
+        expect_renewal_choice(prepared, selected=True)
+        alice_unchanged = approve_interactive_renewal(reader, prepared)
         reader.search(alice_unchanged, mail.ALICE, 'subject', mail.ALICE.subject)
         alice_reference = reader.list_message(alice_unchanged.access, mail.ALICE)
         reader.denied_body(alice_unchanged.access, alice_reference)
@@ -363,16 +407,16 @@ def after_restart(reader, bob_original):
         save_draft(reader, alice_unchanged)
 
     with phase('change only the Alice search choice and renew both grants'):
-        prepared = discover(reader, open_review(reader, mail.ALICE))
+        prepared = discover(reader, open_interactive_review(reader, mail.ALICE))
         expect_inbox(prepared, search='search', bodies=False)
         expect_private_choices(prepared)
-        alice_changed = approve(reader, prepared, change_search_only(prepared, 'off'))
+        alice_changed = approve_interactive_renewal(reader, prepared, change_search_only(prepared, 'off'))
         reader.list_message(alice_changed.access, mail.ALICE)
         reader.private_reference(alice_changed, mail.ALICE_PROJECT)
         reader.denied_call(alice_changed, 'search_messages', SEARCH_CALL)
-        changed_renewed = reader.refresh(alice_changed)
+        changed_renewed = refresh_interactive(reader, alice_changed)
         reader.denied_call(changed_renewed, 'search_messages', SEARCH_CALL)
-        unchanged_renewed = reader.refresh(alice_unchanged)
+        unchanged_renewed = refresh_interactive(reader, alice_unchanged)
         reader.search(unchanged_renewed, mail.ALICE, 'subject', mail.ALICE.subject)
 
     with phase('verify Bob settings, provider access and renewal independently'):
@@ -383,26 +427,91 @@ def after_restart(reader, bob_original):
         bob_session = approve(reader, bob_review)
         expect_bob_access(reader, bob_session)
         reader.denied_body(bob_session.access, alice_reference)
+        expect_renewal_choice(open_interactive_review(reader, mail.BOB), selected=False)
 
     with phase('decline and abandon changed choices without saving them'):
-        decline = open_review(reader, mail.ALICE)
+        decline = open_interactive_review(reader, mail.ALICE)
         expect_inbox(decline, search='off', bodies=False)
-        denied = review_result(reader, decline, 'deny', {INBOX_SEARCH: 'search'})
+        expect_renewal_choice(decline, selected=True)
+        denied = review_result(reader, decline, 'deny', {INBOX_SEARCH: 'search', 'renew': False})
         require(protocol.form_query(denied, 'error') == 'access_denied' and 'code' not in denied,
                 'declining consent did not refuse OAuth authorization')
 
-        abandoned = open_review(reader, mail.ALICE)
+        abandoned = open_interactive_review(reader, mail.ALICE)
         expect_inbox(abandoned, search='off', bodies=False)
-        unexchanged = review_result(reader, abandoned, 'allow', {INBOX_SEARCH: 'search'})
+        expect_renewal_choice(abandoned, selected=True)
+        unexchanged = review_result(reader, abandoned, 'allow', {INBOX_SEARCH: 'search', 'renew': False})
         require(bool(protocol.form_query(unexchanged, 'code')),
                 'the abandoned review did not reach code issuance')
 
-        final_review = discover(reader, open_review(reader, mail.ALICE))
+        final_review = discover(reader, open_interactive_review(reader, mail.ALICE))
         expect_inbox(final_review, search='off', bodies=False)
         expect_private_choices(final_review)
-        final_session = approve(reader, final_review)
+        expect_renewal_choice(final_review, selected=True)
+        final_session = approve_interactive_renewal(reader, final_review)
         reader.list_message(final_session.access, mail.ALICE)
         reader.denied_call(final_session, 'search_messages', SEARCH_CALL)
+
+    with phase('revoke the latest approval while an older renewable connection survives'):
+        reader.revoke(final_session)
+        reader.expect_revoked(final_session)
+        renewal.refuse_refresh(reader, final_session.refresh, 'Revoked interactive connection')
+        still_active = refresh_interactive(reader, unchanged_renewed)
+        reader.search(still_active, mail.ALICE, 'subject', mail.ALICE.subject)
+        reopened = open_interactive_review(reader, mail.ALICE)
+        expect_renewal_choice(reopened, selected=False)
+        reapproved = approve_interactive_renewal(reader, reopened, {'listing': True, 'renew': True})
+
+    with phase('clear the suggested renewal and exchange a ten-minute credential'):
+        review = open_interactive_review(reader, mail.ALICE)
+        expect_renewal_choice(review, selected=True)
+        tokens = exchange_interactive(reader, review, {'renew': False})
+        access = renewal.require_access(tokens, 'Approval with renewal cleared')
+        require('refresh_token' not in tokens, 'clearing renewal issued a refresh credential')
+        reader.list_message(access, mail.ALICE)
+        expect_renewal_choice(open_interactive_review(reader, mail.ALICE), selected=False)
+        refresh_interactive(reader, reapproved)
+        expect_renewal_choice(open_interactive_review(reader, mail.ALICE), selected=False)
+
+
+def single_mailbox_reconnect(stage, work):
+    from event_trial import TRIAL_ENV
+    from live_events import ACTION as inbox_alert, notify_peer
+
+    runtime, reader = mail.install_runtime(work, stage, legacy=True)
+    holder = mail.HOLDER
+    directory = work / 'notify'
+    with (reader.peers.serve(runtime.relay), notify_peer(directory),
+          patch.dict(os.environ, {TRIAL_ENV: str(directory)})):
+        with runtime.listening(stage):
+            review = open_interactive_review(reader, holder)
+            expect_renewal_choice(review, selected=False)
+            form = review.controls.form
+            offered = {
+                control.name for control in form.controls
+                if control.kind == 'checkbox' and not control.disabled
+            }
+            require(form.control(inbox_alert, 'checkbox').default() is None,
+                    'first single-mailbox approval suggested inbox alerts')
+            edits = {'renew': True, inbox_alert: True}
+            if 'listing' in offered:
+                edits['listing'] = True
+            if 'body' in offered:
+                edits['body'] = False
+            session = approve_interactive_renewal(reader, review, edits)
+            reader.list_message(session.access, holder)
+
+        with runtime.listening(stage):
+            review = open_interactive_review(reader, holder)
+            expect_renewal_choice(review, selected=True)
+            require(review.controls.form.control(inbox_alert, 'checkbox').default() == 'on',
+                    'single-mailbox reconnect did not suggest approved inbox alerts')
+
+            reader.revoke(session)
+            review = open_interactive_review(reader, holder)
+            expect_renewal_choice(review, selected=False)
+            require(review.controls.form.control(inbox_alert, 'checkbox').default() is None,
+                    'single-mailbox reconnect suggested inbox alerts after revocation')
 
 
 def main():
@@ -427,10 +536,13 @@ def main():
                         bob_session = seed_connections(reader)
                     with runtime.listening(stage):
                         after_restart(reader, bob_session)
+        with phase('reconnect the original holder before multi-mailbox activation'):
+            with TemporaryDirectory(prefix='pcs-', dir=scratch) as directory:
+                single_mailbox_reconnect(stage, Path(directory))
     except JourneyFailure as error:
         print(f'Reconnect consent journey failed: {error}', file=sys.stderr)
         return 1
-    print('Reconnect consent journey passed for two synthetic mailboxes')
+    print('Reconnect consent journeys passed for single- and multi-mailbox installations')
     return 0
 
 

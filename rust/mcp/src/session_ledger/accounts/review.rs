@@ -12,7 +12,7 @@ use super::{
 use crate::{
     authorization::AuthorizationRequest,
     session_ledger::{
-        LedgerUnavailable,
+        LedgerUnavailable, NotificationChoices,
         connection::{Connection, Offer, nonce},
         pending::{self, BrowserProof},
         sha256_hex,
@@ -30,6 +30,80 @@ struct ReviewOffer {
     expires: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prepared: Option<PreparedReview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    alerts: Option<AlertReview>,
+}
+
+// Keep edits on the sealed, short-lived review. A failed discovery can
+// hide checkboxes without indicating that the holder cleared them.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AlertReview {
+    offered: bool,
+    inbox: bool,
+    calendar: Option<CalendarAlerts>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CalendarAlerts {
+    offer: String,
+    reminders: bool,
+    task_changes: bool,
+    appointment_changes: bool,
+}
+
+impl AlertReview {
+    fn recheck(
+        &mut self,
+        prior: Option<&PreparedReview>,
+        submitted: NotificationChoices,
+        saved: Option<&super::PermissionSuggestions>,
+        offered: bool,
+    ) -> NotificationChoices {
+        if self.offered {
+            self.inbox = submitted.inbox();
+            // The authenticated calendar ID includes the collection and ceiling.
+            if let Some(alerts) = &mut self.calendar
+                && prior.is_some_and(|view| view.calendars.contains(&alerts.offer))
+            {
+                *alerts = CalendarAlerts::new(alerts.offer.clone(), submitted);
+            }
+        }
+        self.offered = offered;
+        let Some((saved, calendar)) = saved.and_then(|s| Some((s, s.calendar.as_ref()?))) else {
+            return NotificationChoices::from_checks(self.inbox, false, false, false);
+        };
+        if self
+            .calendar
+            .as_ref()
+            .is_none_or(|prior| prior.offer != calendar.offer)
+        {
+            self.calendar = Some(CalendarAlerts::new(
+                calendar.offer.clone(),
+                saved.connection().notifications,
+            ));
+        }
+        NotificationChoices::from_checks(
+            self.inbox,
+            self.calendar.as_ref().is_some_and(|a| a.reminders),
+            self.calendar.as_ref().is_some_and(|a| a.task_changes),
+            self.calendar
+                .as_ref()
+                .is_some_and(|a| a.appointment_changes),
+        )
+    }
+}
+
+impl CalendarAlerts {
+    fn new(offer: String, choices: NotificationChoices) -> Self {
+        Self {
+            offer,
+            reminders: choices.reminders(),
+            task_changes: choices.tasks(),
+            appointment_changes: choices.appointment_changes(),
+        }
+    }
 }
 
 impl Connection<'_> {
@@ -63,8 +137,10 @@ impl Connection<'_> {
             let account = Account::by_mailbox(db, &keys, mailbox)?;
             let subject = account.as_ref().map(|account| account.subject.clone());
             let has_credential = subject.is_some();
-            let binding = self.suggestion_binding()?;
-            let suggestions = account.and_then(|account| account.take_suggestions(&binding));
+            let suggestions = match account {
+                Some(account) => self.account_review_suggestions(db, &keys, account, None)?,
+                None => None,
+            };
             let proof = BrowserProof {
                 state: login.state,
                 token: &cookie,
@@ -79,6 +155,7 @@ impl Connection<'_> {
                     subject,
                     expires,
                     prepared: None,
+                    alerts: None,
                 })],
             )?;
             let now = self.clock()?;
@@ -101,6 +178,7 @@ impl Connection<'_> {
                 csrf,
                 remaining: expires - now,
                 has_credential,
+                reviewed_alerts: NotificationChoices::NONE,
                 offers_notifications: self.offers_notifications,
                 suggestions,
             }))
@@ -170,6 +248,7 @@ impl Connection<'_> {
         proof: &BrowserProof<'_>,
         checked: &AccountReviewCheck,
         prepared: &PreparedReview,
+        submitted: NotificationChoices,
     ) -> Result<Option<AccountReview>, LedgerUnavailable> {
         let keys = self.account_keys()?;
         let holder = &self.ledger.holder;
@@ -202,10 +281,25 @@ impl Connection<'_> {
                 prepared.password.is_none()
                     && account.credential.draft_history == checked.draft_history
             }) {
-                self.account_review_suggestions(db, &keys, account, &prepared.calendars)?
+                self.account_review_suggestions(db, &keys, account, Some(&prepared.calendars))?
             } else {
                 None
             };
+            let offers_notifications =
+                offer.request.offers_notifications && self.offers_notifications;
+            let reviewed_alerts = offer
+                .alerts
+                .get_or_insert(AlertReview {
+                    offered: offer.request.offers_notifications,
+                    inbox: false,
+                    calendar: None,
+                })
+                .recheck(
+                    offer.prepared.as_ref(),
+                    submitted,
+                    suggestions.as_ref(),
+                    offers_notifications,
+                );
             offer.prepared = Some(prepared.clone());
             let sealed = next.seal_fields(holder, PHASE, vec![json!(offer)])?;
             let remaining = expiry - self.clock()?;
@@ -228,8 +322,8 @@ impl Connection<'_> {
                 csrf,
                 remaining,
                 has_credential: true,
-                offers_notifications: offer.request.offers_notifications
-                    && self.offers_notifications,
+                reviewed_alerts,
+                offers_notifications,
                 suggestions,
             }))
         })

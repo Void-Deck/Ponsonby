@@ -216,6 +216,8 @@ pub(in crate::session_ledger) struct BrowserMail {
     pending: Option<PendingMail>,
     #[serde(skip_serializing_if = "Option::is_none")]
     suggestions_withdrawn: Option<True>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::session_ledger) previous_connection: Option<PreviousConnection>,
 }
 
 #[derive(Serialize)]
@@ -236,6 +238,17 @@ pub(in crate::session_ledger) struct PendingMail {
     pub(in crate::session_ledger) calendar_only: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::session_ledger) calendar: Option<CalendarGrant>,
+}
+
+/// Display history travels with the authenticated holder record, even
+/// after expiration removes the corresponding session from the ledger.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::session_ledger) struct PreviousConnection {
+    pub(in crate::session_ledger) binding: String,
+    pub(in crate::session_ledger) session: String,
+    // Withdrawal removes the hint but never falls back to an older grant.
+    pub(in crate::session_ledger) stored_scope: Option<String>,
 }
 
 pub(crate) struct MailReview {
@@ -331,6 +344,7 @@ impl SavedMail {
             selected,
             is_calendar_only: self.calendar_only,
             suggestions_withdrawn: self.suggestions_withdrawn,
+            previous_connection: self.previous_connection.map(|Object(saved)| saved),
             mail_blocked_sessions: self.mail_blocked_sessions,
             calendar: self.calendar.map(|Object(calendar)| calendar),
             scope: self.scope,
@@ -509,6 +523,12 @@ impl BrowserMail {
         self.suggestions_withdrawn.is_some()
     }
 
+    pub(in crate::session_ledger) fn suggestion_session(&self, revision: &str) -> Option<&str> {
+        let (session, scope) = self.session_binding()?;
+        (!self.suggestions_withdrawn() && !self.epoch.is_empty() && scope == revision)
+            .then_some(session)
+    }
+
     // Use the enrolled holder's authenticated record for the initial page
     // even after session expiry. The POST path calls review() afresh and
     // must only retain rights backed by a live link.
@@ -522,13 +542,10 @@ impl BrowserMail {
         // display the live rights copied by review() as defaults in that case.
         review.selected.clear();
         review.has_mark_permission = false;
-        if self.suggestions_withdrawn() {
-            return;
-        }
-        let Some((session, scope)) = self.session_binding() else {
+        let Some(session) = self.suggestion_session(revision) else {
             return;
         };
-        if scope != revision || self.blocks_mail(session) || self.epoch.is_empty() {
+        if self.blocks_mail(session) {
             return;
         }
         review.inbox = self
@@ -561,11 +578,7 @@ impl BrowserMail {
         review: &mut MailReview,
         evidence: &[(&CalendarEvidence, String)],
     ) {
-        let can_suggest = !self.suggestions_withdrawn()
-            && !self.epoch.is_empty()
-            && self
-                .session_binding()
-                .is_some_and(|(_, scope)| scope == revision);
+        let can_suggest = self.suggestion_session(revision).is_some();
         let calendars = evidence
             .iter()
             .map(|(evidence, id)| {
@@ -603,11 +616,7 @@ impl BrowserMail {
         let selected = review
             .calendar
             .as_ref()
-            .and_then(|calendar| {
-                calendar.calendars.iter().find(|choice| {
-                    choice.preselected || choice.selected != CalendarPermissions::default()
-                })
-            })
+            .and_then(CalendarReview::selected)
             .map(|choice| choice.id.as_str());
         review.offer.review_selection(evidence, selected);
         review.offer.calendars = Some(
@@ -1014,6 +1023,7 @@ impl BrowserMail {
         self.prior_calendar = None;
         self.calendar = pending.calendar;
         self.session = Some(session.to_owned());
+        self.previous_connection = None;
         self.suggestions_withdrawn = None;
         self.scope = Some(pending.scope);
         self.selected = pending.selected;
@@ -1097,9 +1107,19 @@ pub(in crate::session_ledger) fn withdraw_suggestions(
     let Ok(Some(mut saved)) = super::read(db, mail_key) else {
         return Ok(());
     };
-    if saved.session.as_deref() == Some(session) && saved.suggestions_withdrawn.is_none() {
+    let withdraw_mail =
+        saved.session.as_deref() == Some(session) && saved.suggestions_withdrawn.is_none();
+    let withdraw_connection = saved
+        .previous_connection
+        .as_mut()
+        .filter(|Object(previous)| previous.session == session)
+        .and_then(|Object(previous)| previous.stored_scope.take())
+        .is_some();
+    if withdraw_mail {
         saved.suggestions_withdrawn = Some(True);
         saved.prior_calendar = None;
+    }
+    if withdraw_mail || withdraw_connection {
         saved.review_id = Some(nonce()?);
         save_record(db, mail_key, &saved)?;
     }

@@ -85,7 +85,7 @@ def configure_original_calendar(runtime, stage):
     })
 
 
-def open_original_review(reader):
+def open_original_review(reader, *, remembered=False):
     peers = reader.peers
     start = len(peers.events)
     checked_events = peers.checked_events
@@ -106,7 +106,11 @@ def open_original_review(reader):
     choice, = choices
     require(any(not option.disabled and option.value == choice and option.text.strip() == HOLDER_CALENDAR[1]
                 for option in control.options), "original holder's choice named a different calendar")
-    changes.require_unchecked(review, changes.APPOINTMENT_OPT_IN)
+    live.require_checkbox(review, changes.APPOINTMENT_OPT_IN, checked=remembered)
+    if remembered:
+        require(control.default() == choice, "remembered alert did not select the verified original calendar")
+        live.require_checkbox(review, "renew", checked=True)
+        live.require_checkbox(review, "calendarDetails", checked=True)
     require(not calendar.checkbox_offered(review.controls, changes.TASK_OPT_IN),
             "original appointment-only calendar offered task changes")
     return review, choice
@@ -142,6 +146,8 @@ def exercise(stage, work):
             changes.require_discovery(client, previous, set())
             changes.require_ineligible(client, listener, previous, parameters, "earlier original holder approval")
             changes.require_discovery(client, session, {changes.APPOINTMENT})
+            open_original_review(reader, remembered=True)
+            trial.no_callback(listener, "remembered original mailbox choices before subscription")
 
             since = len(peers.events)
             receipt = live.subscribe(client, worker, listener, session, parameters)

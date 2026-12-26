@@ -122,6 +122,14 @@ pub(crate) struct CalendarReview {
     pub(crate) calendars: Vec<ReviewedCalendar>,
 }
 
+impl CalendarReview {
+    pub(crate) fn selected(&self) -> Option<&ReviewedCalendar> {
+        self.calendars
+            .iter()
+            .find(|choice| choice.preselected || choice.selected != CalendarPermissions::default())
+    }
+}
+
 pub(crate) struct ReviewedCalendar {
     pub(crate) id: String,
     pub(crate) name: String,

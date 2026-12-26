@@ -70,8 +70,12 @@ disclosure on each consent path. The [HTTP journeys](../../rust/README.md#replay
 exercise the deadlines with a simulated clock.
 
 `reconnect_forms.py` reads the HTML returned by the installed service.
-It submits the displayed choices after a restart, then changes just one
-search setting. It checks what each mailbox can do through MCP, including
+It checks renewal and revocation on a single-mailbox installation before
+activation of additional mailboxes. In multi-mailbox mode it submits
+the displayed choices after a restart, then changes just one
+search setting. It checks optional renewal on reconnect, clearing it and
+declining a change. A code that has not been exchanged must leave saved
+choices intact. It checks what each mailbox can do through MCP, including
 which provider received a fictional draft. This checks the form submission
 and the service response. It cannot check layout or browser interaction.
 
@@ -124,6 +128,15 @@ must revoke just the associated session, including a rotated credential.
 The check must finish the code exchanges before the original codes expire.
 It does not advance the installed reader’s clock or measure a 30-day lifetime.
 
+For a previous reader that supports appointment changes, run the following
+check with the same two executable paths. It checks the first reconnect
+after an upgrade, before the candidate has saved new suggestions.
+
+```sh
+python3 -I -B tests/installed_upgrade/appointment_change_upgrade.py --consent-only \
+  --previous "$previous_stage" --candidate "$stage" --scratch-root /tmp
+```
+
 ## Check new mail, calendar changes and appointment reminders
 
 From the repository root, use a release build of the reader and run each
@@ -154,7 +167,13 @@ The original mailbox journey checks a migrated calendar, a previous
 approval without notification access and delivery after token rotation.
 The change journey covers an original mailbox without calendar setup
 and independent task and appointment approvals on two additional mailboxes.
-It checks hidden edits, incomplete reports for both kinds of item, task
+It rechecks the consent form after an unavailable calendar returns and
+after a private folder policy is removed. It also stops and restarts the
+notification sender while the form is open. Both checked and cleared
+choices must survive the interruption. Use `--case sender-outage` with
+`live_changes.py` to run just the sender check.
+
+The full journey checks hidden edits, incomplete reports for both kinds of item, task
 changes since the last user open, clean restarts, stale delivery, lost
 acknowledgments, cancellation and withdrawal. These tests use a private
 socket peer. The signed request tests check the external payload separately.

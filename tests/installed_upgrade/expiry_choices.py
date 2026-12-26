@@ -15,6 +15,7 @@ sys.path[:0] = [str(SOURCE), str(SOURCE.parent)]
 
 import mailbox_consent as mail
 import oauth_diagnostics as diagnostics
+import reconnect_forms as forms
 from remember_choices import (
     BROAD_INBOX,
     BROAD_TOOLS,
@@ -28,14 +29,10 @@ from remember_choices import (
 from renewable_access import (
     ACCESS_SECONDS,
     INTERACTIVE,
-    OFFLINE,
     CheckFailed,
-    authorize,
     mcp_challenge,
     require,
     require_access,
-    require_renewable,
-    rotate,
     token_request,
 )
 
@@ -106,10 +103,11 @@ def exercise(stage, previous, work):
                 reader, additional, {**BROAD_INBOX, "password": additional.password}, first=True
             )
             reader.check_tools(additional_access, BROAD_TOOLS)
-            renewable = require_renewable(
-                authorize(reader, f"{INTERACTIVE} {OFFLINE}", first=True),
-                "Initial renewable authorization",
-            )
+            review = forms.open_interactive_review(reader, other, first=True)
+            forms.expect_renewal_choice(review, selected=False)
+            renewable = forms.approve_interactive_renewal(reader, review, {
+                "password": other.password, "listing": True, "renew": True,
+            })
             reader.check_tools(renewable.access, mail.LIST)
 
         delay = ACCESS_SECONDS + 2
@@ -118,7 +116,9 @@ def exercise(stage, previous, work):
 
         with runtime.listening(stage):
             expect_expired_bearer(stage, work, runtime.install.data, reader, renewable.access)
-            renewed = rotate(reader, renewable)
+            forms.expect_renewal_choice(forms.open_interactive_review(reader, other), selected=True)
+            renewed = forms.refresh_interactive(reader, renewable)
+            reader.check_tools(renewed.access, mail.LIST)
             reader.list_message(renewed.access, other)
             reader.denied_call(renewed, "search_messages", SEARCH_CALL)
 
@@ -128,14 +128,16 @@ def exercise(stage, previous, work):
             reader.rpc(holder_access, "tools/list", status=401)
             reader.rpc(additional_access, "tools/list", status=401)
 
-            holder_review = reader.review(holder, first=False)
+            holder_review = forms.open_interactive_review(reader, holder)
+            forms.expect_renewal_choice(holder_review, selected=False)
             require(
                 selected(holder_review, INBOX_SELECT) == mail.FIELD_SEARCH[INBOX_SELECT],
                 "The expired original holder grant did not restore INBOX field search",
             )
             check_password_blank(holder_review)
 
-            additional_review = reader.review(additional, first=False)
+            additional_review = forms.open_interactive_review(reader, additional)
+            forms.expect_renewal_choice(additional_review, selected=False)
             require(
                 selected(additional_review, INBOX_SELECT) == mail.FULL_SEARCH[INBOX_SELECT],
                 "The expired additional mailbox grant did not restore INBOX full search",
@@ -165,7 +167,7 @@ def main():
     try:
         with TemporaryDirectory(prefix="pce-", dir=options.scratch_root) as temporary:
             exercise(options.candidate, options.previous, Path(temporary))
-    except CheckFailed as failure:
+    except (CheckFailed, forms.JourneyFailure) as failure:
         print(f"Consent expiry rehearsal failed: {failure}", file=sys.stderr)
         return 1
     except Exception as failure:

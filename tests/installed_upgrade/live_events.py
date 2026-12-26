@@ -19,6 +19,7 @@ from tempfile import TemporaryDirectory
 from threading import Condition
 from time import sleep, time_ns
 from unittest.mock import patch
+from urllib.parse import parse_qs
 
 SOURCE = Path(__file__).resolve().parent
 sys.path[:0] = [str(SOURCE), str(SOURCE.parent)]
@@ -241,14 +242,23 @@ def check_incompatible(reader, client, listener, *, scope, listing):
     require_ineligible(client, listener, session, "missing monitoring prerequisite")
 
 
+def require_checkbox(review, name, *, checked):
+    fields = [field for field in review.controls.fields if field.get("name") == name
+              and field.get("type") == "checkbox" and "disabled" not in field]
+    require(len(fields) == 1 and fields[0].get("value", "on") == "on",
+            f"{name} was not offered as a separate consent checkbox")
+    require(("checked" in fields[0]) == checked, f"{name} showed the wrong consent default")
+
+
+def inbox_review(reader, account, *, first=False, scope=INTERACTIVE):
+    with patch.object(mail, "SCOPE", scope):
+        return forms.open_review(reader, account, first=first)
+
+
 def approve_monitoring(reader, account, *, first):
-    with patch.object(mail, "SCOPE", INTERACTIVE):
-        review = forms.open_review(reader, account, first=first)
-    form = review.controls.form
-    notify = form.control(ACTION, "checkbox")
-    require(notify.default() is None and notify.edited(True) == "on",
-            "arrival monitoring was not rendered as an unchecked choice")
-    renew = form.control("renew", "checkbox")
+    review = inbox_review(reader, account, first=first)
+    require_checkbox(review, ACTION, checked=False)
+    renew = review.controls.form.control("renew", "checkbox")
     require(renew.edited(True) == "on", "renewable authorization was not available")
     choices = {"listing": True, "renew": True, ACTION: True}
     if first:
@@ -256,6 +266,51 @@ def approve_monitoring(reader, account, *, first):
     tokens = exchange_rendered_approval(reader, review, choices)
     require(tokens.get("scope") == INTERACTIVE, "renewing consent changed the requested scope")
     return require_renewable(tokens, "rendered monitoring approval")
+
+
+def check_remembered_inbox(reader, client, listener, other):
+    review = inbox_review(reader, HOLDER)
+    require_checkbox(review, ACTION, checked=True)
+    require_checkbox(review, "renew", checked=True)
+    required_renewal = inbox_review(reader, HOLDER, scope=mail.SCOPE)
+    require_checkbox(required_renewal, ACTION, checked=True)
+    require(not any(item.kind == "checkbox" and item.name == "renew"
+                    for item in required_renewal.controls.form.controls),
+            "mandatory offline access displayed the optional renewal checkbox")
+
+    review = inbox_review(reader, mail.BOB)
+    require_checkbox(review, ACTION, checked=True)
+    denied = forms.review_result(reader, review, "deny", {ACTION: False})
+    require(form_query(denied, "error") == "access_denied" and "code" not in parse_qs(denied),
+            "Deny authorized a connection")
+
+    review = inbox_review(reader, mail.BOB)
+    require_checkbox(review, ACTION, checked=True)
+    approved = forms.review_result(reader, review, "allow", {ACTION: False})
+    require(form_query(approved, "code"), "Allow did not issue an exchangeable code")
+
+    review = inbox_review(reader, mail.BOB)
+    require_checkbox(review, ACTION, checked=True)
+    reader.refuse(review, {**mail.LISTING, "mail-INBOX": "fictional"}, "invalid search choice")
+
+    review = inbox_review(reader, mail.BOB)
+    require_checkbox(review, ACTION, checked=True)
+    cleared = require_renewable(exchange_rendered_approval(reader, review, {ACTION: False}),
+                                "approval with the inbox alert cleared")
+    discover(client, cleared, expected=False)
+    discover(client, other, expected=True)
+    require_checkbox(inbox_review(reader, mail.BOB), ACTION, checked=False)
+    require_checkbox(inbox_review(reader, HOLDER), ACTION, checked=True)
+
+    other = rotate(reader, other)
+    discover(client, other, expected=True)
+    require_checkbox(inbox_review(reader, mail.BOB), ACTION, checked=False)
+    reader.revoke(cleared)
+    require_checkbox(inbox_review(reader, mail.BOB), ACTION, checked=False)
+    require_checkbox(inbox_review(reader, HOLDER), ACTION, checked=True)
+    trial.no_callback(listener, "inbox approval without a subscription")
+    require(not reader.peers.observations, "inbox approval started monitoring before subscription")
+    return other
 
 
 def rotate(reader, session):
@@ -351,6 +406,7 @@ def exercise(stage, work):
                 holder = approve_monitoring(reader, HOLDER, first=False)
                 other = approve_monitoring(reader, mail.BOB, first=True)
                 client = trial.TrialClient(reader, holder, other)
+                other = check_remembered_inbox(reader, client, listener, other)
                 deadlines = trial.inactivity_deadlines(runtime)
                 sleep(1.1)  # Make a same-second deadline write observable.
                 discover(client, holder, expected=True)

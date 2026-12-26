@@ -3,18 +3,21 @@
 """Exercise consent defaults through the installed reader with fictional providers."""
 
 import argparse
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import sys
 import tempfile
+from unittest.mock import patch
 
 SOURCE = Path(__file__).resolve().parent
 sys.path[:0] = [str(SOURCE), str(SOURCE.parent)]
 
 import account_calendar as calendar
 import mailbox_consent as mail
+import protocol
 from protocol import require
-from renewable_access import refuse_refresh
+from renewable_access import INTERACTIVE, refuse_refresh
 
 
 INBOX_REVIEW_BOXES = ("listing", "body", "inboxReadState")
@@ -33,6 +36,30 @@ def checkbox(review, name):
 
 def checked(review, name):
     return any("checked" in field for field in checkbox(review, name))
+
+
+def check_renewal(review, *, expected, case):
+    controls = checkbox(review, "renew")
+    require(len(controls) == 1 and "disabled" not in controls[0],
+            f"{case}: interactive review did not offer renewal")
+    require(checked(review, "renew") == expected, f"{case}: wrong renewal default")
+
+
+@contextmanager
+def submit_rendered_renewal(reader):
+    submit = reader.submit
+
+    def submit_access_check(review, choices, *, decision="allow"):
+        require(decision == "checkAccess", "Fixture expected the Check folders and calendars submitter")
+        controls = checkbox(review, "renew")
+        require(len(controls) == 1 and "disabled" not in controls[0],
+                "Access check lacks one enabled renewal checkbox")
+        if "checked" in controls[0]:
+            choices = {**choices, "renew": controls[0].get("value", "on")}
+        return submit(review, choices, decision=decision)
+
+    with patch.object(reader, "submit", new=submit_access_check):
+        yield
 
 
 def selected(review, name):
@@ -241,12 +268,18 @@ def exercise_folders(stage, work):
         work, stage, private_mail=True, peer_type=mail.FolderPeers
     )
     preferences = {**mail.LISTING, "account-folder-0": "read", "account-drafts": "0-both"}
-    with reader.peers.serve(runtime.relay):
+    with (reader.peers.serve(runtime.relay), patch.object(mail, "SCOPE", INTERACTIVE),
+          patch.object(protocol, "SCOPE", INTERACTIVE)):
         with runtime.listening(stage):
-            _, review = reader.prepare(mail.ALICE, password=mail.ALICE.password)
-            reader.finish_prepared(mail.ALICE, review, preferences)
+            unopened, review = reader.prepare(mail.ALICE, password=mail.ALICE.password)
+            check_renewal(unopened, expected=False, case="First folder review")
+            check_renewal(review, expected=False, case="First folder check")
+            reader.finish_prepared(mail.ALICE, review, {**preferences, "renew": "on"})
         with runtime.listening(stage):
-            unopened, review = reader.prepare(mail.ALICE)
+            with submit_rendered_renewal(reader):
+                unopened, review = reader.prepare(mail.ALICE)
+            check_renewal(unopened, expected=True, case="Reconnected folder review")
+            check_renewal(review, expected=True, case="Reconnected folder check")
             require(
                 selected(unopened, "account-folder-0") != "read"
                 and selected(unopened, "account-drafts") != "0-both",
@@ -262,6 +295,7 @@ def exercise_folders(stage, work):
             )
             check_password_blank(review)
             _, bob_review = reader.prepare(mail.BOB, password=mail.BOB.password)
+            check_renewal(bob_review, expected=False, case="Another mailbox's folder check")
             require(
                 selected(bob_review, "account-folder-0") != "read",
                 "Another account's folder default leaked",
@@ -277,6 +311,7 @@ def exercise_folders(stage, work):
             imap_connections = reader.peers.imap_connections
             review = reader.review(mail.ALICE, first=False)
             check_private_mail_unavailable(review.controls)
+            check_renewal(review, expected=False, case="Changed operator policy")
             check_password_blank(review)
             require(
                 reader.peers.imap_connections == imap_connections,
@@ -292,18 +327,25 @@ def exercise_calendar(stage, work):
         "calendarDetails", "calendarWrite", "calendarTaskRead", "calendarTaskWrite"
     )
     destructive = ("calendarDelete", "calendarTaskDelete")
-    with reader.peers.serve(runtime.relay):
+    with (reader.peers.serve(runtime.relay), patch.object(mail, "SCOPE", INTERACTIVE),
+          patch.object(protocol, "SCOPE", INTERACTIVE)):
         with runtime.listening(stage):
-            _, review, _ = calendar.prepare(
+            unopened, review, _ = calendar.prepare(
                 reader, mail.BOB, first=True, password=mail.BOB.password
             )
+            check_renewal(unopened, expected=False, case="First calendar review")
+            check_renewal(review, expected=False, case="First calendar check")
             review = calendar.create_task_calendar(reader, review, account=mail.BOB, task_writes=True)
             choice = review.controls.choice_for("Ponsonby")
             calendar.grant(
-                reader, mail.BOB, review, choice, dict.fromkeys(non_destructive + destructive, "on")
+                reader, mail.BOB, review, choice,
+                dict.fromkeys(non_destructive + destructive + ("renew",), "on"),
             )
         with runtime.listening(stage):
-            _, review, _ = calendar.prepare(reader, mail.BOB)
+            with submit_rendered_renewal(reader):
+                unopened, review, _ = calendar.prepare(reader, mail.BOB)
+            check_renewal(unopened, expected=True, case="Reconnected calendar review")
+            check_renewal(review, expected=True, case="Reconnected calendar check")
             choice = review.controls.choice_for("Ponsonby")
             require(choice, "The previously approved calendar was not offered")
             require(selected(review, "calendarChoice") == choice, "Checked calendar was not restored")

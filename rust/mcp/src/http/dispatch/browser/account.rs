@@ -13,11 +13,13 @@ use super::{
 };
 use crate::{
     authorization::{browser::is_canonical_32_byte_base64url, form_fields},
+    inbox_grants::InboxGrants,
     session_ledger::{
-        SearchChoice,
+        ConnectionChoices, NotificationChoices, SearchChoice,
         accounts::{
-            AccountApproval, AccountReviewCheck, InboxSuggestions, Permissions, PreparedReview,
+            AccountApproval, AccountReview, AccountReviewCheck, Permissions, PreparedReview,
         },
+        calendar_consent::CalendarPermissions,
     },
 };
 use std::time::{Duration, Instant};
@@ -236,7 +238,7 @@ impl Endpoint {
                 .with_current_record(|snapshot, draft_grant| {
                     let connection = reg.connection(self, reg.client(&issuer), &snapshot, draft_grant);
                     let updated = connection
-                        .prepare_account_review(&proof, &review, &next)
+                        .prepare_account_review(&proof, &review, &next, notifications)
                         .map_err(|_| Unavailable)?
                         .ok_or(Invalid)?;
                     let suggestions = updated
@@ -255,11 +257,14 @@ impl Endpoint {
                             });
                         extra = folders::render(mail, saved);
                     }
+                    let saved_calendar = suggestions
+                        .and_then(|choices| choices.calendar.as_ref())
+                        .filter(|_| setup.is_some_and(|setup| setup.is_enabled()));
+                    let mut selected_calendar_permissions = CalendarPermissions::default();
                     if let Some(calendars) = &calendars {
-                        let saved = suggestions
-                            .and_then(|choices| choices.calendar.as_ref())
-                            .filter(|_| setup.is_some_and(|setup| setup.is_enabled()));
-                        extra.push_str(&calendar::controls(calendars, saved));
+                        let (controls, selected) = calendar::controls(calendars, saved_calendar);
+                        extra.push_str(&controls);
+                        selected_calendar_permissions = selected;
                     }
                     if extra.is_empty() {
                         extra.push_str("<p>No eligible private folders or calendars were found for this mailbox.</p>");
@@ -270,7 +275,17 @@ impl Endpoint {
                     let task_read = calendars.as_ref().is_some_and(|review| {
                         review.calendars.iter().any(|calendar| calendar.ceiling.task_read)
                     });
-                    let options = Options::prepared(&rights, extra, calendar_details, task_read);
+                    let mut options = Options::prepared(&rights, extra, calendar_details, task_read);
+                    options.selected_calendar_permissions = selected_calendar_permissions;
+                    if password.is_none() || review.password.is_none() {
+                        let saved = self.suggested_connection(&updated, &connection.grants);
+                        options.connection = ConnectionChoices {
+                            renew,
+                            notifications: reviewed_notifications(
+                                updated.reviewed_alerts, saved.notifications,
+                            ),
+                        };
+                    }
                     super::page::account(
                         &self.config,
                         &connection.grants,
@@ -317,6 +332,26 @@ impl Endpoint {
             )),
             send,
         )
+    }
+
+    fn suggested_connection(
+        &self,
+        review: &AccountReview,
+        grants: &InboxGrants,
+    ) -> ConnectionChoices {
+        review
+            .suggestions
+            .as_ref()
+            .filter(|saved| saved.inbox(grants).is_some())
+            .filter(|saved| {
+                saved.mail.as_ref().is_none_or(|mail| {
+                    self.drafts()
+                        .and_then(|drafts| drafts.settings.account_policy())
+                        .is_some_and(|(_, revision)| revision == mail.policy)
+                })
+            })
+            .map(|saved| saved.connection())
+            .unwrap_or_default()
     }
 
     fn finish_account(
@@ -391,6 +426,8 @@ pub(super) struct Options {
     pub(super) can_check: bool,
     pub(super) prepared: bool,
     pub(super) extra: String,
+    pub(super) connection: ConnectionChoices,
+    pub(super) selected_calendar_permissions: CalendarPermissions,
     pub(super) calendar_details: bool,
     pub(super) task_read: bool,
     pub(super) list: bool,
@@ -414,9 +451,17 @@ impl Options {
         }
     }
 
-    pub(super) fn suggested(endpoint: &Endpoint, inbox: Option<&InboxSuggestions>) -> Self {
+    pub(super) fn suggested(
+        endpoint: &Endpoint,
+        review: &AccountReview,
+        grants: &InboxGrants,
+    ) -> Self {
         let mut options = Self::initial(endpoint);
-        if let Some(inbox) = inbox {
+        let Some(saved) = &review.suggestions else {
+            return options;
+        };
+        if let Some(inbox) = saved.inbox(grants) {
+            options.connection = endpoint.suggested_connection(review, grants);
             options.list = inbox.list;
             options.body = inbox.body;
             options.read_state = inbox.read_state;
@@ -441,8 +486,23 @@ impl Options {
             body: permissions.body,
             read_state: permissions.read_state,
             search: search_mode(permissions.search),
+            ..Default::default()
         }
     }
+}
+
+// Inbox is on the initial form. Suggestions for a discovered calendar
+// must still be permitted by the current policy and saved consent.
+fn reviewed_notifications(
+    reviewed: NotificationChoices,
+    saved: NotificationChoices,
+) -> NotificationChoices {
+    NotificationChoices::from_checks(
+        reviewed.inbox(),
+        saved.reminders() && reviewed.reminders(),
+        saved.tasks() && reviewed.tasks(),
+        saved.appointment_changes() && reviewed.appointment_changes(),
+    )
 }
 
 fn search_mode(choice: SearchChoice) -> &'static str {

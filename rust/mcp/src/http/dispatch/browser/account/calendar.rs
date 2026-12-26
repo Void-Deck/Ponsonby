@@ -65,7 +65,8 @@ pub(super) fn request(
 pub(super) fn controls(
     review: &AccountCalendarReview,
     saved: Option<&CalendarSuggestion>,
-) -> String {
+) -> (String, CalendarPermissions) {
+    let mut current = CalendarPermissions::default();
     let mut tasks = String::new();
     let mut html = String::from(
         r#"<fieldset class="mail-choice calendar-choice"><legend>Private calendar</legend>"#,
@@ -123,7 +124,7 @@ pub(super) fn controls(
             task_delete: offered(|p| p.task_delete),
             task_categories: offered(|p| p.task_categories),
         };
-        let current = saved.map(|s| s.permissions).unwrap_or_default();
+        current = saved.map(|s| s.permissions).unwrap_or_default();
         let history = saved.and_then(|s| {
             let previous = review
                 .calendars
@@ -173,5 +174,5 @@ pub(super) fn controls(
     }
     html.push_str("</fieldset>");
     html.push_str(&tasks);
-    html
+    (html, current)
 }

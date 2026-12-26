@@ -27,6 +27,7 @@ import mailbox_consent as mail
 from mailbox_peers import ALICE
 import protocol
 from protocol import RehearsalError, require
+import reconnect_forms as forms
 from renewable_access import INTERACTIVE
 
 EVENT = "ponsonby.appointment.reminder"
@@ -158,9 +159,7 @@ def reminder_review(reader, *, first=False, remembered_permissions=()):
             reader, ALICE, first=first, password=ALICE.password if first else None,
             remembered_permissions=remembered_permissions,
         )
-    fields = [field for field in review.controls.fields if field.get("name") == ACTION]
-    require(len(fields) == 1 and calendar.checkbox_offered(review.controls, ACTION)
-            and "checked" not in fields[0], "appointment reminders were not a separate unchecked choice")
+    live.require_checkbox(review, ACTION, checked=False)
     return review, choice
 
 
@@ -209,6 +208,11 @@ def approve_reminders(reader, listener):
     client = trial.TrialClient(reader, session, without_opt_in)
     require_discovery(client, session, offered=True)
     require_discovery(client, without_opt_in, offered=False)
+    with patch.object(mail, "SCOPE", INTERACTIVE):
+        review = forms.discover(reader, forms.open_review(reader, ALICE))
+    live.require_checkbox(review, ACTION, checked=True)
+    live.require_checkbox(review, "notifyAppointmentChanges", checked=False)
+    trial.no_callback(listener, "remembered reminder approval without a subscription")
     for arguments in ({}, {"minutesBefore": 0}, {"minutesBefore": 1441}, {"minutesBefore": 1.5},
                       {"minutesBefore": "1"}, {"minutesBefore": True}):
         parameters = {**subscription(), "arguments": arguments}

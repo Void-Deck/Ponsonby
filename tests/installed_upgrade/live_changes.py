@@ -4,7 +4,7 @@
 
 from argparse import ArgumentParser
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 import json
 import os
@@ -26,8 +26,10 @@ from live_change_peers import (
     ChangePeers, PRIVATE_LOCATION, PRIVATE_NOTE, PRIVATE_UID, appointment, collection_for, revise, unmanaged_task,
 )
 import live_events as live
+import live_reminders as reminders
 from live_reminders import acknowledge_release, request_release
 import mailbox_consent as mail
+from mailbox_folders import ALICE_PROJECT, FolderPeers
 from mailbox_peers import ALICE, BOB, HOLDER
 from oauth_diagnostics import exchange_rendered_approval
 import protocol
@@ -72,10 +74,7 @@ def approve_unenrolled_holder(reader, listener):
 
 
 def require_unchecked(review, name):
-    matches = [field for field in review.controls.fields if field.get("name") == name
-               and field.get("type") == "checkbox" and "disabled" not in field]
-    require(len(matches) == 1 and matches[0].get("value", "on") == "on" and "checked" not in matches[0],
-            f"{name} was not rendered as a distinct unchecked opt-in")
+    live.require_checkbox(review, name, checked=False)
 
 
 def parameters(name, path):
@@ -134,6 +133,111 @@ def require_ineligible(client, listener, session, request, operation):
     trial.no_callback(listener, operation)
 
 
+def remembered_calendar_choice(review, title):
+    control = review.controls.form.control("calendarChoice", "select")
+    choice = control.default()
+    matches = [option for option in control.options if not option.disabled and option.value == choice]
+    require(len(matches) == 1 and matches[0].text.strip() == title,
+            "remembered notification choices did not select the verified calendar")
+    return choice
+
+
+def discover_without_calendar(reader, account, review, edits=()):
+    start = len(reader.peers.events)
+    with patch.object(reader.peers, "withheld_calendars", {account.address}):
+        unavailable = forms.discover(reader, review, edits)
+    events = reader.peers.checked_events(start)
+    require(("dav-calendar-omitted", account.address) in events
+            and all(address == account.address for _, address in events),
+            "discovery did not verify the mailbox with the previous calendar omitted")
+    require(not calendar.selectable(unavailable.controls) and unavailable.controls.defaults_off(APPOINTMENT_OPT_IN),
+            "the missing calendar was still offered with remembered alerts")
+    return unavailable
+
+
+def rediscover_calendar(reader, account, unavailable):
+    start = len(reader.peers.events)
+    restored = forms.discover(reader, unavailable)
+    events = reader.peers.checked_events(start)
+    require(("dav-home", account.address) in events and all(address == account.address for _, address in events),
+            "discovery did not verify the same mailbox with its calendar restored")
+    return restored
+
+
+def require_appointment_alert_review(review, account, *, checked):
+    remembered_calendar_choice(review, OWN_CALENDAR[account.address][1])
+    live.require_checkbox(review, "renew", checked=True)
+    live.require_checkbox(review, "calendarDetails", checked=True)
+    live.require_checkbox(review, APPOINTMENT_OPT_IN, checked=checked)
+    require_unchecked(review, reminders.ACTION)
+
+
+def check_calendar_return_during_review(reader, account):
+    initial = forms.open_review(reader, account)
+    live.require_checkbox(initial, "renew", checked=True)
+    unavailable = discover_without_calendar(reader, account, initial)
+    restored = rediscover_calendar(reader, account, unavailable)
+    require_appointment_alert_review(restored, account, checked=True)
+
+    edited = forms.discover(reader, restored, {APPOINTMENT_OPT_IN: False})
+    require_appointment_alert_review(edited, account, checked=False)
+
+
+def check_alert_edits_during_calendar_outage(reader, account):
+    for edits, expected_checked in (({APPOINTMENT_OPT_IN: False}, False), ({}, True)):
+        prepared = forms.discover(reader, forms.open_review(reader, account))
+        require_appointment_alert_review(prepared, account, checked=True)
+
+        unavailable = discover_without_calendar(reader, account, prepared, edits)
+        restored = rediscover_calendar(reader, account, unavailable)
+        require_appointment_alert_review(restored, account, checked=expected_checked)
+
+        fresh = forms.discover(reader, forms.open_review(reader, account))
+        require_appointment_alert_review(fresh, account, checked=True)
+
+
+def check_remembered_calendar_choices(reader, client, listener, bob):
+    initial = forms.open_review(reader, BOB)
+    require(not calendar.selectable(initial.controls), "initial review offered an unverified calendar")
+    for name in (TASK_OPT_IN, APPOINTMENT_OPT_IN, reminders.ACTION):
+        require(initial.controls.defaults_off(name),
+                f"unverified calendar preselected {name} before Check folders and calendars")
+
+    start = len(reader.peers.events)
+    rendered = forms.discover(reader, initial)
+    events = reader.peers.checked_events(start)
+    require(("dav-home", BOB.address) in events and all(address == BOB.address for _, address in events),
+            "Check folders and calendars did not use the additional mailbox's provider identity")
+    for name in (TASK_OPT_IN, APPOINTMENT_OPT_IN, reminders.ACTION, "renew"):
+        live.require_checkbox(rendered, name, checked=True)
+    require_unchecked(rendered, "calendarTaskDelete")
+    remembered_calendar_choice(rendered, "Ponsonby")
+    for name in ("calendarTaskRead", "calendarDetails"):
+        live.require_checkbox(rendered, name, checked=True)
+
+    start = len(reader.peers.events)
+    tokens = exchange_rendered_approval(reader, rendered, {TASK_OPT_IN: False})
+    events = reader.peers.checked_events(start)
+    require(("dav-choice", BOB.address) in events and all(address == BOB.address for _, address in events),
+            "allowing remembered notifications did not reverify the selected mailbox's calendar")
+    narrowed = require_renewable(tokens, "approval with the task alert cleared")
+    for session, can_delete in ((bob, True), (narrowed, False)):
+        tools = reader.rpc(session.access, "tools/list").get("tools")
+        require(isinstance(tools, list)
+                and any(tool.get("name") == "delete_task" for tool in tools) == can_delete,
+                "the previous permanent-deletion approval did not require a fresh checkbox selection")
+    require_discovery(client, narrowed, {APPOINTMENT})
+    reminders.require_discovery(client, narrowed, offered=True)
+    require_discovery(client, bob, {TASK, APPOINTMENT})
+    reminders.require_discovery(client, bob, offered=True)
+
+    prepared = forms.discover(reader, forms.open_review(reader, BOB))
+    require_unchecked(prepared, TASK_OPT_IN)
+    live.require_checkbox(prepared, APPOINTMENT_OPT_IN, checked=True)
+    live.require_checkbox(prepared, reminders.ACTION, checked=True)
+    trial.no_callback(listener, "calendar approval without a subscription")
+
+
 def approve_connections(reader, listener):
     approve_unenrolled_holder(reader, listener)
     alice_title = OWN_CALENDAR[ALICE.address][1]
@@ -181,17 +285,15 @@ def approve_connections(reader, listener):
     require_ineligible(task_client, listener, task_only, parameters(APPOINTMENT, "additional-appointment"),
                        "task grant used for appointment changes")
 
-    review = prepare(reader, BOB)
-    require_unchecked(review, TASK_OPT_IN)
+    review = forms.discover(reader, forms.open_review(reader, BOB))
+    live.require_checkbox(review, TASK_OPT_IN, checked=True)
     require_unchecked(review, APPOINTMENT_OPT_IN)
+    require_unchecked(review, reminders.ACTION)
     require(calendar.checkbox_offered(review.controls, "calendarLocation"),
             "the managed calendar did not offer approved location access")
-    bob = calendar.grant(reader, BOB, review, review.controls.choice_for("Ponsonby"),
-                         {**DETAILS, **TASK_WRITE, **RENEW, "calendarLocation": "on",
-                          TASK_OPT_IN: "on", APPOINTMENT_OPT_IN: "on"})
-    review = prepare(reader, BOB)
-    require_unchecked(review, TASK_OPT_IN)
-    require_unchecked(review, APPOINTMENT_OPT_IN)
+    bob = calendar.grant(reader, BOB, review, remembered_calendar_choice(review, "Ponsonby"),
+                         {**DETAILS, **TASK_WRITE, **RENEW, "calendarLocation": "on", "calendarTaskDelete": "on",
+                          TASK_OPT_IN: "on", APPOINTMENT_OPT_IN: "on", reminders.ACTION: "on"})
     require(all(isinstance(session.refresh, str) and session.refresh for session in (alice, bob)),
             "change consent did not produce a renewable connection")
 
@@ -203,6 +305,13 @@ def approve_connections(reader, listener):
     require_discovery(client, bob_old, set())
     require_discovery(client, alice, {APPOINTMENT})
     require_discovery(client, bob, {TASK, APPOINTMENT})
+    check_remembered_calendar_choices(reader, client, listener, bob)
+    alice_review = forms.discover(reader, forms.open_review(reader, ALICE))
+    live.require_checkbox(alice_review, APPOINTMENT_OPT_IN, checked=True)
+    require_unchecked(alice_review, reminders.ACTION)
+    check_calendar_return_during_review(reader, ALICE)
+    check_alert_edits_during_calendar_outage(reader, ALICE)
+    require_discovery(client, alice, {APPOINTMENT})
     for session, request, operation in (
         (alice_old, alice_appointment, "first additional mailbox's previous renewable approval"),
         (bob_old, bob_task, "additional mailbox's previous renewable approval"),
@@ -211,7 +320,7 @@ def approve_connections(reader, listener):
         (bob, {**bob_task, "arguments": {"filter": "title"}}, "task change filter"),
     ):
         require_ineligible(client, listener, session, request, operation)
-    print("PASS independently unchecked consent, renewable read prerequisites, prior grants and event catalog",
+    print("PASS calendar alert defaults, independent edits, renewable read prerequisites and event catalog",
           flush=True)
     return client, alice, bob
 
@@ -528,10 +637,121 @@ def exercise(stage, work):
                 print("PASS pending cancellation, OAuth withdrawal and independent surviving appointment feed", flush=True)
 
 
+class PrivateMailCalendarPeers(ChangePeers, FolderPeers):
+    """Offer the same synthetic mailbox a private IMAP folder and a private calendar."""
+
+
+def install_additional_calendar(stage, work, *, private_mail=False, peer_type=ChangePeers):
+    runtime, reader = mail.install_runtime(work, stage, legacy=True, private_mail=private_mail, peer_type=peer_type)
+    activation = runtime.installed(stage, "enable-multi-mailbox")
+    require(activation.get("status") == "multi-mailbox-enabled", "could not activate the fictional mailbox")
+    calendar.configure(runtime, calendar.PROFILE)
+    return runtime, reader
+
+
+def check_private_mail_policy_change(stage, work):
+    runtime, reader = install_additional_calendar(
+        stage, work, private_mail=True, peer_type=PrivateMailCalendarPeers,
+    )
+    policy = runtime.install.data / "config" / "account-mail-policy.json"
+    title = OWN_CALENDAR[ALICE.address][1]
+    directory = work / "notify"
+    with (reader.peers.serve(runtime.relay), live.notify_peer(directory),
+          patch.dict(os.environ, {trial.TRIAL_ENV: str(directory)}), patch.object(mail, "SCOPE", INTERACTIVE)):
+        with runtime.listening(stage):
+            initial = forms.open_review(reader, ALICE, first=True)
+            prepared = forms.discover(reader, initial, {"password": ALICE.password, "renew": True})
+            control = prepared.controls.form.control("calendarChoice", "select")
+            choice = [option.value for option in control.options if not option.disabled and option.text.strip() == title]
+            require(len(choice) == 1, "first approval did not offer the expected private calendar")
+            edits = {"listing": True, "renew": True, forms.PRIVATE_FOLDER: "read", "calendarChoice": choice[0],
+                     "calendarDetails": True, APPOINTMENT_OPT_IN: True, reminders.ACTION: True}
+            tokens = exchange_rendered_approval(reader, prepared, edits)
+            earlier = require_renewable(tokens, "approval of both the private folder and calendar alerts")
+            reader.private_reference(earlier, ALICE_PROJECT)
+            client = trial.TrialClient(reader, earlier, earlier)
+            require_discovery(client, earlier, {APPOINTMENT})
+            reminders.require_discovery(client, earlier, offered=True)
+
+            before = forms.discover(reader, forms.open_review(reader, ALICE))
+            remembered_calendar_choice(before, title)
+            require(before.controls.form.control(forms.PRIVATE_FOLDER, "select").default() == "read",
+                    "first reconnect did not remember the combined private approval")
+            live.require_checkbox(before, APPOINTMENT_OPT_IN, checked=True)
+            live.require_checkbox(before, reminders.ACTION, checked=True)
+
+        policy.unlink()
+
+        with runtime.listening(stage):
+            initial = forms.open_review(reader, ALICE)
+            prepared = forms.discover(reader, initial, {"renew": True})
+            live.require_checkbox(prepared, "renew", checked=True)
+            require(not prepared.controls.offers(forms.PRIVATE_FOLDER, "read"),
+                    "discovery still offered a folder removed from the private-mail policy")
+            control = prepared.controls.form.control("calendarChoice", "select")
+            require(any(not option.disabled and option.text.strip() == title for option in control.options),
+                    "private-mail policy removal also hid the otherwise eligible calendar")
+            require_unchecked(prepared, APPOINTMENT_OPT_IN)
+            require_unchecked(prepared, reminders.ACTION)
+    print("PASS removed private-mail policy invalidated remembered calendar notifications", flush=True)
+
+
+def check_sender_outage(stage, work):
+    runtime, reader = install_additional_calendar(stage, work)
+    directory = work / "notify"
+    alert_names = {live.ACTION, TASK_OPT_IN, APPOINTMENT_OPT_IN, reminders.ACTION}
+    with (reader.peers.serve(runtime.relay), patch.dict(os.environ, {trial.TRIAL_ENV: str(directory)}),
+          patch.object(mail, "SCOPE", INTERACTIVE), patch.object(protocol, "SCOPE", INTERACTIVE),
+          ExitStack() as sender):
+        listener = sender.enter_context(live.notify_peer(directory))
+        with runtime.listening(stage):
+            initial = prepare(reader, ALICE, first=True)
+            choice = initial.controls.choice_for(OWN_CALENDAR[ALICE.address][1])
+            approved = calendar.grant(reader, ALICE, initial, choice,
+                                      {**DETAILS, **RENEW, live.ACTION: "on", APPOINTMENT_OPT_IN: "on"})
+            require(approved.refresh, "approval of inbox and calendar alerts did not issue renewal")
+            client = trial.TrialClient(reader, approved, approved)
+            live.discover(client, approved, expected=True)
+            require_discovery(client, approved, {APPOINTMENT})
+
+            cleared = {live.ACTION: False, APPOINTMENT_OPT_IN: False}
+            for edits, checked in (({}, True), (cleared, False)):
+                prepared = forms.discover(reader, forms.open_review(reader, ALICE))
+                require_appointment_alert_review(prepared, ALICE, checked=True)
+                live.require_checkbox(prepared, live.ACTION, checked=True)
+                trial.no_callback(listener, "notification review without a subscription")
+
+                sender.close()
+                (directory / "notify.sock").unlink()
+                directory.rmdir()
+                unavailable = forms.discover(reader, prepared, edits)
+                remembered_calendar_choice(unavailable, OWN_CALENDAR[ALICE.address][1])
+                for name in ("renew", "listing", "calendarDetails"):
+                    live.require_checkbox(unavailable, name, checked=True)
+                require(not any(control.name in alert_names and control.kind == "checkbox" and not control.disabled
+                                for control in unavailable.controls.form.controls),
+                        "Check folders and calendars offered notifications while the sender was stopped")
+
+                listener = sender.enter_context(live.notify_peer(directory))
+                recovered = forms.discover(reader, unavailable)
+                require_appointment_alert_review(recovered, ALICE, checked=checked)
+                live.require_checkbox(recovered, live.ACTION, checked=checked)
+
+                fresh = forms.discover(reader, forms.open_review(reader, ALICE))
+                require_appointment_alert_review(fresh, ALICE, checked=True)
+                live.require_checkbox(fresh, live.ACTION, checked=True)
+
+            live.discover(client, approved, expected=True)
+            require_discovery(client, approved, {APPOINTMENT})
+            trial.no_callback(listener, "sender recovery without a subscription")
+    print("PASS an unfinished inbox and calendar alert review preserved its edits through sender outage", flush=True)
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", required=True)
     parser.add_argument("--scratch-root", default=Path("/tmp").resolve(), type=Path)
+    parser.add_argument("--case", choices=("sender-outage",), help="run only the selected fixture")
     options = parser.parse_args()
     if os.geteuid() == 0:
         parser.error("Run the installed change test as an unprivileged account")
@@ -540,15 +760,21 @@ def main():
         parser.error("--scratch-root must be an existing canonical absolute directory")
     os.umask(0o077)
     try:
-        with TemporaryDirectory(prefix="pnchg-", dir=scratch) as work:
-            exercise(mail.binary_path(options.candidate), Path(work))
+        stage = mail.binary_path(options.candidate)
+        cases = (exercise, check_private_mail_policy_change, check_sender_outage)
+        if options.case == "sender-outage":
+            cases = (check_sender_outage,)
+        for case in cases:
+            with TemporaryDirectory(prefix="pnchg-", dir=scratch) as work:
+                case(stage, Path(work))
     except RehearsalError as failure:
         print(f"Installed calendar changes failed: {failure}", file=sys.stderr)
         return 1
     except Exception as failure:
         print(f"Installed calendar change fixture failed ({type(failure).__name__})", file=sys.stderr)
         return 1
-    print("PASS installed calendar change feeds")
+    if options.case is None:
+        print("PASS installed calendar change feeds")
     return 0
 
 

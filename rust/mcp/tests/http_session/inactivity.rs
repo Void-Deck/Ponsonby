@@ -22,10 +22,16 @@ enum RenewalApproval {
 }
 
 impl RenewalApproval {
-    async fn issue(self, fixture: &BrowserFixture, mailbox: Mailbox, proof: u8) -> Session {
+    async fn issue(
+        self,
+        fixture: &BrowserFixture,
+        mailbox: Mailbox,
+        proof: u8,
+        previously_selected: bool,
+    ) -> Session {
         let (review, code) = match self {
             Self::Checked => {
-                let review = interactive_review(fixture, mailbox, proof).await;
+                let review = interactive_review(fixture, mailbox, proof, previously_selected).await;
                 let code = approve(fixture, mailbox, &review, true).await;
                 (review, code)
             }
@@ -91,10 +97,12 @@ async fn rolling_inactivity(
     let at = |tick| time.store(EPOCH + tick, Ordering::SeqCst);
     at(0);
     let mut fixture = super::migrated_multi_mailbox(clock).await;
-    let idle = approval.issue(&fixture, Mailbox::Enrolled, 140).await;
+    let idle = approval
+        .issue(&fixture, Mailbox::Enrolled, 140, false)
+        .await;
     assert_tools(&fixture, &idle, HOLDER_TOOLS).await;
     // Marking transfers to the latest enrolled-holder approval. Both retain read access.
-    let holder = approval.issue(&fixture, Mailbox::Enrolled, 141).await;
+    let holder = approval.issue(&fixture, Mailbox::Enrolled, 141, true).await;
     assert_eq!(holder.subject, idle.subject);
     assert!(
         holder.refresh != idle.refresh,
@@ -103,7 +111,7 @@ async fn rolling_inactivity(
 
     let added_approval = 10;
     at(added_approval);
-    let added = approval.issue(&fixture, Mailbox::Added, 142).await;
+    let added = approval.issue(&fixture, Mailbox::Added, 142, false).await;
     assert_ne!(holder.subject, added.subject);
 
     let added_first_call = 10 * DAY;

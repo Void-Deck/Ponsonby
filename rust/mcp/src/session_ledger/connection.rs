@@ -64,6 +64,7 @@ pub(crate) struct Review {
     pub remaining: i64,
     pub scope: &'static str,
     pub offers_notifications: bool,
+    pub connection: super::ConnectionChoices,
     pub mail: Option<MailReview>,
     pub draft: Option<DraftOffer>,
     pub draft_declined: bool,
@@ -426,6 +427,51 @@ impl Connection<'_> {
         ])
     }
 
+    fn holder_connection_choices(
+        &self,
+        db: &Transaction<'_>,
+        mail: &BrowserMail,
+    ) -> Result<super::ConnectionChoices, LedgerUnavailable> {
+        let revision = self.revision;
+        if let Some(previous) = &mail.previous_connection {
+            let binding = self.suggestion_binding()?;
+            return Ok(previous
+                .stored_scope
+                .as_deref()
+                .filter(|_| previous.binding == binding)
+                .map(super::ConnectionChoices::from_previous_scope)
+                .unwrap_or_default());
+        }
+        let Some(session) = mail.suggestion_session(revision) else {
+            return Ok(Default::default());
+        };
+        // Before display history was saved, only the exact session identified
+        // by the enrolled mail record can supply the missing preferences.
+        let prior: Option<(String, String)> = db
+            .query_row(
+                "SELECT grant_hash, scope FROM session WHERE session_id=?",
+                [session],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((grant, scope)) = prior
+            && (self.is_inbox_grant(&grant, revision)?
+                || self.current_draft_grant(revision)?.as_deref() == Some(&grant))
+        {
+            return Ok(super::ConnectionChoices::from_previous_scope(&scope));
+        }
+        Ok(Default::default())
+    }
+
+    pub(super) fn suggestion_binding(&self) -> Result<String, LedgerUnavailable> {
+        hash_fields(&[
+            "ponsonby/account-suggestions/v1",
+            &self.grant(self.revision)?,
+            self.client.issuer.issuer,
+            self.client.redirect_uri,
+        ])
+    }
+
     // Explicitly decline drafts even if a legacy global Outbox policy exists.
     fn declined(&self, revision: &str) -> Result<String, LedgerUnavailable> {
         self.draft_grant(revision, None)
@@ -507,6 +553,7 @@ impl Connection<'_> {
                     }
                     _ => None,
                 };
+                let mut connection = super::ConnectionChoices::default();
                 let mail = match ledger {
                     MailLedger::Legacy if self.requires_calendar_review => return Ok(None),
                     MailLedger::Legacy => None,
@@ -518,6 +565,7 @@ impl Connection<'_> {
                         }
                         self.retire_stale_pending(db, now, &mut mail)?;
                         self.retire_replaced_draft_pending(db, &mut mail)?;
+                        connection = self.holder_connection_choices(db, &mail)?;
                         if !self.ledger.is_migrated()
                             && !self.requires_calendar_review
                             && self.draft_permissions().is_none()
@@ -583,6 +631,7 @@ impl Connection<'_> {
                     remaining: expires - now,
                     scope: canonical_scope(request.scope()).ok_or(LedgerUnavailable)?,
                     offers_notifications: self.offers_notifications,
+                    connection,
                     mail,
                     draft,
                     draft_declined: false,

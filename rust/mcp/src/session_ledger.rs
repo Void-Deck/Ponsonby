@@ -11,7 +11,8 @@ pub(crate) use mail_consent::{FolderChoice, valid_folder_key};
 pub(crate) mod pending;
 mod renewal;
 pub(crate) use renewal::{
-    NotificationChoices, NotificationKind, OFFLINE, Rotation, RotationOutcome, ToolActivity,
+    ConnectionChoices, NotificationChoices, NotificationKind, OFFLINE, Rotation, RotationOutcome,
+    ToolActivity,
 };
 mod storage;
 

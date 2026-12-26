@@ -410,7 +410,7 @@ impl Connection<'_> {
             db.execute("DELETE FROM authorization_code WHERE code_hash=?", [hash])?;
             return Ok(None);
         }
-        let promotion = match self.mail_for_code(db, now, Some(hash))? {
+        let holder_consent = match self.mail_for_code(db, now, Some(hash))? {
             MailLedger::Legacy if exchange.draft.is_none() => None,
             MailLedger::Supported(mut mail)
                 if mail.pending().is_some_and(|pending| pending.code == hash) =>
@@ -432,9 +432,8 @@ impl Connection<'_> {
             MailLedger::Supported(mail)
                 if exchange.draft.is_some() && self.permits_draft_only(&mail) =>
             {
-                // Ponsonby records just the authenticated, folder-bound
-                // code when there were no optional mail or calendar rights.
-                None
+                // Keep display history without promoting any mail rights.
+                Some(mail)
             }
             MailLedger::Supported(mut mail) if exchange.draft.is_none() => {
                 // An unrelated baseline code cannot inherit a pending choice.
@@ -443,7 +442,7 @@ impl Connection<'_> {
                     db.execute("DELETE FROM authorization_code WHERE code_hash=?", [hash])?;
                     return Ok(None);
                 }
-                None
+                Some(mail)
             }
             _ => {
                 // The client and verifier already matched this code. A
@@ -454,7 +453,7 @@ impl Connection<'_> {
                 return Ok(None);
             }
         };
-        if let Some(grant) = promotion
+        if let Some(grant) = holder_consent
             .as_ref()
             .and_then(|mail| mail.pending()?.calendar.as_ref())
         {
@@ -475,13 +474,13 @@ impl Connection<'_> {
                         row,
                         now,
                         exchange.grant,
-                        promotion,
+                        holder_consent,
                         exchange.draft.is_some(),
                         sign,
                     );
                 }
             }
-            if let Some(mut mail) = promotion {
+            if let Some(mut mail) = holder_consent {
                 mail.retire_pending(db)?;
                 mail.save(db, self.mail_key)?;
             }
@@ -497,7 +496,7 @@ impl Connection<'_> {
             row,
             current,
             exchange.grant,
-            promotion,
+            holder_consent,
             exchange.draft.is_some(),
             sign,
         )
@@ -514,7 +513,7 @@ impl Connection<'_> {
         row: Code<'_>,
         now: i64,
         grant: renewal::Grant,
-        promotion: Option<Box<BrowserMail>>,
+        holder_consent: Option<Box<BrowserMail>>,
         has_drafts: bool,
         sign: impl FnOnce(&str, i64, i64) -> Option<String>,
     ) -> Result<Option<Issuance>, LedgerUnavailable> {
@@ -560,8 +559,17 @@ impl Connection<'_> {
         } else {
             None
         };
-        if let Some(mut mail) = promotion {
-            mail.activate(db, now, &session)?;
+        if let Some(mut mail) = holder_consent {
+            // Only the matching optional consent has a pending grant.
+            // A baseline exchange updates preferences, never mail authority.
+            if mail.pending().is_some() {
+                mail.activate(db, now, &session)?;
+            }
+            mail.previous_connection = Some(super::mail_consent::PreviousConnection {
+                binding: self.suggestion_binding()?,
+                session,
+                stored_scope: Some(grant.stored_scope()),
+            });
             mail.save(db, self.mail_key)?;
         }
         Ok(Some(Issuance {

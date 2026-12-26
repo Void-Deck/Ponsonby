@@ -260,17 +260,14 @@ impl Endpoint {
                         .try_send(page::account_error(reason)?)
                         .map_err(|_| Unavailable);
                 }
-                if let Action::CreateCalendar(edits) | Action::RecheckCalendar(edits) =
-                    submission.action()
-                {
-                    let create = matches!(submission.action(), Action::CreateCalendar(_));
+                if matches!(
+                    submission.action(),
+                    Action::CreateCalendar(_)
+                        | Action::RecheckCalendar(_)
+                        | Action::ResetCalendar(_)
+                ) {
                     let reply =
-                        self.calendar_setup_request(reg, client, send, &proof, edits, create)?;
-                    return send.try_send(reply).map_err(|_| Unavailable);
-                }
-                if let Action::ResetCalendar(edits) = submission.action() {
-                    let reply =
-                        self.calendar_setup_request(reg, client, send, &proof, edits, false)?;
+                        self.calendar_setup_request(reg, client, send, &proof, &submission)?;
                     return send.try_send(reply).map_err(|_| Unavailable);
                 }
                 let decision = match submission.action() {
@@ -488,13 +485,7 @@ impl Endpoint {
                         )
                         .map_err(|_| Unavailable)?
                         .ok_or(Invalid)?;
-                    let options = account::Options::suggested(
-                        self,
-                        review
-                            .suggestions
-                            .as_ref()
-                            .and_then(|last| last.inbox(&connection.grants)),
-                    );
+                    let options = account::Options::suggested(self, &review, &connection.grants);
                     page::account(
                         &self.config,
                         &connection.grants,
