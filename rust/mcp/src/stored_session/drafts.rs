@@ -519,11 +519,14 @@ impl StoredSession<'_> {
                         "saved",
                         json!({"reference":reference,"revision":revision}),
                     ),
-                    SaveOutcome::Conflict => reply(
-                        &id,
-                        "conflict",
-                        json!({"message":"The draft changed. Reopen it before editing."}),
-                    ),
+                    SaveOutcome::Conflict => {
+                        let message = if args.reference.is_some() {
+                            "Reopen the draft and check its revision before editing."
+                        } else {
+                            "Check the original request before creating another draft."
+                        };
+                        reply(&id, "conflict", json!({"message":message}))
+                    }
                     SaveOutcome::Unknown => reply(&id, "unknown", json!({})),
                     SaveOutcome::Unavailable => denied(),
                 };

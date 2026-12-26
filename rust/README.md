@@ -170,6 +170,7 @@ First-party Rust forbids unsafe code.
 A well-formed `get_task` or `get_draft` call can return a text result with
 `status` set to `unavailable`. Stop using that reference. The same result
 covers a missing record and one this connection cannot read. This response
-does not extend the connection's inactivity deadline. Malformed arguments
-still produce input errors. If a save reports a conflict, reopen the record
-and review the latest revision before attempting another edit.
+does not extend the connection's inactivity deadline. Input validation
+still applies to authorized calls. If an edit reports a conflict, reopen the
+record and review the latest revision. For a conflicting draft creation,
+check the original request before creating another draft.

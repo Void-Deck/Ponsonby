@@ -160,6 +160,44 @@ def exercise_task(stage, work):
         require(reader.peers.checked_events(start) == [], "revoked bearer reached the task provider")
 
 
+def expect_draft_conflict(reader, session, arguments, message):
+    start = len(reader.peers.events)
+    reply = reader.call_envelope(session, "save_draft", arguments)
+    result = reply.get("result")
+    require("error" not in reply and isinstance(result, dict) and result.get("isError") is True,
+            "draft conflict did not return an MCP tool error")
+    require(reader.tool_json(result) == {"status": "conflict", "message": message},
+            "draft conflict did not give the guidance for the requested operation")
+    require(("imap-append-draft", ALICE.address) not in reader.peers.checked_events(start),
+            "a conflicting request appended a draft")
+
+
+def exercise_draft_conflicts(reader, session):
+    request_id = "fictional-draft-original"
+    start = len(reader.peers.events)
+    saved = reader.call_json(session, "save_draft", {"requestId": request_id, "draft": DRAFT})
+    reference, revision = saved.get("reference"), saved.get("revision")
+    require(saved.get("status") == "saved" and isinstance(reference, str) and reference
+            and isinstance(revision, str) and revision, "fictional draft did not return a save receipt")
+    require(reader.peers.checked_events(start).count(("imap-append-draft", ALICE.address)) == 1,
+            "initial draft creation did not append exactly once")
+
+    replacement = {**DRAFT, "subject": "Fictional updated timetable"}
+    expect_draft_conflict(reader, session, {"requestId": request_id, "draft": replacement},
+                          "Check the original request before creating another draft.")
+
+    # Alter one hex digit to present a well-formed revision that cannot match the saved draft.
+    stale_revision = ("1" if revision[0] == "0" else "0") + revision[1:]
+    expect_draft_conflict(reader, session, {
+        "requestId": "fictional-draft-stale-edit", "reference": reference,
+        "expectedRevision": stale_revision, "draft": replacement,
+    }, "Reopen the draft and check its revision before editing.")
+
+    reopened = reader.call_json(session, "get_draft", {"reference": reference})
+    require(reopened.get("status") == "found" and reopened.get("draft") == DRAFT
+            and reopened.get("revision") == revision, "a draft conflict changed the original draft or revision")
+
+
 def exercise_draft(stage, work):
     runtime, reader = install_runtime(work, stage, private_mail=True, peer_type=FolderPeers)
     with reader.peers.serve(runtime.relay), runtime.listening(stage):
@@ -172,6 +210,7 @@ def exercise_draft(stage, work):
         expect_unavailable(reader, session, "get_draft", {"reference": reference}, "Draft unavailable.",
                            private_text=(reference, ALICE.address, ALICE.password, DRAFT["subject"], DRAFT["body"]))
         expect_invalid_arguments(reader, session, "get_draft", {"reference": "not a valid reference"})
+        exercise_draft_conflicts(reader, session)
 
 
 def main():
