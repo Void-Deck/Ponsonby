@@ -29,6 +29,7 @@ pub struct Submission {
     state: String,
     action: Action,
     has_draft_choice: bool,
+    pub(crate) check_access: bool,
     pub(crate) replacement_password: Option<String>,
     pub(crate) renew: bool,
     pub(crate) notifications: NotificationChoices,
@@ -210,8 +211,17 @@ impl ConsentPost<'_> {
         if replacement_password.is_some() && !fields.contains_key("inboxChoices") {
             return None;
         }
-        let action = choices::action(&decision, fields, |id| needs_review(&proof, id))?;
+        let check_access = decision == "checkAccess";
+        if check_access && replacement_password.is_none() {
+            return None;
+        }
+        let action = choices::action(
+            if check_access { "allow" } else { &decision },
+            fields,
+            |id| !check_access && needs_review(&proof, id),
+        )?;
         Some(Submission {
+            check_access,
             replacement_password,
             state: state.into_owned(),
             action,

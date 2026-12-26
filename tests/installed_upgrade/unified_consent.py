@@ -18,6 +18,8 @@ SOURCE = Path(__file__).resolve().parent
 sys.path[:0] = [str(SOURCE), str(SOURCE.parent)]
 
 import account_calendar as calendar
+from account_calendar_peers import CalendarPeers, OWN_CALENDAR
+from live_holder_changes import HOLDER_CALENDAR, configure_original_calendar
 import mailbox_consent as mail
 from mailbox_peers import CredentialPeers, HOLDER_REPLACEMENT
 import protocol
@@ -253,7 +255,7 @@ class ConsentPage(HTMLParser):
                     'omitted deletion grants must not leave history')
 
 
-def open_inbox_review(reader, account, *, first=False):
+def open_inbox_review(reader, account, *, first=False, rediscovery=False):
     pages = []
 
     class CapturedConsent(forms.RenderedConsent):
@@ -269,6 +271,13 @@ def open_inbox_review(reader, account, *, first=False):
     page = ConsentPage(pages[0])
     page.assert_allow_screen()
     page.assert_password_flow(first=first)
+    if rediscovery:
+        disclosure = next(element for element in page.empty_password_input().ancestors()
+                          if element.tag == 'details')
+        buttons = [element for element in page.elements if element.tag == 'button'
+                   and element.attrs.get('name') == 'decision' and element.attrs.get('value') == 'checkAccess'
+                   and 'disabled' not in element.attrs and disclosure in element.ancestors()]
+        require(len(buttons) == 1, 'the original mailbox change disclosure must offer Check folders and calendars')
     return review
 
 
@@ -538,6 +547,126 @@ def exercise_fresh_password(stage, work):
                 check_list_only(reader, reader.refresh(additional), mail.BOB)
 
 
+class RediscoveryPeers(CalendarPeers, CredentialPeers):
+    def retire_holder_password(self):
+        holder = mail.HOLDER
+        self.accounts[holder.address] = holder._replace(password=HOLDER_REPLACEMENT)
+        self.login_failures[(holder.address, holder.password)] = 'imap-authentication-failed'
+
+    def restore_holder_password(self):
+        holder = mail.HOLDER
+        self.accounts[holder.address] = holder
+        del self.login_failures[(holder.address, holder.password)]
+
+    def dav_account(self, authorization):
+        holder = mail.HOLDER
+        if (holder.address, holder.password) in self.login_failures:
+            if authorization == protocol.basic(holder.address, holder.password):
+                self.events.append(('dav-authentication-failed', holder.address))
+                return None
+        return super().dav_account(authorization)
+
+
+def open_rediscovery_review(reader):
+    holder = mail.HOLDER
+    cursor = len(reader.peers.events)
+    checked_events = reader.peers.checked_events
+
+    def oauth_events(start):
+        return [entry for entry in checked_events(start) if not entry[0].startswith('dav-')]
+
+    with patch.object(reader.peers, 'checked_events', oauth_events):
+        review = open_inbox_review(reader, holder, rediscovery=True)
+    require(all(address == holder.address for _, address in checked_events(cursor)),
+            'the original mailbox form contacted a different mailbox')
+    return review
+
+
+def prepare_holder_rediscovery(reader):
+    holder = mail.HOLDER
+    review = open_rediscovery_review(reader)
+    cursor = len(reader.peers.events)
+    prepared = forms.discover(reader, review, {'password': HOLDER_REPLACEMENT, 'replacePassword': True})
+    events = reader.peers.checked_events(cursor)
+    require({('imap-login', holder.address), ('dav-home', holder.address)} <= set(events)
+            and all(address == holder.address and verb in {'imap-login', 'dav-home', 'dav-choice'}
+                    for verb, address in events),
+            'replacement discovery must verify only the original mailbox and its calendar metadata')
+    require(all(control.name != 'replacePassword' for control in prepared.controls.form.controls),
+            'the prepared review must not display another replacement confirmation')
+    return prepared
+
+
+def rediscovered_calendar_choice(review):
+    option = review.controls.form.control('calendarChoice', 'select')
+    choices = [item.value for item in option.options
+               if not item.disabled and normalized(item.text) == HOLDER_CALENDAR[1]]
+    require(len(choices) == 1 and choices[0], 'the prepared form must offer the original calendar')
+    return choices[0]
+
+
+def refuse_second_prepared_replacement(reader, review):
+    choice = rediscovered_calendar_choice(review)
+    fields = review.controls.form.payload('allow', {'calendarChoice': choice, 'calendarAvailability': True})
+    fields.extend([('password', HOLDER_REPLACEMENT), ('replacePassword', 'on')])
+    cursor = len(reader.peers.events)
+    connections = reader.peers.imap_connections
+    status, headers, _ = protocol.request(
+        reader.issuer, 'POST', forms.AUTHORIZE,
+        headers={'Origin': protocol.ISSUER, 'Cookie': review.cookie}, form=fields,
+    )
+    require(400 <= status < 500 and not header(headers, 'location'),
+            'a prepared review must reject a second password replacement')
+    require(not reader.peers.checked_events(cursor) and reader.peers.imap_connections == connections,
+            'the second replacement on a prepared review reached a provider')
+
+
+def exercise_holder_rediscovery(stage, work):
+    holder = mail.HOLDER
+    runtime, reader = mail.install_runtime(
+        work, stage, legacy=True, search=True, read_state=True, peer_type=RediscoveryPeers,
+    )
+    require(runtime.installed(stage, 'enable-multi-mailbox').get('status') == 'multi-mailbox-enabled',
+            'could not activate the migrated calendar fixture')
+    configure_original_calendar(runtime, stage)
+    peers = reader.peers
+    with patch.dict(OWN_CALENDAR, {holder.address: HOLDER_CALENDAR}), peers.serve(runtime.relay), \
+            runtime.listening(stage), check_protocol_responses():
+        with phase('Approve both mailboxes before the original password expires'):
+            original = forms.approve(reader, open_rediscovery_review(reader), LIST_ONLY)
+            additional = forms.approve(reader, open_inbox_review(reader, mail.BOB, first=True),
+                                       {**LIST_ONLY, 'password': mail.BOB.password})
+            check_list_only(reader, original)
+            check_list_only(reader, additional, mail.BOB)
+
+        with phase('Discover the original calendar with the replacement and cancel without saving it'):
+            peers.retire_holder_password()
+            prepared = prepare_holder_rediscovery(reader)
+            reader.check_tools(original.access, mail.LIST)
+            refuse_second_prepared_replacement(reader, prepared)
+
+            prepared = prepare_holder_rediscovery(reader)
+            denied = forms.review_result(reader, prepared, 'deny')
+            require(form_query(denied, 'error') == 'access_denied' and 'code' not in parse_qs(denied),
+                    'canceling rediscovery must deny OAuth authorization')
+            peers.restore_holder_password()
+            original = reader.refresh(original)
+            check_list_only(reader, original)
+            check_list_only(reader, additional, mail.BOB)
+
+        with phase('Approve the rediscovered calendar with the replacement'):
+            peers.retire_holder_password()
+            prepared = prepare_holder_rediscovery(reader)
+            original = reader.refresh(original)
+            reader.check_tools(original.access, mail.LIST)
+            choice = rediscovered_calendar_choice(prepared)
+            changed = forms.approve(reader, prepared, {'calendarChoice': choice, 'calendarAvailability': True})
+            reader.expect_revoked(original)
+            reader.list_message(changed.access, holder)
+            calendar.read_empty_calendar(reader, changed, holder, calendar.AVAILABILITY, {'status': 'known', 'busy': []})
+            check_list_only(reader, reader.refresh(additional), mail.BOB)
+
+
 def grant_calendar(reader, review, selected_delete):
     flags = dict.fromkeys((*CALENDAR_BASE, *selected_delete), 'on')
     choice = review.controls.choice_for('Ponsonby')
@@ -584,6 +713,7 @@ def main():
     os.umask(0o077)
     try:
         for case, exercise in (('mailbox', exercise_inbox), ('fresh mailbox', exercise_fresh_password),
+                               ('original calendar rediscovery', exercise_holder_rediscovery),
                                ('calendar', exercise_calendar)):
             with phase(case), TemporaryDirectory(prefix='ponconsent-', dir=options.scratch_root) as directory:
                 exercise(options.candidate, Path(directory))

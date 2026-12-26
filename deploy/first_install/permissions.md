@@ -17,7 +17,10 @@ Choose the connection carefully when giving instructions.
    search uses the offered fields. Searching bodies also requires text
    access. Opening a message leaves its read status alone.
 3. If you see **Check folders and calendars**, use it to discover eligible
-   resources.
+   resources. If your saved password stopped working, expand **Change
+   app password**, enter a replacement and confirm the checkbox. Check
+   folders and calendars again before choosing access. Your saved password
+   stays in use until you approve.
    This checks metadata and keeps an encrypted pending review until it
    expires or completes. Each check restores eligible saved choices and
    replaces unsaved edits to folders, drafts, calendars and tasks.
@@ -52,11 +55,12 @@ Ponsonby never fills the field with the saved password.
 
 1. Create a replacement in Mailcow for the same mailbox. Include IMAP
    and, for tasks or appointments, CalDAV.
-2. On **Allow access**, check the mailbox. If you need to switch calendars
-   on the original mailbox, finish that review first.
-3. Open **Change app password**, enter the new password and check
-   **Replace the saved app password when I allow access**. If you check
-   folders and calendars, the password stays pending during review.
+2. On **Allow access**, check the mailbox. Open **Change app password**,
+   enter the new password and check **Replace the saved app password when
+   I allow access**.
+3. Choose **Check folders and calendars** if you need to refresh the
+   available choices. You can do this even if the old password stopped
+   working. The new password stays pending during review.
 4. Review the permissions and select **Allow access**. Approval replaces
    the credential, disconnects other sessions for this mailbox and
    invalidates its old message references. Finish connecting in the app.

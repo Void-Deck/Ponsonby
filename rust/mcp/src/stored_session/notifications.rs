@@ -185,6 +185,7 @@ impl<'a> StoredInbox<'a> {
             return false;
         }
         let request = Request {
+            mail_reference_id: None,
             drafts: None,
             principal: binding.principal,
             inbox: self,
@@ -325,7 +326,7 @@ impl StoredSearch<'_> {
             }
             let mut nonce = [0; 12];
             SystemRandom::new().fill(&mut nonce).ok()?;
-            self.session.request.inbox.scope.seal_position(
+            self.session.request.mail_scope().seal_position(
                 self.session.request.inbox.reference_key,
                 key,
                 Purpose::Message,

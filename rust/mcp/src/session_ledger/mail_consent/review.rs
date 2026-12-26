@@ -31,6 +31,12 @@ use crate::{
 pub(in crate::session_ledger) struct MailOffer {
     version: String,
     eligible: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(in crate::session_ledger) prepared_password: Option<String>,
     #[serde(rename = "readState", default)]
     can_mark_messages: bool,
     #[serde(
@@ -154,10 +160,15 @@ impl MailOffer {
             .reviewed_choice
             .as_ref()
             .is_none_or(|id| id == "off" || self.calendar(id).is_some());
+        let valid_password = self
+            .prepared_password
+            .as_deref()
+            .is_none_or(crate::session_ledger::accounts::valid_password);
         has_valid_calendar
             && valid_creation
             && valid_created
             && valid_choice
+            && valid_password
             && self.version.len() == 64
             && self.eligible.len() <= 13
             && self
@@ -506,6 +517,7 @@ impl BrowserMail {
             offer: MailOffer {
                 version,
                 eligible,
+                prepared_password: None,
                 can_mark_messages: grants.can_change_read_state(),
                 calendar_only: None,
                 calendars: None,

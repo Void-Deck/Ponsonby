@@ -43,6 +43,7 @@ impl Endpoint {
         send: &Sender<Reply>,
         proof: &BrowserProof<'_>,
         submission: &Submission,
+        prepared: Option<&str>,
     ) -> Result<Reply, Failure> {
         let (edits, create) = match submission.action() {
             Action::CreateCalendar(edits) => (edits, true),
@@ -61,7 +62,7 @@ impl Endpoint {
             return Err(Failure::Invalid);
         }
         let replacement = self.original_password().map_err(|_| Failure::Unavailable)?;
-        let password = replacement.as_deref();
+        let password = prepared.or(replacement.as_deref());
         let mut claimed = None;
         let mut created = false;
         if create {
@@ -180,7 +181,11 @@ impl Endpoint {
                     review,
                     connection.draft_permissions(),
                     &issues,
-                    page::PasswordPrompt::original(self.sessions.is_migrated()),
+                    if prepared.is_some() {
+                        page::PasswordPrompt::Verified
+                    } else {
+                        page::PasswordPrompt::original(self.sessions.is_migrated())
+                    },
                 )
             })
             .map_err(|_| Failure::Unavailable)?;
@@ -190,7 +195,7 @@ impl Endpoint {
         }
     }
 
-    fn with_picker_connection<T>(
+    pub(super) fn with_picker_connection<T>(
         &self,
         reg: &Registration,
         inspect: impl FnOnce(&Connection<'_>) -> Result<T, LedgerUnavailable>,

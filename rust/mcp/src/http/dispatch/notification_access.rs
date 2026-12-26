@@ -125,10 +125,12 @@ impl Endpoint {
         } else {
             None
         };
-        let password = replacement.as_ref().map(|credential| {
-            inbox.scope.mailbox_id = &credential.reference_id;
-            credential.password.as_str()
-        });
+        let password = replacement
+            .as_ref()
+            .map(|credential| credential.password.as_str());
+        let reference_id = replacement
+            .as_ref()
+            .map(|credential| credential.reference_id.as_str());
         let mut imap = self.provider(password);
         if let Some(account) = &account {
             if account.mailbox.eq_ignore_ascii_case(&self.config.mailbox) {
@@ -139,7 +141,9 @@ impl Endpoint {
             imap.username = &account.mailbox;
             imap.password = &account.password;
         }
-        let session = inbox.bind_notification(&binding, &now)?;
+        let session = inbox
+            .bind_notification(&binding, &now)?
+            .with_mail_reference_id(reference_id);
         let target;
         let account_calendar;
         let calendar = match &account {

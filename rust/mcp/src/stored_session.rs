@@ -123,6 +123,9 @@ enum RequestRevision {
 }
 
 struct Request<'a> {
+    // Only message handles and paging cursors rotate with an app password.
+    // The enrolled mailbox still identifies subscriptions and durable writes.
+    mail_reference_id: Option<&'a str>,
     drafts: Option<&'a DraftSource<'a>>,
     principal: Principal,
     inbox: StoredInbox<'a>,
@@ -173,6 +176,7 @@ impl<'a> StoredInbox<'a> {
             return None;
         }
         let request = Request {
+            mail_reference_id: None,
             drafts,
             principal,
             inbox: self,
@@ -254,10 +258,19 @@ impl Request<'_> {
         }
     }
 
+    fn mail_scope(&self) -> InboxScope<'_> {
+        InboxScope {
+            mailbox_id: self
+                .mail_reference_id
+                .unwrap_or(self.inbox.scope.mailbox_id),
+            ..self.inbox.scope
+        }
+    }
+
     fn identity<'a>(&'a self, session_id: &'a str) -> SessionIdentity<'a> {
         SessionIdentity {
             session_id,
-            inbox: InboxScope { ..self.inbox.scope },
+            inbox: self.mail_scope(),
         }
     }
 
@@ -522,6 +535,11 @@ impl Request<'_> {
 }
 
 impl<'a> StoredSession<'a> {
+    pub(crate) fn with_mail_reference_id(mut self, id: Option<&'a str>) -> Self {
+        self.request.mail_reference_id = id;
+        self
+    }
+
     pub(crate) fn event_identity(&self) -> (&str, &str) {
         (&self.session_id, &self.request_revision)
     }
@@ -587,7 +605,7 @@ impl<'a> StoredSession<'a> {
     pub(crate) fn calendar_consent(&self, binding: HolderBinding) -> Option<CalendarConsent> {
         self.with_decision(|decision| {
             let decision = decision?;
-            let scope = &decision.grant.identity.inbox;
+            let scope = &self.request.inbox.scope;
             let is_exact_holder = binding.holder == scope.owner_id
                 && binding.connection == scope.connection_id
                 && binding.mailbox == scope.mailbox_id;

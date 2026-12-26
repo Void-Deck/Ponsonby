@@ -58,10 +58,11 @@ impl StoredSession<'_> {
 
         let denied = reply(&id, Err(ReadStateError::Unavailable));
         let inbox = &self.request.inbox;
-        let Some(key) = inbox
-            .scope
-            .open_position(inbox.reference_key, reference, Purpose::Message)
-        else {
+        let Some(key) = self.request.mail_scope().open_position(
+            inbox.reference_key,
+            reference,
+            Purpose::Message,
+        ) else {
             send(denied);
             return Some(());
         };

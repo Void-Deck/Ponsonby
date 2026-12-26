@@ -377,10 +377,12 @@ impl Endpoint {
         } else {
             None
         };
-        let password = replacement.as_ref().map(|credential| {
-            inbox.scope.mailbox_id = &credential.reference_id;
-            credential.password.as_str()
-        });
+        let password = replacement
+            .as_ref()
+            .map(|credential| credential.password.as_str());
+        let reference_id = replacement
+            .as_ref()
+            .map(|credential| credential.reference_id.as_str());
         let mut provider = self.provider(password);
         if let Some(account) = &account {
             // Use a single authenticated record for both the IMAP login and
@@ -393,7 +395,8 @@ impl Endpoint {
         let drafts = self.drafts();
         let session = inbox
             .bind_for(access.claims(), &now, principal, drafts.as_ref())
-            .ok_or(Failure::Unauthorized)?;
+            .ok_or(Failure::Unauthorized)?
+            .with_mail_reference_id(reference_id);
         if headers.contains_key(header::CONTENT_ENCODING) {
             return Err(Failure::Invalid);
         }

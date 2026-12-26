@@ -633,10 +633,10 @@ impl PasswordPrompt {
         if migrated { Self::Saved } else { Self::Managed }
     }
 
-    fn render(self) -> String {
+    fn render(self, include_discovery: bool) -> String {
         let (saved, rejected) = match self {
             Self::Managed => return String::new(),
-            Self::Verified => return "<p>App password verified for this review. Restart sign-in to use a different password.</p>".into(),
+            Self::Verified => return "<p>App password verified. If you entered a replacement, choosing Allow access will save it and disconnect other sessions for this mailbox. To enter a different password, restart sign-in.</p>".into(),
             Self::First => (false, false),
             Self::Saved => (true, false),
             Self::Rejected { saved } => (saved, true),
@@ -655,6 +655,12 @@ impl PasswordPrompt {
         if !saved {
             return format!(r#"<div class="mail-choice">{error}{field}</div>"#);
         }
+        let discovery = if include_discovery {
+            r#"<p>Check which folders and calendars the new password can open. This refreshes your choices and discards unsaved edits.</p>
+<button type="submit" name="decision" value="checkAccess">Check folders and calendars</button>"#
+        } else {
+            ""
+        };
         let open = if rejected { " open" } else { "" };
         let status = if rejected {
             "Your saved app password has not changed."
@@ -667,7 +673,7 @@ impl PasswordPrompt {
 {field}
 <p id="replace-help">Replacing the saved password disconnects other sessions for this mailbox. Other mailboxes stay connected.</p>
 <label><input name="replacePassword" type="checkbox" value="on" aria-describedby="replace-help"> Replace the saved app password when I allow access</label>
-</details></div>"#
+{discovery}</details></div>"#
         )
     }
 }
@@ -751,7 +757,7 @@ pub(super) fn render(
     .respond(
         format!(
             "{}{inbox}{folders}{drafts}{calendar}{notifications}",
-            prompt.render()
+            prompt.render(true)
         ),
         true,
     )
@@ -839,7 +845,7 @@ pub(super) fn account(
         } else {
             PasswordPrompt::First
         }
-        .render();
+        .render(false);
         let check = if options.can_check {
             let hint = if options.prepared {
                 "Checking again replaces unsaved folder and calendar choices with eligible saved choices."
