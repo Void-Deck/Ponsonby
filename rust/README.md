@@ -40,6 +40,44 @@ to a temporary local watch. See `mcp/src/http/diagnostics.rs` for the
 event vocabulary and `mcp/src/http/diagnostics/watch.rs` for the receiver.
 The observer does not read the session database.
 
+## Replay notification delivery decisions
+
+Run the bounded notification suite from this directory. The workspace
+tests on GitHub also run these cases.
+
+```sh
+cargo test --frozen --release --lib worker::replay
+```
+
+To reproduce just the two-mailbox scenario, run
+
+```sh
+cargo test --frozen --release --lib replay_observes_four_feeds_and_recovers_the_same_callback_after_a_gap
+```
+
+The test schedules 16 days of activity twice from fresh state and compares
+the ordered decisions. The schedule in `worker/replay/observation.rs`
+supplies fictional IMAP and CalDAV observations, callback outcomes and
+logical times. The scenario invokes the same subscription,
+observation, retry and acknowledgment decisions as the worker. It reopens
+the encrypted store after a missed receipt and checks that the retry keeps
+the same event ID. It supplies the result of an unsubscribe as an input.
+The trace compares logical times and observable outcomes across runs.
+Random storage keys and ciphertext can differ.
+
+Other cases cover cursor resets, incomplete reads, appointment moves and
+cancellations across a daylight saving change, withdrawal and expiry.
+The calendar tests hold the reminder worker’s claim on the calendar while
+foreground work waits. They distinguish clean release from interruption
+and check that an uncertain write stays recorded. These replays use no
+network services or sleeps. The installed tests separately exercise the
+worker loop, provider transport and cancellation requests.
+
+Use the consent and renewal journeys above for the access deadline and
+the installed journeys below for protocol checks against fictional peers.
+Verifying that a hosted client recovers and wakes up requires a separate
+live test.
+
 ## Test event delivery
 
 The [one-event trial](../deploy/event-trial.md) is off by default. The HTTP

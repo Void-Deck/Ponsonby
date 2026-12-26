@@ -2,11 +2,14 @@
 """Serve fictional CalDAV member versions to the installed change-feed journeys."""
 
 from dataclasses import replace
+from errno import EPIPE
+from select import select
+from threading import Event
 
 from account_calendar_peers import (
     CALDAV, DAV, OWN_CALENDAR, CalendarMember, CalendarWriterPeers, home, home_row, row,
 )
-from mailbox_peers import BOB
+from mailbox_peers import ALICE, BOB
 from protocol import require
 
 PRIVATE_LOCATION = "Fictional sealed atrium"
@@ -45,11 +48,49 @@ def revise(member, etag, *, before="", after=""):
     return replace(member, body=body, etag=f'"{etag}"')
 
 
+class HeldAppointmentReport:
+    """Keep one validated response unsent and observe its cancellation at shutdown."""
+
+    def __init__(self):
+        self.reached = Event()
+        self.shutdown_finished = Event()
+        self.cancelled = Event()
+        self.connection = None
+        self.was_open = False
+
+    def hold(self, peers, connection):
+        lifetime = peers.reader_lifetime
+        require(lifetime.phase == "running", "held report did not start while the reader was running")
+        self.connection = connection
+        self.reached.set()
+        require(self.shutdown_finished.wait(12), "held appointment report did not reach the reader's stop result")
+        current = peers.reader_lifetime
+        require(self.was_open and current.number == lifetime.number and current.phase == "stopped",
+                "held appointment report did not span a verified shutdown of the same reader")
+        peers.exchange_phase("dav-appointment-held-close")
+        try:
+            remaining = connection.recv(1)
+        except BrokenPipeError as error:
+            # TLS can report EPIPE while reading the close of the deliberately held request.
+            if error.errno != EPIPE:
+                raise
+        else:
+            require(remaining == b"", "held appointment report received more data after its reader stopped")
+        self.cancelled.set()
+
+    def require_open(self, timeout):
+        require(self.reached.wait(timeout), "reader did not start the held appointment report")
+        require(not select([self.connection], [], [], 0)[0],
+                "held appointment report was already readable before reader shutdown")
+        self.was_open = True
+
+
 class ChangePeers(CalendarWriterPeers):
     def __init__(self, context):
         super().__init__(context)
         self.incomplete_reports = set()
         self.withheld_calendars = set()
+        self.restart_report = None
 
     def respond(self, tls, method, path, headers, query, address):
         if (address in self.withheld_calendars and method == "PROPFIND"
@@ -88,6 +129,12 @@ class ChangePeers(CalendarWriterPeers):
         properties = {DAV + "getetag", CALDAV + "calendar-data"} if content else {DAV + "getetag"}
         self.require_calendar_query(query, kind, properties)
         match = component.find(f"{CALDAV}prop-filter/{CALDAV}text-match")
+        if (self.restart_report is not None and ordinary and address == ALICE.address and kind == "VEVENT"
+                and match is None):
+            report, self.restart_report = self.restart_report, None
+            self.exchange_phase("dav-appointment-held-response")
+            report.hold(self, tls)
+            return
         if (address, kind) in self.incomplete_reports:
             body = b"<d:multistatus xmlns:d='DAV:'><d:response>"
             tls.sendall(b"HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nConnection: close\r\n"

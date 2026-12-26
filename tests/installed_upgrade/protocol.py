@@ -25,6 +25,7 @@ UPSTREAM_ID = "fictional-client"
 UPSTREAM_SECRET = "fictional-secret"
 Account = namedtuple("Account", "address password subject body")
 Session = namedtuple("Session", "access refresh")
+ReaderLifetime = namedtuple("ReaderLifetime", "number phase")
 HOLDER = Account("reader@example.test", "fictional-legacy-imap-password",
                  "Fictional redwood inventory", "The fictional redwood inventory is complete.")
 OTHER = Account("bob-fixture@example.test", "app-credential-bob-fictional",
@@ -149,6 +150,16 @@ class SyntheticPeers:
         self.events = []
         self.errors = []
         self.imap_connections = 0
+        self.reader_lifetime = ReaderLifetime(0, "untracked")
+        self._exchange = threading.local()
+
+    def exchange_phase(self, phase):
+        self._exchange.phase = phase
+
+    def peer_failure(self, peer, started, summary):
+        current = self.reader_lifetime
+        return (f"synthetic peer {peer}, operation {self._exchange.phase}, "
+                f"reader {started.number} {started.phase} to {current.number} {current.phase}: {summary}")
 
     @contextmanager
     def serve(self, directory):
@@ -177,24 +188,28 @@ class SyntheticPeers:
 
     def accept(self, listener, name, protocol, stop):
         while not stop.is_set():
+            self.exchange_phase("accept")
             try:
                 connection, _ = listener.accept()
             except socket.timeout:
                 continue
             except OSError as error:
-                self.errors.append(f"synthetic peer accept failed ({type(error).__name__})")
+                self.errors.append(self.peer_failure(name, self.reader_lifetime, type(error).__name__))
                 return
+            started = self.reader_lifetime
             if name == "imaps":
                 self.imap_connections += 1
             with connection:
                 connection.settimeout(5)
                 try:
+                    self.exchange_phase("tls-handshake")
                     with self.context.wrap_socket(connection, server_side=True) as tls:
+                        self.exchange_phase("request")
                         protocol(tls)
                 except RehearsalError as error:
-                    self.errors.append(str(error))
+                    self.errors.append(self.peer_failure(name, started, str(error)))
                 except (OSError, ValueError) as error:
-                    self.errors.append(f"synthetic peer transport failed ({type(error).__name__})")
+                    self.errors.append(self.peer_failure(name, started, f"transport failed ({type(error).__name__})"))
 
     def approve(self, account, challenge):
         require(self.approved_transaction is None and self.pending_profile is None,

@@ -126,14 +126,25 @@ class CalendarPeers(MailboxPeers):
         with tls.makefile("rb") as stream:
             line = stream.readline(2049)
             if line.startswith((b"GET /oauth/", b"POST /oauth/")):
+                self.exchange_phase("oauth")
                 super().https(OAuthConnection(tls, line, stream))
             else:
                 self.dav(tls, line, stream)
 
     def dav(self, tls, line, stream):
+        self.exchange_phase("dav-request-line")
         words = line.decode("ascii").split()
         require(len(words) == 3 and words[2] == "HTTP/1.1", "unexpected synthetic DAV request line")
         method, path, _ = words
+        operation = {
+            "REPORT": "dav-report",
+            "PROPFIND": "dav-properties",
+            "GET": "dav-member-read",
+            "HEAD": "dav-member-read",
+            "PUT": "dav-member-write",
+            "DELETE": "dav-member-write",
+        }.get(method, "dav")
+        self.exchange_phase(f"{operation}-request")
         headers = {}
         for _ in range(30):
             line = stream.readline(4097)
@@ -149,6 +160,7 @@ class CalendarPeers(MailboxPeers):
         require(0 <= length <= 8192, "oversized CalDAV request body")
         body = stream.read(length)
         account = self.dav_account(headers.get("authorization", ""))
+        self.exchange_phase(f"{operation}-response")
         if account is None:
             tls.sendall(b'HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm="fixture"\r\n'
                         b'Content-Length: 0\r\nConnection: close\r\n\r\n')

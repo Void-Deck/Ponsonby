@@ -6,6 +6,7 @@ from argparse import ArgumentParser
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -23,7 +24,8 @@ import account_calendar as calendar
 from account_calendar_peers import OWN_CALENDAR
 import event_trial as trial
 from live_change_peers import (
-    ChangePeers, PRIVATE_LOCATION, PRIVATE_NOTE, PRIVATE_UID, appointment, collection_for, revise, unmanaged_task,
+    ChangePeers, HeldAppointmentReport, PRIVATE_LOCATION, PRIVATE_NOTE, PRIVATE_UID, appointment, collection_for,
+    revise, unmanaged_task,
 )
 import live_events as live
 import live_reminders as reminders
@@ -33,7 +35,7 @@ from mailbox_folders import ALICE_PROJECT, FolderPeers
 from mailbox_peers import ALICE, BOB, HOLDER
 from oauth_diagnostics import exchange_rendered_approval
 import protocol
-from protocol import RehearsalError, require
+from protocol import ReaderLifetime, RehearsalError, require
 import reconnect_forms as forms
 from renewable_access import INTERACTIVE, require_renewable
 
@@ -441,7 +443,26 @@ def calendar_paths(peers):
     }
 
 
-def exercise(stage, work):
+@contextmanager
+def tracked_reader(runtime, stage, peers, report=None):
+    number = peers.reader_lifetime.number + 1
+    peers.reader_lifetime = ReaderLifetime(number, "starting")
+    stopped_cleanly = False
+    try:
+        with runtime.listening(stage):
+            peers.reader_lifetime = ReaderLifetime(number, "running")
+            try:
+                yield
+            finally:
+                peers.reader_lifetime = ReaderLifetime(number, "stopping")
+        stopped_cleanly = True
+    finally:
+        peers.reader_lifetime = ReaderLifetime(number, "stopped" if stopped_cleanly else "unverified-stop")
+        if report is not None:
+            report.shutdown_finished.set()
+
+
+def exercise(stage, work, *, control_restart_overlap=False):
     runtime, reader = mail.install_runtime(work, stage, legacy=True, peer_type=ChangePeers)
     activation = runtime.installed(stage, "enable-multi-mailbox")
     require(activation.get("status") == "multi-mailbox-enabled", "could not activate the fictional second mailbox")
@@ -452,11 +473,12 @@ def exercise(stage, work):
                                  "taskWrite": True, "taskDelete": True, "location": True,
                                  "storeId": storage["storeId"]})
     peers = reader.peers
+    report = HeldAppointmentReport() if control_restart_overlap else None
     directory = work / "notify"
     with peers.serve(runtime.relay), live.notify_peer(directory) as listener, ThreadPoolExecutor(1) as worker:
         listener.settimeout(POLL_DEADLINE)
         with patch.dict(os.environ, {trial.TRIAL_ENV: str(directory)}):
-            with runtime.listening(stage):
+            with tracked_reader(runtime, stage, peers, report):
                 with patch.object(mail, "SCOPE", INTERACTIVE), patch.object(protocol, "SCOPE", INTERACTIVE):
                     client, alice, bob = approve_connections(reader, listener)
                 list_ref = calendar.native_task_list_ref(reader, bob)
@@ -560,8 +582,18 @@ def exercise(stage, work):
                 open_change(reader, alice, reschedule, event_title, start_at=new_start)
                 print("PASS visible revisions, stale title withholding and exact reschedule retry", flush=True)
 
+                if report is not None:
+                    peers.restart_report = report
+                    report.require_open(POLL_DEADLINE)
+
+            if report is not None:
+                cancelled = report.cancelled.wait(6)
+                peers.checked_events(0)
+                require(cancelled, "held appointment report cancellation was not observed")
+                print("PASS a held appointment report closed during reader shutdown", flush=True)
+
             since = len(peers.events)
-            with runtime.listening(stage):
+            with tracked_reader(runtime, stage, peers):
                 wait_for_reads(peers, listener, since, inventories, "restart after acknowledged changes")
                 new_title = "Fictional revised remote appointment"
                 hidden_location = "Fictional hidden second annex"
@@ -751,7 +783,7 @@ def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", required=True)
     parser.add_argument("--scratch-root", default=Path("/tmp").resolve(), type=Path)
-    parser.add_argument("--case", choices=("sender-outage",), help="run only the selected fixture")
+    parser.add_argument("--case", choices=("sender-outage", "restart-overlap"), help="run only the selected fixture")
     options = parser.parse_args()
     if os.geteuid() == 0:
         parser.error("Run the installed change test as an unprivileged account")
@@ -764,6 +796,8 @@ def main():
         cases = (exercise, check_private_mail_policy_change, check_sender_outage)
         if options.case == "sender-outage":
             cases = (check_sender_outage,)
+        elif options.case == "restart-overlap":
+            cases = (partial(exercise, control_restart_overlap=True),)
         for case in cases:
             with TemporaryDirectory(prefix="pnchg-", dir=scratch) as work:
                 case(stage, Path(work))
