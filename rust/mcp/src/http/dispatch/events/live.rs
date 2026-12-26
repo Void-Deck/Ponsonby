@@ -359,7 +359,7 @@ impl Endpoint {
                 "data":{"reason":"challenge_failed"}}),
             );
         }
-        let generation = random_id().ok_or(Failure::Unavailable)?;
+        let signing_revision = random_id().ok_or(Failure::Unavailable)?;
         let fresh = if existing.is_none() {
             if filter.authorized(search).as_deref() != Some(&binding) || !claim.active() {
                 return Err(Failure::Unauthorized);
@@ -397,8 +397,8 @@ impl Endpoint {
                 started: start,
                 verified: start,
                 expires,
-                generation: generation.clone(),
-                original_generation: None,
+                signing_revision: signing_revision.clone(),
+                registration_id: None,
                 cursor,
                 waiting: vec![],
                 delivered: BTreeMap::new(),
@@ -439,7 +439,7 @@ impl Endpoint {
                         } else {
                             // Keep any progress made while the new challenge was in flight.
                             let current = entries.get_mut(&id)?;
-                            if current.generation != existing.as_ref()?.generation {
+                            if current.signing_revision != existing.as_ref()?.signing_revision {
                                 return None;
                             }
                             if !cached {
@@ -454,11 +454,7 @@ impl Endpoint {
                             {
                                 current.origin = None;
                             }
-                            if current.secret != secret {
-                                current.secret = secret.into();
-                                let prior = std::mem::replace(&mut current.generation, generation);
-                                current.original_generation.get_or_insert(prior);
-                            }
+                            current.rotate_signing_key(secret, signing_revision);
                             current.expires = expires;
                         }
                         Some(true)

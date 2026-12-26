@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Provider I/O never holds the subscription lock. Before each handoff
-//! the same generation and current authorization must still exist.
+//! the same signing revision and current authorization must still exist.
 
 mod changes;
 #[cfg(test)]
@@ -155,7 +155,7 @@ impl Job<'_> {
         self.reader.subscriptions(
             |entries, now| {
                 let current = entries.get_mut(self.id)?;
-                if current.generation != self.sub.generation
+                if current.signing_revision != self.sub.signing_revision
                     || !self.running.load(Ordering::Acquire)
                 {
                     return None;
@@ -465,7 +465,7 @@ impl Job<'_> {
     fn terminate(&self) -> Option<()> {
         self.reader.subscriptions(
             |entries, _| {
-                if entries.get(self.id)?.generation != self.sub.generation {
+                if entries.get(self.id)?.signing_revision != self.sub.signing_revision {
                     return None;
                 }
                 entries.remove(self.id);
@@ -493,10 +493,10 @@ impl Subscription {
         Some(first.attempts)
     }
 
-    fn registration(&self) -> &str {
-        self.original_generation
+    fn registration_id(&self) -> &str {
+        self.registration_id
             .as_deref()
-            .unwrap_or(&self.generation)
+            .unwrap_or(&self.signing_revision)
     }
 
     fn settle(
@@ -509,7 +509,7 @@ impl Subscription {
         let first = self.waiting.first()?;
         if first.id != pending.id
             || self.started != original.started
-            || self.registration() != original.registration()
+            || self.registration_id() != original.registration_id()
         {
             return None;
         }
@@ -524,7 +524,7 @@ impl Subscription {
                 self.delivered
                     .insert(occurrence.clone(), pending.occurred_ms);
             }
-        } else if self.generation != original.generation {
+        } else if self.signing_revision != original.signing_revision {
             return None;
         }
         self.waiting.remove(0);

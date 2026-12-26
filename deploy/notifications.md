@@ -195,7 +195,7 @@ arrival test. Check rotation separately with the operator diagnostics if
 needed. Receiving a notification alone does not exercise the access token.
 
 For the disconnect test, leave one mailbox connected as a control. Disconnect
-the other, send a fictional message to each, then reconnect the first mailbox
+the other, send a fictional message to each, then reconnect the disconnected mailbox
 and approve only the intended permissions. Verify the old subscription stays
 quiet. Establish a new subscription and confirm delivery of a new arrival.
 Check the missed interval separately using a permitted search or listing.

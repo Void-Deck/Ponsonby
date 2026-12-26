@@ -40,11 +40,12 @@ pub(super) struct Subscription {
     pub expires: u64,
     // New incarnation on (re)registration. Old in-flight results cannot
     // change a replacement subscription, even if the deterministic ID matches.
-    pub generation: String,
+    #[serde(rename = "generation")]
+    pub signing_revision: String,
     // An in-flight receipt survives signing-key rotation, but never an
     // unsubscribe followed by a new registration in the same millisecond.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub original_generation: Option<String>,
+    pub registration_id: Option<String>,
     pub cursor: Option<Progress>,
     // Only scoped references and keyed digests of consented fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -55,6 +56,18 @@ pub(super) struct Subscription {
     pub delivered: BTreeMap<String, i64>,
     pub failures: u8,
     pub next_check: u64,
+}
+
+impl Subscription {
+    // Replace the worker signing revision on a verified key change, retaining
+    // the first signing revision for accepted receipts already on their way.
+    pub(super) fn rotate_signing_key(&mut self, secret: &str, signing_revision: String) {
+        if self.secret != secret {
+            self.secret = secret.into();
+            let prior = std::mem::replace(&mut self.signing_revision, signing_revision);
+            self.registration_id.get_or_insert(prior);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]

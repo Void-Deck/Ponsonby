@@ -41,8 +41,8 @@ fn subscription(filter: Filter, connection: &str, next_check: u64) -> Subscripti
         started: START,
         verified: START,
         expires: START + 30 * DAY,
-        generation: "fixture-generation".into(),
-        original_generation: None,
+        signing_revision: "fixture-generation".into(),
+        registration_id: None,
         cursor: None,
         baseline: None,
         waiting: vec![],
@@ -276,7 +276,7 @@ fn obsolete_delivery_completion_cannot_modify_a_replacement() {
     original.waiting.push(pending.clone());
     // A replacement at the same tick can have the same binding, filter and timestamps.
     let mut replacement = original.clone();
-    replacement.generation = "replacement-generation".into();
+    replacement.signing_revision = "replacement-generation".into();
     assert_eq!(replacement.reserve_attempt(&pending, START), Some(1));
 
     for completion in [None, Some(1)] {
@@ -301,23 +301,54 @@ fn obsolete_delivery_completion_cannot_modify_a_replacement() {
 
 #[test]
 fn verified_signing_secret_rotations_preserve_the_current_attempt_receipt() {
+    const FIRST_ROTATION: &str = "first-verified-rotation";
+    const SECOND_ROTATION: &str = "second-verified-rotation";
+    const LATEST_SECRET: &str = "fictional-latest-secret";
+
     let pending = pending_reminder();
     let mut original = subscription(Filter::Appointment { minutes: 15 }, "first", START);
     original.waiting.push(pending.clone());
-    let mut renewed = original.clone();
+    let store = PrivateStoreDirectory::new();
+    let mut entries = BTreeMap::from([(SUBSCRIPTION.into(), original.clone())]);
+    let renewed = entries.get_mut(SUBSCRIPTION).expect("first registration");
     let attempt = renewed
         .reserve_attempt(&pending, START)
         .expect("first attempt due");
     assert_eq!(attempt, 1);
 
     // The same registration verifies two distinct signing secrets while the receipt is in flight.
-    renewed.original_generation = Some(original.generation.clone());
-    renewed.generation = "first-verified-rotation".into();
-    renewed.secret = "fictional-rotated-secret".into();
-    renewed.verified = START + 1;
-    renewed.generation = "second-verified-rotation".into();
-    renewed.secret = "fictional-latest-secret".into();
-    renewed.verified = START + 2;
+    renewed.rotate_signing_key("fictional-rotated-secret", FIRST_ROTATION.into());
+    store.open().save(&entries).expect("persist first rotation");
+    let mut entries = store.open().load().expect("reopen after first rotation");
+    let renewed = entries
+        .get_mut(SUBSCRIPTION)
+        .expect("same registration after first rotation");
+    assert_eq!(renewed.signing_revision, FIRST_ROTATION);
+    assert_eq!(
+        renewed.registration_id.as_deref(),
+        Some(original.signing_revision.as_str())
+    );
+
+    renewed.rotate_signing_key(LATEST_SECRET, SECOND_ROTATION.into());
+    assert_eq!(renewed.signing_revision, SECOND_ROTATION);
+    renewed.rotate_signing_key(LATEST_SECRET, "unused-generation".into());
+    assert_eq!(
+        renewed.signing_revision, SECOND_ROTATION,
+        "unchanged key advanced generation"
+    );
+    store
+        .open()
+        .save(&entries)
+        .expect("persist second rotation");
+    let mut entries = store.open().load().expect("reopen after second rotation");
+    let renewed = entries
+        .get_mut(SUBSCRIPTION)
+        .expect("same registration after second rotation");
+    assert_eq!(renewed.signing_revision, SECOND_ROTATION);
+    assert_eq!(
+        renewed.registration_id.as_deref(),
+        Some(original.signing_revision.as_str())
+    );
 
     for completion in [None, Some(attempt + 1)] {
         assert!(
