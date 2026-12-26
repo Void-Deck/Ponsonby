@@ -168,7 +168,12 @@ approval without notification access and delivery after token rotation.
 The change journey covers an original mailbox without calendar setup
 and independent task and appointment approvals on two additional mailboxes.
 It rechecks the consent form after an unavailable calendar returns and
-after a private folder policy is removed. It checks hidden edits, incomplete reports for both kinds of item, task
+after a private folder policy is removed. It also stops and restarts the
+notification sender while the form is open. Both checked and cleared
+choices must survive the interruption. Use `--case sender-outage` with
+`live_changes.py` to run just the sender check.
+
+The full journey checks hidden edits, incomplete reports for both kinds of item, task
 changes since the last user open, clean restarts, stale delivery, lost
 acknowledgments, cancellation and withdrawal. These tests use a private
 socket peer. The signed request tests check the external payload separately.

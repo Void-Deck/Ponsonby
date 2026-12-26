@@ -34,7 +34,7 @@ const CREDENTIAL_LIMIT: usize = 8192;
 
 pub(crate) struct AccountReview {
     pub offers_notifications: bool,
-    pub(crate) reviewed_calendar_alerts: Option<super::NotificationChoices>,
+    pub(crate) reviewed_alerts: super::NotificationChoices,
     pub cookie: String,
     pub csrf: String,
     pub remaining: i64,

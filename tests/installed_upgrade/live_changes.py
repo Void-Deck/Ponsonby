@@ -4,7 +4,7 @@
 
 from argparse import ArgumentParser
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 import json
 import os
@@ -641,13 +641,18 @@ class PrivateMailCalendarPeers(ChangePeers, FolderPeers):
     """Offer the same synthetic mailbox a private IMAP folder and a private calendar."""
 
 
-def check_private_mail_policy_change(stage, work):
-    runtime, reader = mail.install_runtime(
-        work, stage, legacy=True, private_mail=True, peer_type=PrivateMailCalendarPeers,
-    )
+def install_additional_calendar(stage, work, *, private_mail=False, peer_type=ChangePeers):
+    runtime, reader = mail.install_runtime(work, stage, legacy=True, private_mail=private_mail, peer_type=peer_type)
     activation = runtime.installed(stage, "enable-multi-mailbox")
     require(activation.get("status") == "multi-mailbox-enabled", "could not activate the fictional mailbox")
     calendar.configure(runtime, calendar.PROFILE)
+    return runtime, reader
+
+
+def check_private_mail_policy_change(stage, work):
+    runtime, reader = install_additional_calendar(
+        stage, work, private_mail=True, peer_type=PrivateMailCalendarPeers,
+    )
     policy = runtime.install.data / "config" / "account-mail-policy.json"
     title = OWN_CALENDAR[ALICE.address][1]
     directory = work / "notify"
@@ -691,10 +696,62 @@ def check_private_mail_policy_change(stage, work):
     print("PASS removed private-mail policy invalidated remembered calendar notifications", flush=True)
 
 
+def check_sender_outage(stage, work):
+    runtime, reader = install_additional_calendar(stage, work)
+    directory = work / "notify"
+    alert_names = {live.ACTION, TASK_OPT_IN, APPOINTMENT_OPT_IN, reminders.ACTION}
+    with (reader.peers.serve(runtime.relay), patch.dict(os.environ, {trial.TRIAL_ENV: str(directory)}),
+          patch.object(mail, "SCOPE", INTERACTIVE), patch.object(protocol, "SCOPE", INTERACTIVE),
+          ExitStack() as sender):
+        listener = sender.enter_context(live.notify_peer(directory))
+        with runtime.listening(stage):
+            initial = prepare(reader, ALICE, first=True)
+            choice = initial.controls.choice_for(OWN_CALENDAR[ALICE.address][1])
+            approved = calendar.grant(reader, ALICE, initial, choice,
+                                      {**DETAILS, **RENEW, live.ACTION: "on", APPOINTMENT_OPT_IN: "on"})
+            require(approved.refresh, "approval of inbox and calendar alerts did not issue renewal")
+            client = trial.TrialClient(reader, approved, approved)
+            live.discover(client, approved, expected=True)
+            require_discovery(client, approved, {APPOINTMENT})
+
+            cleared = {live.ACTION: False, APPOINTMENT_OPT_IN: False}
+            for edits, checked in (({}, True), (cleared, False)):
+                prepared = forms.discover(reader, forms.open_review(reader, ALICE))
+                require_appointment_alert_review(prepared, ALICE, checked=True)
+                live.require_checkbox(prepared, live.ACTION, checked=True)
+                trial.no_callback(listener, "notification review without a subscription")
+
+                sender.close()
+                (directory / "notify.sock").unlink()
+                directory.rmdir()
+                unavailable = forms.discover(reader, prepared, edits)
+                remembered_calendar_choice(unavailable, OWN_CALENDAR[ALICE.address][1])
+                for name in ("renew", "listing", "calendarDetails"):
+                    live.require_checkbox(unavailable, name, checked=True)
+                require(not any(control.name in alert_names and control.kind == "checkbox" and not control.disabled
+                                for control in unavailable.controls.form.controls),
+                        "Check folders and calendars offered notifications while the sender was stopped")
+
+                listener = sender.enter_context(live.notify_peer(directory))
+                recovered = forms.discover(reader, unavailable)
+                require_appointment_alert_review(recovered, ALICE, checked=checked)
+                live.require_checkbox(recovered, live.ACTION, checked=checked)
+
+                fresh = forms.discover(reader, forms.open_review(reader, ALICE))
+                require_appointment_alert_review(fresh, ALICE, checked=True)
+                live.require_checkbox(fresh, live.ACTION, checked=True)
+
+            live.discover(client, approved, expected=True)
+            require_discovery(client, approved, {APPOINTMENT})
+            trial.no_callback(listener, "sender recovery without a subscription")
+    print("PASS an unfinished inbox and calendar alert review preserved its edits through sender outage", flush=True)
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", required=True)
     parser.add_argument("--scratch-root", default=Path("/tmp").resolve(), type=Path)
+    parser.add_argument("--case", choices=("sender-outage",), help="run only the selected fixture")
     options = parser.parse_args()
     if os.geteuid() == 0:
         parser.error("Run the installed change test as an unprivileged account")
@@ -704,17 +761,20 @@ def main():
     os.umask(0o077)
     try:
         stage = mail.binary_path(options.candidate)
-        with TemporaryDirectory(prefix="pnchg-", dir=scratch) as work:
-            exercise(stage, Path(work))
-        with TemporaryDirectory(prefix="pnchg-", dir=scratch) as work:
-            check_private_mail_policy_change(stage, Path(work))
+        cases = (exercise, check_private_mail_policy_change, check_sender_outage)
+        if options.case == "sender-outage":
+            cases = (check_sender_outage,)
+        for case in cases:
+            with TemporaryDirectory(prefix="pnchg-", dir=scratch) as work:
+                case(stage, Path(work))
     except RehearsalError as failure:
         print(f"Installed calendar changes failed: {failure}", file=sys.stderr)
         return 1
     except Exception as failure:
         print(f"Installed calendar change fixture failed ({type(failure).__name__})", file=sys.stderr)
         return 1
-    print("PASS installed calendar change feeds")
+    if options.case is None:
+        print("PASS installed calendar change feeds")
     return 0
 
 

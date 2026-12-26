@@ -282,7 +282,7 @@ impl Endpoint {
                         options.connection = ConnectionChoices {
                             renew,
                             notifications: reviewed_notifications(
-                                notifications, saved.notifications, updated.reviewed_calendar_alerts,
+                                updated.reviewed_alerts, saved.notifications,
                             ),
                         };
                     }
@@ -491,19 +491,17 @@ impl Options {
     }
 }
 
-// Inbox and duration were already visible. Restore calendar alerts the
-// first time the exact saved calendar is available for review.
+// Inbox is on the initial form. Suggestions for a discovered calendar
+// must still be permitted by the current policy and saved consent.
 fn reviewed_notifications(
-    submitted: NotificationChoices,
+    reviewed: NotificationChoices,
     saved: NotificationChoices,
-    reviewed: Option<NotificationChoices>,
 ) -> NotificationChoices {
-    let calendar = reviewed.unwrap_or(saved);
     NotificationChoices::from_checks(
-        submitted.inbox(),
-        saved.reminders() && calendar.reminders(),
-        saved.tasks() && calendar.tasks(),
-        saved.appointment_changes() && calendar.appointment_changes(),
+        reviewed.inbox(),
+        saved.reminders() && reviewed.reminders(),
+        saved.tasks() && reviewed.tasks(),
+        saved.appointment_changes() && reviewed.appointment_changes(),
     )
 }
 

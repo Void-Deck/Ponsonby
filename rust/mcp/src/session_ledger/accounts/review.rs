@@ -31,18 +31,68 @@ struct ReviewOffer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prepared: Option<PreparedReview>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    calendar_alerts: Option<CalendarAlerts>,
+    alerts: Option<AlertReview>,
 }
 
 // Keep edits on the sealed, short-lived review. A failed discovery can
 // hide checkboxes without indicating that the holder cleared them.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+struct AlertReview {
+    offered: bool,
+    inbox: bool,
+    calendar: Option<CalendarAlerts>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct CalendarAlerts {
     offer: String,
     reminders: bool,
-    tasks: bool,
-    appointments: bool,
+    task_changes: bool,
+    appointment_changes: bool,
+}
+
+impl AlertReview {
+    fn recheck(
+        &mut self,
+        prior: Option<&PreparedReview>,
+        submitted: NotificationChoices,
+        saved: Option<&super::PermissionSuggestions>,
+        offered: bool,
+    ) -> NotificationChoices {
+        if self.offered {
+            self.inbox = submitted.inbox();
+            // The authenticated calendar ID includes the collection and ceiling.
+            if let Some(alerts) = &mut self.calendar
+                && prior.is_some_and(|view| view.calendars.contains(&alerts.offer))
+            {
+                *alerts = CalendarAlerts::new(alerts.offer.clone(), submitted);
+            }
+        }
+        self.offered = offered;
+        let Some((saved, calendar)) = saved.and_then(|s| Some((s, s.calendar.as_ref()?))) else {
+            return NotificationChoices::from_checks(self.inbox, false, false, false);
+        };
+        if self
+            .calendar
+            .as_ref()
+            .is_none_or(|prior| prior.offer != calendar.offer)
+        {
+            self.calendar = Some(CalendarAlerts::new(
+                calendar.offer.clone(),
+                saved.connection().notifications,
+            ));
+        }
+        NotificationChoices::from_checks(
+            self.inbox,
+            self.calendar.as_ref().is_some_and(|a| a.reminders),
+            self.calendar.as_ref().is_some_and(|a| a.task_changes),
+            self.calendar
+                .as_ref()
+                .is_some_and(|a| a.appointment_changes),
+        )
+    }
 }
 
 impl CalendarAlerts {
@@ -50,13 +100,9 @@ impl CalendarAlerts {
         Self {
             offer,
             reminders: choices.reminders(),
-            tasks: choices.tasks(),
-            appointments: choices.appointment_changes(),
+            task_changes: choices.tasks(),
+            appointment_changes: choices.appointment_changes(),
         }
-    }
-
-    fn choices(&self) -> NotificationChoices {
-        NotificationChoices::from_checks(false, self.reminders, self.tasks, self.appointments)
     }
 }
 
@@ -109,7 +155,7 @@ impl Connection<'_> {
                     subject,
                     expires,
                     prepared: None,
-                    calendar_alerts: None,
+                    alerts: None,
                 })],
             )?;
             let now = self.clock()?;
@@ -132,7 +178,7 @@ impl Connection<'_> {
                 csrf,
                 remaining: expires - now,
                 has_credential,
-                reviewed_calendar_alerts: None,
+                reviewed_alerts: NotificationChoices::NONE,
                 offers_notifications: self.offers_notifications,
                 suggestions,
             }))
@@ -239,29 +285,21 @@ impl Connection<'_> {
             } else {
                 None
             };
-            // Read only controls previously offered for the exact calendar.
-            // Its authenticated ID includes the collection and permission ceiling.
-            if let Some(alerts) = &mut offer.calendar_alerts
-                && offer
-                    .prepared
-                    .as_ref()
-                    .is_some_and(|prior| prior.calendars.contains(&alerts.offer))
-            {
-                *alerts = CalendarAlerts::new(alerts.offer.clone(), submitted);
-            }
-            let reviewed_calendar_alerts = suggestions.as_ref().and_then(|saved| {
-                let calendar = saved.calendar.as_ref()?;
-                if let Some(alerts) = &offer.calendar_alerts
-                    && alerts.offer == calendar.offer
-                {
-                    return Some(alerts.choices());
-                }
-                offer.calendar_alerts = Some(CalendarAlerts::new(
-                    calendar.offer.clone(),
-                    saved.connection().notifications,
-                ));
-                None
-            });
+            let offers_notifications =
+                offer.request.offers_notifications && self.offers_notifications;
+            let reviewed_alerts = offer
+                .alerts
+                .get_or_insert(AlertReview {
+                    offered: offer.request.offers_notifications,
+                    inbox: false,
+                    calendar: None,
+                })
+                .recheck(
+                    offer.prepared.as_ref(),
+                    submitted,
+                    suggestions.as_ref(),
+                    offers_notifications,
+                );
             offer.prepared = Some(prepared.clone());
             let sealed = next.seal_fields(holder, PHASE, vec![json!(offer)])?;
             let remaining = expiry - self.clock()?;
@@ -284,9 +322,8 @@ impl Connection<'_> {
                 csrf,
                 remaining,
                 has_credential: true,
-                reviewed_calendar_alerts,
-                offers_notifications: offer.request.offers_notifications
-                    && self.offers_notifications,
+                reviewed_alerts,
+                offers_notifications,
                 suggestions,
             }))
         })
