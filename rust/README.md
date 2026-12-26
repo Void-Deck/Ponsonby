@@ -42,22 +42,37 @@ The observer does not read the session database.
 
 ## Replay notification delivery decisions
 
-From this directory, replay a lost acknowledgment with the production
-delivery worker's reservation and acknowledgment decisions and its encrypted
-subscription store:
+Run the bounded notification suite from this directory. The workspace
+tests on GitHub also run these cases.
 
 ```sh
-cargo test --frozen --release --lib lost_acknowledgment_replays_across_restart
+cargo test --frozen --release --lib worker::replay
 ```
 
-The test replays a fixed millisecond schedule twice using fresh storage.
-It checks the event identity across retry and reopen, rejection of the stale
-acknowledgment and recovery of the accepted acknowledgment. A mismatch reports
-the ordered decisions and logical times. The other worker replay cases check
-the retry cap, independent feed selection and subscription expiry. The
-replay starts with staged deliveries. Use the installed journeys below for
-provider observation, consent and callback protocol coverage. Hosted wake-up
-and recovery require a separate trial.
+To reproduce just the two-mailbox scenario, run
+
+```sh
+cargo test --frozen --release --lib replay_observes_four_feeds_and_recovers_the_same_callback_after_a_gap
+```
+
+The test schedules 16 days of activity twice from fresh state and compares
+the ordered decisions. The schedule in `worker/replay/observation.rs`
+supplies fictional IMAP and CalDAV observations, callback outcomes and
+logical times. The worker uses its normal subscription, delivery and
+acknowledgment rules. It reopens the encrypted store after a missed receipt
+and checks that the retry keeps the same event ID. The trace compares
+observable outcomes. Random storage keys and ciphertext can differ.
+
+Other cases cover cursor resets, incomplete reads, appointment moves and
+cancellations across a daylight saving change, withdrawal and expiry.
+The calendar tests hold a reminder read open while foreground work waits.
+They distinguish clean release from interruption and check that an uncertain
+write stays recorded. These replays require no network services or sleeps.
+
+Use the consent and renewal journeys above for the access deadline and
+the installed journeys below for protocol checks against fictional peers.
+Verifying that a hosted client recovers and wakes up requires a separate
+live test.
 
 ## Test event delivery
 

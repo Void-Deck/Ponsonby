@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod calendar;
+mod observation;
 #[path = "../../../../../../tests/simulation/scheduler/queue.rs"]
 mod queue;
 

@@ -368,7 +368,7 @@ impl Endpoint {
                 let Ok(baseline) = search.imap.baseline_inbox() else {
                     return request.reject(-32000, "Inbox baseline unavailable.");
                 };
-                Some(baseline.into())
+                Some(baseline)
             } else {
                 None
             };
@@ -387,24 +387,21 @@ impl Endpoint {
                 }
                 Filter::Inbox | Filter::Appointment { .. } => None,
             };
-            Some(Subscription {
-                baseline,
+            let registration = Registration {
                 origin: origin.clone(),
                 binding: binding.clone(),
                 filter,
                 url: url.into(),
                 secret: secret.into(),
                 started: start,
-                verified: start,
                 expires,
                 signing_revision: signing_revision.clone(),
-                registration_id: None,
-                cursor,
-                waiting: vec![],
-                delivered: BTreeMap::new(),
-                failures: 0,
-                next_check: start,
-            })
+            };
+            Some(
+                registration
+                    .start(cursor, baseline)
+                    .ok_or(Failure::Unavailable)?,
+            )
         } else {
             None
         };
@@ -473,6 +470,56 @@ impl Endpoint {
                 json!({"id":id, "cursor":null, "truncated":false,
                 "refreshBefore":time.to_rfc3339_opts(SecondsFormat::Millis,true)}),
             )
+        })
+    }
+}
+
+/// The callback was verified. Only a complete baseline for its own feed
+/// can turn the registration into a durable subscription.
+struct Registration {
+    filter: Filter,
+    binding: String,
+    origin: Option<String>,
+    url: String,
+    secret: String,
+    signing_revision: String,
+    started: u64,
+    expires: u64,
+}
+
+impl Registration {
+    fn start(
+        self,
+        cursor: Option<crate::imap::InboxCursor>,
+        baseline: Option<Projection>,
+    ) -> Option<Subscription> {
+        let complete = match self.filter {
+            Filter::Inbox => cursor.is_some() && baseline.is_none(),
+            Filter::TaskChanges | Filter::AppointmentChanges => {
+                baseline.is_some() && cursor.is_none()
+            }
+            Filter::Appointment { .. } => cursor.is_none() && baseline.is_none(),
+        };
+        if !complete || self.expires <= self.started {
+            return None;
+        }
+        Some(Subscription {
+            filter: self.filter,
+            binding: self.binding,
+            origin: self.origin,
+            url: self.url,
+            secret: self.secret,
+            signing_revision: self.signing_revision,
+            started: self.started,
+            verified: self.started,
+            expires: self.expires,
+            registration_id: None,
+            cursor: cursor.map(Into::into),
+            baseline,
+            waiting: Vec::new(),
+            delivered: BTreeMap::new(),
+            failures: 0,
+            next_check: self.started,
         })
     }
 }

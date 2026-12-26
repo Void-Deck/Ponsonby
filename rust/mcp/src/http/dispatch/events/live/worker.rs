@@ -255,12 +255,8 @@ impl Job<'_> {
                         // the subscription and the effective permission are current.
                         search.with_current_notifications(|access| {
                             let now = now_ms()?;
-                            let permitted = sub.filter.permitted(&access);
-                            if !permitted
-                                || access.binding != sub.binding
-                                || now >= sub.expires
-                                || !self.running.load(Ordering::Acquire)
-                                || due.as_ref().is_some_and(|item| !item.is_due_at(now as i64))
+                            if !self.running.load(Ordering::Acquire)
+                                || !sub.permits_delivery(&access, now, due.as_ref())
                             {
                                 return None;
                             }
@@ -289,10 +285,7 @@ impl Job<'_> {
         pending: &Pending,
         minutes: u16,
     ) -> Option<Option<DueAppointment>> {
-        let latest = self.reminders(search, minutes)?.into_iter().find(|item| {
-            Some(&item.occurrence_id) == pending.occurrence.as_ref()
-                && item.due_ms == pending.occurred_ms
-        });
+        let latest = pending.current_reminder(self.reminders(search, minutes)?);
         let Some(item) = latest else {
             self.discard(pending, None)?;
             return Some(None);
@@ -360,44 +353,21 @@ impl Job<'_> {
         if !self.current(search) {
             return None;
         }
-        let now = now_ms()?;
-        let mut waiting = Vec::new();
-        let next = match observed {
-            InboxObservation::Unchanged => cursor,
-            InboxObservation::Reset { cursor } => cursor,
-            InboxObservation::Advanced { cursor, uids } => {
-                for uid in uids {
-                    let key = MessageKey {
-                        uid_validity: cursor.uid_validity,
-                        uid,
-                    };
-                    waiting.push(Pending {
-                        id: random_id()?,
-                        reference: search.notification_inbox_reference(key)?,
-                        occurred_ms: now as i64,
-                        occurrence: None,
-                        change: None,
-                        fingerprint: None,
-                        attempts: 0,
-                        retry_ms: now,
-                    });
-                }
-                cursor
-            }
-        };
+        // Seal each reference outside the subscription lock. The same cursor
+        // must still be current when the whole observation is published.
+        let mut observed_sub = self.sub.clone();
+        observed_sub.observe_inbox(cursor, observed, now_ms()?, |key| {
+            Some((random_id()?, search.notification_inbox_reference(key)?))
+        })?;
         self.update(
-            |sub, now| {
+            |sub, _| {
                 if !sub.waiting.is_empty() || InboxCursor::from(sub.cursor?) != cursor {
                     return None;
                 }
-                sub.cursor = Some(next.into());
+                sub.cursor = observed_sub.cursor;
                 sub.failures = 0;
-                sub.next_check = if waiting.is_empty() && next.next_uid == next.observed_uid_next {
-                    now + READ_PERIOD
-                } else {
-                    now
-                };
-                sub.waiting = waiting;
+                sub.next_check = observed_sub.next_check;
+                sub.waiting = observed_sub.waiting;
                 Some(())
             },
             true,
@@ -407,39 +377,16 @@ impl Job<'_> {
     fn queue_reminder(&self, due: Vec<DueAppointment>) -> Option<()> {
         self.update(
             |sub, now| {
-                if !sub.waiting.is_empty() {
-                    return None;
-                }
-                sub.failures = 0;
-                sub.next_check = now + READ_PERIOD;
-                // Do not replay already-due appointments on a new subscription.
-                if let Some(event) = due.into_iter().find(|item| {
-                    item.due_ms >= sub.started as i64
-                        && !sub.delivered.contains_key(&item.occurrence_id)
-                        && item.is_due_at(now as i64)
-                }) {
-                    if sub.delivered.len() >= MAX_OCCURRENCES {
-                        return None;
-                    }
-                    sub.waiting.push(Pending {
-                        id: super::reminder_id(
-                            &self.reader.config.reference_key,
-                            self.id,
-                            sub.started,
-                            &event.occurrence_id,
-                            event.due_ms,
-                        ),
-                        reference: event.reference,
-                        occurred_ms: event.due_ms,
-                        occurrence: Some(event.occurrence_id),
-                        change: None,
-                        fingerprint: None,
-                        attempts: 0,
-                        retry_ms: now,
-                    });
-                    sub.next_check = now;
-                }
-                Some(())
+                let started = sub.started;
+                sub.queue_reminder(due, now, |event| {
+                    super::reminder_id(
+                        &self.reader.config.reference_key,
+                        self.id,
+                        started,
+                        &event.occurrence_id,
+                        event.due_ms,
+                    )
+                })
             },
             true,
         )
@@ -476,7 +423,113 @@ impl Job<'_> {
     }
 }
 
+impl Pending {
+    fn current_reminder(&self, due: Vec<DueAppointment>) -> Option<DueAppointment> {
+        due.into_iter().find(|item| {
+            Some(&item.occurrence_id) == self.occurrence.as_ref() && item.due_ms == self.occurred_ms
+        })
+    }
+}
+
 impl Subscription {
+    fn permits_delivery(
+        &self,
+        access: &super::NotificationAccess,
+        now: u64,
+        due: Option<&DueAppointment>,
+    ) -> bool {
+        let timely = match self.filter {
+            Filter::Appointment { .. } => due.is_some_and(|item| item.is_due_at(now as i64)),
+            Filter::Inbox | Filter::TaskChanges | Filter::AppointmentChanges => due.is_none(),
+        };
+        self.filter.permitted(access)
+            && access.binding == self.binding
+            && now < self.expires
+            && timely
+    }
+
+    fn observe_inbox(
+        &mut self,
+        expected: InboxCursor,
+        observed: InboxObservation,
+        now: u64,
+        mut identify: impl FnMut(MessageKey) -> Option<(String, String)>,
+    ) -> Option<()> {
+        if !self.waiting.is_empty() || InboxCursor::from(self.cursor?) != expected {
+            return None;
+        }
+        let mut waiting = Vec::new();
+        let next = match observed {
+            InboxObservation::Unchanged => expected,
+            InboxObservation::Reset { cursor } => cursor,
+            InboxObservation::Advanced { cursor, uids } => {
+                for uid in uids {
+                    let (id, reference) = identify(MessageKey {
+                        uid_validity: cursor.uid_validity,
+                        uid,
+                    })?;
+                    waiting.push(Pending {
+                        id,
+                        reference,
+                        occurred_ms: now.try_into().ok()?,
+                        occurrence: None,
+                        change: None,
+                        fingerprint: None,
+                        attempts: 0,
+                        retry_ms: now,
+                    });
+                }
+                cursor
+            }
+        };
+        self.cursor = Some(next.into());
+        self.failures = 0;
+        self.next_check = if waiting.is_empty() && next.next_uid == next.observed_uid_next {
+            now + READ_PERIOD
+        } else {
+            now
+        };
+        self.waiting = waiting;
+        Some(())
+    }
+
+    fn queue_reminder(
+        &mut self,
+        due: Vec<DueAppointment>,
+        now: u64,
+        identify: impl FnOnce(&DueAppointment) -> String,
+    ) -> Option<()> {
+        if !self.waiting.is_empty() {
+            return None;
+        }
+        // A new subscription starts quietly even inside the catch-up window.
+        let event = due.into_iter().find(|item| {
+            item.due_ms >= self.started as i64
+                && !self.delivered.contains_key(&item.occurrence_id)
+                && item.is_due_at(now as i64)
+        });
+        if let Some(event) = event {
+            if self.delivered.len() >= MAX_OCCURRENCES {
+                return None;
+            }
+            self.waiting.push(Pending {
+                id: identify(&event),
+                reference: event.reference,
+                occurred_ms: event.due_ms,
+                occurrence: Some(event.occurrence_id),
+                change: None,
+                fingerprint: None,
+                attempts: 0,
+                retry_ms: now,
+            });
+            self.next_check = now;
+        } else {
+            self.next_check = now + READ_PERIOD;
+        }
+        self.failures = 0;
+        Some(())
+    }
+
     fn reserve_attempt(&mut self, pending: &Pending, now: u64) -> Option<u8> {
         let first = self.waiting.first_mut()?;
         if first.attempts >= MAX_ATTEMPTS

@@ -4,7 +4,7 @@
 //! Other edits are coalesced against the next complete observation.
 
 use super::super::{Change, Filter, Projection};
-use super::{Job, Pending, READ_PERIOD, StoredSearch, random_id};
+use super::{Job, Pending, READ_PERIOD, StoredSearch, Subscription, random_id};
 use crate::{
     caldav::{CalendarChange, CalendarSnapshot},
     stored_session::notifications::{ChangeFingerprint, ChangeRead},
@@ -22,51 +22,12 @@ impl Job<'_> {
     pub(super) fn observe_changes(&self, search: &StoredSearch<'_>) -> Option<()> {
         let current = self.projection(search)?;
         let baseline = self.sub.baseline.as_ref()?;
-        // Retire old keys before adding replacements. The committed map
-        // stays within the per-observation cap even if every member moves.
-        let difference =
-            CalendarSnapshot::compare_members(&current, baseline, ChangeFingerprint::same_revision)
-                .into_iter()
-                .min_by_key(|item| !matches!(item, CalendarChange::NoLongerListed { .. }));
         self.update(
             |sub, now| {
                 if self.reader.origin_writing(sub) {
                     return None;
                 }
-                let saved = sub.baseline.as_mut()?;
-                if !sub.waiting.is_empty() || saved != baseline {
-                    return None;
-                }
-                if sub.filter == Filter::AppointmentChanges {
-                    for (reference, fingerprint) in saved.iter_mut() {
-                        if let Some(observed) = current.get(reference) {
-                            fingerprint.enrich_unchanged(observed);
-                        }
-                    }
-                }
-                sub.failures = 0;
-                sub.next_check = now + READ_PERIOD;
-                if let Some(item) = difference {
-                    let (reference, change) = match item {
-                        CalendarChange::Added { member } => (member, Change::Added),
-                        CalendarChange::Revised { member } => (member, Change::Revised),
-                        CalendarChange::NoLongerListed { member } => {
-                            (member, Change::NoLongerListed)
-                        }
-                    };
-                    sub.waiting.push(Pending {
-                        id: random_id()?,
-                        reference: reference.to_owned(),
-                        occurred_ms: now.try_into().ok()?,
-                        occurrence: None,
-                        change: Some(change),
-                        fingerprint: current.get(reference).cloned(),
-                        attempts: 0,
-                        retry_ms: now,
-                    });
-                    sub.next_check = now;
-                }
-                Some(())
+                sub.observe_changes(baseline, Some(&current), now, random_id)
             },
             true,
         )
@@ -78,15 +39,7 @@ impl Job<'_> {
         pending: &mut Pending,
     ) -> Option<bool> {
         let latest = self.projection(search)?;
-        let unchanged = match (latest.get(&pending.reference), pending.fingerprint.as_mut()) {
-            (Some(observed), Some(expected)) if observed.same_revision(expected) => {
-                expected.enrich_unchanged(observed);
-                true
-            }
-            (None, None) => true,
-            _ => false,
-        };
-        if !unchanged {
+        if !pending.matches_observation(&latest) {
             // A later edit or withdrawal superseded this frame. The next
             // poll compares with the last acknowledged version again.
             self.discard(pending, None)?;
@@ -96,7 +49,69 @@ impl Job<'_> {
     }
 }
 
+impl Subscription {
+    pub(super) fn observe_changes(
+        &mut self,
+        baseline: &Projection,
+        observation: Option<&Projection>,
+        now: u64,
+        identify: impl FnOnce() -> Option<String>,
+    ) -> Option<()> {
+        let current = observation?;
+        let saved = self.baseline.as_mut()?;
+        if !self.waiting.is_empty() || saved != baseline {
+            return None;
+        }
+        // Retire old keys before adding replacements so a move cannot
+        // overflow the per-observation cap.
+        let difference =
+            CalendarSnapshot::compare_members(current, baseline, ChangeFingerprint::same_revision)
+                .into_iter()
+                .min_by_key(|item| !matches!(item, CalendarChange::NoLongerListed { .. }));
+        if let Some(item) = difference {
+            let (reference, change) = match item {
+                CalendarChange::Added { member } => (member, Change::Added),
+                CalendarChange::Revised { member } => (member, Change::Revised),
+                CalendarChange::NoLongerListed { member } => (member, Change::NoLongerListed),
+            };
+            self.waiting.push(Pending {
+                id: identify()?,
+                reference: reference.to_owned(),
+                occurred_ms: now.try_into().ok()?,
+                occurrence: None,
+                change: Some(change),
+                fingerprint: current.get(reference).cloned(),
+                attempts: 0,
+                retry_ms: now,
+            });
+            self.next_check = now;
+        } else {
+            self.next_check = now + READ_PERIOD;
+        }
+        if self.filter == Filter::AppointmentChanges {
+            for (reference, fingerprint) in saved.iter_mut() {
+                if let Some(observed) = current.get(reference) {
+                    fingerprint.enrich_unchanged(observed);
+                }
+            }
+        }
+        self.failures = 0;
+        Some(())
+    }
+}
+
 impl Pending {
+    pub(super) fn matches_observation(&mut self, latest: &Projection) -> bool {
+        match (latest.get(&self.reference), self.fingerprint.as_mut()) {
+            (Some(observed), Some(expected)) if observed.same_revision(expected) => {
+                expected.enrich_unchanged(observed);
+                true
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     pub(super) fn settle_change(&self, baseline: &mut Projection) -> Option<()> {
         match (self.change?, self.fingerprint.as_ref()) {
             (Change::NoLongerListed, None) => {
