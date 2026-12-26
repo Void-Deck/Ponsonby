@@ -7,8 +7,7 @@ use crate::{
     authorization::consent::{Action, CalendarIntent, Submission, TaskIntent},
     http::calendar::setup::Setup,
     session_ledger::{
-        LedgerUnavailable,
-        connection::{CalendarSetupReview, CalendarTarget, Connection},
+        connection::{CalendarSetupReview, CalendarTarget},
         pending::BrowserProof,
     },
 };
@@ -68,7 +67,7 @@ impl Endpoint {
         if create {
             let setup = self.calendar_setup.as_ref().ok_or(Failure::Invalid)?;
             let binding = self
-                .with_picker_connection(reg, |connection| {
+                .with_consent_connection(reg, |connection| {
                     connection.calendar_creation_binding(proof)
                 })?
                 .ok_or(Failure::Invalid)?;
@@ -80,7 +79,7 @@ impl Endpoint {
                     .issuer_writer
                     .lock()
                     .map_err(|_| Failure::Unavailable)?;
-                self.with_picker_connection(reg, |connection| {
+                self.with_consent_connection(reg, |connection| {
                     connection.consume_creation_offer(proof, &binding)
                 })?
                 .ok_or(Failure::Invalid)?
@@ -193,20 +192,6 @@ impl Endpoint {
             Err(_) if create => interrupted(),
             other => other,
         }
-    }
-
-    pub(super) fn with_picker_connection<T>(
-        &self,
-        reg: &Registration,
-        inspect: impl FnOnce(&Connection<'_>) -> Result<T, LedgerUnavailable>,
-    ) -> Result<T, Failure> {
-        self.grants
-            .with_current_record(|snapshot, drafts| {
-                let issuer = self.issuer();
-                inspect(&reg.connection(self, reg.client(&issuer), &snapshot, drafts))
-            })
-            .map_err(|_| Failure::Unavailable)?
-            .map_err(|_| Failure::Unavailable)
     }
 }
 

@@ -253,7 +253,7 @@ impl Endpoint {
                 let prepared = if self.sessions.is_migrated()
                     && !matches!(submission.action(), Action::Deny)
                 {
-                    self.with_picker_connection(reg, |connection| {
+                    self.with_consent_connection(reg, |connection| {
                         connection.prepared_original_password(&proof)
                     })?
                 } else {
@@ -593,6 +593,20 @@ impl Endpoint {
             .map_err(|_| Unavailable)?
     }
 
+    fn with_consent_connection<T>(
+        &self,
+        reg: &Registration,
+        inspect: impl FnOnce(&Connection<'_>) -> Result<T, LedgerUnavailable>,
+    ) -> Result<T, Failure> {
+        self.grants
+            .with_current_record(|snapshot, drafts| {
+                let issuer = self.issuer();
+                inspect(&reg.connection(self, reg.client(&issuer), &snapshot, drafts))
+            })
+            .map_err(|_| Unavailable)?
+            .map_err(|_| Unavailable)
+    }
+
     fn original_discovery(
         &self,
         reg: &Registration,
@@ -647,7 +661,7 @@ impl Endpoint {
             if !reply_open(send) {
                 return Err(Unavailable);
             }
-            self.with_picker_connection(reg, |connection| {
+            self.with_consent_connection(reg, |connection| {
                 connection.restart_original_review(proof)
             })?
             .ok_or(Invalid)?

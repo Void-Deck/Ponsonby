@@ -220,7 +220,7 @@ impl RecordedReview {
         let mut decoder = serde_json::Deserializer::from_slice(clear);
         let offer = decoder.deserialize_seq(OfferVisitor).ok()?;
         decoder.end().ok()?;
-        Some(offer)
+        (clear.len() <= pending::review_limit(offer.mail.as_ref())).then_some(offer)
     }
 }
 

@@ -26,6 +26,16 @@ const MAX_REQUEST: usize = 8192;
 // The limits for untrusted form fields and other pending requests are unchanged.
 const MAX_DISCOVERY: usize = 32768;
 
+// Preserve the original offer budget. A staged credential adds only its
+// JSON field and escaped bytes, within the existing discovery read limit.
+pub(super) fn review_limit(mail: Option<&MailOffer>) -> usize {
+    let Some(password) = mail.and_then(|offer| offer.prepared_password.as_deref()) else {
+        return MAX_REQUEST;
+    };
+    let extra = r#","preparedPassword":"#.len() + json!(password).to_string().len();
+    (MAX_REQUEST + extra).min(MAX_DISCOVERY)
+}
+
 fn sealed_limit(phase: &str) -> usize {
     if phase == "account-consent" {
         MAX_DISCOVERY
@@ -123,7 +133,7 @@ impl BrowserProof<'_> {
         if offers_notifications {
             fields.push(json!(true));
         }
-        self.seal_fields(holder, "consent", fields)
+        self.seal_bounded(holder, "consent", fields, review_limit(mail_offer))
     }
 
     pub(super) fn seal_fields(
@@ -132,9 +142,19 @@ impl BrowserProof<'_> {
         phase: &str,
         fields: Vec<serde_json::Value>,
     ) -> Result<Vec<u8>, LedgerUnavailable> {
+        self.seal_bounded(holder, phase, fields, sealed_limit(phase))
+    }
+
+    fn seal_bounded(
+        &self,
+        holder: &str,
+        phase: &str,
+        fields: Vec<serde_json::Value>,
+        limit: usize,
+    ) -> Result<Vec<u8>, LedgerUnavailable> {
         let mut record = vec![0; IV + TAG];
         serde_json::to_writer(&mut record, &fields).map_err(|_| LedgerUnavailable)?;
-        if record.len() > IV + TAG + sealed_limit(phase) {
+        if record.len() > IV + TAG + limit {
             return Err(LedgerUnavailable);
         }
         let mut iv = [0; IV];
@@ -161,7 +181,13 @@ impl BrowserProof<'_> {
         phase: &str,
         record: &'r mut [u8],
     ) -> Result<&'r [u8], LedgerUnavailable> {
-        if !(IV + TAG + 1..=IV + TAG + sealed_limit(phase)).contains(&record.len()) {
+        // RecordedReview checks the precise limit after authentication.
+        let limit = if phase == "consent" {
+            MAX_DISCOVERY
+        } else {
+            sealed_limit(phase)
+        };
+        if !(IV + TAG + 1..=IV + TAG + limit).contains(&record.len()) {
             return Err(LedgerUnavailable);
         }
         let (iv, body) = record.split_at_mut(IV);

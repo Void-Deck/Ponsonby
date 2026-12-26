@@ -18,7 +18,7 @@ SOURCE = Path(__file__).resolve().parent
 sys.path[:0] = [str(SOURCE), str(SOURCE.parent)]
 
 import account_calendar as calendar
-from account_calendar_peers import CalendarPeers, OWN_CALENDAR
+from account_calendar_peers import CalendarPeers, FOREIGN_TITLE, OWN_CALENDAR, calendar_row, home, home_row
 from live_holder_changes import HOLDER_CALENDAR, configure_original_calendar
 import mailbox_consent as mail
 from mailbox_peers import CredentialPeers, HOLDER_REPLACEMENT
@@ -37,8 +37,14 @@ CALENDAR_DELETES = {'calendarDelete': 'delete_calendar_event', 'calendarTaskDele
 CALENDAR_BASE = ('calendarDetails', 'calendarWrite', 'calendarTaskRead', 'calendarTaskWrite')
 VOID_ELEMENTS = frozenset('area base br col embed hr img input link meta param source track wbr'.split())
 ALICE_REPLACEMENT = 'fixture-replacement-fresh-app-password'
+MAILCOW_PASSWORD_LIMIT = 1024
+MAX_HOLDER_PASSWORD = ('fictional-rediscovery-"\\' * 64)[:MAILCOW_PASSWORD_LIMIT]
+HOLDER_DISCOVERY_CALENDARS = tuple(
+    (f'fixture-{index:02}', ''.join(chr(0x4E00 + index * 128 + offset) for offset in range(118)))
+    for index in range(12)
+)
 PASSWORDS = (mail.HOLDER.password, mail.ALICE.password, mail.BOB.password,
-             HOLDER_REPLACEMENT, ALICE_REPLACEMENT)
+             HOLDER_REPLACEMENT, ALICE_REPLACEMENT, MAX_HOLDER_PASSWORD)
 
 
 class ConsentCheckFailed(Exception):
@@ -579,7 +585,7 @@ def exercise_fresh_password(stage, work):
 class RediscoveryPeers(CalendarPeers, CredentialPeers):
     def retire_holder_password(self):
         holder = mail.HOLDER
-        self.accounts[holder.address] = holder._replace(password=HOLDER_REPLACEMENT)
+        self.accounts[holder.address] = holder._replace(password=MAX_HOLDER_PASSWORD)
         self.login_failures[(holder.address, holder.password)] = 'imap-authentication-failed'
 
     def restore_holder_password(self):
@@ -594,6 +600,34 @@ class RediscoveryPeers(CalendarPeers, CredentialPeers):
                 self.events.append(('dav-authentication-failed', holder.address))
                 return None
         return super().dav_account(authorization)
+
+    @staticmethod
+    def multistatus(tls, rows):
+        ascii_rows = (row.encode('ascii', 'xmlcharrefreplace').decode('ascii') for row in rows)
+        CalendarPeers.multistatus(tls, ascii_rows)
+
+    def respond(self, tls, method, path, headers, query, address):
+        if address == mail.HOLDER.address and method == 'PROPFIND':
+            base = home(address)
+            depth = headers.get('depth')
+            calendars = {base + name + '/': title for name, title in HOLDER_DISCOVERY_CALENDARS}
+            if depth == '1' and path == base:
+                self.require_metadata(query)
+                name, title = OWN_CALENDAR[address]
+                calendars[base + name + '/'] = title
+                rows = (calendar_row(target, address, label, privileges=self.appointment_privileges)
+                        for target, label in calendars.items())
+                self.events.append(('dav-home', address))
+                self.multistatus(tls, (home_row(address), *rows,
+                                       calendar_row(base + 'foreign/', mail.ALICE.address, FOREIGN_TITLE)))
+                return
+            if depth == '0' and path in calendars:
+                self.require_metadata(query)
+                self.events.append(('dav-choice', address))
+                self.multistatus(tls, (calendar_row(path, address, calendars[path],
+                                                   privileges=self.appointment_privileges),))
+                return
+        super().respond(tls, method, path, headers, query, address)
 
 
 def open_rediscovery_review(reader):
@@ -615,7 +649,7 @@ def prepare_holder_rediscovery(reader):
     holder = mail.HOLDER
     review = open_rediscovery_review(reader)
     cursor = len(reader.peers.events)
-    prepared = forms.discover(reader, review, {'password': HOLDER_REPLACEMENT, 'replacePassword': True})
+    prepared = forms.discover(reader, review, {'password': MAX_HOLDER_PASSWORD, 'replacePassword': True})
     events = reader.peers.checked_events(cursor)
     require({('imap-login', holder.address), ('dav-home', holder.address)} <= set(events)
             and all(address == holder.address and verb in {'imap-login', 'dav-home', 'dav-choice'}
@@ -623,6 +657,10 @@ def prepare_holder_rediscovery(reader):
             'replacement discovery must verify only the original mailbox and its calendar metadata')
     require(all(control.name != 'replacePassword' for control in prepared.controls.form.controls),
             'the prepared review must not display another replacement confirmation')
+    options = prepared.controls.form.control('calendarChoice', 'select').options
+    offered = {normalized(option.text) for option in options if not option.disabled and option.value}
+    require({title for _, title in HOLDER_DISCOVERY_CALENDARS} <= offered,
+            'the prepared review must carry all twelve additional calendar offers with their complete names')
     return prepared
 
 
@@ -634,10 +672,25 @@ def rediscovered_calendar_choice(review):
     return choices[0]
 
 
+def refuse_oversized_holder_password(reader):
+    oversized = MAX_HOLDER_PASSWORD + 'x'
+    for decision in ('checkAccess', 'allow'):
+        review = open_rediscovery_review(reader)
+        cursor = len(reader.peers.events)
+        connections = reader.peers.imap_connections
+        status, headers, _ = forms.post_review(
+            reader, review, decision, {'password': oversized, 'replacePassword': True},
+        )
+        require(400 <= status < 500 and not header(headers, 'location'),
+                'the original mailbox accepted a password above the Mailcow byte limit')
+        require(not reader.peers.checked_events(cursor) and reader.peers.imap_connections == connections,
+                'an oversized password reached a provider')
+
+
 def refuse_second_prepared_replacement(reader, review):
     choice = rediscovered_calendar_choice(review)
     fields = review.controls.form.payload('allow', {'calendarChoice': choice, 'calendarAvailability': True})
-    fields.extend([('password', HOLDER_REPLACEMENT), ('replacePassword', 'on')])
+    fields.extend([('password', MAX_HOLDER_PASSWORD), ('replacePassword', 'on')])
     cursor = len(reader.peers.events)
     connections = reader.peers.imap_connections
     status, headers, _ = protocol.request(
@@ -661,6 +714,8 @@ def exercise_holder_rediscovery(stage, work):
     peers = reader.peers
     with patch.dict(OWN_CALENDAR, {holder.address: HOLDER_CALENDAR}), peers.serve(runtime.relay), \
             runtime.listening(stage), check_protocol_responses():
+        require(len(MAX_HOLDER_PASSWORD.encode('ascii')) == MAILCOW_PASSWORD_LIMIT,
+                'the rediscovery password fixture must exercise the exact maximum byte length')
         with phase('Approve both mailboxes before the original password expires'):
             original = forms.approve(reader, open_rediscovery_review(reader), LIST_ONLY)
             additional = forms.approve(reader, open_inbox_review(reader, mail.BOB, first=True),
@@ -668,7 +723,10 @@ def exercise_holder_rediscovery(stage, work):
             check_list_only(reader, original)
             check_list_only(reader, additional, mail.BOB)
 
-        with phase('Discover the original calendar with the replacement and cancel without saving it'):
+        with phase('Refuse oversized replacement passwords before provider access'):
+            refuse_oversized_holder_password(reader)
+
+        with phase('Discover the original calendar with the maximum-size replacement and cancel'):
             peers.retire_holder_password()
             prepared = prepare_holder_rediscovery(reader)
             reader.check_tools(original.access, mail.LIST)
