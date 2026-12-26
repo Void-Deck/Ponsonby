@@ -10,6 +10,29 @@ permissions:
   contents: read
 
 jobs:
+  setup:
+    name: Guided setup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: setup/go.mod
+          cache: false
+      - name: Check the terminal application
+        run: |
+          test -z "$(gofmt -l setup/*.go)"
+          go -C setup vet -mod=readonly ./...
+          go -C setup mod verify
+      - name: Exercise a packaged installer against simulated Docker hosts
+        run: |
+          binary="$RUNNER_TEMP/ponsonby-setup"
+          python3 -I -B Scripts/build-setup --image "sha256:$(printf '%064d' 1)" --output "$binary"
+          python3 -I -B tests/check_setup_cli.py "$binary"
+
   install:
     name: First installation
     runs-on: ubuntu-24.04

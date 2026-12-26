@@ -12,10 +12,11 @@ mail, task and calendar permissions without connecting an account.
 This is a **source preview** of 0.2. The server reports the package version
 to MCP clients. Use the source commit and image digest to identify an exact build.
 
-- **New installation** — Follow the [first-time setup guide](deploy/first_install/README.md)
-  on Linux AMD64 with Docker Compose, Traefik and a private network to Mailcow.
-  Choose a [verified development image](#docker-image) and the matching source
-  checkout, or build the image from source. The checkout includes the installer.
+- **New installation** — [Install over SSH](setup/README.md) with the guided
+  development installer, or [set up from source](deploy/first_install/README.md).
+  Both use Linux AMD64, Docker Compose, Traefik and a private network to Mailcow.
+  An [installation agent](setup/README.md#instructions-for-an-installation-agent)
+  can prepare the host while you keep credentials in your browser.
 - **Existing installation** — Keep your configuration and volumes. Review
   [the upgrade and rollback steps](rust/packaging/README.md#development-images)
   before changing the image. An [rc.1 installation](rust/packaging/README.md#enable-more-mailboxes-on-an-rc1-installation)
@@ -60,8 +61,8 @@ and tests. You do not need a mail server, Docker or a model API key.
 To test the latest mailbox permissions, choose a successful **Publish
 Docker image** run for the intended `main` commit. Use the digest in its
 summary. [Development builds and rollback](rust/packaging/README.md#development-images)
-explain how to verify the download. Check out the same commit for
-the installer and guides. Development builds do not create releases.
+explain how to verify the download. Use that run’s setup download or check out
+the same commit for the source installer and guides. Development builds do not create releases.
 
 For the earlier Linux AMD64 preview, pull rc.3 without signing in to GitHub.
 

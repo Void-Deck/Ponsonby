@@ -8,6 +8,10 @@ For the [expanded permissions](permissions.md), use a
 with its matching source checkout or build this checkout locally.
 The published rc.3 image offers fewer choices. Sending mail stays disabled.
 
+For an SSH session or an installation agent, use the [guided installer](../../setup/README.md).
+It bundles the matching host scripts and image address. The commands below
+use a source checkout instead. Both paths share the private browser workflow.
+
 ## Before you start
 
 - Use a trusted checkout of the public repository containing `Scripts/install`.
@@ -193,7 +197,10 @@ The launcher refuses an existing directory, project containers or project
 volumes. It uses the pinned image for isolated initialization and the
 running services. Containers never receive the Docker socket. The
 reader has no Docker network. A separate relay forwards the two Mailcow
-connections. Secret files live in private Docker volumes. Protect those
+connections. Setup verifies the relay’s network before enrollment. It starts
+the public proxies with empty socket volumes to check their network connections
+before starting the reader. Until then, the proxies cannot serve requests.
+Leave Docker networks unchanged during setup. Secret files live in private Docker volumes. Protect those
 volumes, the host, swap and backups as you protect the mailbox.
 
 Ponsonby checks the registration in temporary storage before it contacts

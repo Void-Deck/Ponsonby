@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Package only the host wizard, its public checks and pinned Compose inputs."""
+
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+
+
+def notices(root, stage, env):
+    """Include license notices in the standalone executable."""
+    go_root = Path(subprocess.check_output(["go", "env", "GOROOT"], cwd=stage, env=env, text=True).strip())
+    parts = ["Ponsonby", (root / "LICENSE").read_text(), (root / "LICENSES/MIT.txt").read_text(),
+             "Go", (go_root / "LICENSE").read_text()]
+    rows = subprocess.check_output([
+        "go", "list", "-mod=readonly", "-deps", "-f",
+        "{{if and .Module (not .Module.Main)}}{{.Module.Path}}@{{.Module.Version}} {{.Module.Dir}}{{end}}", "."
+    ], cwd=stage, env=env, text=True)
+    for row in sorted(set(rows.splitlines())):
+        if row:
+            name, path = row.split(" ", 1)
+            directory = Path(path)
+            license_file = directory / "LICENSE"
+            if not license_file.exists():
+                license_file = directory / "LICENSE.txt"
+            parts.extend([name, license_file.read_text()])
+            for extra in ("NOTICE", "PATENTS"):
+                if (directory / extra).exists():
+                    parts.append((directory / extra).read_text())
+    (stage / "bundle/licenses.txt").write_text("\n\n".join(parts))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--image", required=True, help="Verified public digest or local Docker image ID")
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    if not re.fullmatch(r"(ghcr\.io/void-deck/ponsonby-server@)?sha256:[a-f0-9]{64}", args.image):
+        parser.error("Use an immutable Ponsonby image digest or a local image ID.")
+    root = Path(__file__).resolve().parents[1]
+    with TemporaryDirectory(prefix="build-ponsonby-setup-") as temp:
+        stage = Path(temp)
+        source = root / "setup"
+        for file in [source / "go.mod", source / "go.sum", *source.glob("*.go")]:
+            shutil.copyfile(file, stage / file.name)
+        bundle = stage / "bundle"
+        bundle.mkdir()
+        for file in (source / "bundle").glob("*.py"):
+            shutil.copyfile(file, bundle / file.name)
+        (bundle / "image").write_text(args.image + "\n")
+        for rel in [
+            "deploy/first_install/handoff.py", "deploy/first_install/wizard.py",
+            "deploy/first_install/enrollment.py", "deploy/first_install/limits.py",
+            "deploy/first_install/pages.py", "deploy/first_install/stack.py",
+            "deploy/install-project.py", "deploy/doctor-route.py",
+            "rust/packaging/compose.direct.yaml", "rust/packaging/compose.direct-events.yaml",
+            "rust/mcp/src/http/dispatch/browser/page.css",
+        ]:
+            (bundle / rel).parent.mkdir(exist_ok=True, parents=True)
+            shutil.copyfile(root / rel, bundle / rel)
+        env = {**os.environ, "CGO_ENABLED": "0", "GOWORK": "off"}
+        notices(root, stage, env)
+        executable = stage / "ponsonby-setup"
+        subprocess.run(["go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false",
+                        "-o", executable, "."], cwd=stage, check=True, env=env)
+        with args.output.open("xb") as output, executable.open("rb") as built:
+            shutil.copyfileobj(built, output)
+            os.fchmod(output.fileno(), 0o755)
+        print(hashlib.sha256(executable.read_bytes()).hexdigest(), args.output.name, sep="  ")
+
+
+if __name__ == "__main__":
+    main()

@@ -22,7 +22,9 @@ _OPTIONAL = {"listing", "body"} | FLAGS
 
 
 class _Wizard(HTTPServer):
-    allow_reuse_address = False
+    # An operator can restart after cancellation while a closed loopback
+    # connection remains in TIME_WAIT. Never share an active listening port.
+    allow_reuse_address = True
 
     def __init__(self, host, code, port, lifetime, stack_factory, registration_factory):
         self.host = host

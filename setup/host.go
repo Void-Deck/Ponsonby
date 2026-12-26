@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package main
+
+import (
+	"bytes"
+	"embed"
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+)
+
+type Config struct {
+	Location      string `json:"location"`
+	Directory     string `json:"directory"`
+	Project       string `json:"project"`
+	MCP           string `json:"mcp"`
+	Issuer        string `json:"issuer"`
+	ProxyNetwork  string `json:"proxyNetwork"`
+	MailNetwork   string `json:"mailNetwork"`
+	EventNetwork  string `json:"eventNetwork"`
+	IMAPS         string `json:"imaps"`
+	HTTPS         string `json:"https"`
+	Entrypoint    string `json:"entrypoint"`
+	Resolver      string `json:"resolver"`
+	SSH           string `json:"ssh"`
+	RelayChecked  bool   `json:"relayChecked"`
+	EventsChecked bool   `json:"eventsChecked"`
+}
+
+type Inventory struct {
+	Config                      Config
+	Networks, Warnings, Missing []string
+}
+
+type Plan struct {
+	Config                   Config
+	Warnings                 []string
+	Approval, Image, Storage string
+	Services                 []string
+}
+
+var pythonRequired = errors.New("Install Python 3.11 or newer on the Docker host.")
+
+//go:embed bundle
+var resources embed.FS
+
+var reportedFailure = errors.New("setup reported a failure")
+
+func hostCommand(script string, args []string, config *Config) (*exec.Cmd, error) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		return nil, pythonRequired
+	}
+	cmd := exec.Command(python, append([]string{"-I", "-B", script}, args...)...)
+	cmd.Stdin = os.Stdin
+	if config != nil {
+		data, err := json.Marshal(config)
+		if err != nil {
+			return nil, errors.New("Could not prepare these settings.")
+		}
+		if args[0] == "interactive" {
+			// Keep stdin attached to the operator's private terminal. The
+			// validated config contains only system settings.
+			cmd.Args = append(cmd.Args, "--settings", string(data))
+		} else {
+			cmd.Stdin = bytes.NewReader(data)
+		}
+	}
+	return cmd, nil
+}
+
+// The private directory exists only for the lifetime of a host command.
+// Interactive prompts and their cancellation run without files on disk.
+func runHost(args []string, config *Config, result any) error {
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGHUP, syscall.SIGTERM)
+	defer signal.Stop(stop)
+	root, err := os.MkdirTemp("/tmp", "ponsonby-setup-")
+	if err != nil {
+		return errors.New("Setup needs space for a private temporary folder in /tmp.")
+	}
+	defer os.RemoveAll(root)
+	bundle, err := fs.Sub(resources, "bundle")
+	if err != nil || os.CopyFS(root, bundle) != nil {
+		return errors.New("Could not prepare the bundled installer.")
+	}
+	cmd, err := hostCommand(filepath.Join(root, "host.py"), args, config)
+	if err != nil {
+		return err
+	}
+	var output bytes.Buffer
+	if result != nil {
+		cmd.Stdout = &output
+	} else {
+		cmd.Stdout = os.Stdout
+		if config != nil {
+			cmd.Stderr = os.Stderr
+		}
+	}
+	// Forward each signal once, including when the entire terminal group
+	// receives Ctrl+C. The browser wizard must remove any one-time code.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		return pythonRequired
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case sig := <-stop:
+		_ = cmd.Process.Signal(sig)
+		err = <-done
+	case err = <-done:
+	}
+	if err != nil {
+		if result == nil && cmd.ProcessState.ExitCode() == 1 {
+			return reportedFailure
+		}
+		var problem struct{ Message string }
+		if json.Unmarshal(output.Bytes(), &problem) == nil && problem.Message != "" {
+			return errors.New(problem.Message)
+		}
+		return errors.New("Setup stopped. Check your installation before trying again.")
+	}
+	if result != nil && json.Unmarshal(output.Bytes(), result) != nil {
+		return errors.New("Setup could not read the system checks.")
+	}
+	return nil
+}
+
+func makePlan(config Config) (Plan, error) {
+	var plan Plan
+	err := runHost([]string{"plan", "--config", "-"}, &config, &plan)
+	return plan, err
+}

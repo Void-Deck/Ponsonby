@@ -1,0 +1,164 @@
+# Install Ponsonby over SSH
+
+Use this guide for a **new Linux AMD64 installation**. The installer includes
+the exact Docker image address, Compose templates and a private setup page.
+The server needs no browser, Go compiler or source checkout.
+Already running Ponsonby? Follow the [upgrade guide](../rust/packaging/README.md#development-images).
+
+## Prepare the host
+
+Use a trusted account with access to local Docker at `/var/run/docker.sock`.
+Install Python 3.11 or newer as `python3`, OpenSSL and the system-wide Docker
+Compose plugin with `up --wait`. Anyone with Docker access can read installed secrets.
+
+1. Point two separate public names at Traefik, one for the assistant and one for
+   sign-in. The installer checks both names from the Docker host. They must
+   resolve only to public addresses, including when you use separate internal DNS.
+   Check Traefik’s [HTTPS and privacy settings](../deploy/first_install/README.md#before-you-start).
+2. Have two different Docker networks ready. Traefik must reach Ponsonby
+   on one. The other must reach Mailcow on ports 993 and 443. If Mailcow runs
+   elsewhere, arrange a private route from that network to both servers.
+   Check that Mailcow requires sign-in to send mail from this network.
+3. For optional [notifications](../deploy/first_install/README.md#add-event-delivery-during-setup),
+   prepare a third, empty network with DNS and public HTTPS access only.
+   Verify the firewall yourself. A network name alone cannot prove isolation.
+
+Setup leaves your existing networks, Traefik and Mailcow configuration in place.
+You will need access to register a sign-in client in Mailcow.
+
+## Download the development build
+
+Choose a successful [Publish Docker image run](https://github.com/Void-Deck/Ponsonby/actions/workflows/publish-image.yml)
+for the intended main commit. Use the **Package the development installer**
+summary to get the installer checksum. Download that run’s matching
+`ponsonby-setup-linux-amd64-<commit>-<attempt>` archive. These development
+downloads require GitHub sign-in and expire after seven days. You can
+download on your computer and copy the files to the server over SSH.
+For older runs or an expired download, [build from trusted source](#build-from-source).
+
+In a new private directory on the Docker host, extract the two files.
+Replace the example value below with the 64 characters from the trusted
+run summary. Verify the binary against that separate copy before starting.
+
+```sh
+EXPECTED_SHA256='paste the checksum from the run summary here'
+printf '%s  ponsonby-setup\n' "$EXPECTED_SHA256" | sha256sum --check - &&
+  chmod 700 ponsonby-setup && ./ponsonby-setup
+```
+
+## Finish in your own browser
+
+Use the arrow keys and Enter, or run `./ponsonby-setup --plain` for simple
+prompts. Check the suggested Mailcow location and networks. Enter both
+public names without `https://`. Use **Edit advanced settings** to change
+the folder, project name or Traefik settings. Review the plan before continuing.
+
+1. Leave the installer running. Give it the SSH nickname or `user@host` you
+   use from your computer. If setup missed your SSH connection, choose
+   **Edit browser connection** at review. Leave this blank for an existing tunnel.
+2. Run the displayed command in a second terminal on **your computer**.
+   For example, `ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8766:127.0.0.1:8766 operator@server.example.org`.
+   If the forward fails, check the destination and port. Use only your own
+   verified tunnel. Keep port 8766 private and off Traefik.
+3. Open [the setup page](http://127.0.0.1:8766/). Enter the one-time code
+   from the first terminal. [Complete enrollment](../deploy/first_install/README.md#complete-enrollment)
+   within 15 minutes. Enter credentials and choose which permissions
+   mailbox holders can grant in the browser.
+4. After you submit the page, setup checks the image and Mailcow connections,
+   starts the services and checks both public addresses. Close the tunnel
+   with Ctrl+C. [Connect your assistant](../deploy/first_install/README.md#connect-and-check)
+   using the address the installer prints. The public checks do not sign
+   in to a mailbox or test your assistant. Each mailbox needs its own consent.
+   [Subscribe to alerts](../deploy/notifications.md) separately for each mailbox.
+
+If you cancel or the code expires before submitting, restart for a new code.
+If you already submitted, keep any new folder, Compose file and Docker volumes.
+Check their state before retrying. A failed public check after installation
+means you should check DNS, certificates and Traefik. Keep the installation.
+
+## Instructions for an installation agent
+
+Give the agent this guide, the trusted run ID, exact artifact name and
+installer checksum. Keep setup codes, browser credentials, logs and mailbox
+data out of chat. Use a trusted account. The agent needs Docker access.
+
+1. Download the specified artifact into a fresh private directory. With
+   an already authenticated GitHub CLI, run the following in that directory.
+   Obtain `EXPECTED_SHA256` from the trusted run summary separately.
+   Stop on a mismatch. If the host has no GitHub access, ask the operator
+   to transfer the files over SSH.
+
+   ```sh
+   umask 077
+   gh run download "$RUN_ID" --repo Void-Deck/Ponsonby --name "$ARTIFACT" &&
+     printf '%s  ponsonby-setup\n' "$EXPECTED_SHA256" | sha256sum --check - &&
+     chmod 700 ponsonby-setup
+   ```
+
+2. Run `./ponsonby-setup inspect`. Read its JSON locally. Save only the
+   `config` object in `settings.json`, fill in `missing` values, and review
+   warnings. Confirm the chosen network safety with the operator. Never
+   infer those answers. Only use the fields in `config`. Example after confirmation
+   for a local Mailcow server with notifications off follows.
+
+   ```json
+   {
+     "location": "local",
+     "mcp": "mcp.example.org",
+     "issuer": "login.example.org",
+     "proxyNetwork": "traefik-apps",
+     "mailNetwork": "mail-client",
+     "relayChecked": true,
+     "ssh": "operator@server.example.org"
+   }
+   ```
+
+   For `remote`, supply `imaps` and `https` as full host names. For notifications
+   add `eventNetwork` and confirm `eventsChecked`. Optional overrides are
+   `directory` (default `$HOME/ponsonby`), `project` (`ponsonby`), `entrypoint`
+   (`websecure`) and `resolver` (empty). Use a new directory under a trusted parent.
+
+3. Run `./ponsonby-setup plan --config settings.json`. Both inspect and plan
+   leave Docker unchanged. Show the operator the proposed services, storage,
+   public names, networks, image and warnings. Resolve any errors and get
+   approval for this exact plan. The `approval` value links the two steps.
+   Knowing the value does not authorize installation.
+
+4. Set `APPROVAL` to the reviewed plan’s value. Use a private directory
+   the operator can access through a separate session as the same host user.
+
+   ```sh
+   private="$(mktemp -d "$HOME/ponsonby-code.XXXXXXXX")" &&
+     printf 'Operator code file: %s/code\n' "$private" >&2 &&
+     ./ponsonby-setup apply --config settings.json --approve "$APPROVAL" --code-file "$private/code"
+   ```
+
+   Both commands accepting `--config` also accept `-` for piped JSON.
+   Read one JSON result per line. On `waiting`, leave the process running.
+   Give the operator the path, `forward` command if present, `url` and
+   `expiresInSeconds`. **Never read or relay the code.** The operator reads
+   the private file directly in their own SSH session and completes the
+   browser steps. The installer removes the file on normal exit or cancellation.
+   Remove the empty private directory afterwards.
+
+5. `installed` means the stack started. Wait for `verified` and exit zero
+   before reporting successful public checks. On `error` or interrupted
+   output, stop and preserve any created resources. If the plan went stale,
+   review a fresh plan before retrying. Check for a leftover code file after
+   a forced termination.
+
+## Build from source
+
+Use the Go version in [go.mod](go.mod), Python 3.11+ and a trusted
+checkout matching the [verified development image](../rust/packaging/README.md#development-images).
+From the repository root, set `PIN` to the complete package address including
+`@sha256:` and its digest. Use a new output path.
+
+```sh
+GOOS=linux GOARCH=amd64 python3 -I -B Scripts/build-setup --image "$PIN" --output ./ponsonby-setup
+```
+
+On Linux AMD64, run `python3 -I -B tests/check_setup_cli.py ./ponsonby-setup`
+for simulated Docker checks. Use `./ponsonby-setup --licenses` for notices.
+The [Compose checks](../tests/check_first_stack.py) exercise actual Docker
+when invoked with `--docker` and a local `--image` ID.
