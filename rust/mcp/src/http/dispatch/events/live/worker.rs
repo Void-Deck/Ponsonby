@@ -4,6 +4,8 @@
 //! the same generation and current authorization must still exist.
 
 mod changes;
+#[cfg(test)]
+mod replay;
 
 use std::{
     collections::BTreeSet,
@@ -29,6 +31,7 @@ use crate::{
 };
 
 const WORKERS: usize = 4;
+const MAX_ATTEMPTS: u8 = 12;
 const READ_PERIOD: u64 = 15_000;
 const MAX_OCCURRENCES: usize = 2048;
 const MAX_BACKOFF: u64 = 300_000;
@@ -76,35 +79,7 @@ async fn monitor(endpoint: Weak<Endpoint>, running: Arc<AtomicBool>) {
         let occupied = busy.clone();
         let batch = tokio::task::spawn_blocking(move || {
             mailbox.subscriptions(
-                |entries, now| {
-                    let mut due = entries
-                        .iter()
-                        .filter(|(id, sub)| {
-                            !occupied.contains(*id)
-                                && (sub.next_check <= now
-                                    || sub.next_check > now.saturating_add(MAX_BACKOFF))
-                        })
-                        .collect::<Vec<_>>();
-                    due.sort_by_key(|(_, sub)| sub.next_check);
-                    // Change feeds on one connection share a calendar read
-                    // marker. Keep them in due order instead of making the
-                    // final authorization read compete with another poll.
-                    let changes = |sub: &Subscription| {
-                        matches!(sub.filter, Filter::TaskChanges | Filter::AppointmentChanges)
-                    };
-                    let mut reading = entries
-                        .iter()
-                        .filter(|(id, sub)| occupied.contains(*id) && changes(sub))
-                        .map(|(_, sub)| &sub.binding)
-                        .collect::<BTreeSet<_>>();
-                    Some(
-                        due.into_iter()
-                            .filter(|(_, sub)| !changes(sub) || reading.insert(&sub.binding))
-                            .take(available)
-                            .map(|(id, sub)| (id.clone(), sub.clone()))
-                            .collect::<Vec<_>>(),
-                    )
-                },
+                |entries, now| Some(due_subscriptions(entries, &occupied, available, now)),
                 false,
             )
         })
@@ -130,6 +105,38 @@ async fn monitor(endpoint: Weak<Endpoint>, running: Arc<AtomicBool>) {
             });
         }
     }
+}
+
+fn due_subscriptions(
+    entries: &super::storage::Subscriptions,
+    occupied: &BTreeSet<String>,
+    available: usize,
+    now: u64,
+) -> Vec<(String, Subscription)> {
+    let mut due = entries
+        .iter()
+        .filter(|(id, sub)| {
+            sub.expires > now
+                && !occupied.contains(*id)
+                && (sub.next_check <= now || sub.next_check > now.saturating_add(MAX_BACKOFF))
+        })
+        .collect::<Vec<_>>();
+    due.sort_by_key(|(_, sub)| sub.next_check);
+    // Change feeds on one connection share a calendar read
+    // marker. Keep them in due order instead of making the
+    // final authorization read compete with another poll.
+    let changes =
+        |sub: &Subscription| matches!(sub.filter, Filter::TaskChanges | Filter::AppointmentChanges);
+    let mut reading = entries
+        .iter()
+        .filter(|(id, sub)| occupied.contains(*id) && changes(sub))
+        .map(|(_, sub)| &sub.binding)
+        .collect::<BTreeSet<_>>();
+    due.into_iter()
+        .filter(|(_, sub)| !changes(sub) || reading.insert(&sub.binding))
+        .take(available)
+        .map(|(id, sub)| (id.clone(), sub.clone()))
+        .collect::<Vec<_>>()
 }
 
 struct Job<'a> {
@@ -205,7 +212,7 @@ impl Job<'_> {
                 if !self.check_pending(search, pending)? {
                     return Some(());
                 }
-                if pending.attempts >= 12 {
+                if pending.attempts >= MAX_ATTEMPTS {
                     return self.terminate();
                 }
                 let mut socket = self.reader.prepare_delivery(self.id, self.sub, pending)?;
@@ -439,22 +446,7 @@ impl Job<'_> {
     }
 
     fn reserve(&self, pending: &Pending) -> Option<u8> {
-        self.update(
-            |sub, now| {
-                let first = sub.waiting.first_mut()?;
-                if first.id != pending.id
-                    || first.attempts != pending.attempts
-                    || (first.retry_ms > now && first.retry_ms <= now + MAX_BACKOFF)
-                {
-                    return None;
-                }
-                first.attempts = first.attempts.checked_add(1)?;
-                sub.next_check = now + (5000u64 << (first.attempts - 1).min(6)).min(MAX_BACKOFF);
-                first.retry_ms = sub.next_check;
-                Some(first.attempts)
-            },
-            true,
-        )
+        self.update(|sub, now| sub.reserve_attempt(pending, now), true)
     }
 
     // Keep the socket open until a positive receipt is committed. Shutdown or
@@ -464,28 +456,7 @@ impl Job<'_> {
         self.reader.subscriptions(
             |entries, now| {
                 let sub = entries.get_mut(self.id)?;
-                let first = sub.waiting.first()?;
-                if first.id != pending.id || sub.started != self.sub.started {
-                    return None;
-                }
-                if let Some(attempt) = accepted {
-                    if first.attempts != attempt {
-                        return None;
-                    }
-                    if pending.change.is_some() {
-                        pending.settle_change(sub.baseline.as_mut()?)?;
-                    }
-                    if let Some(occurrence) = &pending.occurrence {
-                        sub.delivered
-                            .insert(occurrence.clone(), pending.occurred_ms);
-                    }
-                } else if sub.generation != self.sub.generation {
-                    return None;
-                }
-                sub.waiting.remove(0);
-                sub.failures = 0;
-                sub.next_check = now;
-                Some(())
+                sub.settle(self.sub, pending, accepted, now)
             },
             true,
         )
@@ -502,5 +473,63 @@ impl Job<'_> {
             },
             true,
         )
+    }
+}
+
+impl Subscription {
+    fn reserve_attempt(&mut self, pending: &Pending, now: u64) -> Option<u8> {
+        let first = self.waiting.first_mut()?;
+        if first.attempts >= MAX_ATTEMPTS
+            || first.id != pending.id
+            || first.attempts != pending.attempts
+            || (first.retry_ms > now && first.retry_ms <= now.saturating_add(MAX_BACKOFF))
+        {
+            return None;
+        }
+        first.attempts = first.attempts.checked_add(1)?;
+        self.next_check =
+            now.saturating_add((5000u64 << (first.attempts - 1).min(6)).min(MAX_BACKOFF));
+        first.retry_ms = self.next_check;
+        Some(first.attempts)
+    }
+
+    fn registration(&self) -> &str {
+        self.original_generation
+            .as_deref()
+            .unwrap_or(&self.generation)
+    }
+
+    fn settle(
+        &mut self,
+        original: &Subscription,
+        pending: &Pending,
+        accepted: Option<u8>,
+        now: u64,
+    ) -> Option<()> {
+        let first = self.waiting.first()?;
+        if first.id != pending.id
+            || self.started != original.started
+            || self.registration() != original.registration()
+        {
+            return None;
+        }
+        if let Some(attempt) = accepted {
+            if first.attempts != attempt {
+                return None;
+            }
+            if pending.change.is_some() {
+                pending.settle_change(self.baseline.as_mut()?)?;
+            }
+            if let Some(occurrence) = &pending.occurrence {
+                self.delivered
+                    .insert(occurrence.clone(), pending.occurred_ms);
+            }
+        } else if self.generation != original.generation {
+            return None;
+        }
+        self.waiting.remove(0);
+        self.failures = 0;
+        self.next_check = now;
+        Some(())
     }
 }

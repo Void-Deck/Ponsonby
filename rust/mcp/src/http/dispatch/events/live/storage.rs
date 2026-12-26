@@ -41,6 +41,10 @@ pub(super) struct Subscription {
     // New incarnation on (re)registration. Old in-flight results cannot
     // change a replacement subscription, even if the deterministic ID matches.
     pub generation: String,
+    // An in-flight receipt survives signing-key rotation, but never an
+    // unsubscribe followed by a new registration in the same millisecond.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_generation: Option<String>,
     pub cursor: Option<Progress>,
     // Only scoped references and keyed digests of consented fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -90,7 +94,7 @@ pub(super) struct Pending {
     pub retry_ms: u64,
 }
 
-struct Store<'a> {
+pub(super) struct Store<'a> {
     directory: PrivateDirectory,
     cipher: LessSafeKey,
     context: &'a str,
@@ -99,9 +103,22 @@ struct Store<'a> {
 impl<'a> Store<'a> {
     fn open(endpoint: &'a Endpoint) -> Option<Self> {
         let config = &endpoint.config;
-        let directory = PrivateDirectory::open(&config.session_dir, config.uid).ok()?;
-        let keys = Salt::new(HKDF_SHA256, b"ponsonby/notifications/v1").extract(&config.mail_key);
-        let context = &config.session_binding;
+        Self::at(
+            &config.session_dir,
+            config.uid,
+            &config.mail_key,
+            &config.session_binding,
+        )
+    }
+
+    pub(super) fn at(
+        path: &std::path::Path,
+        uid: u32,
+        key: &[u8; 32],
+        context: &'a str,
+    ) -> Option<Self> {
+        let directory = PrivateDirectory::open(path, uid).ok()?;
+        let keys = Salt::new(HKDF_SHA256, b"ponsonby/notifications/v1").extract(key);
         let info = [context.as_bytes()];
         let key = keys.expand(&info, &AES_256_GCM).ok()?;
         Some(Self {
@@ -111,7 +128,7 @@ impl<'a> Store<'a> {
         })
     }
 
-    fn load(&self) -> Option<Subscriptions> {
+    pub(super) fn load(&self) -> Option<Subscriptions> {
         let Some(mut data) = self.directory.read_bounded(FILE, LIMIT).ok()? else {
             return Some(Subscriptions::new());
         };
@@ -127,7 +144,7 @@ impl<'a> Store<'a> {
         serde_json::from_slice(plain).ok()
     }
 
-    fn save(&self, entries: &Subscriptions) -> Option<()> {
+    pub(super) fn save(&self, entries: &Subscriptions) -> Option<()> {
         let mut nonce = [0u8; 12];
         SystemRandom::new().fill(&mut nonce).ok()?;
         let mut payload = serde_json::to_vec(entries).ok()?;

@@ -170,7 +170,9 @@ volume. Keep it with the rest of that volume in offline backups. Treat a restore
 as a potential replay of both grants and pending deliveries. Stop delivery
 before a rollback. Restore the matching pre-upgrade sessions backup if
 the previous reader cannot interpret the new subscriptions. Recheck
-permissions before resuming.
+permissions before resuming. A signing key change can add the original
+registration marker to an existing subscription. Restore the matching backup
+when returning to a reader that predates that marker.
 
 The receiver should deduplicate by event ID. A lost acknowledgment can cause
 a retry of the same event. A permanent HTTP refusal or exhaustion of 12
@@ -182,3 +184,24 @@ limit, stop the subscription and start a new one.
 
 This build does not notify on read flags or folder moves outside INBOX. The [one-event trial](event-trial.md) remains
 available independently.
+
+## Check recovery after a gap
+
+Use two disposable mailboxes. Have each client confirm its own subscriptions
+and then leave both idle. Send one fictional message to each. Count receipts
+per mailbox. After the access token expires, trigger a read-only tool call on
+each connection, check that neither app asks for sign-in, and repeat the
+arrival test. Check rotation separately with the operator diagnostics if
+needed. Receiving a notification alone does not exercise the access token.
+
+For the disconnect test, leave one mailbox connected as a control. Disconnect
+the other, send a fictional message to each, then reconnect the first mailbox
+and approve only the intended permissions. Verify the old subscription stays
+quiet. Establish a new subscription and confirm delivery of a new arrival.
+Check the missed interval separately using a permitted search or listing.
+Do not assume the gap will be replayed. Repeat with a fictional task and
+appointment from a different conversation so own-write suppression does not
+hide an update. Remove the test items after checking the result.
+
+Record counts, timing and any missing, duplicate or unexpected deliveries.
+Keep identifiers, pairing codes, callback details and mailbox contents private.

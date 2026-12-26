@@ -40,6 +40,25 @@ to a temporary local watch. See `mcp/src/http/diagnostics.rs` for the
 event vocabulary and `mcp/src/http/diagnostics/watch.rs` for the receiver.
 The observer does not read the session database.
 
+## Replay notification delivery decisions
+
+From this directory, replay a lost acknowledgment with the production
+delivery worker's reservation and acknowledgment decisions and its encrypted
+subscription store:
+
+```sh
+cargo test --frozen --release --lib lost_acknowledgment_replays_across_restart
+```
+
+The test replays a fixed millisecond schedule twice using fresh storage.
+It checks the event identity across retry and reopen, rejection of the stale
+acknowledgment and recovery of the accepted acknowledgment. A mismatch reports
+the ordered decisions and logical times. The other worker replay cases check
+the retry cap, independent feed selection and subscription expiry. The
+replay starts with staged deliveries. Use the installed journeys below for
+provider observation, consent and callback protocol coverage. Hosted wake-up
+and recovery require a separate trial.
+
 ## Test event delivery
 
 The [one-event trial](../deploy/event-trial.md) is off by default. The HTTP

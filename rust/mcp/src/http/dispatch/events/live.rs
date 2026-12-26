@@ -398,6 +398,7 @@ impl Endpoint {
                 verified: start,
                 expires,
                 generation: generation.clone(),
+                original_generation: None,
                 cursor,
                 waiting: vec![],
                 delivered: BTreeMap::new(),
@@ -455,7 +456,8 @@ impl Endpoint {
                             }
                             if current.secret != secret {
                                 current.secret = secret.into();
-                                current.generation = generation;
+                                let prior = std::mem::replace(&mut current.generation, generation);
+                                current.original_generation.get_or_insert(prior);
                             }
                             current.expires = expires;
                         }
