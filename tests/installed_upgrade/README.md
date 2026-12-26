@@ -71,7 +71,9 @@ exercise the deadlines with a simulated clock.
 
 `reconnect_forms.py` reads the HTML returned by the installed service.
 It submits the displayed choices after a restart, then changes just one
-search setting. It checks what each mailbox can do through MCP, including
+search setting. It checks optional renewal on reconnect, clearing it and
+declining a change. A code that has not been exchanged must leave saved
+choices intact. It checks what each mailbox can do through MCP, including
 which provider received a fictional draft. This checks the form submission
 and the service response. It cannot check layout or browser interaction.
 
@@ -123,6 +125,15 @@ an approved but unused code and replay of a spent code. The correct verifier
 must revoke just the associated session, including a rotated credential.
 The check must finish the code exchanges before the original codes expire.
 It does not advance the installed reader’s clock or measure a 30-day lifetime.
+
+For a previous reader that supports appointment changes, run the following
+check with the same two executable paths. It checks the first reconnect
+after an upgrade, before the candidate has saved new suggestions.
+
+```sh
+python3 -I -B tests/installed_upgrade/appointment_change_upgrade.py --consent-only \
+  --previous "$previous_stage" --candidate "$stage" --scratch-root /tmp
+```
 
 ## Check new mail, calendar changes and appointment reminders
 

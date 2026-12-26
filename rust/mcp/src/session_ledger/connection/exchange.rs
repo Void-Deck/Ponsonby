@@ -562,6 +562,10 @@ impl Connection<'_> {
         };
         if let Some(mut mail) = promotion {
             mail.activate(db, now, &session)?;
+            mail.previous_connection = Some(super::mail_consent::PreviousConnection {
+                binding: self.suggestion_binding()?,
+                scope: grant.stored_scope(),
+            });
             mail.save(db, self.mail_key)?;
         }
         Ok(Some(Issuance {

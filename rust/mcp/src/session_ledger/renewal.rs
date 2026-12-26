@@ -48,6 +48,24 @@ impl Grant {
     }
 }
 
+/// Display hints only. The current POST and code exchange decide access.
+/// A required offline scope was never a choice on the interactive form.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ConnectionChoices {
+    pub(crate) renew: bool,
+    pub(crate) notifications: NotificationChoices,
+}
+
+impl ConnectionChoices {
+    pub(super) fn from_previous_scope(scope: &str) -> Self {
+        Self {
+            renew: rolling_scope(scope) == Some(crate::authorization::INTERACTIVE),
+            notifications: notification_scope(scope)
+                .map_or(NotificationChoices::NONE, |(_, choices)| choices),
+        }
+    }
+}
+
 const IDLE_INTERACTIVE: &str = "idle-v1:ponsonby.inbox.interactive";
 const IDLE_OFFLINE: &str = "idle-v1:ponsonby.inbox.interactive offline_access";
 const IDLE_SECONDS: i64 = 30 * 86_400;

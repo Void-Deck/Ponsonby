@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Reopen a real pre-comparison appointment subscription on the candidate reader."""
+"""Check a saved appointment subscription or appointment consent across a reader upgrade."""
 
 from argparse import ArgumentParser
 from concurrent.futures import ThreadPoolExecutor
@@ -19,12 +19,15 @@ import event_trial as trial
 from live_change_peers import ChangePeers, PRIVATE_LOCATION, PRIVATE_NOTE, appointment, collection_for, revise
 import live_changes as changes
 import live_events as live
+import live_reminders as reminders
 from live_reminders import request_release
 import mailbox_consent as mail
 from mailbox_peers import ALICE
+from oauth_diagnostics import exchange_rendered_approval
 import protocol
 from protocol import RehearsalError, require
-from renewable_access import INTERACTIVE
+import reconnect_forms as forms
+from renewable_access import INTERACTIVE, require_renewable
 
 
 def require_legacy_discovery(client, session):
@@ -35,7 +38,7 @@ def require_legacy_discovery(client, session):
             "the previous binary did not advertise the legacy appointment payload")
 
 
-def exercise(previous, candidate, work, *, leave_pending):
+def install_calendar(previous, work):
     runtime, reader = mail.install_runtime(work, previous, legacy=True, peer_type=ChangePeers)
     activation = runtime.installed(previous, "enable-multi-mailbox")
     require(activation.get("status") == "multi-mailbox-enabled", "could not activate the fictional mailbox")
@@ -43,7 +46,83 @@ def exercise(previous, candidate, work, *, leave_pending):
         (runtime.install.data / directory).mkdir(mode=0o700)
     storage = runtime.installed(previous, calendar.INITIALIZE)
     calendar.configure(runtime, {**calendar.PROFILE, "storeId": storage["storeId"]})
+    return runtime, reader
 
+
+def exercise_consent_upgrade(previous, candidate, work):
+    runtime, reader = install_calendar(previous, work)
+    directory = work / "notify"
+    with (reader.peers.serve(runtime.relay), live.notify_peer(directory) as listener,
+          patch.dict(os.environ, {trial.TRIAL_ENV: str(directory)}),
+          patch.object(mail, "SCOPE", INTERACTIVE), patch.object(protocol, "SCOPE", INTERACTIVE)):
+        with runtime.listening(previous):
+            holder_approval = live.approve_monitoring(reader, mail.HOLDER, first=False)
+            holder_client = trial.TrialClient(reader, holder_approval, holder_approval)
+            live.discover(holder_client, holder_approval, expected=True)
+            changes.require_discovery(holder_client, holder_approval, set())
+
+            selections = {**changes.DETAILS, **changes.RENEW, live.ACTION: "on",
+                          changes.APPOINTMENT_OPT_IN: "on"}
+            title = OWN_CALENDAR[ALICE.address][1]
+            first = changes.prepare(reader, ALICE, first=True)
+            earlier = calendar.grant(reader, ALICE, first, first.controls.choice_for(title),
+                                     {**selections, reminders.ACTION: "on"})
+
+            last = changes.prepare(reader, ALICE)
+            previous_approval = calendar.grant(reader, ALICE, last, last.controls.choice_for(title), selections)
+            require(previous_approval.refresh, "previous interactive approval did not issue renewal")
+            client = trial.TrialClient(reader, earlier, previous_approval)
+            reminders.require_discovery(client, earlier, offered=True)
+            live.discover(client, previous_approval, expected=True)
+            changes.require_discovery(client, previous_approval, {changes.APPOINTMENT})
+            reminders.require_discovery(client, previous_approval, offered=False)
+
+        with runtime.listening(candidate):
+            holder_review = forms.open_review(reader, mail.HOLDER)
+            live.require_checkbox(holder_review, "renew", checked=True)
+            live.require_checkbox(holder_review, live.ACTION, checked=True)
+            require(not calendar.selectable(holder_review.controls), "original mailbox offered a different calendar")
+            for name in (changes.TASK_OPT_IN, changes.APPOINTMENT_OPT_IN, reminders.ACTION):
+                require(holder_review.controls.defaults_off(name), "another mailbox's calendar alert was preselected")
+
+            holder = require_renewable(exchange_rendered_approval(reader, holder_review, {}),
+                                       "approval of the original mailbox's remembered choices")
+            live.discover(holder_client, holder, expected=True)
+            changes.require_discovery(holder_client, holder, set())
+            reminders.require_discovery(holder_client, holder, offered=False)
+
+            initial = forms.open_review(reader, ALICE)
+            live.require_checkbox(initial, "renew", checked=True)
+            live.require_checkbox(initial, live.ACTION, checked=True)
+            require(not calendar.selectable(initial.controls), "reconnect offered an unverified calendar")
+
+            prepared = forms.discover(reader, initial)
+            for name in ("renew", live.ACTION, "calendarDetails", changes.APPOINTMENT_OPT_IN):
+                live.require_checkbox(prepared, name, checked=True)
+            live.require_checkbox(prepared, reminders.ACTION, checked=False)
+            changes.remembered_calendar_choice(prepared, OWN_CALENDAR[ALICE.address][1])
+
+            approved = require_renewable(exchange_rendered_approval(reader, prepared, {}),
+                                         "approval of the remembered choices on the upgraded reader")
+            live.discover(client, approved, expected=True)
+            changes.require_discovery(client, approved, {changes.APPOINTMENT})
+            reminders.require_discovery(client, approved, offered=False)
+            trial.no_callback(listener, "approving remembered alerts without requesting a subscription")
+
+            second_review = forms.open_review(reader, ALICE)
+            changed = forms.discover(reader, second_review, {"renew": False})
+            live.require_checkbox(changed, "renew", checked=False)
+            for name in (live.ACTION, changes.APPOINTMENT_OPT_IN, reminders.ACTION):
+                checked = [control for control in changed.controls.form.controls
+                           if control.name == name and control.kind == "checkbox" and control.default() is not None]
+                require(not checked and changed.controls.defaults_off(name),
+                        f"clearing renewal during Check folders and calendars preselected {name}")
+    print("PASS both first reconnects recalled interactive renewal and each mailbox's approved alerts",
+          flush=True)
+
+
+def exercise(previous, candidate, work, *, leave_pending):
+    runtime, reader = install_calendar(previous, work)
     peers = reader.peers
     directory = work / "notify"
     path = collection_for(ALICE.address) + "fixture-legacy-appointment.ics"
@@ -108,6 +187,8 @@ def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--previous", required=True)
     parser.add_argument("--candidate", required=True)
+    parser.add_argument("--consent-only", action="store_true",
+                        help="Test reconnect choices with the immediate previous reader")
     parser.add_argument("--scratch-root", default=Path("/tmp").resolve(), type=Path)
     options = parser.parse_args()
     if os.geteuid() == 0:
@@ -119,9 +200,13 @@ def main():
     try:
         previous = mail.binary_path(options.previous)
         candidate = mail.binary_path(options.candidate)
-        for leave_pending in (False, True):
+        if options.consent_only:
             with TemporaryDirectory(prefix="pnchgu-", dir=scratch) as work:
-                exercise(previous, candidate, Path(work), leave_pending=leave_pending)
+                exercise_consent_upgrade(previous, candidate, Path(work))
+        else:
+            for leave_pending in (False, True):
+                with TemporaryDirectory(prefix="pnchgu-", dir=scratch) as work:
+                    exercise(previous, candidate, Path(work), leave_pending=leave_pending)
     except RehearsalError as failure:
         print(f"Installed appointment change upgrade failed: {failure}", file=sys.stderr)
         return 1

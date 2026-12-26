@@ -151,6 +151,13 @@ def exercise(candidate, previous, work):
                 except (CheckFailed, RehearsalError) as failure:
                     raise CheckFailed(f"{role} mailbox: {failure}") from None
 
+            for role, account in accounts:
+                try:
+                    review = forms.open_interactive_review(reader, account)
+                    forms.expect_renewal_choice(review, selected=False)
+                except (RehearsalError, forms.JourneyFailure) as failure:
+                    raise CheckFailed(f"{role} mailbox after required-only renewal: {failure}") from None
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

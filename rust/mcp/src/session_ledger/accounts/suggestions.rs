@@ -10,8 +10,8 @@ use crate::{
     account_folders::{AccountDraftChoice, AccountFolderChoice},
     inbox_grants::InboxGrants,
     session_ledger::{
-        LedgerUnavailable, SearchChoice, calendar_consent::CalendarPermissions,
-        connection::Connection, hash_fields, sha256_hex,
+        ConnectionChoices, LedgerUnavailable, SearchChoice, calendar_consent::CalendarPermissions,
+        connection::Connection, sha256_hex,
     },
 };
 
@@ -20,6 +20,8 @@ use crate::{
 pub(crate) struct PermissionSuggestions {
     binding: String,
     session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_scope: Option<String>,
     pub(crate) inbox: InboxSuggestions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) mail: Option<MailSuggestions>,
@@ -106,9 +108,10 @@ pub(super) struct ApprovalEvidence {
 }
 
 impl PermissionSuggestions {
-    fn new(
+    pub(super) fn new(
         binding: String,
         session: &str,
+        scope: String,
         permissions: &Permissions,
         evidence: Option<&ApprovalEvidence>,
     ) -> Result<Self, LedgerUnavailable> {
@@ -147,6 +150,7 @@ impl PermissionSuggestions {
         Ok(Self {
             binding,
             session: session.to_owned(),
+            previous_scope: Some(scope),
             inbox: InboxSuggestions {
                 list: permissions.list,
                 body: permissions.body,
@@ -156,6 +160,13 @@ impl PermissionSuggestions {
             mail,
             calendar,
         })
+    }
+
+    pub(crate) fn connection(&self) -> ConnectionChoices {
+        self.previous_scope.as_deref().map_or_else(
+            ConnectionChoices::default,
+            ConnectionChoices::from_previous_scope,
+        )
     }
 
     pub(crate) fn inbox(&self, ceiling: &InboxGrants) -> Option<&InboxSuggestions> {
@@ -177,40 +188,48 @@ fn choice_digest(choice: impl Serialize) -> Result<String, LedgerUnavailable> {
 }
 
 impl Connection<'_> {
-    pub(super) fn suggestion_binding(&self) -> Result<String, LedgerUnavailable> {
-        hash_fields(&[
-            "ponsonby/account-suggestions/v1",
-            &self.grant(self.revision)?,
-            self.client.issuer.issuer,
-            self.client.redirect_uri,
-        ])
-    }
-
     pub(super) fn account_review_suggestions(
         &self,
         db: &Transaction<'_>,
         keys: &AccountKeys,
         account: Account,
-        offered_calendars: &[String],
+        offered_calendars: Option<&[String]>,
     ) -> Result<Option<PermissionSuggestions>, LedgerUnavailable> {
         let subject = account.subject.clone();
         let binding = self.suggestion_binding()?;
         let Some(mut suggestions) = account.take_suggestions(&binding) else {
             return Ok(None);
         };
-        suggestions.calendar = suggestions
-            .calendar
-            .filter(|calendar| offered_calendars.contains(&calendar.offer));
-        if let Some(calendar) = &mut suggestions.calendar
-            && calendar.previously_approved_deletion.is_empty()
+        if let Some(offered) = offered_calendars {
+            suggestions.calendar = suggestions
+                .calendar
+                .filter(|calendar| offered.contains(&calendar.offer));
+        }
+        let needs_deletion_history = offered_calendars.is_some()
+            && suggestions
+                .calendar
+                .as_ref()
+                .is_some_and(|calendar| calendar.previously_approved_deletion.is_empty());
+        // Older encrypted records name the exact exchange. Only its
+        // authenticated session can supply missing choices during an upgrade.
+        if (suggestions.previous_scope.is_none() || needs_deletion_history)
+            && let Some((scope, permissions)) =
+                self.prior_account_approval(db, keys, &subject, &suggestions.session)?
         {
-            calendar.previously_approved_deletion = self.prior_account_calendar_deletion(
-                db,
-                keys,
-                &subject,
-                &suggestions.session,
-                calendar.permissions,
-            )?;
+            suggestions.previous_scope.get_or_insert(scope);
+            if needs_deletion_history
+                && let Some(calendar) = &mut suggestions.calendar
+                && let Some(selected) = permissions
+                    .calendar
+                    .selected
+                    .filter(|selected| selected.is_valid())
+            {
+                let (approved, history) =
+                    CalendarDeletionHistory::separate_from(selected.permissions);
+                if approved == calendar.permissions {
+                    calendar.previously_approved_deletion = history;
+                }
+            }
         }
         Ok(Some(suggestions))
     }
@@ -228,12 +247,8 @@ impl Account {
         &mut self,
         db: &Transaction<'_>,
         keys: &AccountKeys,
-        binding: String,
-        session: &str,
-        permissions: &Permissions,
-        evidence: Option<&ApprovalEvidence>,
+        latest: PermissionSuggestions,
     ) -> Result<(), LedgerUnavailable> {
-        let latest = PermissionSuggestions::new(binding, session, permissions, evidence)?;
         self.credential
             .suggestions
             .retain(|saved| saved.binding != latest.binding);

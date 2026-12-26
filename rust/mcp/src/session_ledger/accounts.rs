@@ -8,9 +8,7 @@ mod tokens;
 
 use suggestions::PermissionSuggestions;
 pub(super) use suggestions::clear_suggestions;
-pub(crate) use suggestions::{
-    CalendarDeletionHistory, CalendarSuggestion, InboxSuggestions, MailSuggestions,
-};
+pub(crate) use suggestions::{CalendarDeletionHistory, CalendarSuggestion, MailSuggestions};
 
 use ring::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},

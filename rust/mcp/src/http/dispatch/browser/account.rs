@@ -13,11 +13,13 @@ use super::{
 };
 use crate::{
     authorization::{browser::is_canonical_32_byte_base64url, form_fields},
+    inbox_grants::InboxGrants,
     session_ledger::{
-        SearchChoice,
+        ConnectionChoices, NotificationChoices, SearchChoice,
         accounts::{
-            AccountApproval, AccountReviewCheck, InboxSuggestions, Permissions, PreparedReview,
+            AccountApproval, AccountReview, AccountReviewCheck, Permissions, PreparedReview,
         },
+        calendar_consent::CalendarPermissions,
     },
 };
 use std::time::{Duration, Instant};
@@ -255,11 +257,14 @@ impl Endpoint {
                             });
                         extra = folders::render(mail, saved);
                     }
+                    let mut selected_calendar = CalendarPermissions::default();
                     if let Some(calendars) = &calendars {
                         let saved = suggestions
                             .and_then(|choices| choices.calendar.as_ref())
                             .filter(|_| setup.is_some_and(|setup| setup.is_enabled()));
-                        extra.push_str(&calendar::controls(calendars, saved));
+                        let (controls, selected) = calendar::controls(calendars, saved);
+                        extra.push_str(&controls);
+                        selected_calendar = selected;
                     }
                     if extra.is_empty() {
                         extra.push_str("<p>No eligible private folders or calendars were found for this mailbox.</p>");
@@ -270,7 +275,15 @@ impl Endpoint {
                     let task_read = calendars.as_ref().is_some_and(|review| {
                         review.calendars.iter().any(|calendar| calendar.ceiling.task_read)
                     });
-                    let options = Options::prepared(&rights, extra, calendar_details, task_read);
+                    let mut options = Options::prepared(&rights, extra, calendar_details, task_read);
+                    options.selected_calendar = selected_calendar;
+                    if password.is_none() || review.password.is_none() {
+                        let saved = suggestions.map(|s| s.connection().notifications).unwrap_or_default();
+                        options.connection = ConnectionChoices {
+                            renew,
+                            notifications: reviewed_notifications(notifications, saved, prepared.is_some()),
+                        };
+                    }
                     super::page::account(
                         &self.config,
                         &connection.grants,
@@ -391,6 +404,8 @@ pub(super) struct Options {
     pub(super) can_check: bool,
     pub(super) prepared: bool,
     pub(super) extra: String,
+    pub(super) connection: ConnectionChoices,
+    pub(super) selected_calendar: CalendarPermissions,
     pub(super) calendar_details: bool,
     pub(super) task_read: bool,
     pub(super) list: bool,
@@ -414,9 +429,24 @@ impl Options {
         }
     }
 
-    pub(super) fn suggested(endpoint: &Endpoint, inbox: Option<&InboxSuggestions>) -> Self {
+    pub(super) fn suggested(
+        endpoint: &Endpoint,
+        review: &AccountReview,
+        grants: &InboxGrants,
+    ) -> Self {
         let mut options = Self::initial(endpoint);
-        if let Some(inbox) = inbox {
+        let Some(saved) = &review.suggestions else {
+            return options;
+        };
+        if let Some(inbox) = saved.inbox(grants) {
+            if saved.mail.as_ref().is_none_or(|mail| {
+                endpoint
+                    .drafts()
+                    .and_then(|drafts| drafts.settings.account_policy())
+                    .is_some_and(|(_, revision)| revision == mail.policy)
+            }) {
+                options.connection = saved.connection();
+            }
             options.list = inbox.list;
             options.body = inbox.body;
             options.read_state = inbox.read_state;
@@ -441,8 +471,24 @@ impl Options {
             body: permissions.body,
             read_state: permissions.read_state,
             search: search_mode(permissions.search),
+            ..Default::default()
         }
     }
+}
+
+// Inbox and duration were already visible. Only the first calendar
+// review adds saved alerts. Keep any later unchecking on recheck.
+fn reviewed_notifications(
+    submitted: NotificationChoices,
+    saved: NotificationChoices,
+    rechecking: bool,
+) -> NotificationChoices {
+    NotificationChoices::from_checks(
+        submitted.inbox(),
+        saved.reminders() && (!rechecking || submitted.reminders()),
+        saved.tasks() && (!rechecking || submitted.tasks()),
+        saved.appointment_changes() && (!rechecking || submitted.appointment_changes()),
+    )
 }
 
 fn search_mode(choice: SearchChoice) -> &'static str {

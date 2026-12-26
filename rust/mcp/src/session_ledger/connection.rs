@@ -426,6 +426,49 @@ impl Connection<'_> {
         ])
     }
 
+    fn holder_connection_choices(
+        &self,
+        db: &Transaction<'_>,
+        mail: &BrowserMail,
+    ) -> Result<super::ConnectionChoices, LedgerUnavailable> {
+        let revision = self.revision;
+        let Some(session) = mail.suggestion_session(revision) else {
+            return Ok(Default::default());
+        };
+        if let Some(previous) = &mail.previous_connection {
+            return Ok(if previous.binding == self.suggestion_binding()? {
+                super::ConnectionChoices::from_previous_scope(&previous.scope)
+            } else {
+                Default::default()
+            });
+        }
+        // Before display history was saved, only the exact session identified
+        // by the enrolled mail record can supply the missing preferences.
+        let prior: Option<(String, String)> = db
+            .query_row(
+                "SELECT grant_hash, scope FROM session WHERE session_id=?",
+                [session],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((grant, scope)) = prior
+            && (self.is_inbox_grant(&grant, revision)?
+                || self.current_draft_grant(revision)?.as_deref() == Some(&grant))
+        {
+            return Ok(super::ConnectionChoices::from_previous_scope(&scope));
+        }
+        Ok(Default::default())
+    }
+
+    pub(super) fn suggestion_binding(&self) -> Result<String, LedgerUnavailable> {
+        hash_fields(&[
+            "ponsonby/account-suggestions/v1",
+            &self.grant(self.revision)?,
+            self.client.issuer.issuer,
+            self.client.redirect_uri,
+        ])
+    }
+
     // Explicitly decline drafts even if a legacy global Outbox policy exists.
     fn declined(&self, revision: &str) -> Result<String, LedgerUnavailable> {
         self.draft_grant(revision, None)
@@ -535,6 +578,7 @@ impl Connection<'_> {
                             let mut review =
                                 mail.review(db, now, self.revision, &self.grants, &verified)?;
                             mail.suggest_previous_choices(&mut review, self.revision, &self.grants);
+                            review.connection = self.holder_connection_choices(db, &mail)?;
                             if self.requires_calendar_review {
                                 let choices = self.reviewable_calendars(&calendar)?;
                                 mail.add_calendar_review(self.revision, &mut review, &choices);

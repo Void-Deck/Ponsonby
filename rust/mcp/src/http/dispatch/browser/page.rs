@@ -6,7 +6,7 @@ use crate::{
     http::calendar::CalendarIssues,
     inbox_grants::{InboxGrants, InboxReads, ListField, SearchField},
     session_ledger::{
-        OFFLINE,
+        ConnectionChoices, NotificationChoices, OFFLINE,
         accounts::CalendarDeletionHistory,
         calendar_consent::CalendarPermissions,
         connection::{CalendarSetupReview, DraftOffer, Review},
@@ -75,7 +75,12 @@ pub(super) fn search_fields(grants: &InboxGrants) -> String {
     .join(", ")
 }
 
-fn notification_choices(inbox: bool, appointments: bool, tasks: bool) -> String {
+fn notification_choices(
+    inbox: bool,
+    appointments: bool,
+    tasks: bool,
+    selected: NotificationChoices,
+) -> String {
     if !inbox && !appointments && !tasks {
         return String::new();
     }
@@ -83,39 +88,61 @@ fn notification_choices(inbox: bool, appointments: bool, tasks: bool) -> String 
         "notifyInbox",
         "Notify me about new inbox messages",
         inbox,
-        false,
+        selected.inbox(),
         None,
     );
     let task_changes = checkbox(
         "notifyTaskChanges",
         "Notify me about task changes",
         tasks,
-        false,
+        selected.tasks(),
         None,
     );
     let appointment_changes = checkbox(
         "notifyAppointmentChanges",
         "Notify me about appointment changes",
         appointments,
-        false,
+        selected.appointment_changes(),
         None,
     );
     let appointments = checkbox(
         "notifyAppointments",
         "Remind me about timed appointments",
         appointments,
-        false,
+        selected.reminders(),
         None,
     );
     format!(
         r#"<fieldset class="mail-choice calendar-choice"><legend>Notifications</legend>
 {inbox}{task_changes}{appointment_changes}{appointments}
-<p>Keep this mailbox connected to receive notifications. New mail requires inbox listing. Task alerts require task access. Appointment alerts and reminders require appointment details.</p>
+<p>Notifications need a renewable connection. New mail requires inbox listing. Task alerts require task access. Appointment alerts and reminders require appointment details.</p>
 <p>When you subscribe in a chat, Ponsonby checks in the background and sends a reference to that chat. Change alerts cover additions, edits and items that disappear. You choose the reminder time there.</p></fieldset>"#
     )
 }
 
-fn connection_duration(offline: bool) -> String {
+impl ConnectionChoices {
+    // Only suggest alerts whose prerequisites are also selected on this page.
+    fn alerts(
+        self,
+        offline: bool,
+        listing: bool,
+        calendar: CalendarPermissions,
+    ) -> NotificationChoices {
+        if !offline && !self.renew {
+            return NotificationChoices::NONE;
+        }
+        let saved = self.notifications;
+        NotificationChoices::from_checks(
+            listing && saved.inbox(),
+            calendar.details && saved.reminders(),
+            calendar.task_read && saved.tasks(),
+            calendar.details && saved.appointment_changes(),
+        )
+    }
+}
+
+fn connection_duration(offline: bool, renew: bool) -> String {
+    let checked = if renew { " checked" } else { "" };
     let terms = "Renewal ends after 30 days without a successful tool call. Each successful tool call restarts the 30-day period. Automatic token renewal alone never counts as activity.";
     if offline {
         format!(
@@ -125,8 +152,8 @@ fn connection_duration(offline: bool) -> String {
         format!(
             r#"<fieldset class="mail-choice calendar-choice">
 <legend>Connection length</legend>
-<div class="flag-choice"><label><input type="checkbox" name="renew" value="on" autocomplete="off" aria-describedby="renew-hint"> Keep this mailbox connected</label></div>
-<p id="renew-hint">Leave this unchecked to end access after 10 minutes. If you select it, the app can renew access while you’re away. {terms}</p>
+<div class="flag-choice"><label><input type="checkbox" name="renew" value="on" autocomplete="off" aria-describedby="renew-hint"{checked}> Keep this mailbox connected</label></div>
+<p id="renew-hint">For 10 minutes of access, leave this box and all notifications unchecked. Select it to let the app renew access while you’re away. {terms}</p>
 </fieldset>"#
         )
     }
@@ -524,10 +551,7 @@ fn calendar_review(
         );
     }
 
-    let selected = review
-        .calendars
-        .iter()
-        .find(|choice| choice.preselected || choice.selected != Default::default());
+    let selected = review.selected();
     let previous = selected.or_else(|| {
         review.calendars.iter().find(|c| {
             let history = c.previously_approved_deletion;
@@ -604,6 +628,15 @@ pub(super) fn render(
     issues: &CalendarIssues,
 ) -> Result<Reply, Failure> {
     let combined = review.mail.as_ref().and_then(|mail| mail.calendar.as_ref());
+    let connection = review
+        .mail
+        .as_ref()
+        .map(|mail| mail.connection)
+        .unwrap_or_default();
+    let selected = combined
+        .and_then(CalendarReview::selected)
+        .map(|choice| choice.selected)
+        .unwrap_or_default();
     let calendar = match combined {
         Some(combined) => calendar_review(combined, &review.calendar_setup, issues),
         None if review.calendar_setup.inspect => "<p>Calendar setup needs attention. Keep the calendar empty and check Sharing in SOGo before adding events.</p>".into(),
@@ -646,11 +679,17 @@ pub(super) fn render(
                     .iter()
                     .any(|calendar| calendar.ceiling.task_read)
             }),
+        connection.alerts(
+            review.scope == OFFLINE,
+            review.mail.as_ref().is_some_and(|mail| mail.inbox.list),
+            selected,
+        ),
     );
     ConsentPage {
         settings,
         mailbox: &settings.mailbox,
         offline: review.scope == OFFLINE,
+        renew: connection.renew,
         csrf: &review.csrf,
         state,
         cookie: &review.cookie,
@@ -728,6 +767,7 @@ pub(super) fn account(
     options: super::account::Options,
 ) -> Result<Reply, Failure> {
     let can_allow = grants.can_list() || grants.can_open_body() || options.can_check;
+    let connection = options.connection;
     let options = if !can_allow {
         "<p>The administrator has disabled inbox access. Contact them before connecting.</p>"
             .to_owned()
@@ -787,6 +827,7 @@ pub(super) fn account(
             review.offers_notifications && grants.can_list(),
             review.offers_notifications && options.calendar_details,
             review.offers_notifications && options.task_read,
+            connection.alerts(offline, options.list, options.selected_calendar),
         );
         format!(r#"{password}{check}{inbox}{extra}{notifications}"#)
     };
@@ -794,6 +835,7 @@ pub(super) fn account(
         settings,
         mailbox,
         offline,
+        renew: connection.renew,
         csrf: &review.csrf,
         state,
         cookie: &review.cookie,
@@ -806,6 +848,7 @@ struct ConsentPage<'a> {
     settings: &'a Settings,
     mailbox: &'a str,
     offline: bool,
+    renew: bool,
     csrf: &'a str,
     state: &'a str,
     cookie: &'a str,
@@ -818,7 +861,7 @@ impl ConsentPage<'_> {
         let client = text(&self.settings.client_id);
         let resource = text(&self.settings.resource);
         let duration = if can_allow {
-            connection_duration(self.offline)
+            connection_duration(self.offline, self.renew)
         } else {
             String::new()
         };

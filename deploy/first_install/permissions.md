@@ -48,6 +48,11 @@ one calendar on each connection and grant only the permissions needed there.
 Check the mailbox name and the connection duration on **Allow access**.
 After a successful connection, Ponsonby can suggest the same choices
 again, even after the access token expires. You still decide what to allow.
+Review the suggested notifications and connection length, then click
+**Allow access**. To turn off renewal, clear all notification choices and
+**Keep this mailbox connected** before approving. This changes the new
+connection. Existing connections retain their own approval.
+
 All mailboxes on a multi-mailbox installation use the same inbox controls.
 You can grant listing and opening message text independently. Clearing
 listing also requires turning off search and read status changes. Turn off
@@ -88,11 +93,12 @@ on **Allow access** for each mailbox.
 
 - If the app asks for `ponsonby.inbox.interactive` alone, leave **Keep this
   mailbox connected** unchecked for a single ten-minute connection. Select
-  it to let the app renew the same access while you’re away. This choice
-  starts unchecked on every review, including after a folder or calendar
-  check. Make your choice on the final review.
+  it to let the app renew the same access while you’re away. On reconnect,
+  Ponsonby preselects it if you chose optional renewal on the last
+  successful connection. Check the final review before approving.
 - If the app also asks for `offline_access`, **Allow access** includes
-  renewal. Choose **Deny** if you do not want that connection.
+  renewal. Choose **Deny** if you do not want that connection. Required
+  renewal alone leaves the box unchecked on a later interactive request.
 
 Renewal ends after **30 days without a successful tool call**. The first
 period starts when you approve. A successful MCP tool call, including one
@@ -183,10 +189,12 @@ Older builds may reject the updated encrypted consent records. Restore
 a consistent set for offline rollback. A stale backup can revive old grants
 and sessions. Review access before reconnecting clients.
 
-Older additional accounts have no saved suggestions. Select their choices
-on the first reconnect after upgrading. Ponsonby does not infer a preference
-from old sessions or the operator’s limits. If the encrypted record reaches
-its size limit, the credential and draft history take priority over suggestions.
+Some older account records lack saved choices. When a record identifies
+the exact earlier approval, Ponsonby can recover its notification and
+renewal choices from the matching session. If that evidence is missing,
+select the choices again. The operator’s limits alone cannot preselect them.
+If the encrypted record reaches its size limit, the credential and draft
+history take priority over suggestions.
 
 The operator’s inbox limits apply to all accounts. An image upgrade keeps
 these limits. Check `owner inbox-access --status` for `searchFields` and

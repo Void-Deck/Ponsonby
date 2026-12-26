@@ -4,7 +4,7 @@
 
 use super::{BrowserClient, Endpoint, Failure, Registration, Reply, page};
 use crate::{
-    authorization::consent::{CalendarIntent, Choices, TaskIntent},
+    authorization::consent::{Action, CalendarIntent, Submission, TaskIntent},
     http::calendar::setup::Setup,
     session_ledger::{
         LedgerUnavailable,
@@ -38,9 +38,13 @@ impl Endpoint {
         client: BrowserClient<'_>,
         send: &Sender<Reply>,
         proof: &BrowserProof<'_>,
-        edits: &Choices,
-        create: bool,
+        submission: &Submission,
     ) -> Result<Reply, Failure> {
+        let (edits, create) = match submission.action() {
+            Action::CreateCalendar(edits) => (edits, true),
+            Action::RecheckCalendar(edits) | Action::ResetCalendar(edits) => (edits, false),
+            _ => return Err(Failure::Invalid),
+        };
         if !self.calendar_picker || edits.tasks != TaskIntent::None {
             return Err(Failure::Invalid);
         }
@@ -155,10 +159,14 @@ impl Endpoint {
             .grants
             .with_current_record(|snapshot, drafts| {
                 let connection = reg.connection(self, client, &snapshot, drafts);
-                let review = connection
+                let mut review = connection
                     .refresh_calendar_review(&next, edits, &observed, setup)
                     .map_err(|_| Failure::Unavailable)?
                     .ok_or(Failure::Invalid)?;
+                if let Some(mail) = &mut review.mail {
+                    mail.connection.renew = submission.renew;
+                    mail.connection.notifications = submission.notifications;
+                }
                 page::render(
                     &self.config,
                     &connection.grants,

@@ -190,7 +190,13 @@ def review_scope(reader, scope, *, first):
     consent = ConsentText(callback_page)
     text = " ".join(" ".join(consent.parts).split()).casefold()
     require_renewal_disclosure(text)
-    if OFFLINE not in scope.split():
+    if OFFLINE in scope.split():
+        require(
+            not any(field.get("name") == "renew" and field.get("type") == "checkbox"
+                    for field in review.controls.fields),
+            "Required offline access exposed an optional renewal checkbox",
+        )
+    else:
         require(
             "keep this mailbox connected" in consent.renewal_labels(),
             "Interactive consent omitted the Keep this mailbox connected checkbox label",
@@ -304,6 +310,14 @@ def exercise(stage, work):
         renewable = require_renewable(authorize(reader, scope), "Renewable authorization")
         reader.check_tools(renewable.access, mc.LIST)
         renewed = rotate(reader, renewable)
+
+        review = review_scope(reader, INTERACTIVE, first=False)
+        controls = [field for field in review.controls.fields if field.get("name") == "renew"]
+        require(
+            len(controls) == 1 and controls[0].get("type") == "checkbox"
+            and "disabled" not in controls[0] and "checked" not in controls[0],
+            "Required offline access preselected optional renewal on an interactive-only review",
+        )
 
         replay_family = require_renewable(authorize(reader, scope), "Replay-control authorization")
         replay_successor = rotate(reader, replay_family)

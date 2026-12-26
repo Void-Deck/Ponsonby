@@ -20,9 +20,18 @@ both mailbox approval and a client subscription.
    appointment details and select **Notify me about appointment changes**.
    You can choose either, both or neither. Availability alone is insufficient.
    The reminder choice is independent.
-5. Approve access. Refresh event discovery for that connection. Look under
-   events, separate from tools. Old connections and remembered selections
-   cannot enable notifications. Repeat for each mailbox you want to use.
+5. Choose **Allow access**. Refresh event discovery for that connection.
+   Look under events, separate from tools. Repeat for each mailbox.
+
+On reconnect, Ponsonby can preselect the notifications you approved for
+that mailbox and app. Calendar and task alerts appear only after Ponsonby
+verifies the calendar. Use **Check folders and calendars** if prompted.
+Clear any choices you no longer want before approving. For a ten-minute
+connection, clear every alert and **Keep this mailbox connected**.
+
+Reviewing these choices grants no access. A new connection still needs
+approval and its own subscriptions. The lead time for reminders and
+conversation pairing belong to the subscriptions.
 
 Ask the assistant in the intended private conversation to subscribe. For example,
 

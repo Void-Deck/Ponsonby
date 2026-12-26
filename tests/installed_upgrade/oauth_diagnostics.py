@@ -142,15 +142,6 @@ def exchange_code(reader, review, choices, *, scope=None):
     return ra.token_request(reader, form)
 
 
-def interactive_renewal_review(reader, account):
-    with patch.object(mc, "SCOPE", ra.INTERACTIVE):
-        review = forms.open_review(reader, account)
-    renewal = review.controls.form.control("renew", "checkbox")
-    require(renewal.attrs.get("value") == "on", "consent renewal checkbox must submit on")
-    require(renewal.default() is None, "consent renewal checkbox must start unchecked")
-    return review
-
-
 def exchange_rendered_approval(reader, review, edits):
     query = forms.review_result(reader, review, "allow", edits)
     status, tokens = ra.token_request(reader, {
@@ -169,9 +160,9 @@ def expect_interactive_renewal(stage, work, root, reader):
     began_at = int(time())
     with watch(stage, root, output, "120") as process:
         for role, account in (("original", mc.HOLDER), ("account", mc.BOB)):
-            review = interactive_renewal_review(reader, account)
-            tokens = exchange_rendered_approval(reader, review, {"listing": True, "renew": True})
-            require(tokens.get("scope") == ra.INTERACTIVE, "renewable approval changed the interactive scope")
+            review = forms.open_interactive_review(reader, account)
+            forms.expect_renewal_choice(review, selected=False)
+            tokens = forms.exchange_interactive(reader, review, {"listing": True, "renew": True})
             session = ra.require_renewable(tokens, "interactive renewal approval")
 
             status, rotated = ra.request_refresh(reader, session.refresh)
@@ -180,8 +171,9 @@ def expect_interactive_renewal(stage, work, root, reader):
             successor = ra.require_renewable(rotated, "interactive renewal rotation")
             require(successor.refresh != session.refresh, "interactive refresh returned the spent token")
 
-            review = interactive_renewal_review(reader, account)
-            unchecked = exchange_rendered_approval(reader, review, {})
+            review = forms.open_interactive_review(reader, account)
+            forms.expect_renewal_choice(review, selected=True)
+            unchecked = forms.exchange_interactive(reader, review, {"renew": False})
             ra.require_access(unchecked, "unchecked interactive approval")
             require("refresh_token" not in unchecked, "unchecked approval issued a refresh token")
 
@@ -205,6 +197,9 @@ def expect_interactive_renewal(stage, work, root, reader):
         assert_events(finish_watch(process, output, "stopped"), expected, began_at)
     require(not os.path.lexists(root / "sessions" / WATCH_SOCKET),
             "interactive renewal observation left the OAuth watch socket")
+    for account in (mc.HOLDER, mc.BOB):
+        review = forms.open_interactive_review(reader, account)
+        forms.expect_renewal_choice(review, selected=False)
 
 
 def sign_in_twice(reader):

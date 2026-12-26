@@ -10,7 +10,9 @@ mod review;
 pub(in crate::session_ledger) use calendar::CalendarOption;
 pub(crate) use calendar::{CalendarEvidence, CalendarReview, StockOffer};
 pub(crate) use folders::FolderChoice;
-pub(super) use review::{BrowserMail, MailOffer, initial_record, revoke, withdraw_suggestions};
+pub(super) use review::{
+    BrowserMail, MailOffer, PreviousConnection, initial_record, revoke, withdraw_suggestions,
+};
 pub(crate) use review::{MailProbe, MailReview, VerifiedMail, inbox_search_choices};
 
 use crate::{inbox_grants::InboxReads, mail_read::valid_private_folder_path};
@@ -137,6 +139,12 @@ pub(super) struct SavedMail {
         skip_serializing_if = "Option::is_none"
     )]
     suggestions_withdrawn: Option<True>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    previous_connection: Option<Object<review::PreviousConnection>>,
 }
 
 /// A later approval may narrow an older session, but cannot expand it.

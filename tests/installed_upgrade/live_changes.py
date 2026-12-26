@@ -26,6 +26,7 @@ from live_change_peers import (
     ChangePeers, PRIVATE_LOCATION, PRIVATE_NOTE, PRIVATE_UID, appointment, collection_for, revise, unmanaged_task,
 )
 import live_events as live
+import live_reminders as reminders
 from live_reminders import acknowledge_release, request_release
 import mailbox_consent as mail
 from mailbox_peers import ALICE, BOB, HOLDER
@@ -72,10 +73,7 @@ def approve_unenrolled_holder(reader, listener):
 
 
 def require_unchecked(review, name):
-    matches = [field for field in review.controls.fields if field.get("name") == name
-               and field.get("type") == "checkbox" and "disabled" not in field]
-    require(len(matches) == 1 and matches[0].get("value", "on") == "on" and "checked" not in matches[0],
-            f"{name} was not rendered as a distinct unchecked opt-in")
+    live.require_checkbox(review, name, checked=False)
 
 
 def parameters(name, path):
@@ -134,6 +132,57 @@ def require_ineligible(client, listener, session, request, operation):
     trial.no_callback(listener, operation)
 
 
+def remembered_calendar_choice(review, title):
+    control = review.controls.form.control("calendarChoice", "select")
+    choice = control.default()
+    matches = [option for option in control.options if not option.disabled and option.value == choice]
+    require(len(matches) == 1 and matches[0].text.strip() == title,
+            "remembered notification choices did not select the verified calendar")
+    return choice
+
+
+def check_remembered_calendar_choices(reader, client, listener, bob):
+    initial = forms.open_review(reader, BOB)
+    require(not calendar.selectable(initial.controls), "initial review offered an unverified calendar")
+    for name in (TASK_OPT_IN, APPOINTMENT_OPT_IN, reminders.ACTION):
+        require(initial.controls.defaults_off(name),
+                f"unverified calendar preselected {name} before Check folders and calendars")
+
+    start = len(reader.peers.events)
+    rendered = forms.discover(reader, initial)
+    events = reader.peers.checked_events(start)
+    require(("dav-home", BOB.address) in events and all(address == BOB.address for _, address in events),
+            "Check folders and calendars did not use the additional mailbox's provider identity")
+    for name in (TASK_OPT_IN, APPOINTMENT_OPT_IN, reminders.ACTION, "renew"):
+        live.require_checkbox(rendered, name, checked=True)
+    require_unchecked(rendered, "calendarTaskDelete")
+    remembered_calendar_choice(rendered, "Ponsonby")
+    for name in ("calendarTaskRead", "calendarDetails"):
+        live.require_checkbox(rendered, name, checked=True)
+
+    start = len(reader.peers.events)
+    tokens = exchange_rendered_approval(reader, rendered, {TASK_OPT_IN: False})
+    events = reader.peers.checked_events(start)
+    require(("dav-choice", BOB.address) in events and all(address == BOB.address for _, address in events),
+            "allowing remembered notifications did not reverify the selected mailbox's calendar")
+    narrowed = require_renewable(tokens, "approval with the task alert cleared")
+    for session, can_delete in ((bob, True), (narrowed, False)):
+        tools = reader.rpc(session.access, "tools/list").get("tools")
+        require(isinstance(tools, list)
+                and any(tool.get("name") == "delete_task" for tool in tools) == can_delete,
+                "the previous permanent-deletion approval did not require a fresh checkbox selection")
+    require_discovery(client, narrowed, {APPOINTMENT})
+    reminders.require_discovery(client, narrowed, offered=True)
+    require_discovery(client, bob, {TASK, APPOINTMENT})
+    reminders.require_discovery(client, bob, offered=True)
+
+    prepared = forms.discover(reader, forms.open_review(reader, BOB))
+    require_unchecked(prepared, TASK_OPT_IN)
+    live.require_checkbox(prepared, APPOINTMENT_OPT_IN, checked=True)
+    live.require_checkbox(prepared, reminders.ACTION, checked=True)
+    trial.no_callback(listener, "calendar approval without a subscription")
+
+
 def approve_connections(reader, listener):
     approve_unenrolled_holder(reader, listener)
     alice_title = OWN_CALENDAR[ALICE.address][1]
@@ -181,17 +230,15 @@ def approve_connections(reader, listener):
     require_ineligible(task_client, listener, task_only, parameters(APPOINTMENT, "additional-appointment"),
                        "task grant used for appointment changes")
 
-    review = prepare(reader, BOB)
-    require_unchecked(review, TASK_OPT_IN)
+    review = forms.discover(reader, forms.open_review(reader, BOB))
+    live.require_checkbox(review, TASK_OPT_IN, checked=True)
     require_unchecked(review, APPOINTMENT_OPT_IN)
+    require_unchecked(review, reminders.ACTION)
     require(calendar.checkbox_offered(review.controls, "calendarLocation"),
             "the managed calendar did not offer approved location access")
-    bob = calendar.grant(reader, BOB, review, review.controls.choice_for("Ponsonby"),
-                         {**DETAILS, **TASK_WRITE, **RENEW, "calendarLocation": "on",
-                          TASK_OPT_IN: "on", APPOINTMENT_OPT_IN: "on"})
-    review = prepare(reader, BOB)
-    require_unchecked(review, TASK_OPT_IN)
-    require_unchecked(review, APPOINTMENT_OPT_IN)
+    bob = calendar.grant(reader, BOB, review, remembered_calendar_choice(review, "Ponsonby"),
+                         {**DETAILS, **TASK_WRITE, **RENEW, "calendarLocation": "on", "calendarTaskDelete": "on",
+                          TASK_OPT_IN: "on", APPOINTMENT_OPT_IN: "on", reminders.ACTION: "on"})
     require(all(isinstance(session.refresh, str) and session.refresh for session in (alice, bob)),
             "change consent did not produce a renewable connection")
 
@@ -203,6 +250,10 @@ def approve_connections(reader, listener):
     require_discovery(client, bob_old, set())
     require_discovery(client, alice, {APPOINTMENT})
     require_discovery(client, bob, {TASK, APPOINTMENT})
+    check_remembered_calendar_choices(reader, client, listener, bob)
+    alice_review = forms.discover(reader, forms.open_review(reader, ALICE))
+    live.require_checkbox(alice_review, APPOINTMENT_OPT_IN, checked=True)
+    require_unchecked(alice_review, reminders.ACTION)
     for session, request, operation in (
         (alice_old, alice_appointment, "first additional mailbox's previous renewable approval"),
         (bob_old, bob_task, "additional mailbox's previous renewable approval"),
@@ -211,7 +262,7 @@ def approve_connections(reader, listener):
         (bob, {**bob_task, "arguments": {"filter": "title"}}, "task change filter"),
     ):
         require_ineligible(client, listener, session, request, operation)
-    print("PASS independently unchecked consent, renewable read prerequisites, prior grants and event catalog",
+    print("PASS calendar alert defaults, independent edits, renewable read prerequisites and event catalog",
           flush=True)
     return client, alice, bob
 

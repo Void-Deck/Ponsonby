@@ -69,11 +69,11 @@ async fn journey_interactive_renewal_keeps_migrated_and_added_mailboxes_isolated
     LocalSet::new()
         .run_until(async {
             let mut fixture = migrated_multi_mailbox(|| Some(TIME.load(Ordering::SeqCst))).await;
-            let holder_review = interactive_review(&fixture, Mailbox::Enrolled, 120).await;
+            let holder_review = interactive_review(&fixture, Mailbox::Enrolled, 120, false).await;
             let holder_code = approve(&fixture, Mailbox::Enrolled, &holder_review, true).await;
             let holder = exchange_renewable(&fixture, &holder_review, &holder_code).await;
 
-            let duplicate = interactive_review(&fixture, Mailbox::Added, 124).await;
+            let duplicate = interactive_review(&fixture, Mailbox::Added, 124, false).await;
             let mut fields = Mailbox::Added.fields(&duplicate);
             fields.extend([("renew", "on"), ("renew", "on")]);
             let denied = with_optional_imap(
@@ -88,16 +88,15 @@ async fn journey_interactive_renewal_keeps_migrated_and_added_mailboxes_isolated
             .await;
             assert_no_code(&denied);
 
-            let bob_review = interactive_review(&fixture, Mailbox::Added, 121).await;
+            let bob_review = interactive_review(&fixture, Mailbox::Added, 121, false).await;
             let bob_code = approve(&fixture, Mailbox::Added, &bob_review, true).await;
             let bob = exchange_renewable(&fixture, &bob_review, &bob_code).await;
             assert_eq!(holder.subject, SUBJECT);
             assert_ne!(holder.subject, bob.subject);
             assert!(holder.refresh != bob.refresh, "distinct refresh families");
 
-            // A previous checked choice must not preselect a new approval while it is live.
             for (mailbox, proof) in [(Mailbox::Enrolled, 122), (Mailbox::Added, 123)] {
-                interactive_review(&fixture, mailbox, proof).await;
+                interactive_review(&fixture, mailbox, proof, true).await;
             }
 
             TIME.store(EPOCH + ACCESS_SECONDS - 1, Ordering::SeqCst);
@@ -117,6 +116,9 @@ async fn journey_interactive_renewal_keeps_migrated_and_added_mailboxes_isolated
             assert_challenge(&fixture, Some(&holder.bearer)).await;
             assert_challenge(&fixture, Some(&bob.bearer)).await;
             assert_wrong_signature_gets_ordinary_challenge(&fixture, &holder.bearer).await;
+            interactive_review(&fixture, Mailbox::Enrolled, 125, true).await;
+            interactive_review(&fixture, Mailbox::Added, 126, true).await;
+            assert_challenge(&fixture, None).await;
             for session in [&holder, &bob] {
                 let wider = receive(
                     issuer_request(
@@ -148,12 +150,15 @@ async fn journey_interactive_renewal_keeps_migrated_and_added_mailboxes_isolated
             assert_rejected(refresh(&fixture, &holder).await);
             assert_revoked(&fixture, &holder_renewed).await;
             assert_rejected(refresh(&fixture, &holder_renewed).await);
+            interactive_review(&fixture, Mailbox::Enrolled, 127, false).await;
+            interactive_review(&fixture, Mailbox::Added, 128, true).await;
             assert_body(&fixture, &bob_renewed, BOB, &bob_reference).await;
             let bob_latest = rotate(&fixture, &bob_renewed).await;
             assert_body(&fixture, &bob_latest, BOB, &bob_reference).await;
             revoke(&fixture, &bob_latest).await;
             assert_revoked(&fixture, &bob_latest).await;
             assert_rejected(refresh(&fixture, &bob_latest).await);
+            interactive_review(&fixture, Mailbox::Added, 129, false).await;
             fixture.assert_no_imap();
             fixture.stop().await;
         })
@@ -168,13 +173,13 @@ async fn journey_interactive_renewal_is_opt_in_and_idle_sessions_expire_from_con
     LocalSet::new()
         .run_until(async {
             let mut fixture = migrated_multi_mailbox(|| Some(TIME.load(Ordering::SeqCst))).await;
-            let holder_review = interactive_review(&fixture, Mailbox::Enrolled, 130).await;
+            let holder_review = interactive_review(&fixture, Mailbox::Enrolled, 130, false).await;
             let holder_code = approve(&fixture, Mailbox::Enrolled, &holder_review, true).await;
             TIME.store(EPOCH + EXCHANGE_DELAY, Ordering::SeqCst);
             let holder = exchange_renewable(&fixture, &holder_review, &holder_code).await;
 
             TIME.store(EPOCH + BOB_APPROVAL, Ordering::SeqCst);
-            let bob_review = interactive_review(&fixture, Mailbox::Added, 131).await;
+            let bob_review = interactive_review(&fixture, Mailbox::Added, 131, false).await;
             let bob_code = approve(&fixture, Mailbox::Added, &bob_review, true).await;
             TIME.store(EPOCH + BOB_APPROVAL + EXCHANGE_DELAY, Ordering::SeqCst);
             let bob = exchange_renewable(&fixture, &bob_review, &bob_code).await;
@@ -201,7 +206,7 @@ async fn journey_interactive_renewal_is_opt_in_and_idle_sessions_expire_from_con
                 (135, &["on", "on"][..]),
                 (136, &["on", "off"][..]),
             ] {
-                let review = interactive_review(&fixture, Mailbox::Enrolled, proof).await;
+                let review = interactive_review(&fixture, Mailbox::Enrolled, proof, true).await;
                 let mut fields = Mailbox::Enrolled.fields(&review);
                 fields.extend(values.iter().map(|value| ("renew", *value)));
                 assert_no_code(&post_review(fixture.issuer, &review.cookie, &fields).await);
@@ -213,7 +218,7 @@ async fn journey_interactive_renewal_is_opt_in_and_idle_sessions_expire_from_con
                 (Mailbox::Enrolled, 137, HOLDER_TOOLS),
                 (Mailbox::Added, 138, LISTING_AND_BODY),
             ] {
-                let review = interactive_review(&fixture, mailbox, proof).await;
+                let review = interactive_review(&fixture, mailbox, proof, true).await;
                 let code = approve(&fixture, mailbox, &review, false).await;
                 let reply = exchange(fixture.issuer, &code, &review.verifier).await;
                 let (bearer, _) = interactive_access(&reply);
@@ -223,10 +228,17 @@ async fn journey_interactive_renewal_is_opt_in_and_idle_sessions_expire_from_con
                 short_bearers.push(bearer);
             }
 
+            TIME.store(bob_deadline + ACCESS_SECONDS - 1, Ordering::SeqCst);
+            for (bearer, tools) in short_bearers.iter().zip([HOLDER_TOOLS, LISTING_AND_BODY]) {
+                let available = discover(fixture.mcp, bearer).await;
+                assert_eq!(tool_names(&available), tools);
+            }
             TIME.store(bob_deadline + ACCESS_SECONDS, Ordering::SeqCst);
             for bearer in &short_bearers {
                 assert_challenge(&fixture, Some(bearer)).await;
             }
+            interactive_review(&fixture, Mailbox::Enrolled, 139, false).await;
+            interactive_review(&fixture, Mailbox::Added, 140, false).await;
             fixture.assert_no_imap();
             fixture.stop().await;
         })
@@ -250,7 +262,12 @@ async fn migrated_multi_mailbox(clock: fn() -> Option<i64>) -> BrowserFixture {
     fixture
 }
 
-async fn interactive_review(fixture: &BrowserFixture, mailbox: Mailbox, proof: u8) -> Review {
+async fn interactive_review(
+    fixture: &BrowserFixture,
+    mailbox: Mailbox,
+    proof: u8,
+    expected_renewal: bool,
+) -> Review {
     let (review, document) =
         verified_profile_with_scope(fixture, proof, mailbox.account().mailbox, INTERACTIVE).await;
     let renewal = Selector::parse("[name=renew]").expect("renewal selector");
@@ -262,7 +279,11 @@ async fn interactive_review(fixture: &BrowserFixture, mailbox: Mailbox, proof: u
     assert_eq!(field.attr("type"), Some("checkbox"));
     assert_eq!(field.attr("value"), Some("on"));
     assert!(field.attr("disabled").is_none());
-    assert!(field.attr("checked").is_none());
+    assert_eq!(
+        field.attr("checked").is_some(),
+        expected_renewal,
+        "review must reflect the last successfully exchanged renewal choice for the mailbox",
+    );
     let label = Selector::parse("label").expect("label selector");
     assert!(
         document.select(&label).any(|label| {

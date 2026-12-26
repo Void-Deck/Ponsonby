@@ -63,8 +63,10 @@ impl Connection<'_> {
             let account = Account::by_mailbox(db, &keys, mailbox)?;
             let subject = account.as_ref().map(|account| account.subject.clone());
             let has_credential = subject.is_some();
-            let binding = self.suggestion_binding()?;
-            let suggestions = account.and_then(|account| account.take_suggestions(&binding));
+            let suggestions = match account {
+                Some(account) => self.account_review_suggestions(db, &keys, account, None)?,
+                None => None,
+            };
             let proof = BrowserProof {
                 state: login.state,
                 token: &cookie,
@@ -202,7 +204,7 @@ impl Connection<'_> {
                 prepared.password.is_none()
                     && account.credential.draft_history == checked.draft_history
             }) {
-                self.account_review_suggestions(db, &keys, account, &prepared.calendars)?
+                self.account_review_suggestions(db, &keys, account, Some(&prepared.calendars))?
             } else {
                 None
             };

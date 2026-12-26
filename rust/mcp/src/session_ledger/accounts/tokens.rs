@@ -6,7 +6,7 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Account, AccountAccess, AccountKeys, CalendarDeletionHistory, Permissions,
+    Account, AccountAccess, AccountKeys, PermissionSuggestions, Permissions,
     suggestions::ApprovalEvidence,
 };
 use crate::{
@@ -14,7 +14,6 @@ use crate::{
     session_ledger::{
         LedgerUnavailable, Membership, NotificationChoices, NotificationKind, Rotation,
         RotationOutcome, SessionLedger,
-        calendar_consent::CalendarPermissions,
         connection::{ApprovedCode, Connection, Issuance, Redemption, nonce},
         hash_fields, renewal, sha256_hex,
         storage::require_active_request,
@@ -307,29 +306,22 @@ impl RefreshRow {
 }
 
 impl Connection<'_> {
-    pub(super) fn prior_account_calendar_deletion(
+    pub(super) fn prior_account_approval(
         &self,
         db: &Transaction<'_>,
         keys: &AccountKeys,
         subject: &str,
         session_id: &str,
-        saved_permissions: CalendarPermissions,
-    ) -> Result<CalendarDeletionHistory, LedgerUnavailable> {
+    ) -> Result<Option<(String, Permissions)>, LedgerUnavailable> {
         let grant = self.ledger.account_grant(&self.grant(self.revision)?)?;
-        // Older suggestions authenticated the offer together with its exact
-        // exchange session. That session can supply the omitted delete flags
-        // if its approval still exists and matches the suggestion.
-        let calendar = AccountSession::load(db, session_id.to_owned())
+        let approval = AccountSession::load(db, session_id.to_owned())
             .ok()
             .filter(|session| session.subject == subject && session.grant == grant)
-            .and_then(|session| session.permissions(keys).ok())
-            .and_then(|approval| approval.calendar.selected)
-            .filter(|selected| selected.is_valid());
-        let history = calendar
-            .map(|selected| CalendarDeletionHistory::separate_from(selected.permissions))
-            .filter(|(permissions, _)| *permissions == saved_permissions)
-            .map_or_else(CalendarDeletionHistory::default, |(_, history)| history);
-        Ok(history)
+            .and_then(|session| {
+                let permissions = session.permissions(keys).ok()?;
+                Some((session.scope, permissions))
+            });
+        Ok(approval)
     }
 
     pub(super) fn issue_account_code(
@@ -448,9 +440,10 @@ impl Connection<'_> {
             } else {
                 None
             };
-            account.remember_suggestions(
-                db, &keys, self.suggestion_binding()?, &session.id, permissions, evidence,
+            let suggestions = PermissionSuggestions::new(
+                self.suggestion_binding()?, &session.id, session.scope, permissions, evidence,
             )?;
+            account.remember_suggestions(db, &keys, suggestions)?;
             Ok(Some(Issuance {
                 scope,
                 start: now,
