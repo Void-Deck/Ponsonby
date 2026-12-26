@@ -169,3 +169,20 @@ On Linux AMD64, run `python3 -I -B tests/check_setup_cli.py ./ponsonby-setup`
 for simulated Docker checks. Use `./ponsonby-setup --licenses` for notices.
 The [Compose checks](../tests/check_first_stack.py) exercise actual Docker
 when invoked with `--docker` and a local `--image` ID.
+
+## What the SSH rehearsal covers
+
+The [First installation job](../.github/workflows/verify.yml) runs the
+[SSH rehearsal](../tests/ssh_install/rehearse.py) on a disposable
+GitHub-hosted Linux machine. It separates the browser and installer on
+different virtual networks. The operator starts setup over SSH, then opens
+a second connection to reach the setup page. The job also exercises the
+agent commands with explicit addresses for a remote mail server.
+
+The test runs real Docker Compose services behind Traefik. Temporary HTTPS
+and IMAP servers stand in for Mailcow. A copy of the candidate image trusts
+the temporary test certificate authority. The original image and runner
+trust store stay unchanged. The job checks the installed services and HTTPS
+discovery. It cannot confirm your DNS, Mailcow account or assistant
+subscription. Follow the [connection steps](../deploy/first_install/README.md#connect-and-check)
+on your own installation.

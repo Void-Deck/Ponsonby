@@ -55,6 +55,37 @@ jobs:
           docker pull --platform linux/amd64 "$previous"
           candidate="$(docker image inspect --format '{{.Id}}' ponsonby:first-install)"
           python3 -I -B tests/check_migration.py --docker --previous "$previous" --candidate "$candidate"
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: setup/go.mod
+          cache: false
+      - name: Prepare the disposable SSH and browser clients
+        run: |
+          # Only the test's isolated, key-only SSH listener may start.
+          if ! test -x /usr/sbin/sshd; then
+            sudo systemctl mask --runtime ssh.socket ssh.service
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends openssh-server
+          fi
+          if ! test -d /run/sshd; then
+            sudo install -d -m 0755 /run/sshd
+          fi
+          command -v nc
+          google-chrome --version
+          chromedriver --version
+          go -C setup mod download
+          go -C setup mod verify
+      - name: Install through SSH with local and remote mail settings
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          TRAEFIK: traefik:v3.8.3@sha256:dcd30d229a11fabc2294845349b5a5b12b9d7a7a7fba5fde72c799394e1de56d
+          PEER_IMAGE: python:3.12.16-slim-bookworm@sha256:139b4d7d7a59d354cc889099e972f4b3e1652b71ee03209024e74c76660d8ac7
+        run: |
+          docker pull --platform linux/amd64 "$TRAEFIK"
+          docker pull --platform linux/amd64 "$PEER_IMAGE"
+          candidate="$(docker image inspect --format '{{.Id}}' ponsonby:first-install)"
+          python3 -I -B tests/ssh_install/rehearse.py \
+            --image "$candidate" --traefik "$TRAEFIK" --peer-image "$PEER_IMAGE"
 
   verify:
     name: Verify Rust

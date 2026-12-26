@@ -1,0 +1,298 @@
+"""Disposable networks and TLS peers for the real SSH installation rehearsal."""
+
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+import json
+import os
+import platform
+import re
+import subprocess
+import tempfile
+import time
+import uuid
+
+
+EDGE_IP = "192.0.0.10"
+DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
+TRUST_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
+IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
+CONTAINER_RESTRICTIONS = (
+    "--pull=never", "--read-only", "--cap-drop=ALL", "--log-driver=none",
+    "--security-opt=no-new-privileges",
+)
+
+
+@dataclass(frozen=True)
+class Fixture:
+    image: str
+    pid: int
+    edge: str
+    ca: Path
+    proxy_network: str
+    mail_network: str
+    event_network: str
+
+
+def _run(stage, *argv, timeout=20):
+    try:
+        result = subprocess.run(
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=timeout, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise RuntimeError(f"{stage} could not complete") from None
+    if result.returncode != 0:
+        raise RuntimeError(f"{stage} failed (exit {result.returncode})")
+    return result.stdout.decode("utf-8").strip()
+
+
+def _docker(stage, *argv):
+    return _run(stage, *DOCKER, *argv)
+
+
+def _make_certificates(directory):
+    ca = directory / "ca.pem"
+    ca_key = directory / "ca.key"
+    _run(
+        "fixture CA generation", "openssl", "req", "-x509", "-newkey", "rsa:2048",
+        "-nodes", "-sha256", "-days", "1", "-subj", "/CN=Ponsonby SSH rehearsal CA",
+        "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+        "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+        "-out", ca, "-keyout", ca_key,
+    )
+    ca_key.chmod(0o600)
+    for name, hosts in (
+        ("edge", ("mcp.example.org", "login.example.org")),
+        ("mail", ("mail.example.org",)),
+    ):
+        peer = directory / name
+        peer.mkdir(mode=0o700)
+        request = directory / f"{name}.csr"
+        extensions = directory / f"{name}.ext"
+        extensions.write_text(
+            "basicConstraints=critical,CA:FALSE\n"
+            "keyUsage=critical,digitalSignature,keyEncipherment\n"
+            "extendedKeyUsage=serverAuth\n"
+            f"subjectAltName={','.join(f'DNS:{host}' for host in hosts)}\n",
+            encoding="ascii",
+        )
+        _run(
+            f"fixture {name} key generation", "openssl", "req", "-new",
+            "-newkey", "rsa:2048", "-nodes", "-subj", f"/CN={hosts[0]}",
+            "-keyout", peer / "server.key", "-out", request,
+        )
+        (peer / "server.key").chmod(0o600)
+        _run(
+            f"fixture {name} certificate signing", "openssl", "x509", "-req",
+            "-in", request, "-CA", ca, "-CAkey", ca_key,
+            "-set_serial", f"0x{uuid.uuid4().hex}", "-days", "1", "-sha256",
+            "-extfile", extensions, "-out", peer / "server.pem",
+        )
+    ca_key.unlink()
+    return ca
+
+
+def _install_fixture_ca(directory, ca, image, name, label, tag):
+    _docker(
+        "fixture image container creation", "create", "--pull=never",
+        "--network=none", "--name", name, "--label", label, image,
+    )
+    trust = directory / "trust.crt"
+    _docker("fixture trust bundle read", "cp", "-L", f"{name}:{TRUST_BUNDLE}", trust)
+    trust.chmod(0o600)
+    with trust.open("ab") as bundle:
+        bundle.write(b"\n" + ca.read_bytes())
+    trust.chmod(0o444)
+    _docker("fixture trust bundle installation", "cp", trust, f"{name}:{TRUST_BUNDLE}")
+    derived = _docker(
+        "fixture image creation", "commit", "--pause=false", name, tag,
+    )
+    if not IMAGE_ID.fullmatch(derived):
+        raise RuntimeError("fixture image ID is invalid")
+    config_format = "{{json .Config}}"
+    source_config = json.loads(_docker(
+        "candidate image configuration", "image", "inspect", "--format", config_format, image,
+    ))
+    fixture_config = json.loads(_docker(
+        "fixture image configuration", "image", "inspect", "--format", config_format, derived,
+    ))
+    for key in ("Entrypoint", "Cmd", "User", "Env", "WorkingDir", "Healthcheck", "Volumes"):
+        if source_config.get(key) != fixture_config.get(key):
+            raise RuntimeError(f"fixture image changed candidate {key}")
+    return derived
+
+
+def _remove_containers(label):
+    containers = _docker(
+        "fixture container inventory", "container", "ls", "--all", "--quiet", "--no-trunc",
+        "--filter", f"label={label}",
+    ).splitlines()
+    if containers:
+        _docker("fixture container cleanup", "container", "rm", "--force", "--volumes", *containers)
+
+
+def _remove_image(label, tag):
+    image = _docker(
+        "fixture image inventory", "image", "ls", "--quiet",
+        "--filter", f"label={label}", "--filter", f"reference={tag}",
+    )
+    if image:
+        _docker("fixture image cleanup", "image", "rm", tag)
+
+
+def _remove_networks(label):
+    networks = _docker(
+        "fixture network inventory", "network", "ls", "--quiet", "--no-trunc",
+        "--filter", f"label={label}",
+    ).splitlines()
+    if networks:
+        _docker("fixture network cleanup", "network", "rm", *networks)
+
+
+def _remove_event_rule(program, chain, rule, bridge):
+    if (Path("/sys/class/net") / bridge).exists():
+        raise RuntimeError("fixture event bridge remains isolated after failed cleanup")
+    _run("fixture event firewall cleanup", "sudo", "-n", program, "-w", "5", "-D", chain, *rule)
+
+
+def _isolate_event_bridge(cleanup, bridge, label):
+    # IPv6 is disabled on the network. Drop link-local traffic as well.
+    for program, forward in (("iptables", "DOCKER-USER"), ("ip6tables", "FORWARD")):
+        for chain, direction in (("INPUT", "-i"), (forward, "-i"), (forward, "-o")):
+            rule = (direction, bridge, "-m", "comment", "--comment", label, "-j", "DROP")
+            _run(
+                "fixture event firewall installation", "sudo", "-n", program, "-w",
+                "5", "-I", chain, "1", *rule,
+            )
+            cleanup.callback(_remove_event_rule, program, chain, rule, bridge)
+
+
+def _container_pid(name):
+    pid = _docker("fixture container state", "inspect", "--format", "{{.State.Pid}}", name)
+    if not pid.isascii() or not pid.isdecimal() or int(pid) < 2:
+        raise RuntimeError("fixture container is not running")
+    return int(pid)
+
+
+def _wait_for_tls(stage, pid, address, hostname, ca):
+    deadline = time.monotonic() + 20
+    while True:
+        try:
+            _run(
+                stage, "sudo", "-n", "nsenter", "--target", str(pid), "--net",
+                "openssl", "s_client", "-brief", "-no_ign_eof", "-connect", address,
+                "-CAfile", ca, "-servername", hostname, "-verify_hostname", hostname,
+                "-verify_return_error", timeout=3,
+            )
+            return
+        except RuntimeError:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"{stage} did not become ready") from None
+            time.sleep(0.25)
+
+
+def _start_traefik(directory, image, name, label, proxy_network, user):
+    (directory / "tls.yml").write_text(
+        "tls:\n  certificates:\n    - certFile: /fixture/server.pem\n"
+        "      keyFile: /fixture/server.key\n",
+        encoding="ascii",
+    )
+    socket = Path("/var/run/docker.sock")
+    _docker(
+        "fixture Traefik startup", "run", "--detach", "--name", name, "--label", label,
+        *CONTAINER_RESTRICTIONS, "--cap-add=NET_BIND_SERVICE", "--user", user,
+        "--group-add", str(socket.stat().st_gid), "--network", proxy_network, "--ip", EDGE_IP,
+        "--mount", f"type=bind,source={socket},target=/var/run/docker.sock,readonly",
+        "--mount", f"type=bind,source={directory},target=/fixture,readonly",
+        image, "--entrypoints.websecure.address=:443", "--providers.docker=true",
+        "--providers.docker.exposedbydefault=false",
+        f"--providers.docker.network={proxy_network}",
+        "--providers.providersthrottleduration=0s",
+        "--providers.file.filename=/fixture/tls.yml", "--log.level=ERROR",
+    )
+
+
+def _start_mail_peers(directory, image, prefix, label, network, user, ca):
+    script = Path(__file__).resolve().with_name("mail_peer.py")
+    for service, alias, port in (
+        ("dovecot-mailcow", "imap.example.org", 993),
+        ("nginx-mailcow", "webmail.example.org", 443),
+    ):
+        name = f"{prefix}-{service}-1"
+        _docker(
+            f"fixture {service} startup", "run", "--detach", "--name", name, "--label", label,
+            *CONTAINER_RESTRICTIONS, "--cap-add=NET_BIND_SERVICE", "--user", user,
+            "--network", network, "--network-alias", service, "--network-alias", alias,
+            "--mount", f"type=bind,source={directory},target=/fixture,readonly",
+            "--mount", f"type=bind,source={script},target=/mail_peer.py,readonly",
+            "--entrypoint", "python3", image, "-I", "-B", "/mail_peer.py", str(port),
+        )
+        _wait_for_tls(
+            f"fixture {service} TLS", _container_pid(name), f"127.0.0.1:{port}",
+            "mail.example.org", ca,
+        )
+
+
+@contextmanager
+def environment(root: Path, image: str, traefik: str, peer_image: str):
+    if (
+        platform.system() != "Linux" or platform.machine() != "x86_64"
+        or os.environ.get("GITHUB_ACTIONS") != "true"
+        or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
+        or os.getuid() == 0
+    ):
+        raise RuntimeError("SSH installation fixture requires a GitHub-hosted Linux AMD64 runner")
+    if not IMAGE_ID.fullmatch(image):
+        raise RuntimeError("SSH installation fixture requires a local immutable candidate image ID")
+    for reference in (traefik, peer_image):
+        if not re.fullmatch(r"[^@]+@sha256:[0-9a-f]{64}", reference):
+            raise RuntimeError("SSH installation fixture requires digest-pinned peer images")
+
+    identifier = uuid.uuid4().hex
+    prefix = f"ponsonby-ssh-{identifier}"
+    label = f"io.void-deck.ponsonby.ssh-fixture={identifier}"
+    tag = f"ponsonby-ssh-fixture:{identifier}"
+    proxy_network = f"{prefix}-proxy"
+    mail_network = f"{prefix}-mail"
+    event_network = f"{prefix}-event"
+    event_bridge = f"ps-{identifier[:12]}"
+    user = f"{os.getuid()}:{os.getgid()}"
+
+    with tempfile.TemporaryDirectory(prefix="fixture-", dir=root.resolve()) as private:
+        directory = Path(private)
+        ca = _make_certificates(directory)
+        with ExitStack() as firewall, ExitStack() as docker:
+            docker.callback(_remove_networks, label)
+            docker.callback(_remove_image, label, tag)
+            docker.callback(_remove_containers, label)
+            _docker(
+                "fixture ingress bridge creation", "network", "create", "--driver", "bridge",
+                "--internal", "--ipv6=false", "--label", label,
+                "--subnet", "192.0.0.8/29", proxy_network,
+            )
+            _docker(
+                "fixture mail bridge creation", "network", "create", "--driver", "bridge",
+                "--internal", "--ipv6=false", "--label", label, mail_network,
+            )
+            _docker(
+                "fixture event bridge creation", "network", "create", "--driver", "bridge",
+                "--ipv6=false", "--label", label,
+                "--opt", f"com.docker.network.bridge.name={event_bridge}",
+                "--opt", "com.docker.network.bridge.enable_ip_masquerade=false", event_network,
+            )
+            _isolate_event_bridge(firewall, event_bridge, label)
+            fixture_image = _install_fixture_ca(directory, ca, image, f"{prefix}-trust", label, tag)
+            _start_traefik(directory / "edge", traefik, f"{prefix}-traefik", label, proxy_network, user)
+            # Keep the network namespace alive without mounting any files or sockets.
+            holder = f"{prefix}-holder"
+            _docker(
+                "fixture namespace holder startup", "run", "--detach", "--name", holder,
+                "--label", label, *CONTAINER_RESTRICTIONS, "--user", "65534:65534",
+                "--network", proxy_network, "--entrypoint", "/bin/sleep", peer_image, "infinity",
+            )
+            pid = _container_pid(holder)
+            for hostname in ("mcp.example.org", "login.example.org"):
+                _wait_for_tls("fixture ingress TLS", pid, f"{EDGE_IP}:443", hostname, ca)
+            _start_mail_peers(directory / "mail", peer_image, prefix, label, mail_network, user, ca)
+            yield Fixture(fixture_image, pid, EDGE_IP, ca, proxy_network, mail_network, event_network)

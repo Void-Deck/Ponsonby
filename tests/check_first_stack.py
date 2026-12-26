@@ -835,6 +835,52 @@ cat /var/lib/ponsonby/config/account-calendars.json
         self.assertEqual(self.running_services(), {})
         self.assertTrue(object_inspect("container", outsider)["State"]["Running"])
 
+    def test_activation_refuses_recreated_proxy_network(self):
+        unrelated_network = self.host.proxy_network
+        unrelated_id = object_inspect("network", unrelated_network)["Id"]
+        outsider = docker(
+            "container", "create", "--network", unrelated_id,
+            "--label", f"{TEST_LABEL}={self.host.project}", "--entrypoint", "/bin/sh",
+            self.host.image, "-c", "sleep 300",
+        ).decode().strip()
+        self.addCleanup(docker, "container", "rm", "--force", outsider)
+        docker("container", "start", outsider)
+
+        proxy_network = f"{self.host.project}-reviewed-proxy"
+        self.host = replace(self.host, proxy_network=proxy_network)
+        reviewed_cleanup = self.network_cleanup.enter_context(ExitStack())
+        reviewed_id = docker(
+            "network", "create", "--internal", "--label", f"{TEST_LABEL}={self.host.project}", proxy_network,
+        ).decode().strip()
+        reviewed_cleanup.callback(docker, "network", "rm", reviewed_id)
+        stack = Stack(self.host)
+        stack.prepare()
+        try:
+            mailcow = MailcowRegistration(client_id="upstream", client_secret="fictional-secret",
+                                          listing=True, body=True)
+            Registration.generate(self.host, mailcow).install(stack)
+            self.assertEqual(json.loads(self.compose("run", "--rm", "--no-deps", "owner", "doctor-local")),
+                             {"listEnabled": True, "plainTextBody": True})
+            self.assertEqual(set(self.running_services()), {"mail-link"})
+            self.assertFalse(object_inspect("network", reviewed_id)["Containers"])
+            docker("network", "rm", reviewed_id)
+            reviewed_cleanup.pop_all()
+            self.create_network(proxy_network, "--internal")
+            replacement_id = object_inspect("network", proxy_network)["Id"]
+            self.assertNotEqual(replacement_id, reviewed_id)
+
+            with self.assertRaises(SetupError):
+                stack.start()
+            self.assertLessEqual(set(self.running_services()), {"mail-link"})
+        finally:
+            stack.stop_link()
+
+        self.assertEqual(self.running_services(), {})
+        self.assertFalse(object_inspect("network", replacement_id)["Containers"])
+        unrelated = object_inspect("container", outsider)
+        self.assertTrue(unrelated["State"]["Running"])
+        self.assertEqual(unrelated["NetworkSettings"]["Networks"][unrelated_network]["NetworkID"], unrelated_id)
+
 
 if __name__ == "__main__":
     parser = ArgumentParser(add_help=False)
