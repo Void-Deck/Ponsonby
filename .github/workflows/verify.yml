@@ -61,12 +61,7 @@ jobs:
           cache: false
       - name: Prepare the disposable SSH and browser clients
         run: |
-          # Only the test's isolated, key-only SSH listener may start.
-          if ! test -x /usr/sbin/sshd; then
-            sudo systemctl mask --runtime ssh.socket ssh.service
-            sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends openssh-server
-          fi
+          test -x /usr/sbin/sshd
           if ! test -d /run/sshd; then
             sudo install -d -m 0755 /run/sshd
           fi

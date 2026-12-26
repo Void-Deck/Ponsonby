@@ -1,5 +1,6 @@
 """Disposable networks and TLS peers for the real SSH installation rehearsal."""
 
+from collections import Counter
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -8,9 +9,12 @@ import os
 import platform
 import re
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
+
+from mail_peer import PEER_EVENTS
 
 
 EDGE_IP = "192.0.0.10"
@@ -20,6 +24,10 @@ IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 CONTAINER_RESTRICTIONS = (
     "--pull=never", "--read-only", "--cap-drop=ALL", "--log-driver=none",
     "--security-opt=no-new-privileges",
+)
+MAIL_PEERS = (
+    ("dovecot-mailcow", "imap.example.org", 993),
+    ("nginx-mailcow", "webmail.example.org", 443),
 )
 
 
@@ -120,6 +128,14 @@ def _install_fixture_ca(directory, ca, image, name, label, tag):
     for key in ("Entrypoint", "Cmd", "User", "Env", "WorkingDir", "Healthcheck", "Volumes"):
         if source_config.get(key) != fixture_config.get(key):
             raise RuntimeError(f"fixture image changed candidate {key}")
+    readback = directory / "committed-trust.crt"
+    _docker(
+        "fixture trust readback container creation", "create", "--pull=never",
+        "--network=none", "--name", f"{name}-readback", "--label", label, derived,
+    )
+    _docker("fixture committed trust read", "cp", "-L", f"{name}-readback:{TRUST_BUNDLE}", readback)
+    if readback.read_bytes() != trust.read_bytes() or readback.stat().st_mode & 0o444 != 0o444:
+        raise RuntimeError("fixture committed trust bundle did not match")
     return derived
 
 
@@ -213,24 +229,52 @@ def _start_traefik(directory, image, name, label, proxy_network, user):
     )
 
 
-def _start_mail_peers(directory, image, prefix, label, network, user, ca):
+def _start_mail_peers(directory, image, prefix, label, network, user):
     script = Path(__file__).resolve().with_name("mail_peer.py")
-    for service, alias, port in (
-        ("dovecot-mailcow", "imap.example.org", 993),
-        ("nginx-mailcow", "webmail.example.org", 443),
-    ):
+    for service, alias, port in MAIL_PEERS:
         name = f"{prefix}-{service}-1"
         _docker(
             f"fixture {service} startup", "run", "--detach", "--name", name, "--label", label,
-            *CONTAINER_RESTRICTIONS, "--cap-add=NET_BIND_SERVICE", "--user", user,
+            "--pull=never", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+            "--log-driver=local", "--log-opt=max-size=1m", "--log-opt=max-file=1",
+            "--cap-add=NET_BIND_SERVICE", "--user", user,
             "--network", network, "--network-alias", service, "--network-alias", alias,
             "--mount", f"type=bind,source={directory},target=/fixture,readonly",
             "--mount", f"type=bind,source={script},target=/mail_peer.py,readonly",
             "--entrypoint", "python3", image, "-I", "-B", "/mail_peer.py", str(port),
         )
-        _wait_for_tls(
-            f"fixture {service} TLS", _container_pid(name), f"127.0.0.1:{port}",
-            "mail.example.org", ca,
+
+
+def _verify_mail_bridge(image, prefix, label, network, user, ca):
+    script = Path(__file__).resolve().with_name("mail_peer.py")
+    endpoints = [f"{hostname}:{port}" for service, alias, port in MAIL_PEERS for hostname in (service, alias)]
+    _docker(
+        "fixture mail alias TLS preflight", "run", "--rm", "--name", f"{prefix}-mail-probe",
+        "--label", label, *CONTAINER_RESTRICTIONS, "--user", user, "--network", network,
+        "--mount", f"type=bind,source={ca},target=/fixture-ca.pem,readonly",
+        "--mount", f"type=bind,source={script},target=/mail_peer.py,readonly",
+        "--entrypoint", "python3", image, "-I", "-B", "/mail_peer.py", "probe",
+        "/fixture-ca.pem", *endpoints,
+    )
+
+
+def _report_mail_peers(prefix, bridge_preflight_passed):
+    print(
+        f"fixture mail alias TLS preflight passed: {str(bridge_preflight_passed).lower()}",
+        file=sys.stderr,
+    )
+    for service, _, _ in MAIL_PEERS:
+        try:
+            counts = Counter(_docker(
+                "fixture peer event read", "logs", "--tail", "100", f"{prefix}-{service}-1",
+            ).splitlines())
+        except RuntimeError:
+            print(f"fixture {service} TLS events unavailable", file=sys.stderr)
+            continue
+        statuses = " ".join(f"{event}={counts[event]}" for event in PEER_EVENTS)
+        print(
+            f"fixture {service} TLS events in last 100 lines: {statuses}",
+            file=sys.stderr,
         )
 
 
@@ -294,5 +338,12 @@ def environment(root: Path, image: str, traefik: str, peer_image: str):
             pid = _container_pid(holder)
             for hostname in ("mcp.example.org", "login.example.org"):
                 _wait_for_tls("fixture ingress TLS", pid, f"{EDGE_IP}:443", hostname, ca)
-            _start_mail_peers(directory / "mail", peer_image, prefix, label, mail_network, user, ca)
-            yield Fixture(fixture_image, pid, EDGE_IP, ca, proxy_network, mail_network, event_network)
+            bridge_preflight_passed = False
+            try:
+                _start_mail_peers(directory / "mail", peer_image, prefix, label, mail_network, user)
+                _verify_mail_bridge(peer_image, prefix, label, mail_network, user, ca)
+                bridge_preflight_passed = True
+                yield Fixture(fixture_image, pid, EDGE_IP, ca, proxy_network, mail_network, event_network)
+            except BaseException:
+                _report_mail_peers(prefix, bridge_preflight_passed)
+                raise

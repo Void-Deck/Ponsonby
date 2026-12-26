@@ -29,6 +29,8 @@ ISSUER = "login.example.org"
 IMAGE_ID = re.compile(r"sha256:[a-f0-9]{64}")
 PROJECT = re.compile(r"[a-z0-9][a-z0-9_-]*")
 CODE = r"[A-Za-z0-9_-]{32}"
+CLIENT_TIMEOUT = 600
+CLEANUP_TIMEOUT = 150
 
 
 def disposable_runner():
@@ -42,7 +44,7 @@ def disposable_runner():
             "use the Ubuntu 24.04 rehearsal runner")
 
 
-def project_objects(project):
+def project_objects(project, *, timeout=30):
     require(PROJECT.fullmatch(project), "select a valid fixture project name")
     scope = f"label=com.docker.compose.project={project}"
     found = {}
@@ -51,7 +53,8 @@ def project_objects(project):
         ("volume", ["ls", "--quiet"]),
         ("network", ["ls", "--quiet", "--no-trunc"]),
     ):
-        output = run(["docker", kind, *args, "--filter", scope], "list project-owned Docker objects")
+        output = run(["docker", kind, *args, "--filter", scope],
+                     "list project-owned Docker objects", timeout=timeout)
         found[kind] = output.decode().splitlines()
     return found
 
@@ -61,18 +64,39 @@ def require_uninstalled(project, directory):
             "keep project and directory untouched before enrollment")
 
 
+def rehearsal_projects(root):
+    return (("ponsonby", root / "home" / "ponsonby"),
+            (f"ponsonby-{root.name.rsplit('-', 1)[-1].lower()}", root / "home" / "remote-install"))
+
+
+def remove_project(project):
+    for kind, names in project_objects(project, timeout=12).items():
+        if names:
+            flags = ["--force"] if kind == "container" else []
+            try:
+                run(["docker", kind, "rm", *flags, *names],
+                    "remove fixture project Docker objects", timeout=12)
+            except RehearsalError:
+                # Attempt remaining removals and verify what actually remains.
+                continue
+    require(not any(project_objects(project, timeout=12).values()), "confirm project cleanup")
+
+
 @contextmanager
-def empty_project(project, directory):
-    require_uninstalled(project, directory)
+def admitted_projects(root):
+    projects = rehearsal_projects(root)
+    for project, directory in projects:
+        require_uninstalled(project, directory)
     try:
         yield
     finally:
-        objects = project_objects(project)
-        for kind, names in objects.items():
-            if names:
-                flags = ["--force"] if kind == "container" else []
-                run(["docker", kind, "rm", *flags, *names], "remove fixture project Docker objects")
-        require(not any(project_objects(project).values()), "confirm project cleanup")
+        cleaned = True
+        for project, _ in projects:
+            try:
+                remove_project(project)
+            except RehearsalError:
+                cleaned = False
+        require(cleaned, "clear both rehearsal projects before releasing fixture networks")
 
 
 def check_installation(login, directory, project, image, with_events):
@@ -176,13 +200,13 @@ def assert_closed_listener(login):
 
 
 def exercise_guided(login, fixture, binary, root):
-    project = "ponsonby"
-    directory = login.home / project
+    (project, directory), _ = rehearsal_projects(root)
 
     def before_install():
         require_uninstalled(project, directory)
 
-    with empty_project(project, directory), terminal(login, binary) as session:
+    before_install()
+    with terminal(login, binary) as session:
         session.expect(r"(?s)Ponsonby name.*?>\s*$", "prompt for the Ponsonby name")
         session.answer(MCP)
         session.expect(r"(?s)Sign-in name.*?>\s*$", "prompt for the sign-in name")
@@ -231,42 +255,48 @@ def read_waiting(process):
     raise RehearsalError(stage)
 
 
+def stop_recorded_apply(pid_path, arguments):
+    if not pid_path.exists():
+        return
+    pid = int(pid_path.read_text())
+    require(pid > 1, "check recorded apply process identity")
+    try:
+        handle = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return
+    try:
+        process = Path("/proc") / str(pid)
+        expected = b"".join(os.fsencode(value) + b"\0" for value in arguments)
+        if (process.stat().st_uid == os.getuid()
+                and os.readlink(process / "exe") == str(arguments[0])
+                and (process / "cmdline").read_bytes() == expected):
+            signal.pidfd_send_signal(handle, signal.SIGTERM)
+            if not select.select([handle], [], [], 8)[0]:
+                signal.pidfd_send_signal(handle, signal.SIGKILL)
+                require(select.select([handle], [], [], 5)[0], "stop the abandoned apply process")
+    except (FileNotFoundError, ProcessLookupError):
+        pass
+    finally:
+        os.close(handle)
+
+
 @contextmanager
 def machine_apply(login, binary, settings, approved, code_path):
-    # A non-PTY SSH disconnect need not kill the remote command. Record its exact PID.
+    # An exited SSH client does not imply its non-PTY remote command exited.
     pid_path = code_path.with_name("apply.pid")
+    arguments = [binary, "apply", "--config", settings, "--approve", approved, "--code-file", code_path]
     launch = 'printf "%s\\n" "$$" > "$1"; shift; exec "$@"'
-    command = login.command("/bin/sh", "-eu", "-c", launch, "rehearsal-apply", pid_path,
-                            binary, "apply", "--config", settings, "--approve", approved,
-                            "--code-file", code_path)
+    command = login.command("/bin/sh", "-eu", "-c", launch, "rehearsal-apply", pid_path, *arguments)
     with running(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                  stderr=subprocess.DEVNULL) as process:
         try:
             yield process
         finally:
-            if process.poll() is None and pid_path.exists():
-                pid = int(pid_path.read_text().strip())
-                try:
-                    handle = os.pidfd_open(pid)
-                except ProcessLookupError:
-                    handle = None
-                if handle is not None:
-                    try:
-                        if os.readlink(f"/proc/{pid}/exe") == str(binary):
-                            signal.pidfd_send_signal(handle, signal.SIGTERM)
-                            if not select.select([handle], [], [], 8)[0]:
-                                signal.pidfd_send_signal(handle, signal.SIGKILL)
-                                require(select.select([handle], [], [], 5)[0],
-                                        "stop the abandoned apply process")
-                    except (FileNotFoundError, ProcessLookupError):
-                        pass
-                    finally:
-                        os.close(handle)
+            stop_recorded_apply(pid_path, arguments)
 
 
 def exercise_remote(login, fixture, binary, root):
-    project = f"ponsonby-{root.name.rsplit('-', 1)[-1].lower()}"
-    directory = login.home / "remote-install"
+    _, (project, directory) = rehearsal_projects(root)
     private = root / "private-code"
     private.mkdir(mode=0o700)
     code_path = private / "code"
@@ -274,55 +304,55 @@ def exercise_remote(login, fixture, binary, root):
     def before_install():
         require_uninstalled(project, directory)
 
-    with empty_project(project, directory):
-        inspected = json.loads(run(login.command(binary, "inspect"), "inspect Docker host over SSH"))
-        suggested = inspected["config"]
-        require(suggested["location"] == "local" and suggested["proxyNetwork"] == fixture.proxy_network
-                and suggested["mailNetwork"] == fixture.mail_network and not suggested.get("relayChecked"),
-                "inspect detects only justified local defaults")
-        require({fixture.proxy_network, fixture.mail_network, fixture.event_network}
-                <= set(inspected["networks"]), "inspect lists the three real fixture bridges")
-        config = {
-            "location": "remote", "directory": str(directory), "project": project,
-            "mcp": MCP, "issuer": ISSUER,
-            "imaps": "imap.example.org", "https": "webmail.example.org",
-            "proxyNetwork": fixture.proxy_network, "mailNetwork": fixture.mail_network,
-            "eventNetwork": fixture.event_network, "relayChecked": True, "eventsChecked": True,
-            "ssh": SSH_ALIAS,
-        }
-        settings = root / "remote-settings"
-        settings.write_text(json.dumps(config))
-        plan_command = login.command(binary, "plan", "--config", settings)
-        plan = json.loads(run(plan_command, "review explicit remote plan over SSH"))
-        approved = plan.get("approval", "")
-        require(plan.get("status") == "ready" and re.fullmatch(r"[a-f0-9]{64}", approved)
-                and all(plan["config"].get(key) == value for key, value in config.items()),
-                "bind approval to reviewed remote settings")
-        before_install()
-        require(not code_path.exists(), "keep code absent during review")
-        with machine_apply(login, binary, settings, approved, code_path) as process:
-            waiting, pending = read_waiting(process)
-            require(waiting["status"] == "waiting" and waiting["url"] == SETUP_URL,
-                    "await remote operator on the private setup URL")
-            attributes = code_path.lstat()
-            require(stat.S_ISREG(attributes.st_mode) and stat.S_IMODE(attributes.st_mode) == 0o600
-                    and attributes.st_uid == os.getuid(), "require an operator-only code file")
-            code = run(login.command("cat", code_path), "read code in separate operator session").decode().strip()
-            require(re.fullmatch(CODE, code) and code not in json.dumps(waiting),
-                    "keep one-time code out of the waiting receipt")
-            assert_private_listener(login, fixture)
-            with forward(login, waiting["forward"]) as connection:
-                wait_for_setup(connection)
-                enroll_http(code, before_install)
-            remaining, _ = process.communicate(timeout=45)
-            output = pending + remaining
-            require(process.returncode == 0 and len(output) <= OUTPUT_LIMIT and code.encode() not in output,
-                    "finish apply successfully without disclosing the code")
-            outcomes = [json.loads(line)["status"] for line in output.splitlines()]
-            require(outcomes == ["installed", "verified"], "report installation then public verification")
-        require(not code_path.exists(), "remove the operator code on exit")
-        assert_closed_listener(login)
-        check_installation(login, directory, project, fixture.image, with_events=True)
+    before_install()
+    inspected = json.loads(run(login.command(binary, "inspect"), "inspect Docker host over SSH"))
+    suggested = inspected["config"]
+    require(suggested["location"] == "local" and suggested["proxyNetwork"] == fixture.proxy_network
+            and suggested["mailNetwork"] == fixture.mail_network and not suggested.get("relayChecked"),
+            "inspect detects only justified local defaults")
+    require({fixture.proxy_network, fixture.mail_network, fixture.event_network}
+            <= set(inspected["networks"]), "inspect lists the three real fixture bridges")
+    config = {
+        "location": "remote", "directory": str(directory), "project": project,
+        "mcp": MCP, "issuer": ISSUER,
+        "imaps": "imap.example.org", "https": "webmail.example.org",
+        "proxyNetwork": fixture.proxy_network, "mailNetwork": fixture.mail_network,
+        "eventNetwork": fixture.event_network, "relayChecked": True, "eventsChecked": True,
+        "ssh": SSH_ALIAS,
+    }
+    settings = root / "remote-settings"
+    settings.write_text(json.dumps(config))
+    plan_command = login.command(binary, "plan", "--config", settings)
+    plan = json.loads(run(plan_command, "review explicit remote plan over SSH"))
+    approved = plan.get("approval", "")
+    require(plan.get("status") == "ready" and re.fullmatch(r"[a-f0-9]{64}", approved)
+            and all(plan["config"].get(key) == value for key, value in config.items()),
+            "bind approval to reviewed remote settings")
+    before_install()
+    require(not code_path.exists(), "keep code absent during review")
+    with machine_apply(login, binary, settings, approved, code_path) as process:
+        waiting, pending = read_waiting(process)
+        require(waiting["status"] == "waiting" and waiting["url"] == SETUP_URL,
+                "await remote operator on the private setup URL")
+        attributes = code_path.lstat()
+        require(stat.S_ISREG(attributes.st_mode) and stat.S_IMODE(attributes.st_mode) == 0o600
+                and attributes.st_uid == os.getuid(), "require an operator-only code file")
+        code = run(login.command("cat", code_path), "read code in separate operator session").decode().strip()
+        require(re.fullmatch(CODE, code) and code not in json.dumps(waiting),
+                "keep one-time code out of the waiting receipt")
+        assert_private_listener(login, fixture)
+        with forward(login, waiting["forward"]) as connection:
+            wait_for_setup(connection)
+            enroll_http(code, before_install)
+        remaining, _ = process.communicate(timeout=45)
+        output = pending + remaining
+        require(process.returncode == 0 and len(output) <= OUTPUT_LIMIT and code.encode() not in output,
+                "finish apply successfully without disclosing the code")
+        outcomes = [json.loads(line)["status"] for line in output.splitlines()]
+        require(outcomes == ["installed", "verified"], "report installation then public verification")
+    require(not code_path.exists(), "remove the operator code on exit")
+    assert_closed_listener(login)
+    check_installation(login, directory, project, fixture.image, with_events=True)
 
 
 def isolated():
@@ -336,11 +366,67 @@ def isolated():
     require(root.parent == Path("/tmp") and root.is_dir() and binary.parent == root
             and stat.S_IMODE(root.stat().st_mode) == 0o700
             and IMAGE_ID.fullmatch(fixture.image), "use a private fixture directory and immutable image")
-    with operator(root, fixture.pid, fixture.edge, Path(fixture.ca)) as login:
+    with operator(root, root / "ssh-holder-net", fixture.edge, Path(fixture.ca)) as login:
         exercise_guided(login, fixture, binary, root)
+        # The two cases use the same public names. Remove the first router before installing the second.
+        remove_project(rehearsal_projects(root)[0][0])
         print("Guided local installation passed over SSH with headless Chrome.", flush=True)
         exercise_remote(login, fixture, binary, root)
         print("Planned remote installation passed over SSH with event delivery enabled.", flush=True)
+
+
+def supervise_client():
+    disposable_runner()
+    require(os.getpid() == 1, "run the client supervisor as init of its private PID namespace")
+    payload = sys.stdin.buffer.readline(OUTPUT_LIMIT + 1)
+    require(payload.endswith(b"\n") and len(payload) <= OUTPUT_LIMIT, "read private client configuration")
+    command = [sys.executable, "-I", "-B", str(Path(__file__)), "--isolated"]
+    with subprocess.Popen(command, stdin=subprocess.PIPE) as client:
+        try:
+            client.stdin.write(payload)
+            client.stdin.close()
+            handle = os.pidfd_open(client.pid)
+            try:
+                ready, _, _ = select.select([sys.stdin, handle], [], [], CLIENT_TIMEOUT)
+            finally:
+                os.close(handle)
+            if handle in ready:
+                return client.wait()
+            require(not ready, "isolated client cancelled by its parent")
+            raise RehearsalError("isolated client reached its rehearsal deadline")
+        finally:
+            if client.poll() is None:
+                client.terminate()
+                try:
+                    client.wait(timeout=CLEANUP_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    client.kill()
+                    client.wait(timeout=10)
+                    raise RehearsalError("isolated client exceeded its cleanup deadline") from None
+
+
+def run_isolated_client(command, inputs):
+    # Keep the pipe open during the test. Parent cancellation or death closes it.
+    supervisor = subprocess.Popen(command, stdin=subprocess.PIPE, start_new_session=True)
+    try:
+        supervisor.stdin.write(json.dumps(inputs).encode() + b"\n")
+        supervisor.stdin.flush()
+        return supervisor.wait(timeout=CLIENT_TIMEOUT + CLEANUP_TIMEOUT + 25)
+    except subprocess.TimeoutExpired:
+        raise RehearsalError("wait for isolated client supervisor") from None
+    finally:
+        supervisor.stdin.close()
+        if supervisor.poll() is None:
+            try:
+                supervisor.wait(timeout=CLEANUP_TIMEOUT + 20)
+            except subprocess.TimeoutExpired:
+                supervisor.terminate()
+                try:
+                    supervisor.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    supervisor.kill()
+                    supervisor.wait(timeout=10)
+                    raise RehearsalError("isolated client supervisor did not stop") from None
 
 
 def main():
@@ -360,31 +446,45 @@ def main():
             run([sys.executable, "-I", "-B", "Scripts/build-setup", "--image", fixture.image,
                  "--output", str(binary)], "package installer from candidate image", timeout=300)
             input_values = {name: getattr(fixture, name) for name in
-                            ("image", "pid", "edge", "proxy_network", "mail_network", "event_network")}
+                            ("image", "edge", "proxy_network", "mail_network", "event_network")}
             input_values.update(root=str(root), binary=str(binary), ca=str(fixture.ca))
             clean_env = [
                 f"PATH={os.environ['PATH']}", f"HOME={root}", "TERM=xterm",
                 *[f"{key}={os.environ[key]}" for key in
                   ("GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "RUNNER_OS", "RUNNER_ARCH")],
             ]
+            # Preserve only the fixture network handle while replacing /proc with a private PID view.
+            isolate = (
+                'holder="$1"; network="$2"; shift 2; '
+                ': > "$network"; mount --bind "/proc/$holder/ns/net" "$network"; '
+                'exec unshare --net --pid --mount-proc --kill-child=SIGKILL "$@"'
+            )
             command = [
-                "sudo", "-n", "unshare", "--net",
+                "sudo", "-n", "unshare", "--mount", "--propagation", "private",
+                "/bin/sh", "-eu", "-c", isolate, "rehearsal-namespaces",
+                str(fixture.pid), str(root / "ssh-holder-net"),
                 "/bin/sh", "-eu", "-c", 'ip link set lo up && exec "$@"', "rehearsal-client",
                 "setpriv", "--reuid", str(os.getuid()), "--regid", str(os.getgid()), "--init-groups",
-                "env", "-i", *clean_env, sys.executable, "-I", "-B", str(Path(__file__)), "--isolated",
+                "env", "-i", *clean_env, sys.executable, "-I", "-B", str(Path(__file__)), "--supervise-client",
             ]
-            result = subprocess.run(command, input=json.dumps(input_values).encode(), timeout=600)
-            require(result.returncode == 0, "complete both isolated SSH installations")
+            with admitted_projects(root):
+                require(run_isolated_client(command, input_values) == 0, "complete both isolated SSH installations")
 
 
 def interrupted(_signal, _frame):
+    # A repeated cancellation must not interrupt the first one's cleanup.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     raise RehearsalError("rehearsal interrupted")
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGINT, interrupted)
     signal.signal(signal.SIGTERM, interrupted)
     try:
-        if sys.argv[1:] == ["--isolated"]:
+        if sys.argv[1:] == ["--supervise-client"]:
+            sys.exit(supervise_client())
+        elif sys.argv[1:] == ["--isolated"]:
             isolated()
         elif sys.argv[1:] == ["--verify-public"]:
             verify_public()

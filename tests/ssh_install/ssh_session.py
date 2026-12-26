@@ -68,7 +68,7 @@ class Operator:
         # Only the SSH facts and explicitly named fixture settings reach the installer.
         private_env = shlex.join([
             "env", "-i", f"HOME={self.home}", f"USER={pwd.getpwuid(os.getuid()).pw_name}",
-            f"SSL_CERT_FILE={self.ca}", "PATH=/usr/local/bin:/usr/bin:/bin",
+            f"SSL_CERT_FILE={self.ca}", "PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
             "TERM=xterm", "LANG=C.UTF-8", "NO_COLOR=1",
             *[f"{key}={os.environ[key]}" for key in
               ("GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "RUNNER_OS", "RUNNER_ARCH")],
@@ -83,7 +83,7 @@ class Operator:
 
 
 @contextmanager
-def operator(root, pid, edge, ca):
+def operator(root, network, edge, ca):
     require(os.getuid() != 0, "SSH operator must be nonroot")
     folder = root / "ssh"
     folder.mkdir(mode=0o700)
@@ -111,7 +111,7 @@ def operator(root, pid, edge, ca):
         "AllowTcpForwarding local\nPermitOpen 127.0.0.1:8766\n"
         "AllowAgentForwarding no\nX11Forwarding no\nPermitUserRC no\n"
     )
-    namespace = ["sudo", "-n", "nsenter", "-t", str(pid), "--net"]
+    namespace = ["sudo", "-n", "nsenter", f"--net={network}"]
     proxy = shlex.join([*namespace, "nc", "127.0.0.1", str(port)])
     client_config = folder / "ssh_config"
     client_config.write_text(

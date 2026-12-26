@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from html.parser import HTMLParser
 from http.client import HTTPConnection, HTTPException
 import json
+import re
 from pathlib import Path
 import secrets
 import socket
@@ -16,6 +17,7 @@ from ssh_session import RehearsalError, SETUP_URL, require, running
 FORM_ORIGIN = SETUP_URL.rstrip("/")
 OAUTH_CALLBACK = "https://chatgpt.com/connector_platform_oauth_redirect"
 ELEMENT_KEY = "element-6066-11e4-a52e-4f735466cecf"
+CONTROL_TYPES = {"text", "password", "url", "email", "checkbox", "radio", "hidden", "select-one"}
 
 
 class Form(HTMLParser):
@@ -23,29 +25,72 @@ class Form(HTMLParser):
         super().__init__()
         self.action = None
         self.fields = {}
+        self.text = []
+        self.hidden = []
         self.feed(body.decode("utf-8"))
 
     def handle_starttag(self, tag, attrs):
         attributes = dict(attrs)
+        if self.hidden:
+            if tag == self.hidden[-1]:
+                self.hidden.append(tag)
+            return
+        if tag in {"script", "style", "template"} or "hidden" in attributes:
+            if tag not in {"input", "img", "br", "hr", "link", "meta"}:
+                self.hidden.append(tag)
+            return
         if tag == "form" and attributes.get("method", "").lower() == "post":
             self.action = attributes.get("action")
         if tag == "input" and attributes.get("name"):
             self.fields[attributes["name"]] = attributes.get("value", "")
 
 
-class EnrollmentHTTP:
-    def __init__(self):
-        self.cookie = None
+    def handle_endtag(self, tag):
+        if self.hidden and self.hidden[-1] == tag:
+            self.hidden.pop()
 
-    def request(self, path, fields=None, *, origin=FORM_ORIGIN, host="127.0.0.1:8766",
-                send_cookie=True):
+    def handle_data(self, text):
+        if not self.hidden and text.strip():
+            self.text.append(text.strip())
+
+
+def confirm_healthy_services(text, *, with_events):
+    count = r"(?:five|5)" if with_events else r"(?:four|4)"
+    require(re.search(rf"\b{count}\s+services\s+are\s+healthy\b", text, re.I),
+            "display the installed healthy service count in the browser")
+    if with_events:
+        allow_access = re.search(r"\ballow access\b", text, re.I)
+        mailbox_approval = re.search(r"\bmailbox(?:es)?\b", text, re.I) and re.search(
+            r"\bapprov(?:al|e[ds]?|ing)\b", text, re.I)
+        require(re.search(r"\bsubscribe\b", text, re.I) and re.search(r"\bnotifications\b", text, re.I)
+                and (allow_access or mailbox_approval),
+                "remind the operator to approve and subscribe to mailbox notifications separately")
+
+
+def enrollment_failure(before, after):
+    feedback = " ".join(line for line in after if line.strip() not in before).casefold()
+    for pattern, stage in (
+        (r"\b(?:could not|failed to|unable to) (?:start|launch)\b|\b(?:startup|start-up) failed\b",
+         "start services after enrollment"),
+        (r"\b(?:provider|imaps|tls|certificate|handshake|resolve|dns)\b|mailcow.{0,30}connect",
+         "check Mailcow provider connectivity or trust"),
+        (r"\b(?:callback|redirect|client id|client secret|required field|validation|correct the)\b",
+         "validate enrollment fields"),
+        (r"\b(?:refus(?:ed|al)|forbidden|expired|denied|invalid token|invalid origin)\b",
+         "authorize enrollment submission"),
+    ):
+        if re.search(pattern, feedback):
+            return stage
+    return "receive enrollment confirmation without a recognized failure stage"
+
+
+class EnrollmentHTTP:
+    def request(self, path, fields=None, *, origin=FORM_ORIGIN, host="127.0.0.1:8766"):
         connection = HTTPConnection("127.0.0.1", 8766, timeout=150 if path == "/install" else 4)
         try:
             method = "GET" if fields is None else "POST"
             connection.putrequest(method, path, skip_host=True)
             connection.putheader("Host", host)
-            if self.cookie and send_cookie:
-                connection.putheader("Cookie", self.cookie)
             if fields is None:
                 connection.endheaders()
             else:
@@ -55,30 +100,18 @@ class EnrollmentHTTP:
                 connection.putheader("Content-Length", str(len(body)))
                 connection.endheaders(body)
             response = connection.getresponse()
-            cookie = response.getheader("Set-Cookie")
-            if cookie:
-                self.cookie = cookie.split(";", 1)[0]
-            return response.status, response.getheader("Location"), response.read(256 * 1024)
+            return response.status, response.read(256 * 1024)
         except (OSError, HTTPException):
             raise RehearsalError(f"exchange setup HTTP at {path}") from None
         finally:
             connection.close()
-
-    def navigate(self, response, stage):
-        status, location, body = response
-        if status == 303:
-            require(location == "/", stage)
-            status, _, body = self.request("/")
-        require(status == 200, stage)
-        return Form(body)
-
 
 def wait_for_setup(connection):
     deadline = monotonic() + 12
     while monotonic() < deadline:
         require(connection.poll() is None, "keep pinned SSH tunnel open")
         try:
-            status, _, body = EnrollmentHTTP().request("/")
+            status, body = EnrollmentHTTP().request("/")
         except RehearsalError:
             sleep(0.2)
             continue
@@ -102,32 +135,35 @@ def registration():
 def enroll_http(code, before_install):
     browser = EnrollmentHTTP()
     unlock = {"code": code}
-    status, _, body = browser.request("/unlock", unlock, origin="http://foreign.invalid")
+    status, body = browser.request("/unlock", unlock, origin="http://foreign.invalid")
     require(status < 500 and "token" not in Form(body).fields,
             "refuse unlock from a different origin")
-    status, _, body = browser.request("/unlock", unlock, host="foreign.invalid")
+    status, body = browser.request("/unlock", unlock, host="foreign.invalid")
     require(status < 500 and "token" not in Form(body).fields,
             "refuse unlock with a different host")
-    form = browser.navigate(browser.request("/unlock", unlock), "unlock once with the correct code")
+    status, body = browser.request("/unlock", unlock)
+    require(status == 200, "unlock once with the correct code")
+    form = Form(body)
     fields = registration() | {"saved": "on"}
     token = form.fields.get("token")
     require(form.action == "/install" and token and fields.keys() <= form.fields.keys(),
             "read protected registration fields and CSRF token")
-    status, _, body = browser.request("/unlock", unlock)
+    status, body = browser.request("/unlock", unlock)
     require(status < 500 and "token" not in Form(body).fields, "refuse to reuse the one-time code")
-    status, _, _ = browser.request("/install", fields | {"token": "wrong-token"})
+    status, _ = browser.request("/install", fields | {"token": "wrong-token"})
     require(status < 500, "handle an invalid CSRF token")
     before_install()
-    status, _, _ = browser.request("/install", fields | {"token": token},
+    status, _ = browser.request("/install", fields | {"token": token},
                                    origin="http://foreign.invalid")
     require(status < 500, "handle install from a different origin")
     before_install()
-    status, location, body = browser.request("/install", fields | {"token": token})
+    status, body = browser.request("/install", fields | {"token": token})
     require(code.encode() not in body and token.encode() not in body,
             "omit code and CSRF token after enrollment")
-    require(status in (200, 303), "accept the valid enrollment form")
-    if status == 303:
-        require(location == "/", "keep enrollment redirect on the loopback origin")
+    confirmation = Form(body)
+    if status != 200 or confirmation.action == "/install":
+        raise RehearsalError(enrollment_failure(set(form.text), confirmation.text))
+    confirm_healthy_services(" ".join(confirmation.text), with_events=True)
 
 
 class Chrome:
@@ -148,17 +184,20 @@ class Chrome:
         finally:
             connection.close()
 
-    def element(self, selector):
-        return self.call("POST", "/element", {"using": "css selector", "value": selector})[ELEMENT_KEY]
+    def element(self, selector, using="css selector"):
+        return self.call("POST", "/element", {"using": using, "value": selector})[ELEMENT_KEY]
 
     def fill(self, name, value):
         element = self.element(f'input[name="{name}"]')
         self.call("POST", f"/element/{element}/clear", {})
         self.call("POST", f"/element/{element}/value", {"text": value})
 
-    def click(self, selector, *, timeout=12):
-        element = self.element(selector)
+    def click(self, selector, *, using="css selector", timeout=12):
+        element = self.element(selector, using)
         self.call("POST", f"/element/{element}/click", {}, timeout=timeout)
+
+    def evaluate(self, script):
+        return self.call("POST", "/execute/sync", {"script": script, "args": []})
 
 
 @contextmanager
@@ -204,14 +243,42 @@ def enroll_chrome(profile: Path, code, before_install):
                 "keep unlocked enrollment on the loopback origin")
         for name, value in registration().items():
             browser.fill(name, value)
-        browser.click('input[name="saved"]')
+        saved = 'input[name="saved"]'
+        if not browser.evaluate("return document.querySelector('input[name=saved]').checked;"):
+            browser.click(saved)
+        require(browser.evaluate("return document.querySelector('input[name=saved]').checked;"),
+                "confirm the fictional assistant registration was saved")
         before_install()
-        browser.click('form[action="/install"] button[type="submit"], '
-                      'form[action="/install"] button:not([type]), '
-                      'form[action="/install"] input[type="submit"]', timeout=155)
+        control = ('//form[@action="/install"]//*['
+                   '(self::button and contains(normalize-space(.), "Verify and start")) or '
+                   '(self::input and @type="submit" and contains(@value, "Verify and start"))]')
+        browser.click(control, using="xpath", timeout=155)
         require(browser.call("GET", "/url").startswith(SETUP_URL),
                 "keep completed enrollment on the loopback origin")
-        completed = browser.call("POST", "/execute/sync", {"script":
-            "return document.querySelector('form[action=\"/install\"]') === null"
-            " && document.body.innerText.trim().length > 0;", "args": []})
-        require(completed, "replace the enrollment form with confirmation")
+        confirmation = browser.evaluate("""
+            const form = document.querySelector('form[action="/install"]');
+            const submitted = location.pathname === '/install';
+            const alerts = submitted ? Array.from(document.querySelectorAll(
+                '[role="alert"], [aria-live="assertive"], .error, .alert-error'))
+              .filter(node => node.getClientRects().length > 0)
+              .map(node => node.innerText) : [];
+            return {form: Boolean(form), submitted, alerts,
+              invalid: form && !submitted ? Array.from(form.elements).filter(
+                field => field.willValidate && !field.validity.valid).map(field => field.type) : [],
+              text: form ? '' : document.body.innerText};
+        """)
+        if confirmation["form"]:
+            if confirmation["submitted"]:
+                raise RehearsalError(enrollment_failure(set(), confirmation["alerts"]))
+            invalid = confirmation["invalid"]
+            if invalid:
+                counts = {kind: invalid.count(kind) for kind in CONTROL_TYPES if kind in invalid}
+                summary = ", ".join(f"{kind}={min(99, counts[kind])}" for kind in sorted(counts))
+                raise RehearsalError(f"browser validity rejected controls ({summary or 'other'})")
+            raise RehearsalError("submit the Verify and start browser form")
+        try:
+            confirm_healthy_services(confirmation["text"], with_events=False)
+        except RehearsalError:
+            if confirmation["alerts"]:
+                raise RehearsalError(enrollment_failure(set(), confirmation["alerts"])) from None
+            raise
