@@ -3,6 +3,7 @@
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
+from io import BytesIO
 from ipaddress import IPv4Address
 from pathlib import Path
 import json
@@ -12,6 +13,7 @@ import re
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import uuid
@@ -29,7 +31,9 @@ TRUST_PROBE = rf"""
 [ -r "$1" ] || exit 12
 size=$(stat -c %s -- "$1")
 [ "$size" -gt 0 ] && [ "$size" -le {TRUST_BUNDLE_LIMIT} ] && [ "$size" = "$2" ] || exit 13
-[ "$(stat -c '%u:%a' -- "$1")" = "0:444" ] || exit 14
+[ "$(stat -c %u -- "$1")" = 0 ] || exit 14
+[ "$(stat -c %a -- "$1")" = 444 ] || exit 18
+[ "$(stat -c %g -- "$1")" = 0 ] || exit 19
 [ "$(sha256sum < "$1")" = "$3  -" ] || exit 15
 set -- /sys/class/net/*
 [ "$#" = 1 ] && [ "$1" = /sys/class/net/lo ] || exit 16
@@ -65,12 +69,14 @@ class Fixture:
     proxy_network: str
     mail_network: str
     event_network: str
+    observations: Path
 
 
-def _run(stage, *argv, timeout=20):
+def _run(stage, *argv, timeout=20, input_bytes=None):
     try:
         result = subprocess.run(
-            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            argv, input=input_bytes, stdin=subprocess.DEVNULL if input_bytes is None else None,
+            stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, timeout=timeout, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -80,8 +86,8 @@ def _run(stage, *argv, timeout=20):
     return result.stdout.decode("utf-8").strip()
 
 
-def _docker(stage, *argv):
-    return _run(stage, *DOCKER, *argv)
+def _docker(stage, *argv, input_bytes=None):
+    return _run(stage, *DOCKER, *argv, input_bytes=input_bytes)
 
 
 def _make_certificates(directory):
@@ -126,6 +132,18 @@ def _make_certificates(directory):
     return ca
 
 
+def _trust_archive(contents: bytes) -> bytes:
+    member = tarfile.TarInfo(Path(TRUST_BUNDLE).name)
+    member.uid = 0
+    member.gid = 0
+    member.mode = 0o444
+    member.size = len(contents)
+    with BytesIO() as buffer:
+        with tarfile.open(fileobj=buffer, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+            archive.addfile(member, BytesIO(contents))
+        return buffer.getvalue()
+
+
 def _install_fixture_ca(directory, ca, image, name, label, tag):
     _docker(
         "fixture image container creation", "create", "--pull=never",
@@ -136,12 +154,12 @@ def _install_fixture_ca(directory, ca, image, name, label, tag):
     extra = b"\n" + ca.read_bytes()
     if not 0 < trust.stat().st_size <= TRUST_BUNDLE_LIMIT - len(extra):
         raise RuntimeError("candidate trust bundle is empty or too large")
-    trust.chmod(0o600)
-    with trust.open("ab") as bundle:
-        bundle.write(extra)
-    trust.chmod(0o444)
-    expected = trust.read_bytes()
-    _docker("fixture trust bundle installation", "cp", trust, f"{name}:{TRUST_BUNDLE}")
+    expected = trust.read_bytes() + extra
+    # Default archive extraction preserves the numeric IDs in the tar headers.
+    _docker(
+        "fixture trust bundle installation", "cp", "-", f"{name}:{Path(TRUST_BUNDLE).parent}/",
+        input_bytes=_trust_archive(expected),
+    )
     derived = _docker(
         "fixture image creation", "commit", "--pause=false", name, tag,
     )
@@ -316,7 +334,7 @@ def _read_mail_counts(observations, service):
     return dict(zip(PEER_EVENTS, PEER_COUNTS.unpack(encoded)))
 
 
-def _require_mail_handshakes(observations, expected):
+def require_mail_handshakes(observations: Path, expected: int) -> None:
     for service, _, _ in MAIL_PEERS:
         counts = _read_mail_counts(observations, service)
         if counts is None or counts["tls-handshake-ok"] != expected:
@@ -407,9 +425,11 @@ def environment(root: Path, image: str, traefik: str, peer_image: str):
                 _start_mail_peers(directory / "mail", observations, peer_image, prefix, label, mail_network, user)
                 _verify_mail_bridge(peer_image, prefix, label, mail_network, user, ca)
                 bridge_preflight_passed = True
-                _require_mail_handshakes(observations, expected=2)
-                yield Fixture(fixture_image, pid, EDGE_IP, ca, proxy_network, mail_network, event_network)
-                _require_mail_handshakes(observations, expected=4)
+                require_mail_handshakes(observations, expected=2)
+                yield Fixture(
+                    fixture_image, pid, EDGE_IP, ca, proxy_network, mail_network, event_network, observations,
+                )
+                require_mail_handshakes(observations, expected=4)
             except BaseException:
                 _report_mail_peers(observations, bridge_preflight_passed)
                 raise

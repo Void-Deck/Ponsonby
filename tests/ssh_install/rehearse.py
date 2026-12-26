@@ -359,6 +359,8 @@ def isolated():
     disposable_runner()
     require({name for _, name in socket.if_nameindex()} == {"lo"},
             "isolate the SSH client and browser from external interfaces")
+    from fixtures import require_mail_handshakes
+
     inputs = json.load(sys.stdin)
     root = Path(inputs.pop("root"))
     binary = Path(inputs.pop("binary"))
@@ -368,6 +370,7 @@ def isolated():
             and IMAGE_ID.fullmatch(fixture.image), "use a private fixture directory and immutable image")
     with operator(root, root / "ssh-holder-net", fixture.edge, Path(fixture.ca)) as login:
         exercise_guided(login, fixture, binary, root)
+        require_mail_handshakes(Path(fixture.observations), expected=3)
         # The two cases use the same public names. Remove the first router before installing the second.
         remove_project(rehearsal_projects(root)[0][0])
         print("Guided local installation passed over SSH with headless Chrome.", flush=True)
@@ -447,7 +450,8 @@ def main():
                  "--output", str(binary)], "package installer from candidate image", timeout=300)
             input_values = {name: getattr(fixture, name) for name in
                             ("image", "edge", "proxy_network", "mail_network", "event_network")}
-            input_values.update(root=str(root), binary=str(binary), ca=str(fixture.ca))
+            input_values.update(root=str(root), binary=str(binary), ca=str(fixture.ca),
+                                observations=str(fixture.observations))
             clean_env = [
                 f"PATH={os.environ['PATH']}", f"HOME={root}", "TERM=xterm",
                 *[f"{key}={os.environ[key]}" for key in

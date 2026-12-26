@@ -14,11 +14,12 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 from time import monotonic
 import unittest
+from unittest.mock import Mock
 from urllib.parse import urlencode, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
 
-from first_install.enrollment import RegistrationRefused
+from first_install.enrollment import CheckFailed, CheckStage, MailcowRegistration, Registration, RegistrationRefused
 from first_install.stack import Host, SetupError
 from first_install.wizard import open_wizard
 
@@ -101,6 +102,7 @@ class StackProbe:
         self.registrations = []
         self.calls = []
         self.failed_checks = 0
+        self.check_failures = []
         self.refuse_registration = False
         self.start_failure = None
 
@@ -122,6 +124,8 @@ class StackProbe:
         if self.refuse_registration:
             self.refuse_registration = False
             raise RegistrationRefused(f"{REGISTRATION_DIAGNOSTIC} containing {MAILCOW_CLIENT_SECRET}")
+        if self.check_failures:
+            raise self.check_failures.pop(0)
         if self.failed_checks:
             self.failed_checks -= 1
             raise SetupError(f"{PROVIDER_DIAGNOSTIC} containing {MAILCOW_CLIENT_SECRET}")
@@ -626,6 +630,49 @@ class BrowserContract(unittest.TestCase):
             self.assertEqual(provider.calls.count("start"), 1)
             self.assert_secrets_omitted(str(successful[1]) + successful[2], code, next_token)
 
+    def test_check_failures_report_each_stage_and_stop_after_three_attempts(self):
+        stage_feedback = {
+            CheckStage.FILES: r"(?i)\btemporary\b.*\bfiles\b",
+            CheckStage.PERMISSIONS: r"(?i)\binbox\b.*\bpermissions\b",
+            CheckStage.LOCAL: r"(?i)\blocal(?:\s+setup)?\s+settings\b",
+            CheckStage.PROVIDERS: r"(?i)(?=.*\bMailcow\b)(?=.*\bTLS\b)(?=.*\bnetwork\b)",
+            None: r"(?i)\bprivate\s+setup\s+container\b",
+        }
+        for stages in ((CheckStage.FILES, CheckStage.PERMISSIONS, CheckStage.LOCAL),
+                       (CheckStage.LOCAL, None, CheckStage.PROVIDERS)):
+            with self.subTest(stages=stages), self.wizard(lifetime=10) as (server, browser, code, provider, worker):
+                provider.check_failures = [
+                    CheckFailed(stage) if stage is not None else
+                    SetupError(f"{PROVIDER_DIAGNOSTIC} containing {MAILCOW_CLIENT_SECRET}")
+                    for stage in stages
+                ]
+                token, original_page = self.unlock(browser, code)
+                original_text = set(Page(original_page).text)
+                used_tokens = set()
+                for attempt, stage in enumerate(stages, start=1):
+                    with self.subTest(attempt=attempt):
+                        used_tokens.add(token)
+                        response = browser.request("POST", "/install", {**REGISTRATION_FIELDS, "token": token})
+                        self.assertEqual(response[0], 422 if attempt < 3 else 503)
+                        page = self.protected_page(response, code)
+                        self.assertNotIn(PROVIDER_DIAGNOSTIC, str(response[1]) + response[2])
+                        feedback = " ".join(text for text in page.text if text not in original_text)
+                        self.assertRegex(feedback, stage_feedback[stage])
+                        for other_stage, pattern in stage_feedback.items():
+                            if other_stage != stage:
+                                self.assertNotRegex(feedback, pattern)
+                        if attempt < 3:
+                            token = self.install_token(page)
+                            self.assertNotIn(token, used_tokens)
+                        else:
+                            self.assertEqual(page.fields("token"), [])
+                            self.assertRegex(feedback, r"(?i)\b(?:three|3)\b.{0,40}\b(?:attempts|checks)\b")
+                            self.assertNotRegex(feedback, r"(?i)\b(?:three|3)\s+(?:failed\s+)?(?:Mailcow|provider)\b")
+                worker.join(timeout=1)
+                self.assertFalse(worker.is_alive(), "Terminal check failure left the wizard accepting requests")
+                self.assertFalse(server.completed)
+                self.assertEqual(provider.calls, ["prepare", "check", "check", "check", "stop_link"])
+
     def test_expiry_after_provider_failure_stops_prepared_link_once(self):
         with self.wizard(lifetime=1.5) as (server, browser, code, provider, worker):
             provider.failed_checks = 1
@@ -659,6 +706,34 @@ class BrowserContract(unittest.TestCase):
                             "The originating terminal did not receive the safe startup diagnosis")
             self.assert_secrets_omitted(server.failure, code, token)
             self.assert_secrets_omitted(str(response[1]) + response[2], code, token)
+
+
+class RegistrationCheckContract(unittest.TestCase):
+    def test_provider_success_requires_exact_receipt(self):
+        with TemporaryDirectory() as directory:
+            host = Host(
+                directory=Path(directory) / "install", project="ponsonby", mcp=MCP, issuer=ISSUER,
+                mailcow=MAILCOW, proxy_network="example-proxy", mail_network="example-mail",
+                imaps="example-imaps", https="example-https", resolver="example-resolver",
+                entrypoint="example-entrypoint", image=LOCAL_IMAGE,
+            )
+            registration = Registration.generate(host, MailcowRegistration(
+                client_id="fictional-mailcow-client", client_secret=MAILCOW_CLIENT_SECRET,
+                listing=True, body=True,
+            ))
+            stack = Mock(spec=["run_private"])
+            receipt = b'{"status":"providers-verified"}\n'
+            stack.run_private.return_value = receipt
+            registration.check(stack)
+            stack.run_private.assert_called()
+            for output in (b"", receipt[:-1], receipt[:-5], receipt + receipt, receipt + b"extra\n",
+                           b"extra\n" + receipt, b'{"status":"local-verified"}\n'):
+                with self.subTest(output=output):
+                    stack.run_private.reset_mock()
+                    stack.run_private.return_value = output
+                    with self.assertRaises(SetupError):
+                        registration.check(stack)
+                    stack.run_private.assert_called()
 
 
 if __name__ == "__main__":

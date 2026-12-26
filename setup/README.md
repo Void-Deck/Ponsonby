@@ -182,7 +182,8 @@ agent commands with explicit addresses for a remote mail server.
 The test runs real Docker Compose services behind Traefik. Temporary HTTPS
 and IMAP servers stand in for Mailcow. A copy of the candidate image trusts
 the temporary test certificate authority. The original image and runner
-trust store stay unchanged. The job checks the installed services and HTTPS
-discovery. It cannot confirm your DNS, Mailcow account or assistant
-subscription. Follow the [connection steps](../deploy/first_install/README.md#connect-and-check)
+trust store stay unchanged. For each installation, the job checks both
+mail connections, the running services and HTTPS discovery. It cannot
+confirm your DNS, Mailcow account or assistant subscription.
+Follow the [connection steps](../deploy/first_install/README.md#connect-and-check)
 on your own installation.

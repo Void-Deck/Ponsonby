@@ -139,11 +139,11 @@ class _Wizard(HTTPServer):
             return 400, self.form("Ponsonby could not initialize this registration. "
                                   "Check the exact HTTPS callback, client settings and image version.")
         except SetupError as error:
-            self.checks -= 1
-            if not self.checks:
-                raise SetupError("Mailcow verification failed three times.") from None
             message = (_CHECK_MESSAGES[error.stage] if isinstance(error, CheckFailed) else
                        "Could not verify the private setup container. Check Docker and the installation network.")
+            self.checks -= 1
+            if not self.checks:
+                raise SetupError(f"Setup stopped after three attempts. {message}") from None
             return 422, self.form(message + " Enter the registration details again.")
         if time.monotonic() >= self.deadline:
             raise SetupError("Setup expired during verification.")
