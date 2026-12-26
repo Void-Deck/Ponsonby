@@ -33,35 +33,62 @@ pub(crate) fn registered(name: &str) -> bool {
             | "get_calendar_event"
             | "save_calendar_event"
             | "delete_calendar_event"
-    ) || ADDITIONS.contains(name)
+    ) || ADDITIONS
+        .iter()
+        .any(|(tool, description)| *tool == name && *description != "-")
 }
 
-static ADDITIONS: LazyLock<BTreeSet<&'static str>> = LazyLock::new(|| {
+type Addition = (&'static str, &'static str);
+
+static ADDITIONS: LazyLock<Vec<Addition>> = LazyLock::new(|| {
+    let mut seen = BTreeSet::new();
     include_str!("tool_additions.txt")
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| line.split_once('|'))
+        .map(|(name, summary)| (name.trim(), summary.trim()))
+        .filter(|(name, summary)| !name.is_empty() && !summary.is_empty() && seen.insert(*name))
         .collect()
 });
 
-pub(crate) fn additions() -> String {
-    ADDITIONS.iter().copied().collect::<Vec<_>>().join(", ")
-}
-
 // Only persistent session metadata carries the version. Keep the longest
 // marked notification grant within the ledger's 128 character limit.
-// Use the sorted set so reordering, formatting and duplicates do not matter.
-static MARKER: LazyLock<String> = LazyLock::new(|| {
-    if ADDITIONS.is_empty() {
+// Compare names independently of their order and explanatory copy.
+fn marker(entries: &[Addition]) -> String {
+    if entries.is_empty() {
         return String::new();
     }
-    let catalog = ADDITIONS.iter().copied().collect::<Vec<_>>().join("\n");
-    let version = digest(&SHA256, catalog.as_bytes());
+    let mut names = entries.iter().map(|item| item.0).collect::<Vec<_>>();
+    names.sort_unstable();
+    let version = digest(&SHA256, names.join("\n").as_bytes());
     format!(
         "tools-v1-{}:",
         BASE64_URL_SAFE_NO_PAD.encode(&version.as_ref()[..16])
     )
-});
+}
+
+static MARKER: LazyLock<String> = LazyLock::new(|| marker(&ADDITIONS));
+
+// This history is only a display hint. It never grants tool access.
+// If a previous set cannot be identified, show every active addition.
+pub(super) fn reviewed_count(scope: &str) -> usize {
+    if current(scope) {
+        return ADDITIONS.len();
+    }
+    (1..ADDITIONS.len())
+        .rev()
+        .find(|&n| scope.starts_with(&marker(&ADDITIONS[..n])))
+        .unwrap_or(0)
+}
+
+pub(crate) fn additions_since(reviewed: usize) -> impl Iterator<Item = Addition> {
+    ADDITIONS
+        .iter()
+        .skip(reviewed)
+        .copied()
+        .filter(|(_, summary)| *summary != "-")
+}
 
 pub(super) fn bind(value: &str) -> String {
     format!("{}{value}", MARKER.as_str())

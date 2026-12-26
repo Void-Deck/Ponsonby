@@ -74,6 +74,11 @@ def check_review(controls, text, *, body):
     has_change = re.search(rf"{tool_name}[^.!?]*{change}|{change}[^.!?]*{tool_name}", words)
     requests_review = re.search(r"\b(?:review|reconnect|sign in again)\b", words)
     require(has_change and requests_review, "Allow access did not explain the new tool and ask for review")
+    search_descriptions = re.findall(r"\bsearch(?:es|ing)? (?:for )?messages\b[^.!?]*", words)
+    folder_limit = r"\b(?:(?:approved|allowed|chosen|selected) folders?|folders? you (?:approve|allow|choose|select))\b"
+    field_limit = r"\b(?:(?:approved|allowed|chosen|selected) fields?|fields? you (?:approve|allow|choose|select))\b"
+    require(any(re.search(folder_limit, text) and re.search(field_limit, text) for text in search_descriptions),
+            "Allow access did not explain that search uses the mailbox holder's approved folders and fields")
     form = controls.form
     listing = form.control("listing", "checkbox")
     body_access = form.control("body", "checkbox")
@@ -246,8 +251,8 @@ def exercise(previous, candidate, work):
         print("PASS same-build restart and renewal preserved each reviewed tool set", flush=True)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_upgrade(exercise, *, description, label, scratch_prefix):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--previous", type=Path, required=True)
     parser.add_argument("--candidate", type=Path, required=True)
     default_scratch = Path("/private/tmp" if sys.platform == "darwin" else "/tmp")
@@ -261,15 +266,19 @@ def main():
     if not (options.scratch_root.is_absolute() and options.scratch_root.is_dir()):
         parser.error("pass an absolute, existing scratch root")
     try:
-        with TemporaryDirectory(prefix="ptr-", dir=options.scratch_root) as directory:
+        with TemporaryDirectory(prefix=scratch_prefix, dir=options.scratch_root) as directory:
             exercise(options.previous, options.candidate, Path(directory))
     except (CheckFailed, forms.JourneyFailure, RehearsalError) as failure:
-        print(f"Tool review upgrade failed: {failure}", file=sys.stderr)
+        print(f"{label} failed: {failure}", file=sys.stderr)
         return 1
     except (HTTPException, OSError, TimeoutExpired, ValueError) as failure:
-        print(f"Tool review upgrade could not complete ({type(failure).__name__})", file=sys.stderr)
+        print(f"{label} could not complete ({type(failure).__name__})", file=sys.stderr)
         return 1
     return 0
+
+
+def main():
+    return run_upgrade(exercise, description=__doc__, label="Tool review upgrade", scratch_prefix="ptr-")
 
 
 if __name__ == "__main__":

@@ -753,6 +753,7 @@ pub(super) fn render(
         mailbox: &settings.mailbox,
         offline: review.scope == OFFLINE,
         renew: connection.renew,
+        reviewed_tools: connection.reviewed_tools,
         csrf: &review.csrf,
         state,
         cookie: &review.cookie,
@@ -895,6 +896,7 @@ pub(super) fn account(
         mailbox,
         offline,
         renew: connection.renew,
+        reviewed_tools: connection.reviewed_tools,
         csrf: &review.csrf,
         state,
         cookie: &review.cookie,
@@ -904,6 +906,7 @@ pub(super) fn account(
 }
 
 struct ConsentPage<'a> {
+    reviewed_tools: usize,
     settings: &'a Settings,
     mailbox: &'a str,
     offline: bool,
@@ -919,13 +922,16 @@ impl ConsentPage<'_> {
         let mailbox = text(self.mailbox);
         let client = text(&self.settings.client_id);
         let resource = text(&self.settings.resource);
-        let added = crate::session_ledger::tool_review::additions();
-        let review_notice = if added.is_empty() {
+        let additions = crate::session_ledger::tool_review::additions_since(self.reviewed_tools)
+            .map(|(name, summary)| {
+                format!("<li>{} <code>{}</code></li>", text(summary), text(name))
+            })
+            .collect::<String>();
+        let review_notice = if additions.is_empty() {
             String::new()
         } else {
-            let names = text(&added);
             format!(
-                "<p>Review tools added since the original release, including <strong>{names}</strong>. Your choices below control access. After reconnecting, refresh the app’s tool list and set up subscriptions and pairing again.</p>"
+                "<h2>Review new tools</h2><ul>{additions}</ul><p>Your choices below control access. After reconnecting, refresh the app’s tool list and set up subscriptions and pairing again.</p>"
             )
         };
         let duration = if can_allow {

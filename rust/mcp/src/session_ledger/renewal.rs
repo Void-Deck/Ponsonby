@@ -53,6 +53,7 @@ impl Grant {
 /// A required offline scope was never a choice on the interactive form.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ConnectionChoices {
+    pub(crate) reviewed_tools: usize,
     pub(crate) renew: bool,
     pub(crate) notifications: NotificationChoices,
 }
@@ -60,6 +61,7 @@ pub(crate) struct ConnectionChoices {
 impl ConnectionChoices {
     pub(super) fn from_previous_scope(scope: &str) -> Self {
         Self {
+            reviewed_tools: tool_review::reviewed_count(scope),
             renew: rolling_scope(scope) == Some(crate::authorization::INTERACTIVE),
             notifications: notification_scope(scope)
                 .map_or(NotificationChoices::NONE, |(_, choices)| choices),

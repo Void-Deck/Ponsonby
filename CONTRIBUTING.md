@@ -45,9 +45,9 @@ under the project’s AGPL-3.0-only license.
 
 ## Adding an MCP tool
 
-Append each new tool name to
+Append one line per new tool in the form `tool_name | What this tool can do and which permission it uses.` to
 [`tool_additions.txt`](rust/mcp/src/session_ledger/tool_additions.txt).
-Keep the initial catalog fixed and leave retired names in the history.
+Keep the initial catalog fixed. Mark retired entries with a single `-` in place of the summary. Never remove or reuse a name.
 Discovery and dispatch both require registered names. A change to the
 set of additions requires a fresh approval on each connection. Documentation,
 tool ordering and temporary changes in availability leave the set unchanged.

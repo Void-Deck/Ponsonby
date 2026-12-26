@@ -94,8 +94,11 @@ jobs:
           scratch="$(mktemp -d)"
           trap 'rm -rf -- "$scratch"' EXIT
           cp -R Cargo.toml Cargo.lock rust-toolchain.toml mcp "$scratch/"
-          printf '\nsearch_messages\n' >> "$scratch/mcp/src/session_ledger/tool_additions.txt"
+          printf '\nsearch_messages | Search messages in approved folders using only the fields you allow.\n' >> "$scratch/mcp/src/session_ledger/tool_additions.txt"
           cargo build --manifest-path "$scratch/Cargo.toml" --target-dir "$scratch/target" --frozen --release --bin ponsonby-stage
           python3 -I -B ../tests/installed_upgrade/tool_review_upgrade.py \
+            --previous "$PWD/target/release/ponsonby-stage" \
+            --candidate "$scratch/target/release/ponsonby-stage" --scratch-root /tmp
+          python3 -I -B ../tests/installed_upgrade/tool_review_notifications.py \
             --previous "$PWD/target/release/ponsonby-stage" \
             --candidate "$scratch/target/release/ponsonby-stage" --scratch-root /tmp

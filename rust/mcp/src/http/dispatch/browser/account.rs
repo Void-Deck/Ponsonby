@@ -309,6 +309,7 @@ impl Endpoint {
                     if password.is_none() || review.password.is_none() {
                         let saved = self.suggested_connection(&updated, &connection.grants);
                         options.connection = ConnectionChoices {
+                            reviewed_tools: saved.reviewed_tools,
                             renew,
                             notifications: reviewed_notifications(
                                 updated.reviewed_alerts, saved.notifications,
