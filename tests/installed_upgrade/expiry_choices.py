@@ -3,6 +3,7 @@
 """Exercise consent and renewal after real 600-second access expiry."""
 
 import argparse
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import sys
@@ -64,22 +65,27 @@ def expect_expired_bearer(stage, work, root, reader, access):
     request_headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
                        "MCP-Protocol-Version": "2025-11-25"}
     body = b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
-    with diagnostics.watch(stage, root, output, "4") as process:
-        status, headers, _ = mail.request(reader.mcp, "POST", "/mcp", headers=request_headers, body=body)
-        require(status == 401, "anonymous MCP request did not return 401")
-        anonymous = mcp_challenge(headers)
-
-        status, headers, _ = mail.request(
-            reader.mcp, "POST", "/mcp", headers={**request_headers, "Authorization": "Bearer " + access}, body=body,
-        )
-        require(status == 401, "expired bearer did not return 401")
-        expired = mcp_challenge(headers)
-        require(expired.get("error") == "invalid_token", "expired bearer challenge omitted invalid_token")
-        require(expired.get("resource_metadata") == anonymous.get("resource_metadata"),
-                "expired bearer challenge changed the protected-resource metadata URL")
-
-        records = diagnostics.finish_watch(process, output, "timeout")
-        diagnostics.assert_events(records, [diagnostics.outcome("mcp", 401, "expired")], began_at)
+    with forms.phase('Close the private expiry watch'), ExitStack() as watch:
+        with forms.phase('Start the private expiry watch'):
+            process = watch.enter_context(diagnostics.watch(stage, root, output, "4"))
+        with forms.phase('Check the anonymous MCP challenge'):
+            status, headers, _ = mail.request(reader.mcp, "POST", "/mcp", headers=request_headers, body=body)
+            require(status == 401, "anonymous MCP request did not return 401")
+            anonymous = mcp_challenge(headers)
+        with forms.phase('Check the expired bearer MCP challenge'):
+            status, headers, _ = mail.request(
+                reader.mcp, "POST", "/mcp", headers={**request_headers, "Authorization": "Bearer " + access},
+                body=body,
+            )
+            require(status == 401, "expired bearer did not return 401")
+            expired = mcp_challenge(headers)
+            require(expired.get("error") == "invalid_token", "expired bearer challenge omitted invalid_token")
+            require(expired.get("resource_metadata") == anonymous.get("resource_metadata"),
+                    "expired bearer challenge changed the protected-resource metadata URL")
+        with forms.phase('Read the timed-out OAuth watch'):
+            records = diagnostics.finish_watch(process, output, "timeout")
+        with forms.phase('Verify the single expired-bearer watch event'):
+            diagnostics.assert_events(records, [diagnostics.outcome("mcp", 401, "expired")], began_at)
 
 
 def restored_holder_review(reader):
@@ -92,26 +98,28 @@ def restored_holder_review(reader):
 
 
 def exercise(stage, previous, work):
-    runtime, reader = mail.install_runtime(
-        work, stage, legacy=True, search=True, read_state=True, peer_type=forms.ReconnectSearchPeers,
-    )
+    with forms.phase('Prepare the disposable installed fixture'):
+        runtime, reader = mail.install_runtime(
+            work, stage, legacy=True, search=True, read_state=True, peer_type=forms.ReconnectSearchPeers,
+        )
     holder = mail.HOLDER
     additional = mail.ALICE
     other = mail.BOB
     prior_stage = previous if previous is not None else stage
 
-    with reader.peers.serve(runtime.relay):
-        with runtime.listening(prior_stage):
+    with forms.phase('Run the disposable mail peers'), reader.peers.serve(runtime.relay):
+        with forms.phase('Verify original holder subject search before activation'), runtime.listening(prior_stage):
             holder_access = authorize_interactive(reader, holder, mail.FIELD_SEARCH, first=False)
             reader.list_message(holder_access, holder)
             reader.search(Session(holder_access, None), holder, "subject", holder.subject)
 
-        require(
-            runtime.installed(stage, "enable-multi-mailbox") == {"status": "multi-mailbox-enabled"},
-            "The stopped legacy fixture did not enable additional mailboxes",
-        )
+        with forms.phase('Enable additional mailboxes on the stopped installation'):
+            require(
+                runtime.installed(stage, "enable-multi-mailbox") == {"status": "multi-mailbox-enabled"},
+                "The stopped legacy fixture did not enable additional mailboxes",
+            )
 
-        with runtime.listening(stage):
+        with forms.phase('Issue and verify both additional mailbox sessions'), runtime.listening(stage):
             additional_access = authorize_interactive(
                 reader, additional, {**BROAD_INBOX, "password": additional.password}, first=True
             )
@@ -127,45 +135,54 @@ def exercise(stage, previous, work):
         print(f"Two interactive sessions and one renewable session verified. Waiting {delay} seconds.", flush=True)
         sleep(delay)
 
-        with runtime.listening(stage):
+        with forms.phase('Run the reader after token expiry'), runtime.listening(stage):
             expect_expired_bearer(stage, work, runtime.install.data, reader, renewable.access)
-            forms.expect_renewal_choice(forms.open_interactive_review(reader, other), selected=True)
-            renewed = forms.refresh_interactive(reader, renewable)
-            reader.check_tools(renewed.access, mail.LIST)
-            reader.list_message(renewed.access, other)
-            reader.denied_call(renewed, "search_messages", SEARCH_CALL)
+            with forms.phase('Check the rendered renewal choice after expiry'):
+                forms.expect_renewal_choice(forms.open_interactive_review(reader, other), selected=True)
+            with forms.phase('Rotate the renewable credential after access expiry'):
+                renewed = forms.refresh_interactive(reader, renewable)
+            with forms.phase('Verify listing and search refusal on the renewed session'):
+                reader.check_tools(renewed.access, mail.LIST)
+                reader.list_message(renewed.access, other)
+                reader.denied_call(renewed, "search_messages", SEARCH_CALL)
 
             # A separate sign-in and exchange let the normal session lifecycle retire expired grants.
-            latest = reader.connect_mailbox(other, mail.LISTING)
-            reader.check_tools(latest.access, mail.LIST)
-            reader.rpc(holder_access, "tools/list", status=401)
-            reader.rpc(additional_access, "tools/list", status=401)
+            with forms.phase('Retire expired grants through a separate sign-in and exchange'):
+                latest = reader.connect_mailbox(other, mail.LISTING)
+                reader.check_tools(latest.access, mail.LIST)
+            with forms.phase('Reject the two expired nonrenewable bearers'):
+                reader.rpc(holder_access, "tools/list", status=401)
+                reader.rpc(additional_access, "tools/list", status=401)
 
-            additional_review = forms.open_interactive_review(reader, additional)
-            forms.expect_renewal_choice(additional_review, selected=False)
-            require(
-                selected(additional_review, INBOX_SELECT) == mail.FULL_SEARCH[INBOX_SELECT],
-                "The expired additional mailbox grant did not restore INBOX full search",
-            )
-            for name in INBOX_REVIEW_BOXES:
-                require(checked(additional_review, name), f"The expired grant did not restore {name}")
-            check_password_blank(additional_review)
+            with forms.phase('Verify the additional mailbox choices after expiry'):
+                additional_review = forms.open_interactive_review(reader, additional)
+                forms.expect_renewal_choice(additional_review, selected=False)
+                require(
+                    selected(additional_review, INBOX_SELECT) == mail.FULL_SEARCH[INBOX_SELECT],
+                    "The expired additional mailbox grant did not restore INBOX full search",
+                )
+                for name in INBOX_REVIEW_BOXES:
+                    require(checked(additional_review, name), f"The expired grant did not restore {name}")
+                check_password_blank(additional_review)
+                reader.rpc(additional_access, "tools/list", status=401)
 
-            reader.rpc(additional_access, "tools/list", status=401)
-
-            with forms.phase('Approve expired holder choices without exchanging the code'):
+            with forms.phase('Restore holder search choices after expiry'):
                 review = restored_holder_review(reader)
+            with forms.phase('Approve expired holder choices without exchanging the code'):
                 code_redirect = forms.review_result(reader, review, 'allow')
                 form_query(code_redirect, 'code')
                 reader.rpc(holder_access, 'tools/list', status=401)
 
-        with runtime.listening(stage), forms.phase('Reconnect after the reader restarts'):
-            review = restored_holder_review(reader)
-            tokens = forms.exchange_interactive(reader, review)
-            require('refresh_token' not in tokens, 'Reapproval changed the connection to renewable')
-            access = require_access(tokens, 'Approval after the reader restarted')
-            forms.expect_subject_search(reader, Session(access, None), holder, allowed=True)
-            reader.rpc(holder_access, 'tools/list', status=401)
+        with forms.phase('Run the reader after an unexchanged approval'), runtime.listening(stage):
+            with forms.phase('Restore holder search choices after restart'):
+                review = restored_holder_review(reader)
+            with forms.phase('Exchange a new nonrenewable approval after restart'):
+                tokens = forms.exchange_interactive(reader, review)
+                require('refresh_token' not in tokens, 'Reapproval changed the connection to renewable')
+                access = require_access(tokens, 'Approval after the reader restarted')
+            with forms.phase('Verify restored search and reject the old bearer'):
+                forms.expect_subject_search(reader, Session(access, None), holder, allowed=True)
+                reader.rpc(holder_access, 'tools/list', status=401)
 
 
 def main():
