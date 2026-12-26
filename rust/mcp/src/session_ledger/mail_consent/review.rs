@@ -246,11 +246,12 @@ pub(in crate::session_ledger) struct PendingMail {
 #[serde(deny_unknown_fields)]
 pub(in crate::session_ledger) struct PreviousConnection {
     pub(in crate::session_ledger) binding: String,
-    pub(in crate::session_ledger) scope: String,
+    pub(in crate::session_ledger) session: String,
+    // Withdrawal removes the hint but never falls back to an older grant.
+    pub(in crate::session_ledger) stored_scope: Option<String>,
 }
 
 pub(crate) struct MailReview {
-    pub(crate) connection: crate::session_ledger::ConnectionChoices,
     pub(crate) inbox: InboxReads,
     pub(in crate::session_ledger) offer: MailOffer,
     pub(crate) folders: Vec<MailFolder>,
@@ -491,7 +492,6 @@ impl BrowserMail {
             eligible.push("INBOX".to_owned());
         }
         Ok(MailReview {
-            connection: Default::default(),
             inbox: InboxReads::default(),
             unavailable_folders: self.folders.len() - folders.len(),
             folders,
@@ -1107,9 +1107,19 @@ pub(in crate::session_ledger) fn withdraw_suggestions(
     let Ok(Some(mut saved)) = super::read(db, mail_key) else {
         return Ok(());
     };
-    if saved.session.as_deref() == Some(session) && saved.suggestions_withdrawn.is_none() {
+    let withdraw_mail =
+        saved.session.as_deref() == Some(session) && saved.suggestions_withdrawn.is_none();
+    let withdraw_connection = saved
+        .previous_connection
+        .as_mut()
+        .filter(|Object(previous)| previous.session == session)
+        .and_then(|Object(previous)| previous.stored_scope.take())
+        .is_some();
+    if withdraw_mail {
         saved.suggestions_withdrawn = Some(True);
         saved.prior_calendar = None;
+    }
+    if withdraw_mail || withdraw_connection {
         saved.review_id = Some(nonce()?);
         save_record(db, mail_key, &saved)?;
     }

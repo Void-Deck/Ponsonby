@@ -163,10 +163,8 @@ impl Endpoint {
                     .refresh_calendar_review(&next, edits, &observed, setup)
                     .map_err(|_| Failure::Unavailable)?
                     .ok_or(Failure::Invalid)?;
-                if let Some(mail) = &mut review.mail {
-                    mail.connection.renew = submission.renew;
-                    mail.connection.notifications = submission.notifications;
-                }
+                review.connection.renew = submission.renew;
+                review.connection.notifications = submission.notifications;
                 page::render(
                     &self.config,
                     &connection.grants,

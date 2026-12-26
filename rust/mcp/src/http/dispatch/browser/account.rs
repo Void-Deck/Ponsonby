@@ -257,14 +257,14 @@ impl Endpoint {
                             });
                         extra = folders::render(mail, saved);
                     }
-                    let mut selected_calendar = CalendarPermissions::default();
+                    let saved_calendar = suggestions
+                        .and_then(|choices| choices.calendar.as_ref())
+                        .filter(|_| setup.is_some_and(|setup| setup.is_enabled()));
+                    let mut selected_calendar_permissions = CalendarPermissions::default();
                     if let Some(calendars) = &calendars {
-                        let saved = suggestions
-                            .and_then(|choices| choices.calendar.as_ref())
-                            .filter(|_| setup.is_some_and(|setup| setup.is_enabled()));
-                        let (controls, selected) = calendar::controls(calendars, saved);
+                        let (controls, selected) = calendar::controls(calendars, saved_calendar);
                         extra.push_str(&controls);
-                        selected_calendar = selected;
+                        selected_calendar_permissions = selected;
                     }
                     if extra.is_empty() {
                         extra.push_str("<p>No eligible private folders or calendars were found for this mailbox.</p>");
@@ -276,12 +276,19 @@ impl Endpoint {
                         review.calendars.iter().any(|calendar| calendar.ceiling.task_read)
                     });
                     let mut options = Options::prepared(&rights, extra, calendar_details, task_read);
-                    options.selected_calendar = selected_calendar;
+                    options.selected_calendar_permissions = selected_calendar_permissions;
                     if password.is_none() || review.password.is_none() {
-                        let saved = suggestions.map(|s| s.connection().notifications).unwrap_or_default();
+                        let saved = self.suggested_connection(&updated, &connection.grants);
+                        // The signed offer identifies the exact calendar and its ceiling.
+                        // A discovery without it could not collect an opt-out for it.
+                        let previously_offered = saved_calendar.is_some_and(|calendar| {
+                            prepared.is_some_and(|view| view.calendars.contains(&calendar.offer))
+                        });
                         options.connection = ConnectionChoices {
                             renew,
-                            notifications: reviewed_notifications(notifications, saved, prepared.is_some()),
+                            notifications: reviewed_notifications(
+                                notifications, saved.notifications, previously_offered,
+                            ),
                         };
                     }
                     super::page::account(
@@ -330,6 +337,26 @@ impl Endpoint {
             )),
             send,
         )
+    }
+
+    fn suggested_connection(
+        &self,
+        review: &AccountReview,
+        grants: &InboxGrants,
+    ) -> ConnectionChoices {
+        review
+            .suggestions
+            .as_ref()
+            .filter(|saved| saved.inbox(grants).is_some())
+            .filter(|saved| {
+                saved.mail.as_ref().is_none_or(|mail| {
+                    self.drafts()
+                        .and_then(|drafts| drafts.settings.account_policy())
+                        .is_some_and(|(_, revision)| revision == mail.policy)
+                })
+            })
+            .map(|saved| saved.connection())
+            .unwrap_or_default()
     }
 
     fn finish_account(
@@ -405,7 +432,7 @@ pub(super) struct Options {
     pub(super) prepared: bool,
     pub(super) extra: String,
     pub(super) connection: ConnectionChoices,
-    pub(super) selected_calendar: CalendarPermissions,
+    pub(super) selected_calendar_permissions: CalendarPermissions,
     pub(super) calendar_details: bool,
     pub(super) task_read: bool,
     pub(super) list: bool,
@@ -439,14 +466,7 @@ impl Options {
             return options;
         };
         if let Some(inbox) = saved.inbox(grants) {
-            if saved.mail.as_ref().is_none_or(|mail| {
-                endpoint
-                    .drafts()
-                    .and_then(|drafts| drafts.settings.account_policy())
-                    .is_some_and(|(_, revision)| revision == mail.policy)
-            }) {
-                options.connection = saved.connection();
-            }
+            options.connection = endpoint.suggested_connection(review, grants);
             options.list = inbox.list;
             options.body = inbox.body;
             options.read_state = inbox.read_state;
@@ -476,18 +496,18 @@ impl Options {
     }
 }
 
-// Inbox and duration were already visible. Only the first calendar
-// review adds saved alerts. Keep any later unchecking on recheck.
+// Inbox and duration were already visible. Restore calendar alerts the
+// first time the exact saved calendar is available for review.
 fn reviewed_notifications(
     submitted: NotificationChoices,
     saved: NotificationChoices,
-    rechecking: bool,
+    previously_offered: bool,
 ) -> NotificationChoices {
     NotificationChoices::from_checks(
         submitted.inbox(),
-        saved.reminders() && (!rechecking || submitted.reminders()),
-        saved.tasks() && (!rechecking || submitted.tasks()),
-        saved.appointment_changes() && (!rechecking || submitted.appointment_changes()),
+        saved.reminders() && (!previously_offered || submitted.reminders()),
+        saved.tasks() && (!previously_offered || submitted.tasks()),
+        saved.appointment_changes() && (!previously_offered || submitted.appointment_changes()),
     )
 }
 

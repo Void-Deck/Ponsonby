@@ -474,6 +474,46 @@ def after_restart(reader, bob_original):
         expect_renewal_choice(open_interactive_review(reader, mail.ALICE), selected=False)
 
 
+def single_mailbox_reconnect(stage, work):
+    runtime, reader = mail.install_runtime(work, stage, legacy=True)
+    holder = mail.HOLDER
+    inbox_alert = 'notifyInbox'
+    with reader.peers.serve(runtime.relay):
+        with runtime.listening(stage):
+            review = open_interactive_review(reader, holder)
+            expect_renewal_choice(review, selected=False)
+            form = review.controls.form
+            offered = {
+                control.name for control in form.controls
+                if control.kind == 'checkbox' and not control.disabled
+            }
+            edits = {'renew': True}
+            if 'listing' in offered:
+                edits['listing'] = True
+            if 'body' in offered:
+                edits['body'] = False
+            if inbox_alert in offered:
+                require(form.control(inbox_alert, 'checkbox').default() is None,
+                        'first single-mailbox approval suggested inbox alerts')
+                edits[inbox_alert] = True
+            session = approve_interactive_renewal(reader, review, edits)
+            reader.list_message(session.access, holder)
+
+        with runtime.listening(stage):
+            review = open_interactive_review(reader, holder)
+            expect_renewal_choice(review, selected=True)
+            if inbox_alert in offered:
+                require(review.controls.form.control(inbox_alert, 'checkbox').default() == 'on',
+                        'single-mailbox reconnect did not suggest approved inbox alerts')
+
+            reader.revoke(session)
+            review = open_interactive_review(reader, holder)
+            expect_renewal_choice(review, selected=False)
+            if inbox_alert in offered:
+                require(review.controls.form.control(inbox_alert, 'checkbox').default() is None,
+                        'single-mailbox reconnect suggested inbox alerts after revocation')
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument('--candidate', required=True, type=Path)
@@ -496,10 +536,13 @@ def main():
                         bob_session = seed_connections(reader)
                     with runtime.listening(stage):
                         after_restart(reader, bob_session)
+        with phase('reconnect the original holder before multi-mailbox activation'):
+            with TemporaryDirectory(prefix='pcs-', dir=scratch) as directory:
+                single_mailbox_reconnect(stage, Path(directory))
     except JourneyFailure as error:
         print(f'Reconnect consent journey failed: {error}', file=sys.stderr)
         return 1
-    print('Reconnect consent journey passed for two synthetic mailboxes')
+    print('Reconnect consent journeys passed for single- and multi-mailbox installations')
     return 0
 
 

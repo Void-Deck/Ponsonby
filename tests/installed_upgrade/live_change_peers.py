@@ -4,7 +4,7 @@
 from dataclasses import replace
 
 from account_calendar_peers import (
-    CALDAV, DAV, OWN_CALENDAR, CalendarMember, CalendarWriterPeers, home, row,
+    CALDAV, DAV, OWN_CALENDAR, CalendarMember, CalendarWriterPeers, home, home_row, row,
 )
 from mailbox_peers import BOB
 from protocol import require
@@ -49,8 +49,16 @@ class ChangePeers(CalendarWriterPeers):
     def __init__(self, context):
         super().__init__(context)
         self.incomplete_reports = set()
+        self.withheld_calendars = set()
 
     def respond(self, tls, method, path, headers, query, address):
+        if (address in self.withheld_calendars and method == "PROPFIND"
+                and path == home(address) and headers.get("depth") == "1"):
+            self.require_metadata(query)
+            self.events.append(("dav-calendar-omitted", address))
+            self.multistatus(tls, (home_row(address),))
+            return
+
         ordinary = address in OWN_CALENDAR and address != BOB.address and path == collection_for(address)
         managed = address == BOB.address and self.private and path == self.created
         depth = headers.get("depth")

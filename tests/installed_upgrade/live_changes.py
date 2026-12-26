@@ -29,6 +29,7 @@ import live_events as live
 import live_reminders as reminders
 from live_reminders import acknowledge_release, request_release
 import mailbox_consent as mail
+from mailbox_folders import ALICE_PROJECT, FolderPeers
 from mailbox_peers import ALICE, BOB, HOLDER
 from oauth_diagnostics import exchange_rendered_approval
 import protocol
@@ -139,6 +140,38 @@ def remembered_calendar_choice(review, title):
     require(len(matches) == 1 and matches[0].text.strip() == title,
             "remembered notification choices did not select the verified calendar")
     return choice
+
+
+def check_calendar_return_during_review(reader, account):
+    initial = forms.open_review(reader, account)
+    live.require_checkbox(initial, "renew", checked=True)
+
+    start = len(reader.peers.events)
+    with patch.object(reader.peers, "withheld_calendars", {account.address}):
+        unavailable = forms.discover(reader, initial)
+    events = reader.peers.checked_events(start)
+    require(("dav-calendar-omitted", account.address) in events
+            and all(address == account.address for _, address in events),
+            "the first discovery did not verify the mailbox with the previous calendar omitted")
+    require(not calendar.selectable(unavailable.controls) and unavailable.controls.defaults_off(APPOINTMENT_OPT_IN),
+            "the missing calendar was still offered with remembered alerts")
+
+    start = len(reader.peers.events)
+    restored = forms.discover(reader, unavailable)
+    events = reader.peers.checked_events(start)
+    require(("dav-home", account.address) in events and all(address == account.address for _, address in events),
+            "the next discovery did not verify the same mailbox with its calendar restored")
+    title = OWN_CALENDAR[account.address][1]
+    remembered_calendar_choice(restored, title)
+    for name in ("renew", "calendarDetails", APPOINTMENT_OPT_IN):
+        live.require_checkbox(restored, name, checked=True)
+
+    edited = forms.discover(reader, restored, {APPOINTMENT_OPT_IN: False})
+    remembered_calendar_choice(edited, title)
+    live.require_checkbox(edited, "renew", checked=True)
+    live.require_checkbox(edited, "calendarDetails", checked=True)
+    require_unchecked(edited, APPOINTMENT_OPT_IN)
+    require_unchecked(edited, reminders.ACTION)
 
 
 def check_remembered_calendar_choices(reader, client, listener, bob):
@@ -254,6 +287,7 @@ def approve_connections(reader, listener):
     alice_review = forms.discover(reader, forms.open_review(reader, ALICE))
     live.require_checkbox(alice_review, APPOINTMENT_OPT_IN, checked=True)
     require_unchecked(alice_review, reminders.ACTION)
+    check_calendar_return_during_review(reader, ALICE)
     for session, request, operation in (
         (alice_old, alice_appointment, "first additional mailbox's previous renewable approval"),
         (bob_old, bob_task, "additional mailbox's previous renewable approval"),
@@ -579,6 +613,60 @@ def exercise(stage, work):
                 print("PASS pending cancellation, OAuth withdrawal and independent surviving appointment feed", flush=True)
 
 
+class PrivateMailCalendarPeers(ChangePeers, FolderPeers):
+    """Offer the same synthetic mailbox a private IMAP folder and a private calendar."""
+
+
+def check_private_mail_policy_change(stage, work):
+    runtime, reader = mail.install_runtime(
+        work, stage, legacy=True, private_mail=True, peer_type=PrivateMailCalendarPeers,
+    )
+    activation = runtime.installed(stage, "enable-multi-mailbox")
+    require(activation.get("status") == "multi-mailbox-enabled", "could not activate the fictional mailbox")
+    calendar.configure(runtime, calendar.PROFILE)
+    policy = runtime.install.data / "config" / "account-mail-policy.json"
+    title = OWN_CALENDAR[ALICE.address][1]
+    directory = work / "notify"
+    with (reader.peers.serve(runtime.relay), live.notify_peer(directory),
+          patch.dict(os.environ, {trial.TRIAL_ENV: str(directory)}), patch.object(mail, "SCOPE", INTERACTIVE)):
+        with runtime.listening(stage):
+            initial = forms.open_review(reader, ALICE, first=True)
+            prepared = forms.discover(reader, initial, {"password": ALICE.password, "renew": True})
+            control = prepared.controls.form.control("calendarChoice", "select")
+            choice = [option.value for option in control.options if not option.disabled and option.text.strip() == title]
+            require(len(choice) == 1, "first approval did not offer the expected private calendar")
+            edits = {"listing": True, "renew": True, forms.PRIVATE_FOLDER: "read", "calendarChoice": choice[0],
+                     "calendarDetails": True, APPOINTMENT_OPT_IN: True, reminders.ACTION: True}
+            tokens = exchange_rendered_approval(reader, prepared, edits)
+            earlier = require_renewable(tokens, "approval of both the private folder and calendar alerts")
+            reader.private_reference(earlier, ALICE_PROJECT)
+            client = trial.TrialClient(reader, earlier, earlier)
+            require_discovery(client, earlier, {APPOINTMENT})
+            reminders.require_discovery(client, earlier, offered=True)
+
+            before = forms.discover(reader, forms.open_review(reader, ALICE))
+            remembered_calendar_choice(before, title)
+            require(before.controls.form.control(forms.PRIVATE_FOLDER, "select").default() == "read",
+                    "first reconnect did not remember the combined private approval")
+            live.require_checkbox(before, APPOINTMENT_OPT_IN, checked=True)
+            live.require_checkbox(before, reminders.ACTION, checked=True)
+
+        policy.unlink()
+
+        with runtime.listening(stage):
+            initial = forms.open_review(reader, ALICE)
+            prepared = forms.discover(reader, initial, {"renew": True})
+            live.require_checkbox(prepared, "renew", checked=True)
+            require(not prepared.controls.offers(forms.PRIVATE_FOLDER, "read"),
+                    "discovery still offered a folder removed from the private-mail policy")
+            control = prepared.controls.form.control("calendarChoice", "select")
+            require(any(not option.disabled and option.text.strip() == title for option in control.options),
+                    "private-mail policy removal also hid the otherwise eligible calendar")
+            require_unchecked(prepared, APPOINTMENT_OPT_IN)
+            require_unchecked(prepared, reminders.ACTION)
+    print("PASS removed private-mail policy invalidated remembered calendar notifications", flush=True)
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", required=True)
@@ -591,8 +679,11 @@ def main():
         parser.error("--scratch-root must be an existing canonical absolute directory")
     os.umask(0o077)
     try:
+        stage = mail.binary_path(options.candidate)
         with TemporaryDirectory(prefix="pnchg-", dir=scratch) as work:
-            exercise(mail.binary_path(options.candidate), Path(work))
+            exercise(stage, Path(work))
+        with TemporaryDirectory(prefix="pnchg-", dir=scratch) as work:
+            check_private_mail_policy_change(stage, Path(work))
     except RehearsalError as failure:
         print(f"Installed calendar changes failed: {failure}", file=sys.stderr)
         return 1

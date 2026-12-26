@@ -64,6 +64,7 @@ pub(crate) struct Review {
     pub remaining: i64,
     pub scope: &'static str,
     pub offers_notifications: bool,
+    pub connection: super::ConnectionChoices,
     pub mail: Option<MailReview>,
     pub draft: Option<DraftOffer>,
     pub draft_declined: bool,
@@ -432,16 +433,18 @@ impl Connection<'_> {
         mail: &BrowserMail,
     ) -> Result<super::ConnectionChoices, LedgerUnavailable> {
         let revision = self.revision;
+        if let Some(previous) = &mail.previous_connection {
+            let binding = self.suggestion_binding()?;
+            return Ok(previous
+                .stored_scope
+                .as_deref()
+                .filter(|_| previous.binding == binding)
+                .map(super::ConnectionChoices::from_previous_scope)
+                .unwrap_or_default());
+        }
         let Some(session) = mail.suggestion_session(revision) else {
             return Ok(Default::default());
         };
-        if let Some(previous) = &mail.previous_connection {
-            return Ok(if previous.binding == self.suggestion_binding()? {
-                super::ConnectionChoices::from_previous_scope(&previous.scope)
-            } else {
-                Default::default()
-            });
-        }
         // Before display history was saved, only the exact session identified
         // by the enrolled mail record can supply the missing preferences.
         let prior: Option<(String, String)> = db
@@ -550,6 +553,7 @@ impl Connection<'_> {
                     }
                     _ => None,
                 };
+                let mut connection = super::ConnectionChoices::default();
                 let mail = match ledger {
                     MailLedger::Legacy if self.requires_calendar_review => return Ok(None),
                     MailLedger::Legacy => None,
@@ -561,6 +565,7 @@ impl Connection<'_> {
                         }
                         self.retire_stale_pending(db, now, &mut mail)?;
                         self.retire_replaced_draft_pending(db, &mut mail)?;
+                        connection = self.holder_connection_choices(db, &mail)?;
                         if !self.ledger.is_migrated()
                             && !self.requires_calendar_review
                             && self.draft_permissions().is_none()
@@ -578,7 +583,6 @@ impl Connection<'_> {
                             let mut review =
                                 mail.review(db, now, self.revision, &self.grants, &verified)?;
                             mail.suggest_previous_choices(&mut review, self.revision, &self.grants);
-                            review.connection = self.holder_connection_choices(db, &mail)?;
                             if self.requires_calendar_review {
                                 let choices = self.reviewable_calendars(&calendar)?;
                                 mail.add_calendar_review(self.revision, &mut review, &choices);
@@ -627,6 +631,7 @@ impl Connection<'_> {
                     remaining: expires - now,
                     scope: canonical_scope(request.scope()).ok_or(LedgerUnavailable)?,
                     offers_notifications: self.offers_notifications,
+                    connection,
                     mail,
                     draft,
                     draft_declined: false,

@@ -74,11 +74,20 @@ folders, draft destinations and calendar choices directly on **Allow access**.
 Review all choices before approving. A changed policy, a replacement
 app password or an unavailable resource can leave a choice blank.
 
-Ponsonby saves suggestions with the encrypted account record when the
-client exchanges the authorization code. It uses the most recent successful
-exchange for this mailbox, client and policy. A refresh never changes those
-choices. Revoking the associated session clears its suggestions without
-choosing an older session. For the migrated original mailbox, clearing a
+If a saved calendar is missing, check its settings and try **Check folders
+and calendars** again. Ponsonby can suggest its alerts once it verifies the
+same calendar. If you use **Recheck calendars** on the original mailbox,
+review the calendar permissions and alerts again before approving.
+
+Ponsonby saves suggestions with the encrypted consent or account record
+when the client exchanges the authorization code. This also works on a
+single-mailbox installation that has an encrypted consent record. Older
+installations without that record leave these optional choices unchecked.
+
+Ponsonby uses the most recent successful exchange for this mailbox, client
+and policy. A refresh never changes those choices. Revoking the associated
+session clears its suggestions without choosing an older session.
+For the migrated original mailbox, clearing a
 permission and approving the change can withdraw access immediately.
 If you turn listing or message text back on, only the new connection
 receives the restored access. Renewing an older token keeps its limits.

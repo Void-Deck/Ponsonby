@@ -628,11 +628,7 @@ pub(super) fn render(
     issues: &CalendarIssues,
 ) -> Result<Reply, Failure> {
     let combined = review.mail.as_ref().and_then(|mail| mail.calendar.as_ref());
-    let connection = review
-        .mail
-        .as_ref()
-        .map(|mail| mail.connection)
-        .unwrap_or_default();
+    let connection = review.connection;
     let selected = combined
         .and_then(CalendarReview::selected)
         .map(|choice| choice.selected)
@@ -681,7 +677,10 @@ pub(super) fn render(
             }),
         connection.alerts(
             review.scope == OFFLINE,
-            review.mail.as_ref().is_some_and(|mail| mail.inbox.list),
+            review
+                .mail
+                .as_ref()
+                .map_or_else(|| grants.can_list(), |mail| mail.inbox.list),
             selected,
         ),
     );
@@ -827,7 +826,7 @@ pub(super) fn account(
             review.offers_notifications && grants.can_list(),
             review.offers_notifications && options.calendar_details,
             review.offers_notifications && options.task_read,
-            connection.alerts(offline, options.list, options.selected_calendar),
+            connection.alerts(offline, options.list, options.selected_calendar_permissions),
         );
         format!(r#"{password}{check}{inbox}{extra}{notifications}"#)
     };

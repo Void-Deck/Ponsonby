@@ -20,8 +20,12 @@ use crate::{
 pub(crate) struct PermissionSuggestions {
     binding: String,
     session: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    previous_scope: Option<String>,
+    #[serde(
+        rename = "previous_scope",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    stored_scope: Option<String>,
     pub(crate) inbox: InboxSuggestions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) mail: Option<MailSuggestions>,
@@ -111,7 +115,7 @@ impl PermissionSuggestions {
     pub(super) fn new(
         binding: String,
         session: &str,
-        scope: String,
+        stored_scope: String,
         permissions: &Permissions,
         evidence: Option<&ApprovalEvidence>,
     ) -> Result<Self, LedgerUnavailable> {
@@ -150,7 +154,7 @@ impl PermissionSuggestions {
         Ok(Self {
             binding,
             session: session.to_owned(),
-            previous_scope: Some(scope),
+            stored_scope: Some(stored_scope),
             inbox: InboxSuggestions {
                 list: permissions.list,
                 body: permissions.body,
@@ -163,7 +167,7 @@ impl PermissionSuggestions {
     }
 
     pub(crate) fn connection(&self) -> ConnectionChoices {
-        self.previous_scope.as_deref().map_or_else(
+        self.stored_scope.as_deref().map_or_else(
             ConnectionChoices::default,
             ConnectionChoices::from_previous_scope,
         )
@@ -212,11 +216,11 @@ impl Connection<'_> {
                 .is_some_and(|calendar| calendar.previously_approved_deletion.is_empty());
         // Older encrypted records name the exact exchange. Only its
         // authenticated session can supply missing choices during an upgrade.
-        if (suggestions.previous_scope.is_none() || needs_deletion_history)
+        if (suggestions.stored_scope.is_none() || needs_deletion_history)
             && let Some((scope, permissions)) =
                 self.prior_account_approval(db, keys, &subject, &suggestions.session)?
         {
-            suggestions.previous_scope.get_or_insert(scope);
+            suggestions.stored_scope.get_or_insert(scope);
             if needs_deletion_history
                 && let Some(calendar) = &mut suggestions.calendar
                 && let Some(selected) = permissions
