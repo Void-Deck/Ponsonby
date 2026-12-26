@@ -3,8 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Handles, StoredSearch};
+use crate::calendar_claim::CalendarOperation;
 use crate::event_calendar::{EventAccess, EventWindow, ReportBudget, valid_zone};
-use crate::stored_session::notifications::ChangeFingerprint;
+use crate::stored_session::notifications::{ChangeFingerprint, ChangeRead};
 
 const RECURRENCE_HORIZON_MS: i64 = 93 * 24 * 60 * 60 * 1_000;
 const MAX_REFERENCES: usize = 512;
@@ -26,6 +27,7 @@ impl StoredSearch<'_> {
     pub(crate) async fn notification_appointments(
         &self,
         started_ms: i64,
+        read: ChangeRead,
         still_subscribed: impl Fn() -> bool,
     ) -> Option<BTreeMap<String, ChangeFingerprint>> {
         if !still_subscribed() {
@@ -48,7 +50,14 @@ impl StoredSearch<'_> {
             EventAccess::Details
         };
         let handles = Handles::for_session(self)?;
-        let observation = source.begin_read()?;
+        let observation = match read {
+            ChangeRead::Subscribe => {
+                source
+                    .wait_for_observation(CalendarOperation::Read, current)
+                    .await?
+            }
+            ChangeRead::Poll => source.begin_read()?,
+        };
         let mut budget = ReportBudget::default();
         let mut uids = BTreeSet::new();
         let mut events = BTreeMap::new();

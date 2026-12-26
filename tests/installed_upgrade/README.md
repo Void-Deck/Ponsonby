@@ -170,6 +170,7 @@ python3 -I -B tests/installed_upgrade/live_holder_replacement.py --candidate "$s
 python3 -I -B tests/installed_upgrade/holder_appointment_replay.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B tests/installed_upgrade/live_change_crash.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B tests/installed_upgrade/live_changes.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
+python3 -I -B tests/installed_upgrade/live_change_subscription_overlap.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B tests/installed_upgrade/live_change_origins.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B tests/installed_upgrade/live_events.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B tests/installed_upgrade/retired_notifications.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
@@ -202,6 +203,10 @@ The full journey checks hidden edits, incomplete reports for both kinds of item,
 changes since the last user open, clean restarts, stale delivery, lost
 acknowledgments, cancellation and withdrawal. These tests use a private
 socket peer. The signed request tests check the external payload separately.
+
+The subscription overlap journey holds a calendar refresh while registering
+the other change feed on the same connection. It checks both orders, distinct
+callbacks and quiet initial baselines.
 
 The origin journey checks task and appointment writes with five subscribers
 on one OAuth connection. Two identify the same conversation through request

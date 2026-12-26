@@ -10,7 +10,7 @@ use unicode_normalization::UnicodeNormalization;
 use super::{Claim, Grant, Notes, StoredSearch, TaskSession, VerifiedInventory};
 use crate::{
     calendar_membership::{Component, MAX_REPORT_ROWS},
-    stored_session::notifications::ChangeFingerprint,
+    stored_session::notifications::{ChangeFingerprint, ChangeRead},
     task_calendar::{CategoryAccess, TaskFields, TaskStatus, parse_managed_task},
 };
 
@@ -42,6 +42,7 @@ impl StoredSearch<'_> {
 
     pub(crate) async fn notification_tasks(
         &self,
+        read: ChangeRead,
         still_subscribed: impl Fn() -> bool,
     ) -> Option<BTreeMap<String, ChangeFingerprint>> {
         let deadline = Instant::now() + Duration::from_secs(8);
@@ -62,9 +63,11 @@ impl StoredSearch<'_> {
             if !subscribed() {
                 return None;
             }
-            // Leave busy calendars to the current read or write. A marker
-            // preserves the same retirement guarantees as an interactive read.
-            access.observation.replace(Some(claim.begin_read()?));
+            let observation = match read {
+                ChangeRead::Subscribe => claim.begin_task_read(current).await?,
+                ChangeRead::Poll => claim.begin_read()?,
+            };
+            access.observation.replace(Some(observation));
             let mut claims = access.with_notification_notes(|latest, notes| {
                 (latest == grant).then_some(())?;
                 confirmed_claims(notes)
