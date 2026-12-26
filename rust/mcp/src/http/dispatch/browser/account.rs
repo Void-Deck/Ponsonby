@@ -238,7 +238,7 @@ impl Endpoint {
                 .with_current_record(|snapshot, draft_grant| {
                     let connection = reg.connection(self, reg.client(&issuer), &snapshot, draft_grant);
                     let updated = connection
-                        .prepare_account_review(&proof, &review, &next)
+                        .prepare_account_review(&proof, &review, &next, notifications)
                         .map_err(|_| Unavailable)?
                         .ok_or(Invalid)?;
                     let suggestions = updated
@@ -279,15 +279,10 @@ impl Endpoint {
                     options.selected_calendar_permissions = selected_calendar_permissions;
                     if password.is_none() || review.password.is_none() {
                         let saved = self.suggested_connection(&updated, &connection.grants);
-                        // The signed offer identifies the exact calendar and its ceiling.
-                        // A discovery without it could not collect an opt-out for it.
-                        let previously_offered = saved_calendar.is_some_and(|calendar| {
-                            prepared.is_some_and(|view| view.calendars.contains(&calendar.offer))
-                        });
                         options.connection = ConnectionChoices {
                             renew,
                             notifications: reviewed_notifications(
-                                notifications, saved.notifications, previously_offered,
+                                notifications, saved.notifications, updated.reviewed_calendar_alerts,
                             ),
                         };
                     }
@@ -501,13 +496,14 @@ impl Options {
 fn reviewed_notifications(
     submitted: NotificationChoices,
     saved: NotificationChoices,
-    previously_offered: bool,
+    reviewed: Option<NotificationChoices>,
 ) -> NotificationChoices {
+    let calendar = reviewed.unwrap_or(saved);
     NotificationChoices::from_checks(
         submitted.inbox(),
-        saved.reminders() && (!previously_offered || submitted.reminders()),
-        saved.tasks() && (!previously_offered || submitted.tasks()),
-        saved.appointment_changes() && (!previously_offered || submitted.appointment_changes()),
+        saved.reminders() && calendar.reminders(),
+        saved.tasks() && calendar.tasks(),
+        saved.appointment_changes() && calendar.appointment_changes(),
     )
 }
 

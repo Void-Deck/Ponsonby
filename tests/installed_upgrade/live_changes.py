@@ -142,36 +142,58 @@ def remembered_calendar_choice(review, title):
     return choice
 
 
-def check_calendar_return_during_review(reader, account):
-    initial = forms.open_review(reader, account)
-    live.require_checkbox(initial, "renew", checked=True)
-
+def discover_without_calendar(reader, account, review, edits=()):
     start = len(reader.peers.events)
     with patch.object(reader.peers, "withheld_calendars", {account.address}):
-        unavailable = forms.discover(reader, initial)
+        unavailable = forms.discover(reader, review, edits)
     events = reader.peers.checked_events(start)
     require(("dav-calendar-omitted", account.address) in events
             and all(address == account.address for _, address in events),
-            "the first discovery did not verify the mailbox with the previous calendar omitted")
+            "discovery did not verify the mailbox with the previous calendar omitted")
     require(not calendar.selectable(unavailable.controls) and unavailable.controls.defaults_off(APPOINTMENT_OPT_IN),
             "the missing calendar was still offered with remembered alerts")
+    return unavailable
 
+
+def rediscover_calendar(reader, account, unavailable):
     start = len(reader.peers.events)
     restored = forms.discover(reader, unavailable)
     events = reader.peers.checked_events(start)
     require(("dav-home", account.address) in events and all(address == account.address for _, address in events),
-            "the next discovery did not verify the same mailbox with its calendar restored")
-    title = OWN_CALENDAR[account.address][1]
-    remembered_calendar_choice(restored, title)
-    for name in ("renew", "calendarDetails", APPOINTMENT_OPT_IN):
-        live.require_checkbox(restored, name, checked=True)
+            "discovery did not verify the same mailbox with its calendar restored")
+    return restored
+
+
+def require_appointment_alert_review(review, account, *, checked):
+    remembered_calendar_choice(review, OWN_CALENDAR[account.address][1])
+    live.require_checkbox(review, "renew", checked=True)
+    live.require_checkbox(review, "calendarDetails", checked=True)
+    live.require_checkbox(review, APPOINTMENT_OPT_IN, checked=checked)
+    require_unchecked(review, reminders.ACTION)
+
+
+def check_calendar_return_during_review(reader, account):
+    initial = forms.open_review(reader, account)
+    live.require_checkbox(initial, "renew", checked=True)
+    unavailable = discover_without_calendar(reader, account, initial)
+    restored = rediscover_calendar(reader, account, unavailable)
+    require_appointment_alert_review(restored, account, checked=True)
 
     edited = forms.discover(reader, restored, {APPOINTMENT_OPT_IN: False})
-    remembered_calendar_choice(edited, title)
-    live.require_checkbox(edited, "renew", checked=True)
-    live.require_checkbox(edited, "calendarDetails", checked=True)
-    require_unchecked(edited, APPOINTMENT_OPT_IN)
-    require_unchecked(edited, reminders.ACTION)
+    require_appointment_alert_review(edited, account, checked=False)
+
+
+def check_alert_edits_during_calendar_outage(reader, account):
+    for edits, expected_checked in (({APPOINTMENT_OPT_IN: False}, False), ({}, True)):
+        prepared = forms.discover(reader, forms.open_review(reader, account))
+        require_appointment_alert_review(prepared, account, checked=True)
+
+        unavailable = discover_without_calendar(reader, account, prepared, edits)
+        restored = rediscover_calendar(reader, account, unavailable)
+        require_appointment_alert_review(restored, account, checked=expected_checked)
+
+        fresh = forms.discover(reader, forms.open_review(reader, account))
+        require_appointment_alert_review(fresh, account, checked=True)
 
 
 def check_remembered_calendar_choices(reader, client, listener, bob):
@@ -288,6 +310,8 @@ def approve_connections(reader, listener):
     live.require_checkbox(alice_review, APPOINTMENT_OPT_IN, checked=True)
     require_unchecked(alice_review, reminders.ACTION)
     check_calendar_return_during_review(reader, ALICE)
+    check_alert_edits_during_calendar_outage(reader, ALICE)
+    require_discovery(client, alice, {APPOINTMENT})
     for session, request, operation in (
         (alice_old, alice_appointment, "first additional mailbox's previous renewable approval"),
         (bob_old, bob_task, "additional mailbox's previous renewable approval"),

@@ -475,10 +475,14 @@ def after_restart(reader, bob_original):
 
 
 def single_mailbox_reconnect(stage, work):
+    from event_trial import TRIAL_ENV
+    from live_events import ACTION as inbox_alert, notify_peer
+
     runtime, reader = mail.install_runtime(work, stage, legacy=True)
     holder = mail.HOLDER
-    inbox_alert = 'notifyInbox'
-    with reader.peers.serve(runtime.relay):
+    directory = work / 'notify'
+    with (reader.peers.serve(runtime.relay), notify_peer(directory),
+          patch.dict(os.environ, {TRIAL_ENV: str(directory)})):
         with runtime.listening(stage):
             review = open_interactive_review(reader, holder)
             expect_renewal_choice(review, selected=False)
@@ -487,31 +491,27 @@ def single_mailbox_reconnect(stage, work):
                 control.name for control in form.controls
                 if control.kind == 'checkbox' and not control.disabled
             }
-            edits = {'renew': True}
+            require(form.control(inbox_alert, 'checkbox').default() is None,
+                    'first single-mailbox approval suggested inbox alerts')
+            edits = {'renew': True, inbox_alert: True}
             if 'listing' in offered:
                 edits['listing'] = True
             if 'body' in offered:
                 edits['body'] = False
-            if inbox_alert in offered:
-                require(form.control(inbox_alert, 'checkbox').default() is None,
-                        'first single-mailbox approval suggested inbox alerts')
-                edits[inbox_alert] = True
             session = approve_interactive_renewal(reader, review, edits)
             reader.list_message(session.access, holder)
 
         with runtime.listening(stage):
             review = open_interactive_review(reader, holder)
             expect_renewal_choice(review, selected=True)
-            if inbox_alert in offered:
-                require(review.controls.form.control(inbox_alert, 'checkbox').default() == 'on',
-                        'single-mailbox reconnect did not suggest approved inbox alerts')
+            require(review.controls.form.control(inbox_alert, 'checkbox').default() == 'on',
+                    'single-mailbox reconnect did not suggest approved inbox alerts')
 
             reader.revoke(session)
             review = open_interactive_review(reader, holder)
             expect_renewal_choice(review, selected=False)
-            if inbox_alert in offered:
-                require(review.controls.form.control(inbox_alert, 'checkbox').default() is None,
-                        'single-mailbox reconnect suggested inbox alerts after revocation')
+            require(review.controls.form.control(inbox_alert, 'checkbox').default() is None,
+                    'single-mailbox reconnect suggested inbox alerts after revocation')
 
 
 def main():

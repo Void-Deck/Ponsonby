@@ -12,7 +12,7 @@ use super::{
 use crate::{
     authorization::AuthorizationRequest,
     session_ledger::{
-        LedgerUnavailable,
+        LedgerUnavailable, NotificationChoices,
         connection::{Connection, Offer, nonce},
         pending::{self, BrowserProof},
         sha256_hex,
@@ -30,6 +30,34 @@ struct ReviewOffer {
     expires: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prepared: Option<PreparedReview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    calendar_alerts: Option<CalendarAlerts>,
+}
+
+// Keep edits on the sealed, short-lived review. A failed discovery can
+// hide checkboxes without indicating that the holder cleared them.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CalendarAlerts {
+    offer: String,
+    reminders: bool,
+    tasks: bool,
+    appointments: bool,
+}
+
+impl CalendarAlerts {
+    fn new(offer: String, choices: NotificationChoices) -> Self {
+        Self {
+            offer,
+            reminders: choices.reminders(),
+            tasks: choices.tasks(),
+            appointments: choices.appointment_changes(),
+        }
+    }
+
+    fn choices(&self) -> NotificationChoices {
+        NotificationChoices::from_checks(false, self.reminders, self.tasks, self.appointments)
+    }
 }
 
 impl Connection<'_> {
@@ -81,6 +109,7 @@ impl Connection<'_> {
                     subject,
                     expires,
                     prepared: None,
+                    calendar_alerts: None,
                 })],
             )?;
             let now = self.clock()?;
@@ -103,6 +132,7 @@ impl Connection<'_> {
                 csrf,
                 remaining: expires - now,
                 has_credential,
+                reviewed_calendar_alerts: None,
                 offers_notifications: self.offers_notifications,
                 suggestions,
             }))
@@ -172,6 +202,7 @@ impl Connection<'_> {
         proof: &BrowserProof<'_>,
         checked: &AccountReviewCheck,
         prepared: &PreparedReview,
+        submitted: NotificationChoices,
     ) -> Result<Option<AccountReview>, LedgerUnavailable> {
         let keys = self.account_keys()?;
         let holder = &self.ledger.holder;
@@ -208,6 +239,29 @@ impl Connection<'_> {
             } else {
                 None
             };
+            // Read only controls previously offered for the exact calendar.
+            // Its authenticated ID includes the collection and permission ceiling.
+            if let Some(alerts) = &mut offer.calendar_alerts
+                && offer
+                    .prepared
+                    .as_ref()
+                    .is_some_and(|prior| prior.calendars.contains(&alerts.offer))
+            {
+                *alerts = CalendarAlerts::new(alerts.offer.clone(), submitted);
+            }
+            let reviewed_calendar_alerts = suggestions.as_ref().and_then(|saved| {
+                let calendar = saved.calendar.as_ref()?;
+                if let Some(alerts) = &offer.calendar_alerts
+                    && alerts.offer == calendar.offer
+                {
+                    return Some(alerts.choices());
+                }
+                offer.calendar_alerts = Some(CalendarAlerts::new(
+                    calendar.offer.clone(),
+                    saved.connection().notifications,
+                ));
+                None
+            });
             offer.prepared = Some(prepared.clone());
             let sealed = next.seal_fields(holder, PHASE, vec![json!(offer)])?;
             let remaining = expiry - self.clock()?;
@@ -230,6 +284,7 @@ impl Connection<'_> {
                 csrf,
                 remaining,
                 has_credential: true,
+                reviewed_calendar_alerts,
                 offers_notifications: offer.request.offers_notifications
                     && self.offers_notifications,
                 suggestions,
