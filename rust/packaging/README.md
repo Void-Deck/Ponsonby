@@ -178,11 +178,12 @@ Confirm `linux/amd64` and the full expected commit before using that pin.
 For a new installation, check out the same commit and follow
 [first-time setup](../../deploy/first_install/README.md).
 
-### Testing rc.3 after a single-mailbox migration
+### Upgrade a direct rc.3 installation
 
-This rehearsal covers a server that enabled additional mailboxes on an
-existing enrollment. A fresh server-wide rc.3 installation uses a different
-session layout. Its upgrade and rollback still need a separate rehearsal.
+The [upgrade rehearsals](../../tests/installed_upgrade/README.md) cover both
+ways to reach rc.3. A server configured for several mailboxes from the start
+has a different session layout from a server that enabled additional mailboxes
+later. Keep the existing layout in either case.
 
 1. Review the [operator limits and storage](../../deploy/first_install/permissions.md#existing-installations).
    Use the original Compose directory, project name, environment and overrides
@@ -234,10 +235,12 @@ publisher each test their own staged image. Both run
 [`Scripts/check-image-upgrade`](../../Scripts/check-image-upgrade) with its
 local image ID as the only argument. The script extracts the packaged
 executables from pinned rc.3 and the candidate. It runs them on the Linux
-runner with disposable mail and calendar providers. The rehearsal opens
-the migrated two-mailbox fixture directly, expands its test permissions,
-then restores its stopped backup on rc.3. It does not exercise a live
-Mailcow server or restore production Docker volumes.
+runner with disposable mail and calendar providers. Separate rehearsals open
+a migrated two-mailbox fixture and a fresh server-wide rc.3 enrollment.
+Each expands permissions on the candidate and restores a stopped backup
+on rc.3. The fresh enrollment also checks access and renewal for both accounts
+before and after restoration. These tests use disposable directories. They
+do not exercise a live Mailcow server or restore production Docker volumes.
 The publishing job compares the remote manifest by tag and digest with its
 tested export, then pulls by digest without credentials into an empty
 directory and compares the downloaded manifest with the original.

@@ -36,3 +36,5 @@ extract_stage "$candidate" "$scratch/candidate"
 python3 -I -B tests/installed_upgrade/mailbox_consent.py \
     --previous "$scratch/previous" --candidate "$scratch/candidate"
 python3 -I -B tests/installed_upgrade/account_calendar.py --candidate "$scratch/candidate"
+python3 -I -B tests/installed_upgrade/fresh_rc3_upgrade.py \
+    --previous "$scratch/previous" --candidate "$scratch/candidate" --scratch-root "$scratch"

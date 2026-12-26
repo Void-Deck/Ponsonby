@@ -46,6 +46,40 @@ paths of the compiled stage executables as `--previous` and `--candidate`.
 Keep `--public-source` on the same rc.3 checkout. Native mode exercises
 the same protocol and storage assertions without testing the containers.
 
+## Rehearse an upgrade from a fresh rc.3 installation
+
+Use the released Linux AMD64 rc.3 image by the digest in the
+[image rehearsal](#rehearse-the-rc1-to-rc3-upgrade-and-rollback) above.
+Use its `/opt/ponsonby/ponsonby-stage` executable and the candidate stage
+executable. Run both natively on a Linux AMD64 host as a non-root user.
+The rehearsal needs Python 3.12, OpenSSL, Unix sockets and a short local
+scratch path. Run it separately from the other installed reader journeys.
+
+```sh
+python3 -I -B tests/installed_upgrade/fresh_rc3_upgrade.py \
+  --previous "$previous_stage" --candidate "$stage" --scratch-root /tmp
+```
+
+The previous executable initializes a new server-wide installation with two
+fictional Mailcow accounts. One approves listing and message text. The other
+approves listing alone. The rehearsal stops the reader, checks the backup,
+then starts the candidate on the same installation. It checks the owner
+grant revision, the original bearer tokens and message references, and
+rotation of both original fixed refresh grants. Each mailbox keeps its own
+approved access. A new interactive approval omits renewal. A separate
+approval adds body access for the second mailbox while its earlier
+list-only connection stays restricted.
+
+The rehearsal stops the candidate and restores the complete fixture
+contents in place while its reader and provider listeners are stopped. It
+compares the restored file lists, bytes, owners and modes with the backup
+and checks that the original volume directories are still in place. The
+rc.3 executable must accept and renew both original approvals and reject
+the candidate-only approvals. The rehearsal tests the native reader and
+owner commands with local providers. It requires no production data and
+does not test a Compose deployment, a real Mailcow server, or elapsed
+OAuth inactivity deadlines.
+
 ## Reconnect and renew access on the installed service
 
 From the repository root, run these checks with a release build and
