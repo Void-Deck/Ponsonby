@@ -1,0 +1,2 @@
+# One new MCP tool name per line after the initial catalog. Append only.
+# Keep retired names here. Temporary outages and reordered tools do not count.

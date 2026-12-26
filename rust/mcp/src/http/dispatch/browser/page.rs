@@ -919,6 +919,15 @@ impl ConsentPage<'_> {
         let mailbox = text(self.mailbox);
         let client = text(&self.settings.client_id);
         let resource = text(&self.settings.resource);
+        let added = crate::session_ledger::tool_review::additions();
+        let review_notice = if added.is_empty() {
+            String::new()
+        } else {
+            let names = text(&added);
+            format!(
+                "<p>Review tools added since the original release, including <strong>{names}</strong>. Your choices below control access. After reconnecting, refresh the app’s tool list and set up subscriptions and pairing again.</p>"
+            )
+        };
         let duration = if can_allow {
             connection_duration(self.offline, self.renew)
         } else {
@@ -938,6 +947,7 @@ impl ConsentPage<'_> {
 <p>Connect <strong><bdi>{mailbox}</bdi></strong> to the app below.</p>
 <dl><dt>Client ID</dt><dd><bdi>{client}</bdi></dd><dt>MCP server</dt><dd><bdi>{resource}</bdi></dd></dl>
 <p>Choose what the app can do with this mailbox. It cannot send email or open attachments.</p>
+{review_notice}
 <form method="post" action="/authorize">
 <input type="hidden" name="state" value="{state}">
 <input type="hidden" name="csrf" value="{csrf}">

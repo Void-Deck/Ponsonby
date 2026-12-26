@@ -15,6 +15,7 @@ pub(crate) use renewal::{
     ToolActivity,
 };
 mod storage;
+pub(crate) mod tool_review;
 
 use std::{fmt, path::Path};
 
@@ -317,7 +318,7 @@ impl SessionLedger {
             };
             let session = decode_session(row)?;
             let expired = now().is_some_and(|now| now > 0 && now >= session.session_expires_at);
-            if expired || session.notifications == NotificationChoices::NONE {
+            if !session.reviewed || expired || session.notifications == NotificationChoices::NONE {
                 return Ok(true);
             }
 
@@ -538,6 +539,7 @@ pub(crate) enum Membership<'a> {
 }
 
 pub(crate) struct SessionMatch {
+    reviewed: bool,
     pub(crate) notifications: NotificationChoices,
     pub(crate) rolling: bool,
     pub(crate) id: String,
@@ -567,7 +569,7 @@ fn lookup(
     if rows.next()?.is_some() {
         return Err(LedgerUnavailable);
     }
-    Ok(Some(session))
+    Ok(session.reviewed.then_some(session))
 }
 
 fn lookup_notification_family(
@@ -594,7 +596,7 @@ fn lookup_notification_family(
         return Ok(None);
     };
     let session = decode_session(row)?;
-    Ok((session.notifications != NotificationChoices::NONE).then_some(session))
+    Ok((session.reviewed && session.notifications != NotificationChoices::NONE).then_some(session))
 }
 
 fn decode_session(row: &rusqlite::Row<'_>) -> Result<SessionMatch, LedgerUnavailable> {
@@ -612,7 +614,7 @@ fn decode_session(row: &rusqlite::Row<'_>) -> Result<SessionMatch, LedgerUnavail
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         || (renewal::rolling_scope(&scope).is_none()
             && !matches!(
-                scope.as_str(),
+                tool_review::unmarked(&scope),
                 "ponsonby.inbox.interactive"
                     | "ponsonby.inbox.interactive offline_access"
                     | "offline_access ponsonby.inbox.interactive"
@@ -624,6 +626,7 @@ fn decode_session(row: &rusqlite::Row<'_>) -> Result<SessionMatch, LedgerUnavail
         .filter(|_| has_refresh)
         .map_or(NotificationChoices::NONE, |(_, choices)| choices);
     Ok(SessionMatch {
+        reviewed: tool_review::current(&scope),
         notifications,
         rolling: renewal::rolling_scope(&scope).is_some(),
         id,

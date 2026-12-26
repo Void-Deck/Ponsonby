@@ -42,3 +42,17 @@ checks alone cannot authorize publication or deployment.
 
 Keep existing notices intact. Contributions to the Rust workspace are
 under the project’s AGPL-3.0-only license.
+
+## Adding an MCP tool
+
+Append each new tool name to
+[`tool_additions.txt`](rust/mcp/src/session_ledger/tool_additions.txt).
+Keep the initial catalog fixed and leave retired names in the history.
+Discovery and dispatch both require registered names. A change to the
+set of additions requires a fresh approval on each connection. Documentation,
+tool ordering and temporary changes in availability leave the set unchanged.
+
+Describe the new capability on **Allow access**. Any new permission must
+start unchecked. Use the installed [two-mailbox rehearsal](tests/installed_upgrade/README.md#check-tool-review-across-an-upgrade)
+to verify the previous connection cannot refresh around the review.
+The CI fixture treats search as a new tool in a disposable build only.

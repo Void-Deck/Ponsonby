@@ -89,3 +89,13 @@ jobs:
         run: cargo test --frozen --release --workspace --all-targets --all-features
       - name: Test documentation
         run: cargo test --frozen --release --workspace --doc --all-features
+      - name: Rehearse review of a newly added tool for two mailboxes
+        run: |
+          scratch="$(mktemp -d)"
+          trap 'rm -rf -- "$scratch"' EXIT
+          cp -R Cargo.toml Cargo.lock rust-toolchain.toml mcp "$scratch/"
+          printf '\nsearch_messages\n' >> "$scratch/mcp/src/session_ledger/tool_additions.txt"
+          cargo build --manifest-path "$scratch/Cargo.toml" --target-dir "$scratch/target" --frozen --release --bin ponsonby-stage
+          python3 -I -B ../tests/installed_upgrade/tool_review_upgrade.py \
+            --previous "$PWD/target/release/ponsonby-stage" \
+            --candidate "$scratch/target/release/ponsonby-stage" --scratch-root /tmp

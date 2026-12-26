@@ -51,6 +51,20 @@ An accepted subscription or successful callback does not prove that an
 idle chat woke up. Verify that separately with a fictional arrival or
 appointment you control. Do not post callback details or private records.
 
+## After an upgrade adds tools
+
+Each mailbox and app must reconnect once when Ponsonby adds tools to the
+catalog. Refresh discovery after reviewing the additions on **Allow access**.
+Keep any permissions you still want and leave unwanted options off. Permanent
+deletion always needs a fresh choice. A release with the same catalog,
+including a restart or a change to tool descriptions, keeps current approvals.
+
+Old connections can no longer fetch records, renew or receive alerts. Review
+each mailbox separately. Ask the assistant to subscribe again on the new
+connection, including the reminder lead time and pairing for change alerts.
+Check for changes during the gap using the tools you approved. A new
+subscription starts from current state and can miss earlier changes.
+
 ## Skip the conversation’s own changes
 
 Ponsonby can recognize the same conversation when the client supplies

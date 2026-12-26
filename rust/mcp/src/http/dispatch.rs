@@ -476,6 +476,9 @@ impl Endpoint {
             let enqueue = |bytes| deliver(bytes, true);
             let params = &route["params"];
             let name = params["name"].as_str();
+            if name.is_some_and(|name| !crate::session_ledger::tool_review::registered(name)) {
+                return Err(Failure::Invalid);
+            }
             let _writing = name
                 .filter(|n| {
                     is_task_mutation(n)
