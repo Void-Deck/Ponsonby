@@ -238,6 +238,18 @@ class ConsentReader(Reader):
         require(self.peers.checked_events(start) == [] and self.peers.imap_connections == connections,
                 f"denied {tool} contacted IMAP")
 
+    def unavailable_draft(self, session, reference):
+        start = len(self.peers.events)
+        connections = self.peers.imap_connections
+        reply = self.call_envelope(session, "get_draft", {"reference": reference})
+        result = reply.get("result")
+        require("error" not in reply and isinstance(result, dict) and result.get("isError") is not True,
+                "an inaccessible draft returned an MCP error instead of a readable result")
+        require(self.tool_json(result) == {"status": "unavailable", "message": "Draft unavailable."},
+                "an inaccessible draft did not match a missing draft's public response")
+        require(self.peers.checked_events(start) == [] and self.peers.imap_connections == connections,
+                "an inaccessible draft reached the provider")
+
     def private_history_unavailable(self, session, reference):
         listing = self.call_envelope(session, "list_messages", {"folder": FOLDER_KEY, "limit": 1})
         result = listing.get("result", {})
@@ -592,7 +604,7 @@ def exercise_folders(stage, work):
             require(events.count(("imap-append-draft", ALICE.address)) == 1 and
                     all(address == ALICE.address for _, address in events) and set(peers.drafts) == {ALICE.address},
                     "draft save did not append exactly one message in the intended mailbox")
-            reader.denied_call(bob_list, "get_draft", {"reference": draft_reference}, unavailable_status=True)
+            reader.unavailable_draft(bob_list, draft_reference)
 
             _, bob_folder_review = reader.prepare(BOB)
             bob = reader.finish_prepared(BOB, bob_folder_review,
@@ -604,7 +616,7 @@ def exercise_folders(stage, work):
             reader.denied_body(bob.access, alice_reference)
             reader.denied_body(alice.access, bob_reference)
             reader.denied_call(bob, "save_draft", draft_save, unavailable_status=True)
-            reader.denied_call(bob, "get_draft", {"reference": draft_reference}, unavailable_status=True)
+            reader.unavailable_draft(bob, draft_reference)
 
         with runtime.listening(stage):
             alice_again = reader.refresh(alice)

@@ -132,11 +132,11 @@ def check_task_refused(reader, bob, arguments):
     envelope = json.loads(body)
     require(isinstance(envelope, dict) and envelope.get("id") == 86,
             "interrupted account returned an unexpected MCP envelope")
-    tool = envelope.get("result", {})
-    refused = isinstance(envelope.get("error"), dict) or tool.get("isError") is True
-    if not refused:
-        refused = reader.tool_json(tool) == {"status": "unavailable"}
-    require(refused, "the interrupted combined calendar silently reopened an old task reference")
+    tool = envelope.get("result")
+    require("error" not in envelope and isinstance(tool, dict) and tool.get("isError") is not True,
+            "the interrupted combined calendar did not return a task result")
+    require(reader.tool_json(tool) == {"status": "unavailable", "message": "Task unavailable."},
+            "the interrupted combined calendar did not report that the old task reference was unavailable")
 
 
 def exercise(stage, work):

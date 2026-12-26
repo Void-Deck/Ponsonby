@@ -132,7 +132,10 @@ async fn overlapping_task_list_and_search_preserve_the_approved_task_identity() 
                 let unapproved = receive(call(reader.mcp, earlier, "get_task", args.clone()).await)
                     .await
                     .tool_result();
-                assert_eq!(unapproved, json!({"status": "unavailable"}));
+                assert_eq!(
+                    unapproved,
+                    json!({"status": "unavailable", "message": "Task unavailable."})
+                );
                 let opened =
                     receive(call(reader.mcp, current, "get_task", args.clone()).await).await;
                 assert_private_projection(&opened);

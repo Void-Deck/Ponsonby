@@ -212,11 +212,17 @@ python3 -I -B tests/installed_upgrade/retired_reminders.py --candidate "$stage" 
 python3 -I -B tests/installed_upgrade/live_reminders.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B tests/installed_upgrade/calendar_reminder_overlap.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B tests/installed_upgrade/task_progress.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
+python3 -I -B tests/installed_upgrade/unavailable_records.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 ```
 
-The task progress check holds a calendar read open during a save. It verifies
-that the writer waits, sends one conditional update and can reopen the
-revision from the notification. A lost save response must not replay the write.
+The task progress check saves single- and multi-sentence notes with monitoring
+active. It also holds a calendar read open during a save. It verifies that the
+writer waits, sends one conditional update and can reopen the revision from the
+notification. A lost save response must not replay the write.
+
+The unavailable records check uses the installed MCP client boundary. It
+compares deleted and inaccessible tasks, checks a missing draft, rejects
+malformed requests, and reopens the saved task after a revision conflict.
 
 The original mailbox journey checks a migrated calendar, a previous
 approval without notification access and delivery after token rotation.
@@ -269,6 +275,33 @@ These journeys replace the external sender with a local socket peer.
 The sender has separate signature and delivery tests. To check wake-up
 in a hosted client, follow [the live guide](../../deploy/notifications.md).
 
+
+### Investigate a rejected task progress update
+
+Use a disposable mailbox and a fictional managed task to investigate
+[issue #36](https://github.com/Void-Deck/Ponsonby/issues/36). Keep calendar
+monitoring active. Record the installed build revision and client version, then
+open the task before saving progress. Check the advertised input schema and
+whether the client accepts the arguments before sending them.
+
+If the client shows `INVALID_ARGUMENT`, record these observations only:
+
+- Whether the call reached Ponsonby (`yes`, `no` or `unknown`). Set `no` only
+  if trusted client evidence confirms that it rejected the call before sending.
+- The HTTP status if a response arrived, and the numeric JSON-RPC error code
+  or structured MCP tool status if present. Mark unavailable observations as
+  `unknown`. Record the client-visible error label separately.
+- The argument names that were supplied. Omit all argument values and raw
+  error text. Keep request and response dumps, references, headers, credentials,
+  callback URLs and task or progress text out of the report.
+- Whether reopening shows the same revision, a changed revision or an
+  unavailable task. Keep the revision values private. Do this before deciding
+  whether to attempt another write. If reopening fails, the write outcome is
+  uncertain.
+
+An HTTP success status can still carry a tool error. If you only observed a
+client error label, leave the server outcome unknown. The local task progress
+journey cannot establish how a connected assistant translated the response.
 
 ### Compare saved appointment subscriptions across versions
 

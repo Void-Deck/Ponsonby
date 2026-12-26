@@ -164,3 +164,15 @@ existing libraries are insufficient, who maintains the replacement, what
 data it processes, and how to verify the change. Check transitive features,
 native libraries and build scripts as well as the direct crate.
 First-party Rust forbids unsafe code.
+
+## Opening a missing task or draft
+
+A well-formed `get_task` or `get_draft` call can return a text result with
+`status` set to `unavailable`. Stop using that reference. The same result
+covers a missing record and one this connection cannot read. This response
+does not extend the connection's inactivity deadline. Input validation
+still applies to authorized calls. If an edit reports a conflict, reopen the
+record and review the latest revision if you have read access. With save-only
+draft access, ask the mailbox holder to check the draft instead. For a
+conflicting draft creation, check the original request before creating
+another draft.

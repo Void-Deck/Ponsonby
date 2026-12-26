@@ -134,18 +134,22 @@ impl StoredSearch<'_> {
         name: &str,
         protocol: Option<&str>,
         request: &Value,
-        send: impl FnOnce(Vec<u8>),
+        send: impl FnOnce(Vec<u8>, bool),
     ) -> Option<()> {
         Revision::subsequent(protocol).ok()?;
         let call = PageCall::parse(request, name)?;
         let denied = json!({"status":"unavailable"});
-        let unavailable = call.task_failure(&denied)?;
+        let unavailable = if name == "get_task" {
+            call.success(&json!({"status":"unavailable","message":"Task unavailable."}))?
+        } else {
+            call.task_failure(&denied)?
+        };
         let configured = self
             .calendar
             .as_ref()
             .and_then(|source| Some((source, source.task_binding()?)));
         let Some((source, (identity, claim))) = configured else {
-            send(unavailable);
+            send(unavailable, false);
             return Some(());
         };
         let access = TaskSession::new(self.session, source, identity, claim);
@@ -155,7 +159,7 @@ impl StoredSearch<'_> {
             && (call.params.get("task").is_some()
                 || !task_reader::valid_arguments(name, args, &grant))
         {
-            send(call.invalid("Invalid task arguments."));
+            send(call.invalid("Invalid task arguments."), false);
             return Some(());
         }
         task_reader::read_tasks(
@@ -164,11 +168,13 @@ impl StoredSearch<'_> {
             name,
             args,
             |value| {
-                send(if value == denied {
-                    unavailable
+                if value != denied
+                    && let Some(reply) = call.success(&value)
+                {
+                    send(reply, true);
                 } else {
-                    call.success(&value).unwrap_or(unavailable)
-                })
+                    send(unavailable, false);
+                }
             },
         );
         Some(())

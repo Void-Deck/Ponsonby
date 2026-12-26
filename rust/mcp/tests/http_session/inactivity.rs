@@ -217,6 +217,26 @@ async fn exercise_inactive_session(
     assert_eq!(malformed.status, 200);
     assert_eq!(malformed.json()["error"]["code"], -32602);
     assert_unavailable(open(fixture, idle, other_reference).await);
+    let unavailable_records = [
+        (
+            "get_task",
+            json!({"listRef": format!("L{:041}A", 1), "reference": format!("R{:041}A", 2)}),
+            "Task unavailable.",
+        ),
+        (
+            "get_draft",
+            json!({"reference": "Missing_Fictional_42"}),
+            "Draft unavailable.",
+        ),
+    ];
+    for (tool, arguments, message) in unavailable_records {
+        let reply = receive(call(fixture.mcp, &idle.bearer, tool, arguments).await).await;
+        assert_ne!(reply.rpc_result()["isError"], true);
+        assert_eq!(
+            reply.tool_result(),
+            json!({"status": "unavailable", "message": message})
+        );
+    }
     // This window begins one second after the fixture's idle-session request time.
     let availability = receive(
         call(

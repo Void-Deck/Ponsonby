@@ -118,6 +118,8 @@ impl Failure {
         };
         if deleting {
             json!({"status":status,"message":message})
+        } else if matches!(self, Self::Conflict) {
+            json!({"status":status,"message":"The task changed. Reopen it before editing."})
         } else {
             json!({"status":status})
         }

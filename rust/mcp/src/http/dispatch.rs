@@ -460,7 +460,7 @@ impl Endpoint {
             if !crate::protocol::valid_envelope(&route) {
                 return Err(Failure::Invalid);
             }
-            // Calendar tools can return unavailable or uncertain outcomes
+            // Lookups can return unavailable or uncertain outcomes
             // without isError. They report success explicitly at release.
             let sent = std::cell::Cell::new(false);
             let deliver = |bytes: Vec<u8>, eligible: bool| {
@@ -505,7 +505,7 @@ impl Endpoint {
                     ))
                     .ok_or(Failure::Invalid),
                 Some(name) if is_task_tool(name) => search
-                    .read_tasks(name, version, &route, enqueue)
+                    .read_tasks(name, version, &route, deliver)
                     .ok_or(Failure::Invalid),
                 Some(name @ ("save_calendar_event" | "delete_calendar_event")) => {
                     tokio::runtime::Handle::current()
@@ -531,7 +531,7 @@ impl Endpoint {
                         .map_err(|_| Failure::Invalid)
                 }
                 Some("get_draft" | "save_draft") => session
-                    .draft_tool(drafts.as_ref(), &provider, version, &route, enqueue)
+                    .draft_tool(drafts.as_ref(), &provider, version, &route, deliver)
                     .ok_or(Failure::Invalid),
                 Some("set_read_state") => session
                     .set_read_state(&provider, version, &route, enqueue)
