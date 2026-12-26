@@ -54,7 +54,7 @@ fn initialize(params: &Value) -> Result<Value, InvalidRequest> {
     Ok(json!({
         "protocolVersion": Revision::initialize(proposal).as_str(),
         "capabilities": {"tools": {"listChanged": true}},
-        "serverInfo": {"name": "ponsonby", "version": "0.0.0"}
+        "serverInfo": {"name": "ponsonby", "version": env!("CARGO_PKG_VERSION")}
     }))
 }
 

@@ -9,6 +9,9 @@ from urllib.parse import unquote, urlsplit
 
 
 REPOSITORY = "https://github.com/Void-Deck/Ponsonby"
+SETUP_GUIDE = "deploy/first_install/README.md"
+NOTIFICATIONS_GUIDE = "deploy/notifications.md"
+UNRELEASED_VERSION = r"v?0\.2\.0"
 VOID_TAGS = set("area base br col embed hr img input link meta param source track wbr".split())
 FORBIDDEN_TAGS = set("base script form iframe frame frameset fencedframe embed object portal".split())
 INERT_TAGS = set("head template noscript script style".split())
@@ -120,6 +123,68 @@ class Site(HTMLParser):
                 link[1].append(data)
 
 
+
+def check_guide_links(page):
+    visible_links = {url.split("#", 1)[0].rstrip("/") for url, label, hidden in page.links
+                     if not hidden and "".join(label).strip()}
+    require(REPOSITORY in visible_links, "missing visible link to the Ponsonby repository")
+    guides = {
+        SETUP_GUIDE: {
+            f"{REPOSITORY}/blob/main/{SETUP_GUIDE}",
+            f"{REPOSITORY}/tree/main/{Path(SETUP_GUIDE).parent.as_posix()}",
+        },
+        NOTIFICATIONS_GUIDE: {f"{REPOSITORY}/blob/main/{NOTIFICATIONS_GUIDE}"},
+    }
+    for guide, destinations in guides.items():
+        require(bool(visible_links & destinations), f"missing visible link to {guide}")
+        require(Path(guide).is_file(), f"linked guide is missing from source: {guide}")
+
+
+def check_preview(body, links):
+    require(re.search(r"\bsource[ -]preview\b", body), "missing source-preview disclosure")
+    require(re.search(r"\b(?:development (?:images?|builds?)|build(?:ing)? from source)\b", body),
+            "missing development image or source-build route")
+    rc3 = r"\b(?:v?0\.1\.0-)?rc\.3\b"
+    earlier = r"\b(?:earlier|older|previous|original|published|released)\b"
+    require(re.search(rf"{earlier}[^.!?]{{0,60}}{rc3}|{rc3}[^.!?]{{0,60}}{earlier}", body),
+            "distinguish the earlier rc.3 release from development builds")
+    capabilities = {
+        "mail": r"\b(?:e-?mail|inbox|messages?)\b",
+        "tasks": r"\btasks?\b",
+        "appointments": r"\b(?:appointments?|calendar events?)\b",
+        "notifications": r"\b(?:notifications?|alerts?|reminders?)\b",
+    }
+    for capability, label in capabilities.items():
+        require(re.search(label, body), f"missing source-preview capability: {capability}")
+
+    prerequisites = {
+        "Linux AMD64": r"\b(?:amd64|x86[-_ ]64)\b",
+        "Docker Compose": r"\bdocker(?: engine)?(?: with)? compose\b",
+        "Traefik": r"\btraefik\b",
+        "Mailcow": r"\bmailcow\b",
+    }
+    require(re.search(r"\blinux\b", body), "missing Linux setup requirement")
+    for prerequisite, label in prerequisites.items():
+        require(re.search(label, body), f"missing setup requirement: {prerequisite}")
+
+    tag_destination = re.compile(
+        rf"(?:/releases/(?:tag|download)/|\bponsonby-server:|[?&]tag=){UNRELEASED_VERSION}\b"
+    )
+    require(not any(tag_destination.search(unquote(url.lower())) for url, _, _ in links),
+            "source preview links to a release or image tag that has not been published")
+    require(not tag_destination.search(body), "source preview gives a pull command for an unreleased tag")
+    for sentence in re.split(r"(?<=[.!?])\s+", body):
+        announces_release = re.search(r"\b(?:available|download|pull|published|released)\b", sentence)
+        mentions_version = re.search(rf"\b{UNRELEASED_VERSION}\b", sentence)
+        discloses_status = re.search(
+            r"\b(?:unreleased|forthcoming|pending|planned|not yet|"
+            r"not (?:been )?(?:available|published|released)|source preview|development (?:image|build)s?)\b",
+            sentence,
+        )
+        require(not (announces_release and mentions_version) or discloses_status,
+                "source preview presents the unreleased version as available")
+
+
 def check_site():
     directory = Path("site")
     index = directory / "index.html"
@@ -132,8 +197,7 @@ def check_site():
     page.feed(index.read_text(encoding="utf-8"))
     page.close()
     check_css("".join(page.style))
-    require(any(url.rstrip("/") == REPOSITORY and "".join(label).strip() and not hidden
-                for url, label, hidden in page.links), "missing visible link to the Ponsonby repository")
+    check_guide_links(page)
 
     fragments = set()
     for url, _, _ in page.links:
@@ -146,11 +210,7 @@ def check_site():
     require(fragments <= page.anchors, "missing anchor targets: " + ", ".join(sorted(fragments - page.anchors)))
 
     body = " ".join(" ".join(page.visible_text).lower().split())
-    require(re.search(r"\bsource[ -]preview\b", body), "missing source-preview disclosure")
-    require(re.search(r"\b(?:first[- ]time|initial|onboarding|setup)\b", body)
-            and re.search(r"\b(?:container images?|public images?|registry)\b", body)
-            and re.search(r"\b(?:pending|planned|unavailable|private|not yet|not included|not available|coming soon)\b", body),
-            "missing first-time setup or image availability limits")
+    check_preview(body, page.links)
     require(re.search(r"\b(?:privacy|private|permissions?|access)\b", body)
             and re.search(r"\b(?:model|provider|client)\b", body)
             and re.search(r"\b(?:receive|read|see|share|sharing|expose|exposure|reach)\w*\b", body),
