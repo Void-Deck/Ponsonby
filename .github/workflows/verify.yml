@@ -77,6 +77,7 @@ jobs:
           python3 -I -B ../tests/installed_upgrade/live_holder_changes.py --candidate "$stage" --scratch-root /tmp
           python3 -I -B ../tests/installed_upgrade/live_change_crash.py --candidate "$stage" --scratch-root /tmp
           python3 -I -B ../tests/installed_upgrade/live_changes.py --candidate "$stage" --scratch-root /tmp
+          python3 -I -B ../tests/installed_upgrade/live_change_subscription_overlap.py --candidate "$stage" --scratch-root /tmp
           python3 -I -B ../tests/installed_upgrade/live_change_origins.py --candidate "$stage" --scratch-root /tmp
           python3 -I -B ../tests/installed_upgrade/live_events.py --candidate "$stage" --scratch-root /tmp
           python3 -I -B ../tests/installed_upgrade/retired_notifications.py --candidate "$stage" --scratch-root /tmp

@@ -7,14 +7,16 @@ use super::super::{Change, Filter, Projection};
 use super::{Job, Pending, READ_PERIOD, StoredSearch, random_id};
 use crate::{
     caldav::{CalendarChange, CalendarSnapshot},
-    stored_session::notifications::ChangeFingerprint,
+    stored_session::notifications::{ChangeFingerprint, ChangeRead},
 };
 
 impl Job<'_> {
     fn projection(&self, search: &StoredSearch<'_>) -> Option<Projection> {
         self.sub
             .filter
-            .snapshot(search, self.sub.started, || self.current(search))
+            .snapshot(search, self.sub.started, ChangeRead::Poll, || {
+                self.current(search)
+            })
     }
 
     pub(super) fn observe_changes(&self, search: &StoredSearch<'_>) -> Option<()> {

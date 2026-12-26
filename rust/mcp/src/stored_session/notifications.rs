@@ -21,6 +21,14 @@ use crate::{
     mail_read::MessageKey,
 };
 
+/// A new subscription needs a baseline before it can reply. A background
+/// poll can defer to the next check when the calendar is busy.
+#[derive(Clone, Copy)]
+pub(crate) enum ChangeRead {
+    Subscribe,
+    Poll,
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum ChangeFingerprint {

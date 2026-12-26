@@ -30,7 +30,10 @@ use crate::{
         notification::{Change, Kind},
         signing_key,
     },
-    stored_session::{StoredSearch, notifications::NotificationAccess},
+    stored_session::{
+        StoredSearch,
+        notifications::{ChangeRead, NotificationAccess},
+    },
 };
 use storage::{Projection, Subscription};
 
@@ -108,14 +111,17 @@ impl Filter {
         self,
         search: &StoredSearch<'_>,
         start: u64,
+        read: ChangeRead,
         current: impl Fn() -> bool,
     ) -> Option<Projection> {
         let runtime = tokio::runtime::Handle::current();
         match self {
-            Self::TaskChanges => runtime.block_on(search.notification_tasks(current)),
-            Self::AppointmentChanges => {
-                runtime.block_on(search.notification_appointments(start.try_into().ok()?, current))
-            }
+            Self::TaskChanges => runtime.block_on(search.notification_tasks(read, current)),
+            Self::AppointmentChanges => runtime.block_on(search.notification_appointments(
+                start.try_into().ok()?,
+                read,
+                current,
+            )),
             Self::Inbox | Self::Appointment { .. } => None,
         }
     }
@@ -368,11 +374,13 @@ impl Endpoint {
             };
             let baseline = match filter {
                 Filter::TaskChanges | Filter::AppointmentChanges => {
-                    let Some(snapshot) = filter.snapshot(search, start, || {
-                        claim.active()
-                            && super::reply_open(request.send)
-                            && filter.authorized(search).as_deref() == Some(&binding)
-                    }) else {
+                    let Some(snapshot) =
+                        filter.snapshot(search, start, ChangeRead::Subscribe, || {
+                            claim.active()
+                                && super::reply_open(request.send)
+                                && filter.authorized(search).as_deref() == Some(&binding)
+                        })
+                    else {
                         return request.reject(-32000, "Calendar baseline unavailable.");
                     };
                     Some(snapshot)

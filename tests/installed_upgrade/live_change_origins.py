@@ -5,6 +5,7 @@
 from argparse import ArgumentParser
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -337,12 +338,29 @@ def exercise_feeds(reader, listener, client, session, subscriptions, list_ref, t
     print("PASS unknown appointment deletion stays visible to every subscriber without an automatic retry", flush=True)
 
 
+@contextmanager
+def preserve_failure(*resources):
+    """Keep the operation failure if a resource also fails while unwinding it."""
+    primary = None
+    try:
+        with ExitStack() as stack:
+            try:
+                yield tuple(stack.enter_context(resource) for resource in resources)
+            except BaseException as failure:
+                primary = failure
+                raise
+    except BaseException as failure:
+        if primary is not None and failure is not primary:
+            raise primary from None
+        raise
+
+
 def exercise(stage, work):
     runtime, reader = calendar.install_tasks(stage, work, OriginPeers, task_writes=True)
     directory = work / "notify"
-    with (reader.peers.serve(runtime.relay), events.notify_peer(directory) as listener,
-          ThreadPoolExecutor(1) as worker, patch.dict(os.environ, {trial.TRIAL_ENV: str(directory)}),
-          runtime.listening(stage)):
+    with preserve_failure(reader.peers.serve(runtime.relay), events.notify_peer(directory),
+                          ThreadPoolExecutor(1), patch.dict(os.environ, {trial.TRIAL_ENV: str(directory)}),
+                          runtime.listening(stage)) as (_, listener, worker, _, _):
         unapproved = open_connection(reader, first=True)
         session = open_connection(reader, notify=True)
         client = trial.TrialClient(reader, unapproved, session)
@@ -384,7 +402,7 @@ def main():
         parser.error("--scratch-root must be an existing canonical absolute directory")
     os.umask(0o077)
     try:
-        with TemporaryDirectory(prefix="pnorigin-", dir=scratch) as work:
+        with preserve_failure(TemporaryDirectory(prefix="pnorigin-", dir=scratch)) as (work,):
             exercise(mail.binary_path(options.candidate), Path(work))
     except RehearsalError as failure:
         parser.exit(1, f"Installed change origins failed: {failure}\n")

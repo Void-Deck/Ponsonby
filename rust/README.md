@@ -100,6 +100,12 @@ provider leaves the previous baseline intact. A verified missing or replaced
 identity still triggers the same local retirement as an interactive read.
 Polling never advances the user's task progress checkpoint.
 
+When a new task or appointment subscription needs its first snapshot,
+it can wait for an active read of the same calendar within the request
+deadline. It checks access again before reading. An active write or
+unresolved read marker still blocks the subscription. Background checks
+defer when the calendar is busy.
+
 The provider library also compares task and appointment inventories.
 Those comparisons do not authorize alerts. Run the detector tests
 from this directory with fictional mail and calendars.
