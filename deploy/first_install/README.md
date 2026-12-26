@@ -41,8 +41,21 @@ session. Use the same port at both ends.
 ssh -o ExitOnForwardFailure=yes -L 127.0.0.1:8766:127.0.0.1:8766 operator@server.example.org
 ```
 
-For a source build, use the reviewed checkout on your Docker host and
-record its resulting immutable local image ID.
+Use one of these image sources. Both require a matching checkout on the
+Docker host. Run the commands from the repository root.
+
+**Verified development image** — Follow the [digest and revision checks](../../rust/packaging/README.md#development-images).
+With `PIN` set to that digest reference, confirm that the checkout matches
+the pulled image before saving the pin.
+
+```sh
+test "$(git rev-parse HEAD)" = "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$PIN")" &&
+  printf '%s\n' "$PIN" > ponsonby-image.id
+```
+
+Stop on any mismatch. For scripts and templates, use an unmodified checkout.
+
+**Local build** — Build the image and record its immutable local ID.
 
 ```sh
 docker build --platform linux/amd64 --target installed \

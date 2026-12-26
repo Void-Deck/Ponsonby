@@ -271,8 +271,13 @@ footer .brand{font-size:24px;color:var(--ink)}
       <div>
         <details>
           <summary>Can I install Ponsonby today?</summary>
-          <p>Yes. Follow the <a href="https://github.com/Void-Deck/Ponsonby/blob/main/deploy/first_install/README.md">first-time setup guide</a> to build the Linux AMD64 image and connect it to Mailcow and Traefik. Several people can use one installation. Each person signs in with Mailcow and chooses what the assistant can read in their own inbox.</p>
-          <p>New installations support inbox reading only. Tasks and calendars are not yet available through this setup. The <a href="https://github.com/Void-Deck/Ponsonby/releases/tag/v0.1.0-rc.1">earlier public container image</a> predates this setup flow. You can also <a href="https://github.com/Void-Deck/Ponsonby#build-and-test">build and test the Rust source</a> with fictional data.</p>
+          <p>Start with the <a href="https://github.com/Void-Deck/Ponsonby/blob/main/deploy/first_install/README.md">first-time setup guide</a>. You’ll need a Linux AMD64 host with Docker Compose, Traefik and a private network to Mailcow.</p>
+          <p>For tasks, appointments and per-mailbox permissions, use a verified development image and its matching checkout or build from source. The earlier <a href="https://github.com/Void-Deck/Ponsonby/releases/tag/v0.1.0-rc.3">rc.3 image</a> offers fewer choices.</p>
+        </details>
+        <details>
+          <summary>Can I get alerts while my chat is idle?</summary>
+          <p>Yes, if your client supports events. Enable the optional delivery service during setup. Choose <a href="https://github.com/Void-Deck/Ponsonby/blob/main/deploy/notifications.md">notifications</a> when you connect your mailbox, then ask your assistant to subscribe to new mail, task changes, appointment changes or reminders.</p>
+          <p>After reconnecting, check your subscriptions. Your saved choices can reappear on the consent screen without turning alerts back on.</p>
         </details>
         <details>
           <summary>What does MCP mean?</summary>

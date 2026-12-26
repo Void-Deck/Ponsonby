@@ -7,30 +7,28 @@ appointments. The mailbox holder chooses which tools and fields to share.
 [Visit the project site](https://void-deck.github.io/Ponsonby/) to explore fictional examples of
 mail, task and calendar permissions without connecting an account.
 
-## What you can try
+## Set up a server
 
-Build the Rust workspace, run the tests with fictional data and inspect how
-Ponsonby enforces permissions. The test programs use local servers. Keep real
-mailbox credentials out of the tests.
+This is a **source preview** of 0.2. The server reports the package version
+to MCP clients. Use the source commit and image digest to identify an exact build.
 
-This is a **source preview**. You can also [download the Docker image](#docker-image).
-For a new direct HTTPS installation, use a verified development image or
-build this checkout. Follow the [first-time setup guide](deploy/first_install/README.md).
-The earlier `v0.1.0-rc.1` image predates this setup flow.
-One installation can connect several Mailcow accounts. Each holder signs in
-through Mailcow and chooses permissions on **Allow access**. The current
-source supports inbox search, read status changes, private folders, drafts,
-tasks and appointments within the operator’s limits. These expanded choices
-are development work toward 1.0. The published rc.3 image predates them.
+- **New installation** — Follow the [first-time setup guide](deploy/first_install/README.md)
+  on Linux AMD64 with Docker Compose, Traefik and a private network to Mailcow.
+  Choose a [verified development image](#docker-image) and the matching source
+  checkout, or build the image from source. The checkout includes the installer.
+- **Existing installation** — Keep your configuration and volumes. Review
+  [the upgrade and rollback steps](rust/packaging/README.md#development-images)
+  before changing the image. An [rc.1 installation](rust/packaging/README.md#enable-more-mailboxes-on-an-rc1-installation)
+  needs a one-time activation to accept other mailboxes.
+- **Try it locally** — [Run the tests](#build-and-test) with fictional data
+  and local servers. Keep real mailbox credentials out of the tests.
 
-Enter a dedicated app password only on Ponsonby’s HTTPS consent page.
-See [permissions for each mailbox](deploy/first_install/permissions.md)
-for setup, privacy and existing installations.
-It requires Linux AMD64, Docker Compose, Traefik and a private network to Mailcow.
-
-Already running the single-mailbox release? [Upgrade rc.1 in place](rust/packaging/README.md#enable-more-mailboxes-on-an-rc1-installation)
-to keep the enrolled mailbox and its existing grants. The operator enables
-additional sign-ins once. Each user approves access to their own mailbox.
+One installation serves several Mailcow accounts. Sign in with Mailcow and
+enter a dedicated app password on Ponsonby’s HTTPS page. On **Allow access**,
+choose [permissions for this mailbox](deploy/first_install/permissions.md)
+within the operator’s limits. Search mail, update read status, save drafts,
+manage tasks and appointments, or [subscribe to notifications](#receive-notifications).
+Sending mail stays disabled.
 
 ## Build and test
 
@@ -62,8 +60,8 @@ and tests. You do not need a mail server, Docker or a model API key.
 To test the latest mailbox permissions, choose a successful **Publish
 Docker image** run for the intended `main` commit. Use the digest in its
 summary. [Development builds and rollback](rust/packaging/README.md#development-images)
-cover rc.3 servers migrated from a single mailbox. Development builds
-do not create releases.
+explain how to verify the download. Check out the same commit for
+the installer and guides. Development builds do not create releases.
 
 For the earlier Linux AMD64 preview, pull rc.3 without signing in to GitHub.
 
@@ -72,7 +70,8 @@ docker pull --platform linux/amd64 ghcr.io/void-deck/ponsonby-server:v0.1.0-rc.3
 ```
 
 [rc.3](https://github.com/Void-Deck/Ponsonby/releases/tag/v0.1.0-rc.3)
-supports new multi-mailbox installations and the rc.1 migration.
+supports new multi-mailbox installations and the rc.1 migration. It predates
+expanded per-mailbox permissions and notifications.
 
 On Linux x86-64, follow the [image build guide](rust/packaging/README.md)
 to build and test the application container locally. The image checks run
