@@ -289,14 +289,22 @@ impl Endpoint {
         })
     }
 
-    fn provider(&self) -> ImapAccount<'_> {
+    fn original_password(
+        &self,
+    ) -> Result<Option<String>, crate::session_ledger::LedgerUnavailable> {
+        self.sessions
+            .original_credential(&self.config.mail_key)
+            .map(|credential| credential.map(|c| c.password))
+    }
+
+    fn provider<'a>(&'a self, password: Option<&'a str>) -> ImapAccount<'a> {
         let c = &self.config.imap;
         ImapAccount {
             address: (Ipv4Addr::LOCALHOST, c.port).into(),
             server_name: &c.server_name,
             roots: &c.roots,
             username: &c.username,
-            password: &c.password,
+            password: password.unwrap_or(&c.password),
         }
     }
 }

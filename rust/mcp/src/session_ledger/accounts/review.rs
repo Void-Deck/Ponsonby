@@ -250,6 +250,23 @@ impl Connection<'_> {
         prepared: &PreparedReview,
         submitted: NotificationChoices,
     ) -> Result<Option<AccountReview>, LedgerUnavailable> {
+        self.rotate_account_review(proof, checked, Some((prepared, submitted)))
+    }
+
+    pub(crate) fn retry_account_review(
+        &self,
+        proof: &BrowserProof<'_>,
+        checked: &AccountReviewCheck,
+    ) -> Result<Option<AccountReview>, LedgerUnavailable> {
+        self.rotate_account_review(proof, checked, None)
+    }
+
+    fn rotate_account_review(
+        &self,
+        proof: &BrowserProof<'_>,
+        checked: &AccountReviewCheck,
+        discovery: Option<(&PreparedReview, NotificationChoices)>,
+    ) -> Result<Option<AccountReview>, LedgerUnavailable> {
         let keys = self.account_keys()?;
         let holder = &self.ledger.holder;
         self.ledger.file.write_request(holder, |db| {
@@ -261,13 +278,16 @@ impl Connection<'_> {
             };
             keys.verify_installation(db)?;
             let account = Account::by_mailbox(db, &keys, &offer.mailbox)?;
-            if hash != checked.review_hash
-                || offer.request.revision != self.revision
-                || !offer.matches_account(account.as_ref())
-                || prepared
+            let invalid_password = discovery.is_some_and(|(prepared, _)| {
+                prepared
                     .password
                     .as_deref()
                     .is_some_and(|p| !valid_password(p))
+            });
+            if hash != checked.review_hash
+                || offer.request.revision != self.revision
+                || !offer.matches_account(account.as_ref())
+                || invalid_password
             {
                 return Ok(None);
             }
@@ -277,30 +297,44 @@ impl Connection<'_> {
                 token: &cookie,
             };
             let csrf = next.csrf()?;
+            let has_credential = account.is_some();
             let suggestions = if let Some(account) = account.filter(|account| {
-                prepared.password.is_none()
-                    && account.credential.draft_history == checked.draft_history
+                discovery.is_none_or(|(prepared, _)| {
+                    prepared.password.is_none()
+                        && account.credential.draft_history == checked.draft_history
+                })
             }) {
-                self.account_review_suggestions(db, &keys, account, Some(&prepared.calendars))?
+                let calendars = discovery.map(|(prepared, _)| prepared.calendars.as_slice());
+                self.account_review_suggestions(db, &keys, account, calendars)?
             } else {
                 None
             };
             let offers_notifications =
                 offer.request.offers_notifications && self.offers_notifications;
-            let reviewed_alerts = offer
-                .alerts
-                .get_or_insert(AlertReview {
-                    offered: offer.request.offers_notifications,
-                    inbox: false,
-                    calendar: None,
-                })
-                .recheck(
-                    offer.prepared.as_ref(),
-                    submitted,
-                    suggestions.as_ref(),
-                    offers_notifications,
-                );
-            offer.prepared = Some(prepared.clone());
+            let reviewed_alerts = match discovery {
+                Some((prepared, submitted)) => {
+                    let alerts = offer
+                        .alerts
+                        .get_or_insert(AlertReview {
+                            offered: offer.request.offers_notifications,
+                            inbox: false,
+                            calendar: None,
+                        })
+                        .recheck(
+                            offer.prepared.as_ref(),
+                            submitted,
+                            suggestions.as_ref(),
+                            offers_notifications,
+                        );
+                    offer.prepared = Some(prepared.clone());
+                    alerts
+                }
+                None => {
+                    offer.prepared = None;
+                    offer.alerts = None;
+                    NotificationChoices::NONE
+                }
+            };
             let sealed = next.seal_fields(holder, PHASE, vec![json!(offer)])?;
             let remaining = expiry - self.clock()?;
             if remaining <= 0 {
@@ -321,7 +355,7 @@ impl Connection<'_> {
                 cookie,
                 csrf,
                 remaining,
-                has_credential: true,
+                has_credential,
                 reviewed_alerts,
                 offers_notifications,
                 suggestions,

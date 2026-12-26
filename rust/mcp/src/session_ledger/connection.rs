@@ -208,6 +208,7 @@ pub(crate) enum Decision<'a> {
     Allow {
         renew: bool,
         notifications: NotificationChoices,
+        replacement_password: Option<&'a str>,
         inbox: Option<crate::inbox_grants::InboxReads>,
         requests_mark_permission: bool,
         choices: &'a BTreeMap<String, MailChoice>,
@@ -701,6 +702,7 @@ impl Connection<'_> {
                     Decision::Allow {
                         renew,
                         notifications,
+                        replacement_password,
                         inbox,
                         requests_mark_permission,
                         choices,
@@ -708,6 +710,15 @@ impl Connection<'_> {
                         draft,
                         has_draft_choice,
                     } => {
+                        let can_replace_password = replacement_password.is_none_or(|password| {
+                            self.ledger.is_migrated()
+                                && mail_offer.is_some()
+                                && inbox.is_some()
+                                && super::accounts::valid_password(password)
+                        });
+                        if !can_replace_password {
+                            return Ok(None);
+                        }
                         if (renew && offer.scope != crate::authorization::INTERACTIVE)
                             || offer.revision != self.revision
                             || (inbox.is_some() && mail_offer.is_none())
@@ -901,15 +912,19 @@ impl Connection<'_> {
                                             None => (None, None),
                                         };
                                         mail.retire_pending(db)?;
-                                        let code = self.issue(db, now, self.approve_code(&offer, renew, notifications)?, grant)?;
+                                        let approval = self.approve_code(&offer, renew, notifications)?;
                                         mail.confirm(
                                             current,
                                             allowed,
                                             !mail_is_off && requests_mark_permission,
                                             self.revision,
-                                            sha256_hex(code.as_bytes())?,
+                                            sha256_hex(approval.value.as_bytes())?,
                                             destination,
                                         )?;
+                                        if let Some(password) = replacement_password {
+                                            mail.replace_password(db, password)?;
+                                        }
+                                        let code = self.issue(db, now, approval, grant)?;
                                         if let Some(reads) = inbox {
                                             mail.confirm_inbox(db, now, reads)?;
                                         }

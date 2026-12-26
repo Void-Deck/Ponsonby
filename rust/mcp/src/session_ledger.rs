@@ -195,6 +195,20 @@ impl SessionLedger {
         self.file.is_migrated()
     }
 
+    /// Read the migrated holder's replacement before opening a ledger transaction.
+    pub(crate) fn original_credential(
+        &self,
+        key: &[u8; 32],
+    ) -> Result<Option<mail_consent::ReplacementCredential>, LedgerUnavailable> {
+        if !self.is_migrated() {
+            return Ok(None);
+        }
+        self.file.read(&self.holder, |db| {
+            let saved = mail_consent::read(db, key)?.ok_or(LedgerUnavailable)?;
+            Ok(saved.replacement_credential.map(|credential| credential.0))
+        })
+    }
+
     pub(crate) fn accepts_accounts(&self) -> bool {
         self.is_server() || self.is_migrated()
     }

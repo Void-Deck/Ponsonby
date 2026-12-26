@@ -551,6 +551,16 @@ async fn approve(
     tools: &[&str],
     password: Option<&'static str>,
 ) -> String {
+    let fields = allow_fields(review, tools, password);
+    approve_fields(fixture, account, review, &fields).await
+}
+
+async fn approve_fields(
+    fixture: &BrowserFixture,
+    account: Account,
+    review: &Review,
+    fields: &[(&str, &str)],
+) -> String {
     let response = with_imap(
         fixture,
         account,
@@ -558,7 +568,7 @@ async fn approve(
             password: account.password,
             accepted: true,
         },
-        submit(fixture.issuer, review, &review.cookie, tools, password),
+        post_review(fixture.issuer, &review.cookie, fields),
     )
     .await;
     assert_private_cache(&response);
@@ -585,15 +595,13 @@ async fn connect_with_password(
     proof: u8,
     entry: PasswordEntry,
 ) -> Session {
+    let replacing = matches!(&entry, PasswordEntry::Reconnect);
     let review = review(fixture, account, proof, entry).await;
-    let code = approve(
-        fixture,
-        account,
-        &review,
-        LISTING_AND_BODY,
-        Some(account.password),
-    )
-    .await;
+    let mut fields = allow_fields(&review, LISTING_AND_BODY, Some(account.password));
+    if replacing {
+        fields.push(("replacePassword", "on"));
+    }
+    let code = approve_fields(fixture, account, &review, &fields).await;
     Session::issued(exchange(fixture.issuer, &code, &review.verifier).await)
 }
 

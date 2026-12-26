@@ -235,17 +235,30 @@ impl Endpoint {
                     return send.try_send(reply).map_err(|_| Unavailable);
                 }
                 let submission = post
-                    .parse_with_calendar_review(&self.config.issuer, |proof, id| {
-                        self.calendar_probe(reg, send, |connection| {
-                            connection.calendar_switch_required(proof, id)
-                        })
-                    })
+                    .parse_with_calendar_review(
+                        &self.config.issuer,
+                        self.sessions.is_migrated(),
+                        |proof, id| {
+                            self.calendar_probe(reg, send, |connection| {
+                                connection.calendar_switch_required(proof, id)
+                            })
+                        },
+                    )
                     .ok_or(Invalid)?;
                 let state = submission.state();
                 let proof = BrowserProof {
                     state,
                     token: matching_cookie(state, &cookies).ok_or(Invalid)?,
                 };
+                if submission.replacement_password.is_some()
+                    && !matches!(submission.action(), Action::Allow(_))
+                {
+                    return send
+                        .try_send(page::account_error(
+                            "Finish choosing your calendar before changing the app password.",
+                        )?)
+                        .map_err(|_| Unavailable);
+                }
                 if let Action::Allow(edits)
                 | Action::RecheckCalendar(edits)
                 | Action::CreateCalendar(edits) = submission.action()
@@ -274,6 +287,7 @@ impl Endpoint {
                     Action::Deny => Decision::Deny,
                     Action::Allow(c) if self.calendar_picker && c.tasks == TaskIntent::None => {
                         Decision::Allow {
+                            replacement_password: submission.replacement_password.as_deref(),
                             renew: submission.renew,
                             notifications: submission.notifications,
                             inbox: c.inbox,
@@ -296,6 +310,7 @@ impl Endpoint {
                             && c.rights == Default::default() =>
                     {
                         Decision::Allow {
+                            replacement_password: submission.replacement_password.as_deref(),
                             renew: submission.renew,
                             notifications: submission.notifications,
                             inbox: c.inbox,
@@ -308,11 +323,21 @@ impl Endpoint {
                     }
                     _ => Decision::Unavailable,
                 };
+                let saved = self.original_password().map_err(|_| Unavailable)?;
+                let password = submission
+                    .replacement_password
+                    .as_deref()
+                    .or(saved.as_deref());
+                if let Some(reply) =
+                    self.check_original_login(reg, &proof, &decision, password, send)?
+                {
+                    return send.try_send(reply).map_err(|_| Unavailable);
+                }
                 let calendar = match &decision {
                     Decision::Allow {
                         calendar: Some(calendar),
                         ..
-                    } => self.verify_browser_selection(|| {
+                    } => self.verify_browser_selection(password, || {
                         self.calendar_selection_probe(reg, send, |connection| {
                             connection.calendar_confirmation_target(&proof, *calendar)
                         })
@@ -325,7 +350,7 @@ impl Endpoint {
                         requests_mark_permission,
                         ..
                     } if !choices.is_empty() => {
-                        self.verify_mail_probe(reg, send, |connection, folder_key| {
+                        self.verify_mail_probe(password, reg, send, |connection, folder_key| {
                             connection.consent_probe(
                                 &proof,
                                 choices,
@@ -346,7 +371,7 @@ impl Endpoint {
                         choices,
                         requests_mark_permission,
                         ..
-                    } => self.verify_draft_review(reg, send, |connection| {
+                    } => self.verify_draft_review(password, reg, send, |connection| {
                         connection.draft_consent_probe(
                             &proof,
                             id,
@@ -501,23 +526,25 @@ impl Endpoint {
                 })
                 .map_err(|_| Unavailable)?;
         }
+        let replacement = self.original_password().map_err(|_| Unavailable)?;
+        let password = replacement.as_deref();
         let calendar_current = || {
             self.calendar_probe(reg, send, |connection| {
                 connection.can_offer_calendar(&proof, callback.expires_at)
             })
         };
-        let offer = self.calendar_creation_offer(&calendar_current);
+        let offer = self.calendar_creation_offer(password, &calendar_current);
         let mut issues = Default::default();
-        let calendar = self.verify_browser_calendars(&mut issues, calendar_current);
+        let calendar = self.verify_browser_calendars(password, &mut issues, calendar_current);
         let observation = crate::session_ledger::connection::CalendarSetupReview {
             offer,
             inspect: self.calendar_needs_inspection(&calendar),
             verified: false,
         };
-        let verified = self.verify_mail_probe(reg, send, |connection, folder_key| {
+        let verified = self.verify_mail_probe(password, reg, send, |connection, folder_key| {
             connection.login_probe(&proof, callback.expires_at, folder_key)
         })?;
-        let draft = self.verify_draft_review(reg, send, |connection| {
+        let draft = self.verify_draft_review(password, reg, send, |connection| {
             connection.draft_login_probe(&proof, callback.expires_at)
         })?;
         let evidence = ConsentEvidence {
@@ -549,6 +576,7 @@ impl Endpoint {
                     review,
                     connection.draft_permissions(),
                     &issues,
+                    page::PasswordPrompt::original(self.sessions.is_migrated()),
                 )
                 .map(|reply| {
                     BrowserStep::show(Role::Original, callback.request.scope()).mark(reply)
@@ -600,8 +628,75 @@ impl Endpoint {
             .flatten()
     }
 
+    /// Verify the signed-in mailbox before discovery or approval. A rejected
+    /// login gets another review, never an automatic credential change.
+    fn check_original_login(
+        &self,
+        reg: &Registration,
+        proof: &BrowserProof<'_>,
+        decision: &Decision<'_>,
+        password: Option<&str>,
+        send: &Sender<Reply>,
+    ) -> Result<Option<Reply>, Failure> {
+        let Decision::Allow {
+            choices,
+            requests_mark_permission,
+            ..
+        } = decision
+        else {
+            return Ok(None);
+        };
+        if !self.sessions.is_migrated() {
+            return Ok(None);
+        }
+        let issuer = self.issuer();
+        let active = self
+            .grants
+            .with_current_record(|snapshot, drafts| {
+                reg.connection(self, reg.client(&issuer), &snapshot, drafts)
+                    .consent_probe(proof, choices, *requests_mark_permission, None)
+            })
+            .map_err(|_| Unavailable)?
+            .map_err(|_| Unavailable)?;
+        if active.is_none() || self.config.imap.username != self.config.mailbox || !reply_open(send)
+        {
+            return Err(Invalid);
+        }
+        match self.provider(password).check_login() {
+            Ok(()) => return Ok(None),
+            Err(crate::imap::LoginFailure::Unavailable) => {
+                return page::login_unavailable().map(Some);
+            }
+            Err(crate::imap::LoginFailure::Rejected) => {}
+        }
+        let _writer = self.issuer_writer.lock().map_err(|_| Unavailable)?;
+        if !reply_open(send) {
+            return Err(Unavailable);
+        }
+        self.grants
+            .with_current_record(|snapshot, drafts| {
+                let connection = reg.connection(self, reg.client(&issuer), &snapshot, drafts);
+                let retry = connection
+                    .retry_original_review(proof)
+                    .map_err(|_| Unavailable)?
+                    .ok_or(Invalid)?;
+                page::render(
+                    &self.config,
+                    &connection.grants,
+                    proof.state,
+                    retry,
+                    connection.draft_permissions(),
+                    &Default::default(),
+                    page::PasswordPrompt::Rejected { saved: true },
+                )
+                .map(Some)
+            })
+            .map_err(|_| Unavailable)?
+    }
+
     pub(super) fn verify_draft_probe(
         &self,
+        password: Option<&str>,
         reg: &Registration,
         send: &Sender<Reply>,
         inspect: impl Fn(&Connection<'_>) -> Result<Option<DraftCandidate>, LedgerUnavailable>,
@@ -631,7 +726,7 @@ impl Endpoint {
                 && observe().is_ok_and(|fresh| fresh.as_ref() == Some(&candidate))
         };
         Ok(self
-            .provider()
+            .provider(password)
             .verify_draft_folder(
                 &candidate.scope,
                 candidate.destination.provider_id.as_deref(),
@@ -645,6 +740,7 @@ impl Endpoint {
 
     fn verify_draft_review(
         &self,
+        password: Option<&str>,
         reg: &Registration,
         send: &Sender<Reply>,
         inspect: impl Fn(&Connection<'_>) -> Result<Vec<DraftReviewProbe>, LedgerUnavailable>,
@@ -671,7 +767,7 @@ impl Endpoint {
                 && Instant::now() < deadline
                 && observe().is_ok_and(|fresh| fresh == probes)
         };
-        let provider = self.provider();
+        let provider = self.provider(password);
         let mut verified = Vec::new();
         for probe in &probes {
             if !current() {
@@ -718,6 +814,7 @@ impl Endpoint {
 
     pub(super) fn verify_mail_probe(
         &self,
+        password: Option<&str>,
         reg: &Registration,
         send: &Sender<Reply>,
         inspect: impl Fn(&Connection<'_>, Option<&str>) -> Result<Option<MailProbe>, LedgerUnavailable>,
@@ -740,7 +837,7 @@ impl Endpoint {
             return Ok(VerifiedMail::default());
         };
         let deadline = Instant::now() + Duration::from_secs(15);
-        let provider = self.provider();
+        let provider = self.provider(password);
         let mut keys = Vec::new();
         for folder in &probe.folders {
             let Some(target) = folder.target() else {

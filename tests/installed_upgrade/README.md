@@ -81,9 +81,14 @@ and the service response. It cannot check layout or browser interaction.
 
 `unified_consent.py` compares the migrated original mailbox with an
 additional mailbox. It verifies that narrowing and later restoring inbox
-access leaves older sessions restricted through restart and renewal. It
-also checks both permanent deletion reminders on an additional mailbox,
-including the tools available after each approval.
+access leaves older sessions restricted through restart and renewal. It checks
+first use, blank reconnect and explicit app password replacement on fresh and
+migrated installations. It compares a temporary provider failure with a
+confirmed credential rejection. It also checks that rejected or canceled
+changes preserve the saved credential, that successful changes disconnect
+only the affected mailbox, and that the replacement persists through restart.
+The same check covers both permanent deletion reminders on an additional
+mailbox, including the tools available after each approval.
 
 `oauth_diagnostics.py` starts a [private OAuth watch](../../deploy/first_install/permissions.md#diagnose-renewal)
 and exercises sign-in, denial, token exchange, rotation and replay for a

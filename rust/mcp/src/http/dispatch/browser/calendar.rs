@@ -17,10 +17,14 @@ use hyper::{Response, header};
 use tokio::sync::mpsc::Sender;
 
 impl Endpoint {
-    pub(super) fn calendar_creation_offer(&self, current: &impl Fn() -> bool) -> Option<String> {
+    pub(super) fn calendar_creation_offer(
+        &self,
+        password: Option<&str>,
+        current: &impl Fn() -> bool,
+    ) -> Option<String> {
         self.calendar_setup
             .as_ref()?
-            .creation_offer(&self.config, current)
+            .creation_offer(&self.config, password, current)
     }
 
     pub(super) fn calendar_needs_inspection(
@@ -56,6 +60,8 @@ impl Endpoint {
         if !old_current() {
             return Err(Failure::Invalid);
         }
+        let replacement = self.original_password().map_err(|_| Failure::Unavailable)?;
+        let password = replacement.as_deref();
         let mut claimed = None;
         let mut created = false;
         if create {
@@ -66,7 +72,7 @@ impl Endpoint {
                 })?
                 .ok_or(Failure::Invalid)?;
             let permit = setup
-                .lock(&self.config, &binding, &old_current)
+                .lock(&self.config, password, &binding, &old_current)
                 .ok_or(Failure::Invalid)?;
             let cookie = {
                 let _writer = self
@@ -88,7 +94,9 @@ impl Endpoint {
                     connection.can_recheck_calendar(&live)
                 })
             };
-            created = setup.create(&self.config, permit, &current).is_some();
+            created = setup
+                .create(&self.config, password, permit, &current)
+                .is_some();
         }
 
         let next = BrowserProof {
@@ -103,7 +111,7 @@ impl Endpoint {
         let mut issues = Default::default();
         let (observed, setup) = if create {
             let observed: Vec<_> = created
-                .then(|| self.verify_browser_calendar(current))
+                .then(|| self.verify_browser_calendar(password, current))
                 .flatten()
                 .filter(Setup::created_choice)
                 .into_iter()
@@ -119,8 +127,8 @@ impl Endpoint {
                 },
             )
         } else {
-            let offer = self.calendar_creation_offer(&current);
-            let mut observed = self.verify_browser_calendars(&mut issues, current);
+            let offer = self.calendar_creation_offer(password, &current);
+            let mut observed = self.verify_browser_calendars(password, &mut issues, current);
             if let CalendarIntent::Selected(id) = &edits.calendar {
                 let probe = || {
                     self.calendar_selection_probe(reg, send, |connection| {
@@ -128,7 +136,7 @@ impl Endpoint {
                     })
                 };
                 if let Some(CalendarTarget::Existing(collection)) = probe() {
-                    let mut verified = self.verify_browser_selection(probe).into_iter();
+                    let mut verified = self.verify_browser_selection(password, probe).into_iter();
                     observed = observed
                         .into_iter()
                         .filter_map(|choice| {
@@ -172,6 +180,7 @@ impl Endpoint {
                     review,
                     connection.draft_permissions(),
                     &issues,
+                    page::PasswordPrompt::original(self.sessions.is_migrated()),
                 )
             })
             .map_err(|_| Failure::Unavailable)?;

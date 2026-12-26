@@ -12,12 +12,15 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 SOURCE = Path(__file__).resolve().parent
 sys.path[:0] = [str(SOURCE), str(SOURCE.parent)]
 
 import account_calendar as calendar
 import mailbox_consent as mail
+from mailbox_peers import CredentialPeers, HOLDER_REPLACEMENT
+import protocol
 import reconnect_forms as forms
 from protocol import form_query
 from renewable_access import header
@@ -25,11 +28,15 @@ from renewable_access import header
 INBOX_SEARCH = 'mail-INBOX'
 INBOX_BOXES = ('listing', 'body', 'inboxReadState')
 LIST_ONLY = {'listing': True, 'body': False, INBOX_SEARCH: 'off', 'inboxReadState': False}
+LIST_AND_TEXT = {**LIST_ONLY, 'body': True}
 FULL_INBOX = {'listing': True, 'body': True, INBOX_SEARCH: 'full', 'inboxReadState': True}
 FULL_TOOLS = mail.FULL | {'set_read_state'}
 CALENDAR_DELETES = {'calendarDelete': 'delete_calendar_event', 'calendarTaskDelete': 'delete_task'}
 CALENDAR_BASE = ('calendarDetails', 'calendarWrite', 'calendarTaskRead', 'calendarTaskWrite')
 VOID_ELEMENTS = frozenset('area base br col embed hr img input link meta param source track wbr'.split())
+ALICE_REPLACEMENT = 'fixture-replacement-fresh-app-password'
+PASSWORDS = (mail.HOLDER.password, mail.ALICE.password, mail.BOB.password,
+             HOLDER_REPLACEMENT, ALICE_REPLACEMENT)
 
 
 class ConsentCheckFailed(Exception):
@@ -53,6 +60,24 @@ def phase(name):
 
 def normalized(text):
     return ' '.join(text.split())
+
+
+def require_no_passwords(*values):
+    require(all(secret.encode('ascii') not in value for secret in PASSWORDS for value in values),
+            'a browser or client response disclosed an app password')
+
+
+@contextmanager
+def check_protocol_responses():
+    request = protocol.request
+
+    def checked_request(*args, **kwargs):
+        status, headers, body = request(*args, **kwargs)
+        require_no_passwords(body, *(value.encode('utf-8') for _, value in headers.items()))
+        return status, headers, body
+
+    with patch.object(protocol, 'request', checked_request):
+        yield
 
 
 @dataclass(eq=False)
@@ -141,6 +166,55 @@ class ConsentPage(HTMLParser):
             require(len(labeled) == 1 and labeled == submitted and 'disabled' not in labeled[0].attrs,
                     f'expected one enabled {label} submitter')
 
+    def password_fields(self):
+        return [element for element in self.elements if element.tag == 'input'
+                and element.attrs.get('type') == 'password' and element.attrs.get('name') == 'password']
+
+    @staticmethod
+    def concealed(control, *, opened_details=None):
+        return any('hidden' in element.attrs or 'inert' in element.attrs
+                   or element.attrs.get('aria-hidden') == 'true'
+                   or (element.tag == 'details' and 'open' not in element.attrs and element is not opened_details)
+                   for element in (control, *control.ancestors()))
+
+    def empty_password_input(self):
+        fields = self.password_fields()
+        require(len(fields) == 1, 'expected one app password input')
+        password = fields[0]
+        require(not password.attrs.get('value') and 'disabled' not in password.attrs,
+                'app password input must be empty and usable')
+        return password
+
+    def assert_password_flow(self, *, first):
+        password = self.empty_password_input()
+        form = next(element for element in self.checkbox('listing').ancestors() if element.tag == 'form')
+        require(form in password.ancestors(), 'app password must be submitted with Allow access')
+        summaries = [element for element in self.elements if element.tag == 'summary'
+                     and normalized(element.text()) == 'Change app password']
+        if first:
+            require(not self.concealed(password) and 'required' in password.attrs,
+                    'the first connection must show a required app password input')
+            require('App password saved' not in self.text() and not summaries
+                    and not any(element.attrs.get('name') == 'replacePassword' for element in self.elements),
+                    'the first connection claimed to have saved an app password')
+            return
+
+        require('App password saved' in self.text(), 'the ordinary reconnect must show that a password is saved')
+        require(len(summaries) == 1, 'expected one Change app password disclosure')
+        details = summaries[0].parent
+        require(details is not None and details.tag == 'details' and 'open' not in details.attrs,
+                'the Change app password disclosure must start closed')
+        require(details in password.ancestors() and self.concealed(password)
+                and not self.concealed(password, opened_details=details) and 'required' not in password.attrs,
+                'the ordinary reconnect must hide the optional password until the holder opens Change app password')
+        confirmation = self.checkbox('replacePassword')
+        require(details in confirmation.ancestors() and 'checked' not in confirmation.attrs
+                and confirmation.attrs.get('value', 'on') == 'on'
+                and not self.concealed(confirmation, opened_details=details),
+                'the change disclosure must require a separate unchecked confirmation')
+        require('disconnects other sessions for this mailbox' in normalized(details.text()).casefold(),
+                'the change disclosure must warn that replacing a password disconnects this mailbox’s other sessions')
+
     def checkbox_description(self, box):
         box_id = box.attrs.get('id')
         reference_ids = set((box.attrs.get('aria-describedby', '') + ' '
@@ -191,7 +265,10 @@ def open_inbox_review(reader, account, *, first=False):
         with patch.object(mail, 'MailConsent', CapturedConsent):
             review = forms.open_review(reader, account, first=first)
     require(len(pages) == 1, 'expected one consent page from authorization')
-    ConsentPage(pages[0]).assert_allow_screen()
+    require_no_passwords(pages[0])
+    page = ConsentPage(pages[0])
+    page.assert_allow_screen()
+    page.assert_password_flow(first=first)
     return review
 
 
@@ -212,9 +289,9 @@ def reject_inbox_selection(reader, review, edits, correction):
             f'the response must tell the holder to correct {correction}')
 
 
-def check_list_only(reader, session):
+def check_list_only(reader, session, account=mail.HOLDER):
     reader.check_tools(session.access, mail.LIST)
-    reference = reader.list_message(session.access, mail.HOLDER)
+    reference = reader.list_message(session.access, account)
     reader.denied_body(session.access, reference)
 
 
@@ -224,9 +301,98 @@ def check_full_inbox(reader, session, account):
     reader.message_body(session.access, reference, account)
 
 
+def check_list_and_text(reader, session, account):
+    reader.check_tools(session.access, mail.LIST_AND_BODY)
+    reference = reader.list_message(session.access, account)
+    reader.message_body(session.access, reference, account)
+
+
+def refuse_password(reader, account, *, supplied, failure):
+    review = open_inbox_review(reader, account)
+    credential = account.password if supplied is None else supplied
+    peer = reader.peers
+    fixture = (account.address, credential)
+    cursor = len(peer.events)
+    peer.login_failures[fixture] = failure
+    try:
+        edits = {'password': ''} if supplied is None else {'password': supplied, 'replacePassword': True}
+        _, headers, page = forms.post_review(reader, review, 'allow', edits)
+    finally:
+        del peer.login_failures[fixture]
+    location = header(headers, 'location') or ''
+    require('code' not in parse_qs(urlsplit(location).query, keep_blank_values=True),
+            'a failed password check issued an OAuth authorization code')
+    require(peer.checked_events(cursor) == [(failure, account.address)],
+            'the password check must address only the signed-in mailbox and observe the provider failure')
+    return review, headers, page
+
+
+def refuse_during_outage(reader, account):
+    _, _, page = refuse_password(reader, account, supplied=None, failure='imap-unavailable')
+    outage = ConsentPage(page)
+    require(all(outage.concealed(field) for field in outage.password_fields()),
+            'a temporary provider problem must not show a replacement password prompt')
+
+
+def recover_after_password_failure(reader, account):
+    original, headers, page = refuse_password(reader, account, supplied=None, failure='imap-authentication-failed')
+    recovery = ConsentPage(page)
+    recovery.assert_allow_screen()
+    require(not recovery.concealed(recovery.empty_password_input()),
+            'a confirmed saved-credential failure must show the replacement password field')
+    confirmation = recovery.checkbox('replacePassword')
+    require(not recovery.concealed(confirmation) and 'checked' not in confirmation.attrs,
+            'the recovery form must visibly request explicit replacement confirmation')
+    require('disconnects other sessions for this mailbox' in recovery.text().casefold(),
+            'the recovery form must warn which sessions the replacement will disconnect')
+
+    controls = forms.RenderedConsent(page)
+    cookie = protocol.cookie(headers) if headers.get_all('Set-Cookie') else original.cookie
+    retry = mail.Review(original.client_state, original.verifier, cookie,
+                        controls.hidden('state'), controls.hidden('csrf'), controls)
+    require_saved_inbox(retry, FULL_INBOX)
+    return retry
+
+
+def require_no_stored_replacement(runtime, password):
+    from check_migration import snapshot
+
+    replacement = password.encode('ascii')
+    stored = snapshot(runtime.install.data)
+    require(all(contents is None or replacement not in contents for _, _, _, contents in stored.values()),
+            'the stopped installation stored a recovery password in plaintext')
+
+
+def refuse_unconfirmed_replacement(reader, account, replacement):
+    for edits in ({'password': replacement}, {'replacePassword': True}):
+        review = open_inbox_review(reader, account)
+        cursor = len(reader.peers.events)
+        connections = reader.peers.imap_connections
+        status, headers, _ = forms.post_review(reader, review, 'allow', edits)
+        require(400 <= status < 500 and not header(headers, 'location'),
+                'an app password and its explicit replacement confirmation must be submitted together')
+        require(not reader.peers.checked_events(cursor) and reader.peers.imap_connections == connections,
+                'a mismatched replacement form reached the provider')
+
+
+def replace_password(reader, account, previous, replacement, review):
+    reference = reader.list_message(previous.access, account)
+    reader.peers.accounts[account.address] = account._replace(password=replacement)
+    cursor = len(reader.peers.events)
+    changed = forms.approve(reader, review, {**LIST_AND_TEXT, 'password': replacement, 'replacePassword': True})
+    require(reader.peers.checked_events(cursor) == [('imap-login', account.address)],
+            'the replacement must be verified only for the signed-in mailbox before issuance')
+    reader.expect_revoked(previous)
+    check_list_and_text(reader, changed, account)
+    reader.denied_body(changed.access, reference)
+    return changed
+
+
 def exercise_inbox(stage, work):
     with phase('Prepare migrated mailbox fixture'):
-        runtime, reader = mail.install_runtime(work, stage, legacy=True, search=True, read_state=True)
+        runtime, reader = mail.install_runtime(
+            work, stage, legacy=True, search=True, read_state=True, peer_type=CredentialPeers,
+        )
         status = runtime.installed(stage, 'enable-multi-mailbox')
         require(status.get('status') == 'multi-mailbox-enabled', 'migrated mailbox access must be enabled')
 
@@ -284,10 +450,92 @@ def exercise_inbox(stage, work):
 
         with runtime.listening(stage):
             with phase('Verify that re-expansion remains limited to the new grant'):
-                check_list_only(reader, reader.refresh(original))
-                check_list_only(reader, reader.refresh(narrow))
-                check_full_inbox(reader, reader.refresh(expanded), mail.HOLDER)
+                original = reader.refresh(original)
+                narrow = reader.refresh(narrow)
+                expanded = reader.refresh(expanded)
+                additional = reader.refresh(additional)
+                check_list_only(reader, original)
+                check_list_only(reader, narrow)
+                check_full_inbox(reader, expanded, mail.HOLDER)
+                check_full_inbox(reader, additional, mail.BOB)
+
+            with phase('Refuse or cancel an original mailbox password change without disconnecting anyone'):
+                with check_protocol_responses():
+                    review = open_inbox_review(reader, mail.HOLDER)
+                    cursor = len(reader.peers.events)
+                    denied = forms.review_result(
+                        reader, review, 'deny', {'password': HOLDER_REPLACEMENT, 'replacePassword': True},
+                    )
+                    require(form_query(denied, 'error') == 'access_denied' and 'code' not in parse_qs(denied),
+                            'canceling a password change must deny OAuth authorization')
+                    require(not reader.peers.checked_events(cursor), 'canceling must not check the password')
+                    refuse_unconfirmed_replacement(reader, mail.HOLDER, HOLDER_REPLACEMENT)
+                    refuse_password(reader, mail.HOLDER, supplied=mail.BOB.password,
+                                    failure='imap-authentication-failed')
+                    refuse_during_outage(reader, mail.HOLDER)
+                    expanded = reader.refresh(expanded)
+                    check_full_inbox(reader, expanded, mail.HOLDER)
+                    check_list_only(reader, original)
+                    check_list_only(reader, narrow)
+                    check_full_inbox(reader, additional, mail.BOB)
+
+            with phase('Recover the migrated original mailbox and keep the additional mailbox connected'):
+                with check_protocol_responses():
+                    retry = recover_after_password_failure(reader, mail.HOLDER)
+                    check_full_inbox(reader, expanded, mail.HOLDER)
+                    changed = replace_password(reader, mail.HOLDER, expanded, HOLDER_REPLACEMENT, retry)
+                    reader.expect_revoked(original)
+                    reader.expect_revoked(narrow)
+                    check_full_inbox(reader, additional, mail.BOB)
+
+        require_no_stored_replacement(runtime, HOLDER_REPLACEMENT)
+        with runtime.listening(stage), check_protocol_responses():
+            with phase('Reconnect the migrated original without typing its replacement after restart'):
+                check_list_and_text(reader, reader.refresh(changed), mail.HOLDER)
+                review = open_inbox_review(reader, mail.HOLDER)
+                require_saved_inbox(review, LIST_AND_TEXT)
+                check_list_and_text(reader, forms.approve(reader, review, {'password': ''}), mail.HOLDER)
                 check_full_inbox(reader, reader.refresh(additional), mail.BOB)
+
+
+def exercise_fresh_password(stage, work):
+    runtime, reader = mail.install_runtime(work, stage, search=True, read_state=True, peer_type=CredentialPeers)
+    account = mail.ALICE
+    with reader.peers.serve(runtime.relay), check_protocol_responses():
+        with runtime.listening(stage):
+            with phase('Use the required field once and reconnect with a blank password on a fresh install'):
+                initial = open_inbox_review(reader, account, first=True)
+                original = forms.approve(reader, initial, {**FULL_INBOX, 'password': account.password})
+                other = open_inbox_review(reader, mail.BOB, first=True)
+                additional = forms.approve(reader, other, {**LIST_ONLY, 'password': mail.BOB.password})
+                review = open_inbox_review(reader, account)
+                require_saved_inbox(review, FULL_INBOX)
+                returning = forms.approve(reader, review, {'password': ''})
+                check_full_inbox(reader, original, account)
+                check_full_inbox(reader, returning, account)
+
+            with phase('Distinguish a confirmed credential rejection from a temporary outage'):
+                refuse_unconfirmed_replacement(reader, account, ALICE_REPLACEMENT)
+                refuse_during_outage(reader, account)
+                retry = recover_after_password_failure(reader, account)
+                returning = reader.refresh(returning)
+                check_full_inbox(reader, returning, account)
+                check_full_inbox(reader, original, account)
+                check_list_only(reader, additional, mail.BOB)
+
+            with phase('Recover the returning mailbox on a fresh install and disconnect only that mailbox'):
+                changed = replace_password(reader, account, returning, ALICE_REPLACEMENT, retry)
+                reader.expect_revoked(original)
+                check_list_only(reader, additional, mail.BOB)
+
+        require_no_stored_replacement(runtime, ALICE_REPLACEMENT)
+        with runtime.listening(stage):
+            with phase('Reconnect on the fresh installation after the password change and restart'):
+                check_list_and_text(reader, reader.refresh(changed), account)
+                review = open_inbox_review(reader, account)
+                require_saved_inbox(review, LIST_AND_TEXT)
+                check_list_and_text(reader, forms.approve(reader, review, {'password': ''}), account)
+                check_list_only(reader, reader.refresh(additional), mail.BOB)
 
 
 def grant_calendar(reader, review, selected_delete):
@@ -335,13 +583,14 @@ def main():
     options = parser.parse_args()
     os.umask(0o077)
     try:
-        for case, exercise in (('mailbox', exercise_inbox), ('calendar', exercise_calendar)):
+        for case, exercise in (('mailbox', exercise_inbox), ('fresh mailbox', exercise_fresh_password),
+                               ('calendar', exercise_calendar)):
             with phase(case), TemporaryDirectory(prefix='ponconsent-', dir=options.scratch_root) as directory:
                 exercise(options.candidate, Path(directory))
     except ConsentCheckFailed as failure:
         print(f'Installed consent failed — {failure}', file=sys.stderr)
         return 1
-    print('Installed consent passed for migrated mailboxes and calendar deletion choices.')
+    print('Installed consent passed for mailbox credentials, inbox access and calendar deletion choices.')
     return 0
 
 

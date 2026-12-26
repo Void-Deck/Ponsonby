@@ -29,6 +29,7 @@ pub struct Submission {
     state: String,
     action: Action,
     has_draft_choice: bool,
+    pub(crate) replacement_password: Option<String>,
     pub(crate) renew: bool,
     pub(crate) notifications: NotificationChoices,
 }
@@ -140,9 +141,26 @@ pub(crate) fn notification_choices(
     ))
 }
 
+/// An autofilled field on a reconnect is never authority to replace a credential.
+pub(crate) fn submitted_password(
+    fields: &mut BTreeMap<std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>>,
+    saved: bool,
+) -> Option<Option<String>> {
+    let password = fields.remove("password").filter(|value| !value.is_empty());
+    let confirmed = fields.remove("replacePassword");
+    if confirmed.as_deref() != (saved && password.is_some()).then_some("on")
+        || password
+            .as_ref()
+            .is_some_and(|value| value.len() > 1024 || value.chars().any(char::is_control))
+    {
+        return None;
+    }
+    Some(password.map(|value| value.into_owned()))
+}
+
 impl ConsentPost<'_> {
     pub fn parse(&self, issuer: &str) -> Option<Submission> {
-        self.parse_with_calendar_review(issuer, |_, _| false)
+        self.parse_with_calendar_review(issuer, false, |_, _| false)
     }
 
     /// The current offer may turn an approval into a second review.
@@ -150,6 +168,7 @@ impl ConsentPost<'_> {
     pub(crate) fn parse_with_calendar_review(
         &self,
         issuer: &str,
+        migrated: bool,
         needs_review: impl FnOnce(&BrowserProof<'_>, &str) -> bool,
     ) -> Option<Submission> {
         if self.origins != [issuer] {
@@ -176,10 +195,24 @@ impl ConsentPost<'_> {
             None => false,
             _ => return None,
         };
+        let replacement_password = if !migrated {
+            None
+        } else if decision == "deny" {
+            fields.remove("replacePassword");
+            fields.remove("password");
+            None
+        } else {
+            submitted_password(&mut fields, true)?
+        };
         let notifications = notification_choices(&mut fields)?;
         let has_draft_choice = fields.contains_key("draftFolder");
+        // A new credential cannot accompany the legacy all-inbox shortcut.
+        if replacement_password.is_some() && !fields.contains_key("inboxChoices") {
+            return None;
+        }
         let action = choices::action(&decision, fields, |id| needs_review(&proof, id))?;
         Some(Submission {
+            replacement_password,
             state: state.into_owned(),
             action,
             has_draft_choice,

@@ -204,7 +204,7 @@ impl Endpoint {
 
     pub(super) fn browser_calendar(&self) -> Option<CombinedCalendar<'_>> {
         let confirmed = self.confirmed_calendar()?;
-        let source = self.calendar().filter(|_| self.calendar_picker)?;
+        let source = self.calendar(None).filter(|_| self.calendar_picker)?;
         Some(CombinedCalendar {
             claim: &confirmed.claim,
             enrollment: source.enrollment,
@@ -215,10 +215,11 @@ impl Endpoint {
 
     pub(super) fn verify_browser_calendar(
         &self,
+        password: Option<&str>,
         current: impl Fn() -> bool,
     ) -> Option<CalendarEvidence> {
         let binding = self.browser_calendar()?;
-        let source = self.calendar()?;
+        let source = self.calendar(password)?;
         let current = || current() && binding.claim.with_current(|active| active);
         if !current() {
             return None;
@@ -267,6 +268,7 @@ impl Endpoint {
 
     pub(super) fn verify_browser_calendars(
         &self,
+        password: Option<&str>,
         issues: &mut CalendarIssues,
         current: impl Fn() -> bool,
     ) -> Vec<CalendarEvidence> {
@@ -274,11 +276,17 @@ impl Endpoint {
             return Vec::new();
         }
         let mut selected = self
-            .verify_browser_calendar(&current)
+            .verify_browser_calendar(password, &current)
             .into_iter()
             .collect::<Vec<_>>();
         if let Some(setup) = &self.calendar_setup {
-            selected.extend(setup.existing_choices(&self.config, None, Some(issues), current));
+            selected.extend(setup.existing_choices(
+                &self.config,
+                password,
+                None,
+                Some(issues),
+                current,
+            ));
         }
         selected.truncate(128);
         selected
@@ -286,6 +294,7 @@ impl Endpoint {
 
     pub(super) fn verify_browser_selection(
         &self,
+        password: Option<&str>,
         probe: impl Fn() -> Option<CalendarTarget>,
     ) -> Vec<CalendarEvidence> {
         let Some(target) = probe() else {
@@ -293,16 +302,19 @@ impl Endpoint {
         };
         let current = || probe().as_ref() == Some(&target);
         match &target {
-            CalendarTarget::Combined => self.verify_browser_calendar(current).into_iter().collect(),
+            CalendarTarget::Combined => self
+                .verify_browser_calendar(password, current)
+                .into_iter()
+                .collect(),
             CalendarTarget::Existing(collection) => {
                 self.calendar_setup.as_ref().map_or_else(Vec::new, |setup| {
-                    setup.existing_choices(&self.config, Some(collection), None, current)
+                    setup.existing_choices(&self.config, password, Some(collection), None, current)
                 })
             }
         }
     }
 
-    pub(super) fn calendar(&self) -> Option<CalendarSource<'_>> {
+    pub(super) fn calendar<'a>(&'a self, password: Option<&'a str>) -> Option<CalendarSource<'a>> {
         let confirmed = self.confirmed_calendar()?;
         let c = &confirmed.enrollment;
         let account = CalDavAccount {
@@ -310,7 +322,7 @@ impl Endpoint {
             port: c.port,
             roots: &c.roots,
             username: &self.config.mailbox,
-            password: &c.password,
+            password: password.unwrap_or(&c.password),
         };
         let policy = DiscoveryPolicy {
             unrestricted_history: c.unrestricted_history,

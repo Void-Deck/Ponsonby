@@ -380,6 +380,15 @@ pub async fn verify_mailcow(
         recheck()?;
     }
     if let Some(socket) = imap.as_ref().filter(|_| !server_wide) {
+        let replacement = crate::session_ledger::SessionLedger::open(
+            &settings.session_dir,
+            uid,
+            &settings.session_binding,
+            &settings.mailbox,
+        )
+        .ok()?
+        .original_credential(&settings.mail_key)
+        .ok()?;
         let deadline = Instant::now() + budget;
         let login = async {
             let socket = socket.connect().await?.into_std().ok()?;
@@ -391,7 +400,9 @@ pub async fn verify_mailcow(
                     &account.server_name,
                     &account.roots,
                     &account.username,
-                    &account.password,
+                    replacement
+                        .as_ref()
+                        .map_or(&account.password, |credential| &credential.password),
                     deadline,
                 )
             })

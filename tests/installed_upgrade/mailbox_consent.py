@@ -24,7 +24,7 @@ SOURCE = Path(__file__).resolve().parent
 sys.path.insert(0, str(SOURCE))
 
 from mailbox_folders import ALICE_PROJECT, BOB_PROJECT, DRAFT, FOLDER_KEY, MAIL_POLICY, DraftDenialPeers, FolderPeers
-from mailbox_peers import ALICE, BOB, REPLACEMENT, MailboxPeers
+from mailbox_peers import ALICE, BOB, HOLDER_REPLACEMENT, REPLACEMENT, MailboxPeers
 from protocol import (
     Consent, HOLDER, ISSUER, MAILCOW, REDIRECT, RESOURCE, SCOPE, UPSTREAM_ID, Reader,
     RehearsalError, basic, cookie, form_query, pkce, redirect, request, require,
@@ -156,10 +156,12 @@ class ConsentReader(Reader):
             "code_verifier": review.verifier, "redirect_uri": REDIRECT,
         }, "per-mailbox authorization-code exchange")
 
-    def prepare(self, account, *, password=None):
-        review = self.review(account, first=password is not None)
+    def prepare(self, account, *, password=None, replace_password=False):
+        review = self.review(account, first=password is not None and not replace_password)
         start = len(self.peers.events)
         choices = {} if password is None else {"password": password}
+        if replace_password:
+            choices["replacePassword"] = "on"
         status, headers, page = self.submit(review, choices, decision="checkAccess")
         require(status == 200 and account.address.encode("ascii") in page,
                 "checking access did not return the verified mailbox review")
@@ -484,7 +486,7 @@ def exercise_fresh(stage, work):
             reader.denied_call(reconnected, "set_read_state", {"reference": alice_reference, "read": True})
             replacement_review = reader.review(ALICE, first=False)
             peers.use_alice_replacement()
-            replacement = reader.connect_mailbox(ALICE, {**LISTING, **BODY},
+            replacement = reader.connect_mailbox(ALICE, {**LISTING, **BODY, "replacePassword": "on"},
                                                  review=replacement_review, password=REPLACEMENT)
             reader.expect_revoked(alice_refresh)
             reader.expect_revoked(reconnected)
@@ -651,7 +653,11 @@ def exercise_draft_denial(stage, work):
 
         with runtime.listening(stage):
             peers.accounts[BOB.address] = replacement
-            _, pending_review = reader.prepare(BOB, password=replacement.password)
+            _, pending_review = reader.prepare(BOB, password=replacement.password, replace_password=True)
+            reader.refuse(pending_review, {
+                **attempt_choices, "password": replacement.password, "replacePassword": "on",
+            }, "second password replacement on a prepared review")
+            _, pending_review = reader.prepare(BOB, password=replacement.password, replace_password=True)
             require(pending_review.controls.offers("account-drafts", "0-both"),
                     "prepared replacement review did not offer the eligible draft approval")
             peers.pause_confirmation = True
@@ -851,6 +857,25 @@ def exercise_upgrade(previous, candidate, work):
             reader.denied_body(upgraded_bob.access, holder_reference)
             assert_search_denied(reader, alice, field="body")
 
+            replacement_review = reader.review(HOLDER, first=False)
+            inbox_choices = replacement_review.controls.hidden("inboxChoices")
+            require(inbox_choices == "explicit", "original mailbox did not offer explicit inbox choices")
+            reader.peers.accounts[HOLDER.address] = HOLDER._replace(password=HOLDER_REPLACEMENT)
+            changed_holder = reader.finish(replacement_review, {
+                **LISTING, **BODY, "inboxChoices": inbox_choices,
+                "password": HOLDER_REPLACEMENT, "replacePassword": "on",
+            })
+            reader.check_tools(changed_holder.access, LIST_AND_BODY)
+            changed_reference = reader.list_message(changed_holder.access, HOLDER)
+            reader.message_body(changed_holder.access, changed_reference, HOLDER)
+            reader.expect_revoked(holder_successor)
+            reader.denied_body(changed_holder.access, holder_reference)
+            reader.message_body(upgraded_bob.access, bob_match, BOB)
+
+        installed = fixture.snapshot(data)
+        require(all(contents is None or HOLDER_REPLACEMENT.encode("ascii") not in contents
+                    for _, _, _, contents in installed.values()),
+                "stopped installation stored the replacement app password in plaintext")
         require(fixture_directory_identities(data, original) == original_directories,
                 "candidate replaced an original fixture directory")
         restore_stopped_fixture(data, backup, fixture.snapshot, original)
@@ -858,16 +883,19 @@ def exercise_upgrade(previous, candidate, work):
                 "offline rollback replaced an original fixture directory")
         require(runtime.installed(previous, "inbox-access", "--status") == inbox_before,
                 "rollback did not restore the predecessor inbox grant and revision")
+        # The stopped local backup does not reverse a password change at Mailcow.
+        reader.peers.accounts[HOLDER.address] = HOLDER
         with runtime.listening(previous):
             retained_upgrade_access(reader, holder, holder_reference, old_bob, bob_reference)
             reader.denied_body(old_bob.access, holder_reference)
             for session in (reconnected, holder_successor, old_bob_successor, expanded_bob, expanded_successor,
-                            alice, upgraded_bob):
+                            alice, upgraded_bob, changed_holder):
                 reader.expect_revoked(session)
             restored_holder = reader.refresh(holder)
             restored_bob = reader.refresh(old_bob)
             retained_upgrade_access(reader, restored_holder, holder_reference, restored_bob, bob_reference)
             reader.denied_body(restored_bob.access, holder_reference)
+            reader.denied_body(restored_holder.access, changed_reference)
     print("PASS offline native rc.3 fixture rollback restored both original sessions and denied candidate credentials",
           flush=True)
     print("PASS upgraded installed mailbox preserves predecessor access and supports isolated choices", flush=True)

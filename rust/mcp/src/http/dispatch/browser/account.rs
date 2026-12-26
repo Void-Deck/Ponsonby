@@ -112,10 +112,12 @@ impl Endpoint {
         };
         let (review, grants) = inspect()?;
         let prepared = review.prepared.as_ref();
-        let entered = fields.remove("password").filter(|s| !s.is_empty());
-        if entered.as_deref().is_some_and(|p| {
-            prepared.is_some() || p.len() > 1024 || p.chars().any(char::is_control)
-        }) {
+        let entered = crate::authorization::consent::submitted_password(
+            &mut fields,
+            review.password.is_some(),
+        )
+        .ok_or(Invalid)?;
+        if entered.is_some() && prepared.is_some() {
             return Err(Invalid);
         }
         let password = entered.as_deref().or_else(|| prepared?.password.as_deref());
@@ -178,16 +180,43 @@ impl Endpoint {
             reply_open(send)
                 && inspect().is_ok_and(|(live, _)| live.review_hash == review.review_hash)
         };
-        let mut imap = self.provider();
+        let mut imap = self.provider(None);
         imap.username = &review.mailbox;
         imap.password = password.or(review.password.as_deref()).ok_or(Invalid)?;
         if !reply_open(send) {
             return Err(Unavailable);
         }
-        if imap.check_login().is_err() {
-            return super::page::account_error(
-                "Ponsonby couldn’t verify the IMAP login. Check the app password for the mailbox shown and try again.",
-            );
+        match imap.check_login() {
+            Ok(()) => {}
+            Err(crate::imap::LoginFailure::Unavailable) => return super::page::login_unavailable(),
+            Err(crate::imap::LoginFailure::Rejected) => {
+                let _writer = self.issuer_writer.lock().map_err(|_| Unavailable)?;
+                if !reply_open(send) {
+                    return Err(Unavailable);
+                }
+                return self
+                    .grants
+                    .with_current_record(|snapshot, drafts| {
+                        let connection =
+                            reg.connection(self, reg.client(&issuer), &snapshot, drafts);
+                        let retry = connection
+                            .retry_account_review(&proof, &review)
+                            .map_err(|_| Unavailable)?
+                            .ok_or(Invalid)?;
+                        let mut options = Options::suggested(self, &retry, &connection.grants);
+                        options.rejected_password = true;
+                        super::page::account(
+                            &self.config,
+                            &connection.grants,
+                            &state,
+                            retry,
+                            &review.mailbox,
+                            review.offline,
+                            options,
+                        )
+                    })
+                    .map_err(|_| Unavailable)?;
+            }
         }
         let setup = self
             .account_calendar_setup
@@ -425,6 +454,7 @@ fn deadline() -> Result<Instant, Failure> {
 pub(super) struct Options {
     pub(super) can_check: bool,
     pub(super) prepared: bool,
+    pub(super) rejected_password: bool,
     pub(super) extra: String,
     pub(super) connection: ConnectionChoices,
     pub(super) selected_calendar_permissions: CalendarPermissions,

@@ -309,13 +309,17 @@ impl Setup {
         Some((files, policy, operation))
     }
 
-    fn account<'a>(&'a self, config: &'a super::Settings) -> CalDavAccount<'a> {
+    fn account<'a>(
+        &'a self,
+        config: &'a super::Settings,
+        password: Option<&'a str>,
+    ) -> CalDavAccount<'a> {
         CalDavAccount {
             origin: &self.enrollment.origin,
             port: self.enrollment.port,
             roots: &self.enrollment.roots,
             username: &config.mailbox,
-            password: &self.enrollment.password,
+            password: password.unwrap_or(&self.enrollment.password),
         }
     }
 
@@ -404,6 +408,7 @@ impl Setup {
     pub(in crate::http) fn existing_choices(
         &self,
         config: &super::Settings,
+        password: Option<&str>,
         target: Option<&str>,
         issues: Option<&mut super::CalendarIssues>,
         current: impl Fn() -> bool,
@@ -414,7 +419,7 @@ impl Setup {
             write: self.enrollment.write,
             confirmed_combined: None,
         };
-        let account = self.account(config);
+        let account = self.account(config, password);
         let Ok(choices) =
             tokio::runtime::Handle::current().block_on(account.discover(policy, current))
         else {
@@ -499,6 +504,7 @@ impl Setup {
     pub(in crate::http) fn existing_source<'a>(
         &'a self,
         config: &'a super::Settings,
+        password: Option<&'a str>,
         enrollment: &'a str,
         collection: &'a str,
     ) -> Option<crate::stored_session::CalendarSource<'a>> {
@@ -509,7 +515,7 @@ impl Setup {
             return None;
         }
         Some(CalendarSource {
-            account: self.account(config),
+            account: self.account(config, password),
             policy: DiscoveryPolicy {
                 unrestricted_history: self.enrollment.unrestricted_history,
                 write: false,
@@ -579,6 +585,7 @@ impl Setup {
     pub(in crate::http) fn creation_offer(
         &self,
         config: &super::Settings,
+        password: Option<&str>,
         browser_current: &impl Fn() -> bool,
     ) -> Option<String> {
         let (files, policy, operation) = self.current_operation()?;
@@ -586,7 +593,7 @@ impl Setup {
         if !current() {
             return None;
         }
-        let account = self.account(config);
+        let account = self.account(config, password);
         let runtime = tokio::runtime::Handle::current();
         match files.status(&operation)? {
             AttemptState::Unused => (runtime.block_on(account.can_create_calendar(&current))
@@ -643,6 +650,7 @@ impl Setup {
     pub(in crate::http) fn lock(
         &self,
         config: &super::Settings,
+        password: Option<&str>,
         binding: &str,
         browser_current: &impl Fn() -> bool,
     ) -> Option<CreationPermit<'_>> {
@@ -654,7 +662,7 @@ impl Setup {
         let current = || browser_current() && policy.is_current() && lock.is_current();
         if !matches!(files.status(&operation)?, AttemptState::Unused)
             || tokio::runtime::Handle::current()
-                .block_on(self.account(config).can_create_calendar(&current))
+                .block_on(self.account(config, password).can_create_calendar(&current))
                 != Some(true)
         {
             return None;
@@ -670,6 +678,7 @@ impl Setup {
     pub(in crate::http) fn create(
         &self,
         config: &super::Settings,
+        password: Option<&str>,
         permit: CreationPermit<'_>,
         browser_current: &impl Fn() -> bool,
     ) -> Option<()> {
@@ -681,7 +690,7 @@ impl Setup {
         } = permit;
         let current = || browser_current() && policy.is_current() && lock.is_current();
         let (mut record, child) = lock.reserve(&operation, &current)?;
-        let account = self.account(config);
+        let account = self.account(config, password);
         let runtime = tokio::runtime::Handle::current();
         let dispatch = || current() && files.is_pending(&record);
         runtime.block_on(account.create_calendar(&child, &dispatch))?;

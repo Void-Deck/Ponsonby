@@ -335,7 +335,6 @@ impl Endpoint {
             }
         };
         let mut inbox = self.inbox();
-        let mut provider = self.provider();
         let instant = now().ok_or(Failure::Unauthorized)?;
         use crate::stored_session::Principal;
         let issuer = self.issuer();
@@ -371,6 +370,18 @@ impl Endpoint {
         } else {
             None
         };
+        let replacement = if account.is_none() {
+            self.sessions
+                .original_credential(&self.config.mail_key)
+                .map_err(|_| Failure::Unavailable)?
+        } else {
+            None
+        };
+        let password = replacement.as_ref().map(|credential| {
+            inbox.scope.mailbox_id = &credential.reference_id;
+            credential.password.as_str()
+        });
+        let mut provider = self.provider(password);
         if let Some(account) = &account {
             // Use a single authenticated record for both the IMAP login and
             // the associated data on every opaque message and cursor.
@@ -409,10 +420,10 @@ impl Endpoint {
                 match &target {
                     Some((enrollment, collection)) => {
                         self.calendar_setup.as_ref().and_then(|setup| {
-                            setup.existing_source(&self.config, enrollment, collection)
+                            setup.existing_source(&self.config, password, enrollment, collection)
                         })
                     }
-                    None => self.calendar(),
+                    None => self.calendar(password),
                 }
             }
         };

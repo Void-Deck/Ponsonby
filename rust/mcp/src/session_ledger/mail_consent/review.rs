@@ -11,7 +11,7 @@ use ring::{
 use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 
-use super::calendar::ReviewedCalendar;
+use super::calendar::{ReviewedCalendar, StockOffer};
 use super::{
     CalendarEvidence, CalendarGrant, CalendarOption, CalendarReview, LedgerUnavailable,
     MAX_RECORD_BYTES, MailFolder, NONCE_BYTES, Object, PendingDraft, SavedMail, Selection,
@@ -191,6 +191,8 @@ impl VerifiedMail {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::session_ledger) struct BrowserMail {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replacement_credential: Option<Object<super::ReplacementCredential>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     inbox_limits: Vec<Object<super::SessionReads>>,
     revision: String,
@@ -335,6 +337,7 @@ impl SavedMail {
             None => None,
         };
         Some(BrowserMail {
+            replacement_credential: self.replacement_credential,
             inbox_limits: self.inbox_limits,
             prior_calendar: self.prior_calendar.map(|Object(calendar)| calendar),
             revision: self.revision,
@@ -578,37 +581,16 @@ impl BrowserMail {
         review: &mut MailReview,
         evidence: &[(&CalendarEvidence, String)],
     ) {
-        let can_suggest = self.suggestion_session(revision).is_some();
         let calendars = evidence
             .iter()
             .map(|(evidence, id)| {
-                let retained = |candidate: Option<&CalendarGrant>| {
-                    candidate
-                        .filter(|grant| {
-                            can_suggest
-                                && grant.is_for(
-                                    &evidence.enrollment,
-                                    &evidence.collection,
-                                    evidence.combined,
-                                )
-                        })
-                        .map_or_else(CalendarPermissions::default, |grant| {
-                            grant.permissions().retained(evidence.ceiling)
-                        })
-                };
-                let (selected, _) =
-                    CalendarDeletionHistory::separate_from(retained(self.calendar.as_ref()));
-                let (_, previously_approved_deletion) = CalendarDeletionHistory::separate_from(
-                    retained(self.prior_calendar.as_ref().or(self.calendar.as_ref())),
-                );
-                ReviewedCalendar {
-                    id: id.clone(),
-                    name: evidence.name.clone(),
-                    ceiling: evidence.ceiling,
-                    selected,
-                    previously_approved_deletion,
-                    preselected: false,
-                }
+                self.review_calendar(revision, id, &evidence.name, evidence.ceiling, |grant| {
+                    grant.is_for(
+                        &evidence.enrollment,
+                        &evidence.collection,
+                        evidence.combined,
+                    )
+                })
             })
             .collect();
         review.calendar = Some(CalendarReview { calendars });
@@ -625,6 +607,65 @@ impl BrowserMail {
                 .map(|(evidence, id)| Object(evidence.offer(id.clone())))
                 .collect(),
         );
+    }
+
+    pub(in crate::session_ledger) fn offered_calendars(
+        &self,
+        revision: &str,
+        offer: &MailOffer,
+        stock: Option<&StockOffer>,
+    ) -> Option<CalendarReview> {
+        let calendars = offer
+            .calendars
+            .as_ref()?
+            .iter()
+            .map(|Object(option)| {
+                let mut calendar = self.review_calendar(
+                    revision,
+                    &option.id,
+                    &option.name,
+                    option.ceiling(stock),
+                    |grant| option.matches_grant(grant),
+                );
+                if let Some(selected) = &offer.reviewed_choice {
+                    calendar.selected = CalendarPermissions::default();
+                    calendar.preselected = selected == &option.id;
+                }
+                calendar
+            })
+            .collect();
+        Some(CalendarReview { calendars })
+    }
+
+    fn review_calendar(
+        &self,
+        revision: &str,
+        id: &str,
+        name: &str,
+        ceiling: CalendarPermissions,
+        matches_grant: impl Fn(&CalendarGrant) -> bool,
+    ) -> ReviewedCalendar {
+        let can_suggest = self.suggestion_session(revision).is_some();
+        let retained = |candidate: Option<&CalendarGrant>| {
+            candidate
+                .filter(|grant| can_suggest && matches_grant(grant))
+                .map_or_else(CalendarPermissions::default, |grant| {
+                    grant.permissions().retained(ceiling)
+                })
+        };
+        let (selected, _) =
+            CalendarDeletionHistory::separate_from(retained(self.calendar.as_ref()));
+        let (_, previously_approved_deletion) = CalendarDeletionHistory::separate_from(retained(
+            self.prior_calendar.as_ref().or(self.calendar.as_ref()),
+        ));
+        ReviewedCalendar {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            ceiling,
+            selected,
+            previously_approved_deletion,
+            preselected: false,
+        }
     }
 
     pub(in crate::session_ledger) fn mail_starts_off(
@@ -680,6 +721,37 @@ impl BrowserMail {
         };
         db.execute(sql, [keep])?;
         pending::retire_browser_transactions(db)
+    }
+
+    pub(in crate::session_ledger) fn replace_password(
+        &mut self,
+        db: &Transaction<'_>,
+        password: &str,
+    ) -> Result<(), LedgerUnavailable> {
+        let pending = self.pending.as_mut().ok_or(LedgerUnavailable)?;
+        Self::retire_unfinished(db, &pending.code)?;
+        db.execute(
+            "DELETE FROM session
+             WHERE session_id NOT IN (SELECT session_id FROM account_session)",
+            [],
+        )?;
+        // This approval was just verified against the replacement credential.
+        pending.requires_prior_link = None;
+        self.session = None;
+        self.scope = None;
+        self.previous_connection = None;
+        self.inbox_limits.clear();
+        self.mail_blocked_sessions = None;
+        self.selected.clear();
+        self.has_mark_permission = None;
+        self.calendar = None;
+        self.prior_calendar = None;
+        self.epoch = nonce()?;
+        self.replacement_credential = Some(Object(super::ReplacementCredential {
+            password: password.to_owned(),
+            reference_id: nonce()?,
+        }));
+        Ok(())
     }
 
     pub(in crate::session_ledger) fn confirm_calendar(
@@ -1136,6 +1208,8 @@ pub(in crate::session_ledger) fn revoke(
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct RevokedMail {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        replacement_credential: Option<Object<super::ReplacementCredential>>,
         revision: String,
         folders: Vec<MailFolder>,
         epoch: String,
@@ -1143,6 +1217,7 @@ pub(in crate::session_ledger) fn revoke(
         selected: [(); 0],
     }
     let revoked = RevokedMail {
+        replacement_credential: saved.replacement_credential,
         revision: saved.revision,
         folders: saved
             .folders

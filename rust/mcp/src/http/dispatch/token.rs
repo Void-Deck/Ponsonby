@@ -71,18 +71,23 @@ impl Endpoint {
             let evidence = if account_token {
                 None
             } else {
-                let verified =
-                    self.verify_mail_probe(registration, send, |connection, folder_key| {
-                        connection.exchange_probe(&redemption, folder_key)
-                    })?;
-                let calendar = self.verify_browser_selection(|| {
+                let replacement = self.original_password().map_err(|_| Unavailable)?;
+                let password = replacement.as_deref();
+                let verified = self.verify_mail_probe(
+                    password,
+                    registration,
+                    send,
+                    |connection, folder_key| connection.exchange_probe(&redemption, folder_key),
+                )?;
+                let calendar = self.verify_browser_selection(password, || {
                     self.calendar_selection_probe(registration, send, |connection| {
                         connection.calendar_exchange_target(&redemption)
                     })
                 });
-                let draft = self.verify_draft_probe(registration, send, |connection| {
-                    connection.draft_exchange_probe(&redemption)
-                })?;
+                let draft =
+                    self.verify_draft_probe(password, registration, send, |connection| {
+                        connection.draft_exchange_probe(&redemption)
+                    })?;
                 Some(ConsentEvidence {
                     mail: verified,
                     draft,

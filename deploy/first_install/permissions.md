@@ -43,6 +43,31 @@ Each connection can select **one calendar**. To use a task calendar and a
 different appointment calendar, connect the same mailbox twice. Select
 one calendar on each connection and grant only the permissions needed there.
 
+## Change an app password
+
+Every mailbox uses the same password control on **Allow access**. On
+first connection, enter a dedicated Mailcow app password. On reconnect,
+**App password saved** means you can leave **Change app password** closed.
+Ponsonby never fills the field with the saved password.
+
+1. Create a replacement in Mailcow for the same mailbox. Include IMAP
+   and, for tasks or appointments, CalDAV.
+2. On **Allow access**, check the mailbox. If you need to switch calendars
+   on the original mailbox, finish that review first.
+3. Open **Change app password**, enter the new password and check
+   **Replace the saved app password when I allow access**. If you check
+   folders and calendars, the password stays pending during review.
+4. Review the permissions and select **Allow access**. Approval replaces
+   the credential, disconnects other sessions for this mailbox and
+   invalidates its old message references. Finish connecting in the app.
+   Other mailboxes stay connected.
+
+If Mailcow rejects the login, Ponsonby reopens the password field empty.
+Review your choices again. If Ponsonby cannot reach Mailcow, retry later.
+Canceling before approval or failing the login check keeps the saved
+credential and existing sessions. Changing what Ponsonby saves does not
+revoke a password in Mailcow.
+
 ## Reconnect a mailbox
 
 Check the mailbox name and the connection duration on **Allow access**.
