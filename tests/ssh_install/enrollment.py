@@ -72,9 +72,16 @@ def confirm_healthy_services(text, *, with_events):
         require(subscription, "advise a separate notification subscription for each mailbox")
 
 
-def enrollment_failure(before, after):
+def enrollment_failure(before, after, *, browser_status=None):
     feedback = " ".join(line for line in after if line.strip() not in before).casefold()
     for pattern, stage in (
+        (r"\bmailcow server name\.\s+use a separate dns name\b",
+         "validate the Mailcow server name in the enrollment form"),
+        (r"\btemporary setup files\b", "stage temporary enrollment files"),
+        (r"\binitial inbox permissions\b", "validate initial inbox permissions"),
+        (r"\blocal settings\b", "verify local setup settings"),
+        (r"\bprivate setup container\b", "start or check the private setup container"),
+        (r"\btls certificates and private network\b", "check Mailcow provider connectivity or trust"),
         (r"\b(?:could not|failed to|unable to) (?:start|launch)\b|\b(?:startup|start-up) failed\b",
          "start services after enrollment"),
         (r"\b(?:provider|imaps|tls|certificate|handshake|resolve|dns)\b|mailcow.{0,30}connect",
@@ -85,8 +92,12 @@ def enrollment_failure(before, after):
          "authorize enrollment submission"),
     ):
         if re.search(pattern, feedback):
-            return stage
-    return "receive enrollment confirmation without a recognized failure stage"
+            break
+    else:
+        stage = "receive enrollment confirmation without a recognized failure stage"
+    if type(browser_status) is int and 400 <= browser_status <= 599:
+        return f"{stage} (HTTP {browser_status})"
+    return stage
 
 
 class EnrollmentHTTP:
@@ -230,11 +241,18 @@ def chrome(profile):
         browser.session = browser.call("POST", "/session", {"capabilities": {
             "alwaysMatch": {"browserName": "chrome", "goog:chromeOptions": {"args": options}},
         }}, timeout=30)["sessionId"]
+        failed = True
         try:
             browser.call("POST", "/timeouts", {"pageLoad": 150000})
             yield browser
+            failed = False
         finally:
-            browser.call("DELETE", "", timeout=10)
+            try:
+                browser.call("DELETE", "", timeout=10)
+            except (OSError, HTTPException, ValueError, KeyError, RehearsalError):
+                # A session close error must not hide a prior enrollment diagnosis.
+                if not failed:
+                    raise
 
 
 def enroll_chrome(profile: Path, code, before_install):
@@ -263,18 +281,22 @@ def enroll_chrome(profile: Path, code, before_install):
         confirmation = browser.evaluate("""
             const form = document.querySelector('form[action="/install"]');
             const submitted = location.pathname === '/install';
+            const responseStatus = submitted ? performance.getEntriesByType('navigation')[0]?.responseStatus : null;
+            const status = Number.isInteger(responseStatus) && responseStatus >= 400 && responseStatus <= 599
+              ? responseStatus : null;
             const alerts = submitted ? Array.from(document.querySelectorAll(
                 '[role="alert"], [aria-live="assertive"], .error, .alert-error'))
               .filter(node => node.getClientRects().length > 0)
-              .map(node => node.innerText) : [];
-            return {form: Boolean(form), submitted, alerts,
+              .map(node => node.innerText ?? '') : [];
+            return {form: Boolean(form), submitted, status, alerts,
               invalid: form && !submitted ? Array.from(form.elements).filter(
                 field => field.willValidate && !field.validity.valid).map(field => field.type) : [],
               text: form ? '' : document.body.innerText};
         """)
+        if confirmation["submitted"] and (confirmation["form"] or confirmation["status"] is not None):
+            raise RehearsalError(enrollment_failure(
+                set(), confirmation["alerts"], browser_status=confirmation["status"]))
         if confirmation["form"]:
-            if confirmation["submitted"]:
-                raise RehearsalError(enrollment_failure(set(), confirmation["alerts"]))
             invalid = confirmation["invalid"]
             if invalid:
                 counts = {kind: invalid.count(kind) for kind in CONTROL_TYPES if kind in invalid}

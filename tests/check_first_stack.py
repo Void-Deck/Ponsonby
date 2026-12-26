@@ -26,7 +26,7 @@ sys.path.insert(0, str(SOURCE))
 sys.path.insert(0, str(SOURCE.parent / "deploy"))
 
 from check_setup_browser import Page, REGISTRATION_FIELDS
-from first_install.enrollment import MailcowRegistration, Registration
+from first_install.enrollment import CheckFailed, CheckStage, MailcowRegistration, Registration
 from first_install.stack import Host, SetupError, Stack
 from first_install.wizard import open_wizard
 
@@ -666,8 +666,9 @@ fi
         prepared_files = set(self.host.directory.iterdir())
         prepared_containers = set(self.project_containers())
         # The fake backend aliases have no provider on the isolated mail network.
-        with self.assertRaises(SetupError):
+        with self.assertRaises(CheckFailed) as error:
             Registration.generate(self.host, mailcow).check(stack)
+        self.assertIs(error.exception.stage, CheckStage.PROVIDERS)
         self.assertEqual(stack.run_private("set -eu\n" + EMPTY_DURABLE_STORAGE, b"", temporary=False), b"")
         self.assertEqual(set(self.host.directory.iterdir()), prepared_files)
         self.assertTrue(compose_path.read_bytes() == prepared_compose, "provider check changed Compose configuration")

@@ -13,9 +13,16 @@ import time
 from urllib.parse import parse_qsl
 
 from . import pages
-from .enrollment import Client, MailcowRegistration, Registration, RegistrationRefused
+from .enrollment import CheckFailed, CheckStage, Client, MailcowRegistration, Registration, RegistrationRefused
 from .limits import FLAGS, NAMES, Limits
 from .stack import SetupError, Stack
+
+_CHECK_MESSAGES = {
+    CheckStage.FILES: "Could not prepare temporary setup files. Check the space available to Docker.",
+    CheckStage.PERMISSIONS: "Could not apply the initial inbox permissions. Check your choices.",
+    CheckStage.LOCAL: "Could not verify the local settings. Check the image version and registration details.",
+    CheckStage.PROVIDERS: "Could not verify Mailcow. Check the server name, TLS certificates and private network.",
+}
 
 _REQUIRED = {"token", "mailcow", "client_id", "client_secret", "redirect", "saved"}
 _OPTIONAL = {"listing", "body"} | FLAGS
@@ -131,13 +138,13 @@ class _Wizard(HTTPServer):
         except RegistrationRefused:
             return 400, self.form("Ponsonby could not initialize this registration. "
                                   "Check the exact HTTPS callback, client settings and image version.")
-        except SetupError:
+        except SetupError as error:
             self.checks -= 1
             if not self.checks:
                 raise SetupError("Mailcow verification failed three times.") from None
-            return 422, self.form("Could not verify the setup. Check the server name, "
-                                  "TLS certificates and private network. "
-                                  "Enter the registration details again.")
+            message = (_CHECK_MESSAGES[error.stage] if isinstance(error, CheckFailed) else
+                       "Could not verify the private setup container. Check Docker and the installation network.")
+            return 422, self.form(message + " Enter the registration details again.")
         if time.monotonic() >= self.deadline:
             raise SetupError("Setup expired during verification.")
         self.closed = True

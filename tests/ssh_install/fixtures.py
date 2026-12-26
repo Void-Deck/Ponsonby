@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from hashlib import sha256
 from ipaddress import IPv4Address
 from pathlib import Path
 import json
@@ -21,6 +22,29 @@ from mail_peer import PEER_COUNTS, PEER_EVENTS
 EDGE_IP = "192.0.0.10"
 DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
 TRUST_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
+TRUST_BUNDLE_LIMIT = 1024 * 1024
+TRUST_PROBE = rf"""
+[ "$(id -u)" = 62070 ] && [ "$(id -g)" = 62070 ] || exit 10
+[ "$(readlink -f -- "$1")" = "$1" ] && [ -f "$1" ] || exit 11
+[ -r "$1" ] || exit 12
+size=$(stat -c %s -- "$1")
+[ "$size" -gt 0 ] && [ "$size" -le {TRUST_BUNDLE_LIMIT} ] && [ "$size" = "$2" ] || exit 13
+[ "$(stat -c '%u:%a' -- "$1")" = "0:444" ] || exit 14
+[ "$(sha256sum < "$1")" = "$3  -" ] || exit 15
+set -- /sys/class/net/*
+[ "$#" = 1 ] && [ "$1" = /sys/class/net/lo ] || exit 16
+capability_fields=0
+while read -r field bits remainder; do
+    case "$field" in
+        CapInh:|CapPrm:|CapEff:|CapBnd:|CapAmb:)
+            [ "$bits" = 0000000000000000 ] || exit 17
+            capability_fields=$((capability_fields + 1))
+            ;;
+    esac
+done < /proc/self/status
+[ "$capability_fields" = 5 ] || exit 17
+printf '%s\n' trust-file-verified
+"""
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 CONTAINER_RESTRICTIONS = (
     "--pull=never", "--read-only", "--cap-drop=ALL", "--log-driver=none",
@@ -109,10 +133,14 @@ def _install_fixture_ca(directory, ca, image, name, label, tag):
     )
     trust = directory / "trust.crt"
     _docker("fixture trust bundle read", "cp", "-L", f"{name}:{TRUST_BUNDLE}", trust)
+    extra = b"\n" + ca.read_bytes()
+    if not 0 < trust.stat().st_size <= TRUST_BUNDLE_LIMIT - len(extra):
+        raise RuntimeError("candidate trust bundle is empty or too large")
     trust.chmod(0o600)
     with trust.open("ab") as bundle:
-        bundle.write(b"\n" + ca.read_bytes())
+        bundle.write(extra)
     trust.chmod(0o444)
+    expected = trust.read_bytes()
     _docker("fixture trust bundle installation", "cp", trust, f"{name}:{TRUST_BUNDLE}")
     derived = _docker(
         "fixture image creation", "commit", "--pause=false", name, tag,
@@ -135,8 +163,16 @@ def _install_fixture_ca(directory, ca, image, name, label, tag):
         "--network=none", "--name", f"{name}-readback", "--label", label, derived,
     )
     _docker("fixture committed trust read", "cp", "-L", f"{name}-readback:{TRUST_BUNDLE}", readback)
-    if readback.read_bytes() != trust.read_bytes() or stat.S_IMODE(readback.stat().st_mode) != 0o444:
+    if readback.read_bytes() != expected or stat.S_IMODE(readback.stat().st_mode) != 0o444:
         raise RuntimeError("fixture committed trust bundle did not match")
+    verified = _docker(
+        "fixture in-image trust verification", "run", "--rm", "--name", f"{name}-probe",
+        "--label", label, *CONTAINER_RESTRICTIONS, "--network=none", "--user", "62070:62070",
+        "--entrypoint", "/bin/sh", derived, "-ec", TRUST_PROBE, "trust-probe",
+        TRUST_BUNDLE, str(len(expected)), sha256(expected).hexdigest(),
+    )
+    if verified != "trust-file-verified":
+        raise RuntimeError("fixture in-image trust verification receipt missing")
     return derived
 
 
@@ -270,21 +306,34 @@ def _verify_mail_bridge(image, prefix, label, network, user, ca):
     )
 
 
+def _read_mail_counts(observations, service):
+    try:
+        encoded = (observations / service / "counts").read_bytes()
+    except OSError:
+        return None
+    if len(encoded) != PEER_COUNTS.size:
+        return None
+    return dict(zip(PEER_EVENTS, PEER_COUNTS.unpack(encoded)))
+
+
+def _require_mail_handshakes(observations, expected):
+    for service, _, _ in MAIL_PEERS:
+        counts = _read_mail_counts(observations, service)
+        if counts is None or counts["tls-handshake-ok"] != expected:
+            raise RuntimeError(f"fixture {service} expected {expected} successful TLS handshakes")
+
+
 def _report_mail_peers(observations, bridge_preflight_passed):
     print(
         f"fixture mail alias TLS preflight passed: {str(bridge_preflight_passed).lower()}",
         file=sys.stderr,
     )
     for service, _, _ in MAIL_PEERS:
-        try:
-            encoded = (observations / service / "counts").read_bytes()
-        except OSError:
-            encoded = b""
-        if len(encoded) != PEER_COUNTS.size:
+        counts = _read_mail_counts(observations, service)
+        if counts is None:
             print(f"fixture {service} TLS events unavailable", file=sys.stderr)
             continue
-        counts = PEER_COUNTS.unpack(encoded)
-        statuses = " ".join(f"{event}={count}" for event, count in zip(PEER_EVENTS, counts))
+        statuses = " ".join(f"{event}={count}" for event, count in counts.items())
         print(
             f"fixture {service} TLS events: {statuses}",
             file=sys.stderr,
@@ -358,7 +407,9 @@ def environment(root: Path, image: str, traefik: str, peer_image: str):
                 _start_mail_peers(directory / "mail", observations, peer_image, prefix, label, mail_network, user)
                 _verify_mail_bridge(peer_image, prefix, label, mail_network, user, ca)
                 bridge_preflight_passed = True
+                _require_mail_handshakes(observations, expected=2)
                 yield Fixture(fixture_image, pid, EDGE_IP, ca, proxy_network, mail_network, event_network)
+                _require_mail_handshakes(observations, expected=4)
             except BaseException:
                 _report_mail_peers(observations, bridge_preflight_passed)
                 raise
