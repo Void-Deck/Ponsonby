@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 import os
 from pathlib import Path
+import shlex
 import sys
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -17,6 +18,7 @@ SOURCE = Path(__file__).resolve().parent
 sys.path[:0] = [str(SOURCE), str(SOURCE.parent)]
 
 import mailbox_consent as mail
+from mailbox_peers import MailboxPeers
 import protocol
 import renewable_access as renewal
 
@@ -26,6 +28,8 @@ PRIVATE_FOLDER = 'account-folder-0'
 DRAFT_DESTINATION = 'account-drafts'
 AUTHORIZE = '/authorize'
 SEARCH_CALL = {'field': 'subject', 'query': 'fictional', 'limit': 1}
+SUBJECT_SEARCH = 'search_messages'
+ABSENT_SUBJECT = {**SEARCH_CALL, 'query': 'fictional-unmatched-subject-46'}
 
 
 class JourneyFailure(Exception):
@@ -46,6 +50,30 @@ def phase(name):
     except Exception as error:
         # Fixture exceptions can include protocol data. Emit only the boundary and type.
         raise JourneyFailure(f'{name} ({type(error).__name__})') from None
+
+
+class ReconnectSearchPeers(MailboxPeers):
+    def __init__(self, context):
+        super().__init__(context)
+        self.unavailable_inbox = None
+
+    def select_folder(self, account, verb, mailbox, tag, previous):
+        if account == self.unavailable_inbox and verb == 'EXAMINE' and mailbox.upper() == 'INBOX':
+            self.events.append(('imap-inbox-unavailable', account.address))
+            return f'{tag} NO [UNAVAILABLE] synthetic inbox unavailable\r\n'
+        return super().select_folder(account, verb, mailbox, tag, previous)
+
+    def selected_command(self, account, selection, tag, verb, argument):
+        operation = argument if verb == 'UID' else f'{verb} {argument}'
+        command, _, parameters = operation.partition(' ')
+        if command == 'SEARCH':
+            criteria = shlex.split(parameters)
+            if 'SUBJECT' in criteria:
+                index = criteria.index('SUBJECT') + 1
+                protocol.require(index < len(criteria), 'subject search omitted its IMAP operand')
+                if criteria[index].casefold() not in account.subject.casefold():
+                    return f'* SEARCH\r\n{tag} OK SEARCH\r\n'
+        return super().selected_command(account, selection, tag, verb, argument)
 
 
 @dataclass
@@ -333,6 +361,55 @@ def expect_inbox(review, *, search, bodies):
             'remembered inbox search option differs')
 
 
+def expect_subject_search(reader, session, account, *, allowed):
+    discovered = reader.rpc(session.access, 'tools/list').get('tools')
+    require(isinstance(discovered, list), 'MCP omitted its tool list')
+    names = {tool.get('name') for tool in discovered}
+    require('list_messages' in names, 'INBOX listing was not discovered')
+    search_tools = mail.FIELDS - mail.LIST
+    expected_tools = search_tools if allowed else set()
+    require(names & search_tools == expected_tools, 'discovered search tools did not reflect the approval')
+    reader.list_message(session.access, account)
+
+    peers = reader.peers
+    start = len(peers.events)
+    connections = peers.imap_connections
+    reply = reader.call_envelope(session, SUBJECT_SEARCH, ABSENT_SUBJECT)
+    events = peers.checked_events(start)
+    result = reply.get('result', {})
+    failed = result.get('isError') is True or isinstance(reply.get('error'), dict)
+    if not allowed:
+        require(failed, 'subject search succeeded after explicitly choosing No search')
+        require(not events and peers.imap_connections == connections, 'denied subject search contacted IMAP')
+        return reply
+
+    require(not failed, 'approved subject search failed for a query with no matches')
+    require(reader.tool_json(result).get('messages') == [], 'subject search was not an empty page')
+    actions = [verb for verb, _ in events]
+    require(all(address == account.address for _, address in events)
+            and actions[:2] == ['imap-login', 'imap-examine']
+            and not {'imap-body', 'imap-select', 'imap-mark-read'}.intersection(actions),
+            'subject search did not use only the expected read-only inbox')
+    return reply
+
+
+def unavailable_subject_search(reader, session, account):
+    peers = reader.peers
+    start = len(peers.events)
+    peers.unavailable_inbox = account
+    try:
+        reply = reader.call_envelope(session, SUBJECT_SEARCH, ABSENT_SUBJECT)
+    finally:
+        peers.unavailable_inbox = None
+    require(reply.get('result', {}).get('isError') is True or isinstance(reply.get('error'), dict),
+            'provider failure was reported as a successful subject search')
+    events = peers.checked_events(start)
+    require(('imap-inbox-unavailable', account.address) in events
+            and all(address == account.address for _, address in events),
+            'the failed subject search did not reach the intended unavailable provider')
+    return reply
+
+
 def expect_private_choices(review):
     form = review.controls.form
     require(form.control(PRIVATE_FOLDER, 'select').default() == 'read',
@@ -478,7 +555,9 @@ def single_mailbox_reconnect(stage, work):
     from event_trial import TRIAL_ENV
     from live_events import ACTION as inbox_alert, notify_peer
 
-    runtime, reader = mail.install_runtime(work, stage, legacy=True)
+    runtime, reader = mail.install_runtime(
+        work, stage, legacy=True, search=True, read_state=True, peer_type=ReconnectSearchPeers,
+    )
     holder = mail.HOLDER
     directory = work / 'notify'
     with (reader.peers.serve(runtime.relay), notify_peer(directory),
@@ -513,6 +592,64 @@ def single_mailbox_reconnect(stage, work):
             require(review.controls.form.control(inbox_alert, 'checkbox').default() is None,
                     'single-mailbox reconnect suggested inbox alerts after revocation')
 
+            with phase('Seed holder search before enabling additional mailboxes'):
+                original = approve_interactive_renewal(reader, review, {**edits, INBOX_SEARCH: 'search'})
+
+        require(runtime.installed(stage, 'enable-multi-mailbox') == {'status': 'multi-mailbox-enabled'},
+                'unable to activate existing installation for additional mailboxes')
+        with runtime.listening(stage):
+            migrated_mailbox_search(reader, original, inbox_alert)
+
+
+def migrated_mailbox_search(reader, original, inbox_alert):
+    holder, additional = mail.HOLDER, mail.BOB
+    with phase('Establish subject search on both mailboxes after activation'):
+        second = open_interactive_review(reader, additional, first=True)
+        second_session = approve_interactive_renewal(reader, second, {
+            'password': additional.password, 'listing': True, 'body': False,
+            INBOX_SEARCH: 'search', 'renew': True, inbox_alert: True,
+        })
+        for account, session in ((holder, original), (additional, second_session)):
+            reader.search(session, account, 'subject', account.subject)
+            expect_subject_search(reader, session, account, allowed=True)
+            mail.assert_search_denied(reader, session, field='body')
+
+    with phase('Observe failed search when the original mailbox provider refuses INBOX access'):
+        provider_failure = unavailable_subject_search(reader, original, holder)
+        expect_subject_search(reader, second_session, additional, allowed=True)
+
+    for role, account in (('original', holder), ('additional', additional)):
+        with phase(f'Approve unchanged search on the {role} mailbox'):
+            review = open_interactive_review(reader, account)
+            expect_inbox(review, search='search', bodies=False)
+            expect_renewal_choice(review, selected=True)
+            require(review.controls.form.control(inbox_alert, 'checkbox').default() == 'on',
+                    'reconnect did not restore the approved new mail alert')
+            unchanged = approve_interactive_renewal(reader, review)
+            expect_subject_search(reader, unchanged, account, allowed=True)
+            expect_subject_search(reader, refresh_interactive(reader, unchanged), account, allowed=True)
+
+        with phase(f'Approve No search on the {role} mailbox'):
+            review = open_interactive_review(reader, account)
+            expect_inbox(review, search='search', bodies=False)
+            expect_renewal_choice(review, selected=True)
+            require(review.controls.form.control(inbox_alert, 'checkbox').default() == 'on',
+                    'search change did not start with the approved new mail alert')
+            listing_only = approve_interactive_renewal(reader, review, change_search_only(review, 'off'))
+            refusal = expect_subject_search(reader, listing_only, account, allowed=False)
+            require(refusal == provider_failure, 'public search refusal differed from a provider failure')
+            renewed = refresh_interactive(reader, listing_only)
+            expect_subject_search(reader, renewed, account, allowed=False)
+            reopened = open_interactive_review(reader, account)
+            expect_inbox(reopened, search='off', bodies=False)
+            expect_renewal_choice(reopened, selected=True)
+            require(reopened.controls.form.control(inbox_alert, 'checkbox').default() == 'on',
+                    'choosing No search cleared the independent new mail alert')
+
+        if account == holder:
+            with phase('Keep the additional mailbox search unchanged when the original narrows access'):
+                expect_subject_search(reader, second_session, additional, allowed=True)
+
 
 def main():
     parser = ArgumentParser(description=__doc__)
@@ -536,7 +673,7 @@ def main():
                         bob_session = seed_connections(reader)
                     with runtime.listening(stage):
                         after_restart(reader, bob_session)
-        with phase('reconnect the original holder before multi-mailbox activation'):
+        with phase('reconnect before and after multi-mailbox activation'):
             with TemporaryDirectory(prefix='pcs-', dir=scratch) as directory:
                 single_mailbox_reconnect(stage, Path(directory))
     except JourneyFailure as error:

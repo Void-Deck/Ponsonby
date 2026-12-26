@@ -15,6 +15,7 @@ sys.path[:0] = [str(SOURCE), str(SOURCE.parent)]
 
 import mailbox_consent as mail
 import oauth_diagnostics as diagnostics
+from protocol import Session, form_query
 import reconnect_forms as forms
 from remember_choices import (
     BROAD_INBOX,
@@ -81,8 +82,19 @@ def expect_expired_bearer(stage, work, root, reader, access):
         diagnostics.assert_events(records, [diagnostics.outcome("mcp", 401, "expired")], began_at)
 
 
+def restored_holder_review(reader):
+    review = forms.open_interactive_review(reader, mail.HOLDER)
+    forms.expect_renewal_choice(review, selected=False)
+    require(selected(review, INBOX_SELECT) == mail.FIELD_SEARCH[INBOX_SELECT],
+            "The last exchanged holder approval did not restore INBOX subject search")
+    check_password_blank(review)
+    return review
+
+
 def exercise(stage, previous, work):
-    runtime, reader = mail.install_runtime(work, stage, legacy=True, search=True, read_state=True)
+    runtime, reader = mail.install_runtime(
+        work, stage, legacy=True, search=True, read_state=True, peer_type=forms.ReconnectSearchPeers,
+    )
     holder = mail.HOLDER
     additional = mail.ALICE
     other = mail.BOB
@@ -92,6 +104,7 @@ def exercise(stage, previous, work):
         with runtime.listening(prior_stage):
             holder_access = authorize_interactive(reader, holder, mail.FIELD_SEARCH, first=False)
             reader.list_message(holder_access, holder)
+            reader.search(Session(holder_access, None), holder, "subject", holder.subject)
 
         require(
             runtime.installed(stage, "enable-multi-mailbox") == {"status": "multi-mailbox-enabled"},
@@ -128,14 +141,6 @@ def exercise(stage, previous, work):
             reader.rpc(holder_access, "tools/list", status=401)
             reader.rpc(additional_access, "tools/list", status=401)
 
-            holder_review = forms.open_interactive_review(reader, holder)
-            forms.expect_renewal_choice(holder_review, selected=False)
-            require(
-                selected(holder_review, INBOX_SELECT) == mail.FIELD_SEARCH[INBOX_SELECT],
-                "The expired original holder grant did not restore INBOX field search",
-            )
-            check_password_blank(holder_review)
-
             additional_review = forms.open_interactive_review(reader, additional)
             forms.expect_renewal_choice(additional_review, selected=False)
             require(
@@ -146,8 +151,21 @@ def exercise(stage, previous, work):
                 require(checked(additional_review, name), f"The expired grant did not restore {name}")
             check_password_blank(additional_review)
 
-            reader.rpc(holder_access, "tools/list", status=401)
             reader.rpc(additional_access, "tools/list", status=401)
+
+            with forms.phase('Approve expired holder choices without exchanging the code'):
+                review = restored_holder_review(reader)
+                code_redirect = forms.review_result(reader, review, 'allow')
+                form_query(code_redirect, 'code')
+                reader.rpc(holder_access, 'tools/list', status=401)
+
+        with runtime.listening(stage), forms.phase('Reconnect after the reader restarts'):
+            review = restored_holder_review(reader)
+            tokens = forms.exchange_interactive(reader, review)
+            require('refresh_token' not in tokens, 'Reapproval changed the connection to renewable')
+            access = require_access(tokens, 'Approval after the reader restarted')
+            forms.expect_subject_search(reader, Session(access, None), holder, allowed=True)
+            reader.rpc(holder_access, 'tools/list', status=401)
 
 
 def main():
