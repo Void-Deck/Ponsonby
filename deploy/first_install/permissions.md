@@ -9,9 +9,11 @@ Choose the connection carefully when giving instructions.
 
 ## Connect a mailbox
 
-1. Check the account on **Allow access**. Use a dedicated Mailcow app
-   password for IMAP. Include CalDAV for tasks and appointments. Enter
-   it only on the HTTPS sign-in page.
+1. Check the account on **Allow access**. Choose **Open Mailcow app
+   passwords**. In the new tab, create a dedicated app password for IMAP.
+   Include CalDAV for tasks and appointments. Return to the HTTPS sign-in
+   page and paste the password. If Mailcow asks you to sign in again,
+   check the account and open **App passwords** in user settings.
 2. Select inbox listing, text, search and read status as needed. Listing
    can expose previews even when opening a full message is off. Field
    search uses the offered fields. Searching bodies also requires text
@@ -53,11 +55,11 @@ first connection, enter a dedicated Mailcow app password. On reconnect,
 **App password saved** means you can leave **Change app password** closed.
 Ponsonby never fills the field with the saved password.
 
-1. Create a replacement in Mailcow for the same mailbox. Include IMAP
-   and, for tasks or appointments, CalDAV.
-2. On **Allow access**, check the mailbox. Open **Change app password**,
-   enter the new password and check **Replace the saved app password when
-   I allow access**.
+1. On **Allow access**, check the mailbox and expand **Change app password**.
+   Choose **Open Mailcow app passwords**. Create a replacement for the
+   same mailbox with IMAP and, for tasks or appointments, CalDAV.
+2. Return to Ponsonby, enter the new password and check **Replace the
+   saved app password when I allow access**.
 3. Choose **Check folders and calendars** if you need to refresh the
    available choices. You can do this even if the old password stopped
    working. The new password stays pending during review.

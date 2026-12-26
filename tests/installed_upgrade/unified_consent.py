@@ -187,8 +187,33 @@ class ConsentPage(HTMLParser):
                 'app password input must be empty and usable')
         return password
 
+    def assert_password_creation_link(self, password, *, saved):
+        destination = protocol.MAILCOW + '/user#AppPasswds'
+        links = [element for element in self.elements if element.tag == 'a'
+                 and element.attrs.get('href') == destination]
+        require(len(links) == 1, 'expected one link to the configured Mailcow app password page')
+        link = links[0]
+        require(link.attrs.get('target') == '_blank', 'the Mailcow link must open separately')
+        require(set((link.attrs.get('rel') or '').split()) == {'noopener', 'noreferrer'},
+                'the Mailcow link must block opener and referrer access')
+        require('ping' not in link.attrs and 'attributionsrc' not in link.attrs,
+                'the Mailcow link must not send tracking data')
+        require('app password' in normalized(link.text()).casefold(),
+                'the Mailcow link must describe its app password destination')
+        form = next((element for element in password.ancestors() if element.tag == 'form'), None)
+        require(form is not None and form in link.ancestors(), 'the Mailcow link must accompany the password input')
+        disclosure = None
+        if saved:
+            disclosure = next((element for element in password.ancestors() if element.tag == 'details'), None)
+            require(disclosure is not None and disclosure in link.ancestors(),
+                    'the Mailcow link for a saved credential must stay inside its change disclosure')
+            require(not any(element.tag == 'summary' for element in link.ancestors()),
+                    'the Mailcow link must be reached after opening the change disclosure')
+        require(not self.concealed(link, opened_details=disclosure), 'the Mailcow link must be visible with the input')
+
     def assert_password_flow(self, *, first):
         password = self.empty_password_input()
+        self.assert_password_creation_link(password, saved=not first)
         form = next(element for element in self.checkbox('listing').ancestors() if element.tag == 'form')
         require(form in password.ancestors(), 'app password must be submitted with Allow access')
         summaries = [element for element in self.elements if element.tag == 'summary'
@@ -341,14 +366,18 @@ def refuse_during_outage(reader, account):
     outage = ConsentPage(page)
     require(all(outage.concealed(field) for field in outage.password_fields()),
             'a temporary provider problem must not show a replacement password prompt')
+    if outage.password_fields():
+        outage.assert_password_creation_link(outage.empty_password_input(), saved=True)
 
 
 def recover_after_password_failure(reader, account):
     original, headers, page = refuse_password(reader, account, supplied=None, failure='imap-authentication-failed')
     recovery = ConsentPage(page)
     recovery.assert_allow_screen()
-    require(not recovery.concealed(recovery.empty_password_input()),
+    password = recovery.empty_password_input()
+    require(not recovery.concealed(password),
             'a confirmed saved-credential failure must show the replacement password field')
+    recovery.assert_password_creation_link(password, saved=True)
     confirmation = recovery.checkbox('replacePassword')
     require(not recovery.concealed(confirmation) and 'checked' not in confirmation.attrs,
             'the recovery form must visibly request explicit replacement confirmation')

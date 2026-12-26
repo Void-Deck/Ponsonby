@@ -633,7 +633,7 @@ impl PasswordPrompt {
         if migrated { Self::Saved } else { Self::Managed }
     }
 
-    fn render(self, include_discovery: bool) -> String {
+    fn render(self, mailcow: &super::Registration, include_discovery: bool) -> String {
         let (saved, rejected) = match self {
             Self::Managed => return String::new(),
             Self::Verified => return "<p>App password verified. If you entered a replacement, choosing Allow access will save it and disconnect other sessions for this mailbox. To enter a different password, restart sign-in.</p>".into(),
@@ -646,10 +646,14 @@ impl PasswordPrompt {
         } else {
             ""
         };
+        // Use the same validated HTTPS origin as Mailcow sign-in. Never
+        // include the mailbox, OAuth request or browser proof in this link.
+        let origin = text(&mailcow.origin).replace('"', "&quot;");
         let required = if !saved { " required" } else { "" };
         let field = format!(
             r#"<label for="password">Mailcow app password</label>
-<p id="password-help">Use a dedicated Mailcow app password for IMAP. Include CalDAV for calendars and tasks. Ponsonby saves it encrypted when you allow access. The connected app never receives it.</p>
+<p><a href="{origin}/user#AppPasswds" target="_blank" rel="noopener noreferrer">Open Mailcow app passwords (new tab)</a></p>
+<p id="password-help">Create an app password for this mailbox with IMAP access. Include CalDAV for calendars and tasks. Paste it here. Ponsonby saves it encrypted when you allow access. The connected app never receives it.</p>
 <input type="password" id="password" name="password" autocomplete="new-password" maxlength="1024" aria-describedby="password-help"{required}>"#
         );
         if !saved {
@@ -757,7 +761,7 @@ pub(super) fn render(
     .respond(
         format!(
             "{}{inbox}{folders}{drafts}{calendar}{notifications}",
-            prompt.render(true)
+            prompt.render(settings.browser.as_ref().ok_or(Failure::Unavailable)?, true)
         ),
         true,
     )
@@ -845,7 +849,10 @@ pub(super) fn account(
         } else {
             PasswordPrompt::First
         }
-        .render(false);
+        .render(
+            settings.browser.as_ref().ok_or(Failure::Unavailable)?,
+            false,
+        );
         let check = if options.can_check {
             let hint = if options.prepared {
                 "Checking again replaces unsaved folder and calendar choices with eligible saved choices."
