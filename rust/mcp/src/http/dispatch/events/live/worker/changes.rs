@@ -12,11 +12,12 @@ use crate::{
 
 impl Job<'_> {
     fn projection(&self, search: &StoredSearch<'_>) -> Option<Projection> {
-        self.sub
-            .filter
-            .snapshot(search, self.sub.started, ChangeRead::Poll, || {
-                self.current(search)
-            })
+        self.calendar_read(self.sub.filter.snapshot(
+            search,
+            self.sub.started,
+            ChangeRead::Poll(self.cleanup.clone()),
+            || self.current(search),
+        ))
     }
 
     pub(super) fn observe_changes(&self, search: &StoredSearch<'_>) -> Option<()> {

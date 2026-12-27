@@ -56,7 +56,7 @@ impl StoredSearch<'_> {
                     .wait_for_observation(CalendarOperation::Read, current)
                     .await?
             }
-            ChangeRead::Poll => source.begin_read()?,
+            ChangeRead::Poll(cleanup) => source.begin_poll(cleanup)?,
         };
         let mut budget = ReportBudget::default();
         let mut uids = BTreeSet::new();

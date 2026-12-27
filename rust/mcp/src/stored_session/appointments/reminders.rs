@@ -16,6 +16,7 @@ impl StoredSearch<'_> {
     pub(crate) async fn due_appointments(
         &self,
         window: ReminderWindow,
+        cleanup: crate::calendar_claim::PollCleanup,
         still_subscribed: impl Fn() -> bool,
     ) -> Option<Vec<DueAppointment>> {
         if !still_subscribed() {
@@ -29,7 +30,7 @@ impl StoredSearch<'_> {
             return None;
         }
         let current = || still_subscribed() && effective_calendar() == Some(calendar);
-        let observation = source.begin_read()?;
+        let observation = source.begin_poll(cleanup)?;
         let handles = Handles::for_session(self)?;
         let starts = window.starts();
         let mut budget = ReportBudget::default();
