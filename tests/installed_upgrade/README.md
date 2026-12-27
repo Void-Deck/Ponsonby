@@ -339,6 +339,33 @@ feed that survived withdrawal on the other mailbox.
 Diagnostics identify the peer, operation phase and reader lifetime by ordinal
 and state. They omit request data and provider identifiers.
 
+After the sender acknowledges an alert, the reader can check the calendar
+again immediately. Taking the sender offline during that check can cancel
+a connection before the first HTTP request. For each interruption, the
+test waits for a fresh calendar discovery, appointment report, collection
+inventory and final discovery, with no new alert. A pending check or an
+old reply cannot stand in for that sequence.
+
+The sender outage check opens fresh relay sockets for each reader.
+It stops accepting new connections and finishes accepted exchanges
+while the reader is still running. If a check fails before a planned
+stop, the rehearsal reports that failure first. If cleanup also fails,
+the next line identifies one additional failure by peer, operation,
+reader lifetime and outcome. It omits request data and exception notes.
+
+The full journey runs the shutdown controls automatically. To run just
+those controls from the repository root, use
+
+```sh
+python3 -I -B tests/installed_upgrade/live_change_shutdown.py
+```
+
+The control pauses a local HTTPS connection after the TLS handshake,
+before the first request byte. It verifies that the second reader stays
+up until the request finishes. An unexpected empty or partial request
+still fails. Only the validated report described above may close during
+a verified stop.
+
 The subscription overlap journey holds a calendar refresh while registering
 the other change feed on the same connection. It checks both orders, distinct
 callbacks and quiet initial baselines.
