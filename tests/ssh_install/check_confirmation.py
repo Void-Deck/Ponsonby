@@ -1,11 +1,15 @@
 """Offline checks for the guided installer confirmation contract."""
 
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 from dataclasses import dataclass
 import io
 import math
 from pathlib import Path
+import socket
 import sys
+from threading import Event
+from time import monotonic
 import unittest
 from unittest.mock import patch
 from urllib.parse import urlsplit
@@ -136,6 +140,13 @@ class ScheduledBrowser:
         return self.final_page
 
 
+class MissingLocationBrowser(ScheduledBrowser):
+    def evaluate(self, script, *, timeout=12):
+        snapshot = super().evaluate(script, timeout=timeout)
+        del snapshot["url"]
+        return snapshot
+
+
 def assert_redacted(test, diagnostics):
     for private_fragment in (
         "fixture-session",
@@ -199,12 +210,19 @@ class ConfirmationTests(unittest.TestCase):
         self.assertIn(browser.final_page, browser.snapshots)
 
     def test_incomplete_install_document_can_settle(self):
-        browser = ScheduledBrowser(ready_at=4, pending_page=Page(ready=False, text=""))
+        for form in (False, True):
+            with self.subTest(form=form):
+                browser = ScheduledBrowser(
+                    ready_at=4, pending_page=Page(ready=False, form=form, text="")
+                )
 
-        self.assertIsNone(self.submit(browser))
-        self.assertEqual(browser.submissions, 1)
-        self.assertIn(browser.pending_page, browser.snapshots)
-        self.assertIn(browser.final_page, browser.snapshots)
+                self.assertIsNone(self.submit(browser))
+                self.assertEqual(browser.submissions, 1)
+                self.assertIn(browser.pending_page, browser.snapshots)
+                self.assertIn(browser.final_page, browser.snapshots)
+
+    def test_snapshot_without_document_location_fails_closed(self):
+        self.assert_confirmation_fails(MissingLocationBrowser())
 
     def test_final_page_must_confirm_the_expected_install(self):
         rejected_pages = {
@@ -229,10 +247,12 @@ class ConfirmationTests(unittest.TestCase):
         self.assertLess(browser.elapsed, browser.ready_at)
 
     def test_click_failure_is_redacted_and_stops_confirmation(self):
-        browser = ScheduledBrowser(click_error=RehearsalError(PRIVATE_INPUT))
+        for error_type in (RehearsalError, RuntimeError):
+            with self.subTest(error_type=error_type.__name__):
+                browser = ScheduledBrowser(click_error=error_type(PRIVATE_INPUT))
 
-        self.assert_confirmation_fails(browser)
-        self.assertEqual(browser.read_starts, [])
+                self.assert_confirmation_fails(browser)
+                self.assertEqual(browser.read_starts, [])
 
     def test_submission_timeout_is_redacted_and_stops_confirmation(self):
         browser = ScheduledBrowser(click_seconds=160)
@@ -260,6 +280,61 @@ class ConfirmationTests(unittest.TestCase):
         self.assert_confirmation_fails(browser, timed_out_operation="confirm")
         self.assertGreater(browser.elapsed, CONFIRMATION_SECONDS)
         self.assert_no_expired_reads(browser)
+
+
+def send_webdriver_reply(listener, first_chunk, delayed_chunks, stop):
+    connection, _ = listener.accept()
+    with connection, connection.makefile("rb") as request:
+        connection.settimeout(2)
+        if not request.readline(2048).startswith(b"GET /status HTTP/"):
+            raise AssertionError("unexpected WebDriver request")
+        for line in request:
+            if line == b"\r\n":
+                break
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            connection.sendall(first_chunk)
+            for chunk in delayed_chunks:
+                if stop.wait(0.1):
+                    return
+                connection.sendall(chunk)
+
+
+class BrowserCommandDeadlineTests(unittest.TestCase):
+    def test_total_timeout_includes_streaming_headers_and_body(self):
+        body = b'{"value":{"ready":true}}'
+        first_chunk = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            + f"Content-Length: {len(body)}\r\n".encode("ascii")
+            + b"X-Fixture: "
+        )
+        body_chunks = tuple(body[index : index + 5] for index in range(0, len(body), 5))
+        cases = {
+            "slow headers": (b"x",) * 16 + (b"\r\n\r\n" + body,),
+            "slow headers and body": (b"x",) * 3 + (b"\r\n\r\n",) + body_chunks,
+        }
+        timeout = 0.75
+        for phase, chunks in cases.items():
+            with (
+                self.subTest(phase=phase),
+                socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener,
+                ThreadPoolExecutor(max_workers=1) as peer,
+            ):
+                listener.bind(("127.0.0.1", 0))
+                listener.listen(1)
+                listener.settimeout(2)
+                stop = Event()
+                serve = peer.submit(send_webdriver_reply, listener, first_chunk, chunks, stop)
+                try:
+                    started = monotonic()
+                    with self.assertRaises(TimeoutError):
+                        enrollment.Chrome(listener.getsockname()[1]).call(
+                            "GET", "/status", timeout=timeout
+                        )
+                    elapsed = monotonic() - started
+                    self.assertLess(elapsed, timeout + 0.75)
+                finally:
+                    stop.set()
+                    serve.result()
 
 
 class RunningDriver:

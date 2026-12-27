@@ -4,9 +4,11 @@ from contextlib import contextmanager
 from html.parser import HTMLParser
 from http.client import HTTPConnection, HTTPException
 import json
+from math import isfinite
 import re
 from pathlib import Path
 import secrets
+import signal
 import socket
 import subprocess
 from time import monotonic, sleep
@@ -207,8 +209,32 @@ def _browser_transport_failure(stage):
         yield
     except TimeoutError:
         raise
-    except (RehearsalError, OSError, HTTPException, ValueError, KeyError):
+    except Exception:
         raise RehearsalError(stage) from None
+
+
+@contextmanager
+def _chrome_call_deadline(timeout):
+    require(isfinite(timeout) and timeout > 0, "use a positive browser call deadline")
+    require(signal.getitimer(signal.ITIMER_REAL) == (0, 0),
+            "start the browser call with no active real-time timer")
+    handler = signal.getsignal(signal.SIGALRM)
+    require(handler is not None, "preserve the prior browser timer handler")
+    deadline = monotonic() + timeout
+
+    def expired(_signum, _frame):
+        raise TimeoutError
+
+    try:
+        signal.signal(signal.SIGALRM, expired)
+        signal.setitimer(signal.ITIMER_REAL, _time_left(deadline))
+        yield
+        _time_left(deadline)
+    finally:
+        try:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        finally:
+            signal.signal(signal.SIGALRM, handler)
 
 
 class Chrome:
@@ -217,20 +243,21 @@ class Chrome:
         self.session = None
 
     def call(self, method, path, data=None, *, timeout=12):
-        connection = HTTPConnection("127.0.0.1", self.port, timeout=timeout)
-        path = f"/session/{self.session}{path}" if self.session else path
-        try:
-            body = json.dumps(data).encode() if data is not None else None
-            connection.request(method, path, body, {"Content-Type": "application/json"})
-            response = connection.getresponse()
-            output = json.loads(response.read(256 * 1024))["value"]
-            if (response.status != 200 and isinstance(output, dict)
-                    and output.get("error") in ("timeout", "script timeout")):
-                raise TimeoutError
-            require(response.status == 200, "operate the headless browser")
-            return output
-        finally:
-            connection.close()
+        with _chrome_call_deadline(timeout):
+            connection = HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+            path = f"/session/{self.session}{path}" if self.session else path
+            try:
+                body = json.dumps(data).encode() if data is not None else None
+                connection.request(method, path, body, {"Content-Type": "application/json"})
+                response = connection.getresponse()
+                output = json.loads(response.read(256 * 1024))["value"]
+                if (response.status != 200 and isinstance(output, dict)
+                        and output.get("error") in ("timeout", "script timeout")):
+                    raise TimeoutError
+                require(response.status == 200, "operate the headless browser")
+                return output
+            finally:
+                connection.close()
 
     def element(self, selector, using="css selector", *, timeout=12):
         return self.call("POST", "/element", {"using": using, "value": selector},
@@ -263,14 +290,13 @@ def _chrome_driver(command):
             except BaseException as error:
                 prior_failure = error
                 raise
-    except (OSError, subprocess.TimeoutExpired) as error:
-        if not started:
-            raise
+    except Exception as error:
         if prior_failure is not None:
             raise prior_failure from None
+        stage = "close the headless browser" if started else "start the headless browser"
         if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
-            raise RehearsalError("close the headless browser timed out") from None
-        raise RehearsalError("close the headless browser") from None
+            raise RehearsalError(f"{stage} timed out") from None
+        raise RehearsalError(stage) from None
 
 
 @contextmanager
@@ -304,11 +330,12 @@ def chrome(profile):
             failed = False
         finally:
             try:
-                with _browser_timeout("close the headless browser"):
+                stage = "close the headless browser"
+                with _browser_timeout(stage), _browser_transport_failure(stage):
                     deadline = monotonic() + 10
                     browser.call("DELETE", "", timeout=_time_left(deadline))
                     _time_left(deadline)
-            except (OSError, HTTPException, ValueError, KeyError, RehearsalError):
+            except RehearsalError:
                 # A session close error must not hide a prior enrollment diagnosis.
                 if not failed:
                     raise
@@ -355,6 +382,17 @@ def _read_confirmation(browser, *, timeout):
     """, timeout=timeout)
 
 
+def _validate_confirmation(confirmation):
+    stage = "read a valid browser confirmation document"
+    fields = {"url": str, "ready": bool, "form": bool, "alerts": list, "invalid": list, "text": str}
+    require(isinstance(confirmation, dict) and all(
+        isinstance(confirmation.get(name), kind) for name, kind in fields.items()
+    ) and "status" in confirmation, stage)
+    status = confirmation["status"]
+    require(status is None or (type(status) is int and 400 <= status <= 599), stage)
+    require(all(isinstance(item, str) for name in ("alerts", "invalid") for item in confirmation[name]), stage)
+
+
 def submit_install(browser):
     """Submit the filled form once and verify confirmation before the shared deadline."""
     control = ('//form[@action="/install"]//*['
@@ -383,11 +421,12 @@ def submit_install(browser):
                 confirmation = _read_confirmation(browser, timeout=_time_left(deadline))
             max_dom_read = max(max_dom_read, monotonic() - dom_started)
             _time_left(deadline)
+            _validate_confirmation(confirmation)
             document_url = confirmation["url"]
             require(document_url in (UNLOCK_URL, INSTALL_URL), "keep enrollment on the expected loopback page")
 
             if document_url == INSTALL_URL:
-                if confirmation["form"] or confirmation["status"] is not None:
+                if confirmation["status"] is not None or (confirmation["ready"] and confirmation["form"]):
                     raise RehearsalError(enrollment_failure(
                         set(), confirmation["alerts"], browser_status=confirmation["status"]))
                 if confirmation["ready"]:

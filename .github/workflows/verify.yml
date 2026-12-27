@@ -41,7 +41,7 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           persist-credentials: false
-      - name: Check slow browser confirmations with a simulated clock
+      - name: Check delayed confirmations and browser timeouts
         run: python3 -I -B tests/ssh_install/check_confirmation.py
       - name: Exercise the one-time browser flow on loopback
         run: python3 -I -B tests/check_setup_browser.py
