@@ -1162,6 +1162,82 @@ class UpgradeSafetyTests(unittest.TestCase):
                     self.assertNotIn(row, message)
                 self.assertNotIn("PRIVATE-", message)
 
+    def test_upgrade_preflight_refusal_preserves_the_running_installation(self):
+        for preflight in ("existingRoute", "image"):
+            with (
+                self.subTest(preflight=preflight),
+                tempfile.TemporaryDirectory(prefix="ponsonby-upgrade-preflight-") as folder,
+            ):
+                parent = Path(folder).resolve()
+                directory = parent / "installation"
+                directory.mkdir(mode=0o700)
+                compose = directory / "compose.yaml"
+                original_compose = b"name: wizard-stack\nservices: {mcp: {image: original}}\n"
+                compose.write_bytes(original_compose)
+                compose.chmod(0o600)
+                volume = parent / "volume"
+                volume.mkdir(mode=0o700)
+                enrollment = volume / "enrollment"
+                original_state = b"original enrolled state\n"
+                enrollment.write_bytes(original_state)
+                existing_paths = set(parent.rglob("*"))
+                original_identities = (compose.stat().st_ino, enrollment.stat().st_ino)
+                host_fields = {
+                    "directory": directory, "project": "wizard-stack",
+                    "mcp": "mcp.example.invalid", "issuer": "login.example.invalid",
+                }
+                original_host = SimpleNamespace(**host_fields, image="fixture@sha256:" + "a" * 64)
+                target_host = SimpleNamespace(**host_fields, image="fixture@sha256:" + "b" * 64)
+                observed = {
+                    "engine": "fixture-engine", "networks": {}, "volumes": {},
+                    "containers": {"mcp": "c" * 64},
+                }
+                current = SimpleNamespace(
+                    host=original_host, _compose_bytes=original_compose, observe=Mock(return_value=observed),
+                    owner_checks=Mock(), check_image=Mock(), stop_reviewed=Mock(), check_stopped=Mock(),
+                    restart_reviewed=Mock(),
+                )
+                image_error = self.setup_error("Fixture image preflight refusal") if preflight == "image" else None
+                target = SimpleNamespace(
+                    host=target_host, _compose_bytes=b"name: pending-upgrade\n",
+                    _prepare_image=Mock(side_effect=image_error), _installed_compose=Mock(),
+                    _stop_connections=Mock(), check_image=Mock(),
+                )
+                public_routes = Mock(return_value=preflight != "existingRoute")
+                notify = Mock()
+                backup = Mock()
+                handled_signals = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+                handlers = {kind: signal.getsignal(kind) for kind in handled_signals}
+                directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    with (
+                        patch.object(self.upgrade, "save_backup", backup),
+                        self.assertRaises(self.setup_error) as refusal,
+                    ):
+                        self.upgrade.perform(directory_fd, current, target, observed, notify, public_routes)
+                finally:
+                    os.close(directory_fd)
+                    for kind, handler in handlers.items():
+                        signal.signal(kind, handler)
+
+                outcome = refusal.exception.outcome
+                self.assertEqual(outcome["preflight"], preflight)
+                self.assertFalse({"stage", "recovery", "backup"} & outcome.keys())
+                self.assertEqual([report.args[0] for report in notify.call_args_list], ["preparing"])
+                if preflight == "existingRoute":
+                    public_routes.assert_called_once_with(original_host)
+                else:
+                    target._prepare_image.assert_called_once()
+                current.stop_reviewed.assert_not_called()
+                current.restart_reviewed.assert_not_called()
+                target._installed_compose.assert_not_called()
+                target._stop_connections.assert_not_called()
+                backup.assert_not_called()
+                self.assertEqual(set(parent.rglob("*")), existing_paths)
+                self.assertEqual(compose.read_bytes(), original_compose)
+                self.assertEqual(enrollment.read_bytes(), original_state)
+                self.assertEqual((compose.stat().st_ino, enrollment.stat().st_ino), original_identities)
+
     def test_upgrade_preserves_state_when_shutdown_or_discovery_fails(self):
         services = ("mcp", "sign-in", "event-delivery", "ponsonby", "mail-link")
         connection_services = {"mcp", "sign-in", "event-delivery"}
@@ -1267,6 +1343,7 @@ class UpgradeSafetyTests(unittest.TestCase):
                 outcome = failure.exception.outcome
                 self.assertEqual(outcome["stage"], stage)
                 self.assertEqual(outcome["recovery"], recovery)
+                self.assertNotIn("preflight", outcome)
                 current.restart_reviewed.assert_not_called()
                 current.stop_reviewed.assert_called_once_with(current_observed)
                 current.check_stopped.assert_any_call(current_observed)

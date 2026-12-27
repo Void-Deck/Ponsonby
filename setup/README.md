@@ -136,6 +136,12 @@ or a lost SSH connection, inspect the service state before taking further action
 
 If a running service differs from the wizard, an error can identify the
 `service` and the failed `check`. It omits the service's settings.
+Between `preparing` and `stopping`, a failed check includes `preflight` with
+one of `image`, `existingRoute`, `installation` or `backupDirectory`.
+Check the new image, the current public addresses, the running installation
+or the space and permissions beside it, respectively. The upgrade has not
+stopped services at this point.
+
 After downtime begins, an error includes the failed `stage`, the private
 `backup` path and a `recovery` result. A path alone does not prove the backup
 is complete.

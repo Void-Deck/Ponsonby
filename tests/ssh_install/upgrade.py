@@ -21,7 +21,8 @@ CORE_VOLUMES = {"config", "key", "reader", "grants", "anchor", "sessions"}
 TASK_VOLUMES = {"task-state", "task-anchor"}
 BACKUP_FILES = ("compose.yaml", "state.tar")
 PRIVATE_OVERRIDE = b"x-fixture-private: private-override-contents\n"
-MACHINE_STATUSES = ("ready", "current", "backedUp", "installed", "verified", "error")
+MACHINE_STATUSES = ("ready", "current", "preparing", "stopping", "backedUp", "installed", "verified", "error")
+PREFLIGHT_CHECKS = ("image", "existingRoute", "installation", "backupDirectory")
 ERROR_STAGES = ("stop", "backup", "originalEnrollment", "targetEnrollment", "compose", "start", "health", "discovery")
 RECOVERY_OUTCOMES = ("originalVerified", "checkOriginal", "isolated", "isolateNow")
 ADMISSION_CHECKS = (
@@ -69,13 +70,22 @@ def known_value(value, allowed):
 
 
 def error_outcome(receipt):
-    stage = known_value(receipt.get("stage"), ERROR_STAGES)
-    recovery = known_value(receipt.get("recovery"), RECOVERY_OUTCOMES)
-    markers = [f"stage={stage}", f"recovery={recovery}"]
-    for field, allowed in (("check", ADMISSION_CHECKS), ("service", KNOWN_SERVICES)):
-        if field in receipt:
-            markers.append(f"{field}={known_value(receipt[field], allowed)}")
-    return ", ".join(markers)
+    fields = (
+        ("preflight", PREFLIGHT_CHECKS), ("check", ADMISSION_CHECKS),
+        ("stage", ERROR_STAGES), ("recovery", RECOVERY_OUTCOMES),
+        ("service", KNOWN_SERVICES),
+    )
+    return ", ".join(
+        f"{field}={known_value(receipt[field], allowed)}" for field, allowed in fields if field in receipt
+    ) or "no structured error fields"
+
+
+def machine_summary(records):
+    observed = ", ".join(known_value(record.get("status"), MACHINE_STATUSES) for record in records[:8])
+    details = f"records={len(records)}, statuses=[{observed}]"
+    if records and records[-1].get("status") == "error":
+        details += f", {error_outcome(records[-1])}"
+    return details
 
 
 def upgrade_command(login, binary, directory, operation, *options, expected, stage, timeout=30):
@@ -98,10 +108,7 @@ def upgrade_command(login, binary, directory, operation, *options, expected, sta
         raise RehearsalError(f"{stage} (invalid machine JSON)") from None
     require(all(isinstance(record, dict) for record in records), f"{stage} (invalid machine record)")
     statuses = [record.get("status") for record in records]
-    observed = ", ".join(known_value(status, MACHINE_STATUSES) for status in statuses[:8])
-    details = f"expected {expected}, received {observed}, exit {process.returncode}"
-    if statuses[-1] == "error":
-        details += f", {error_outcome(records[-1])}"
+    details = f"expected {expected}, {machine_summary(records)}, exit {process.returncode}"
     require(statuses[-1] == expected and (process.returncode == 0) == (expected != "error"),
             f"{stage} ({details})")
     if operation == "plan" and expected != "error":
@@ -407,7 +414,8 @@ def exercise_offline_failure(login, fixture, binary, directory, project, service
     receipts = [record for record in records[:-1] if record.get("status") == "backedUp"]
     require(len(receipts) == 1
             and not any(record.get("status") in ("installed", "verified") for record in records[:-1]),
-            f"report a completed backup before the offline refusal ({outcome})")
+            f"report a completed backup before the offline refusal "
+            f"({machine_summary(records)}, backupReceipts={len(receipts)})")
     check_backup(binary.parent, receipts[0], original, durable_roles(compose), enrollment)
 
     deadline = monotonic() + 40
