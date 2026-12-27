@@ -209,8 +209,16 @@ def _browser_transport_failure(stage):
         yield
     except TimeoutError:
         raise
-    except Exception:
+    except Exception as error:
+        if type(error) is RehearsalError and error.args == ("rehearsal interrupted",):
+            raise
         raise RehearsalError(stage) from None
+
+
+@contextmanager
+def _browser_operation(stage):
+    with _browser_timeout(stage), _browser_transport_failure(stage):
+        yield
 
 
 @contextmanager
@@ -310,28 +318,38 @@ def chrome(profile):
         deadline = monotonic() + 12
         while monotonic() < deadline:
             require(driver.poll() is None, "start local ChromeDriver")
-            try:
-                if browser.call("GET", "/status", timeout=1)["ready"]:
-                    break
-            except OSError:
-                pass
+            stage = "read local ChromeDriver status"
+            with _browser_operation(stage):
+                try:
+                    status = browser.call("GET", "/status", timeout=1)
+                except OSError:
+                    pass
+                else:
+                    require(isinstance(status, dict) and isinstance(status.get("ready"), bool), stage)
+                    if status["ready"]:
+                        break
             sleep(0.2)
         else:
-            raise RehearsalError("start local ChromeDriver")
+            raise RehearsalError("start local ChromeDriver timed out")
         options = ["--headless", "--disable-background-networking", "--no-first-run",
                    f"--user-data-dir={profile}", "--disable-dev-shm-usage"]
-        browser.session = browser.call("POST", "/session", {"capabilities": {
-            "alwaysMatch": {"browserName": "chrome", "goog:chromeOptions": {"args": options}},
-        }}, timeout=30)["sessionId"]
+        stage = "create the headless browser session"
+        with _browser_operation(stage):
+            session = browser.call("POST", "/session", {"capabilities": {
+                "alwaysMatch": {"browserName": "chrome", "goog:chromeOptions": {"args": options}},
+            }}, timeout=30)
+            require(isinstance(session, dict) and isinstance(session.get("sessionId"), str)
+                    and session["sessionId"], stage)
+            browser.session = session["sessionId"]
         failed = True
         try:
-            browser.call("POST", "/timeouts", {"pageLoad": 150000})
+            with _browser_operation("configure the headless browser session"):
+                browser.call("POST", "/timeouts", {"pageLoad": 150000})
             yield browser
             failed = False
         finally:
             try:
-                stage = "close the headless browser"
-                with _browser_timeout(stage), _browser_transport_failure(stage):
+                with _browser_operation("close the headless browser"):
                     deadline = monotonic() + 10
                     browser.call("DELETE", "", timeout=_time_left(deadline))
                     _time_left(deadline)
@@ -343,20 +361,29 @@ def chrome(profile):
 
 def enroll_chrome(profile: Path, code, before_install):
     with chrome(profile) as browser:
-        browser.call("POST", "/url", {"url": SETUP_URL})
-        browser.fill("code", code)
-        browser.click('form[action="/unlock"] button[type="submit"], '
-                      'form[action="/unlock"] button:not([type]), '
-                      'form[action="/unlock"] input[type="submit"]')
-        require(browser.call("GET", "/url").startswith(SETUP_URL),
+        with _browser_operation("open the browser setup page"):
+            browser.call("POST", "/url", {"url": SETUP_URL})
+        with _browser_operation("unlock the browser setup form"):
+            browser.fill("code", code)
+            browser.click('form[action="/unlock"] button[type="submit"], '
+                          'form[action="/unlock"] button:not([type]), '
+                          'form[action="/unlock"] input[type="submit"]')
+            url = browser.call("GET", "/url")
+        require(isinstance(url, str) and url.startswith(SETUP_URL),
                 "keep unlocked enrollment on the loopback origin")
-        for name, value in registration().items():
-            browser.fill(name, value)
-        saved = 'input[name="saved"]'
-        if not browser.evaluate("return document.querySelector('input[name=saved]').checked;"):
-            browser.click(saved)
-        require(browser.evaluate("return document.querySelector('input[name=saved]').checked;"),
-                "confirm the fictional assistant registration was saved")
+        details = registration()
+        stage = "fill the browser enrollment form"
+        with _browser_operation(stage):
+            for name, value in details.items():
+                browser.fill(name, value)
+            saved = 'input[name="saved"]'
+            script = "return document.querySelector('input[name=saved]').checked;"
+            checked = browser.evaluate(script)
+            require(isinstance(checked, bool), stage)
+            if not checked:
+                browser.click(saved)
+            checked = browser.evaluate(script)
+        require(checked is True, "confirm the fictional assistant registration was saved")
         before_install()
         submit_install(browser)
 
@@ -400,8 +427,7 @@ def submit_install(browser):
                '(self::input and @type="submit" and contains(@value, "Verify and start"))]')
     started = monotonic()
     deadline = started + INSTALL_TIMEOUT
-    submit_stage = "submit the Verify and start browser form"
-    with _browser_timeout(submit_stage), _browser_transport_failure(submit_stage):
+    with _browser_operation("submit the Verify and start browser form"):
         browser.click(control, using="xpath", timeout=_time_left(deadline))
         _time_left(deadline)
     submitted_at = monotonic()

@@ -11,7 +11,7 @@ import sys
 from threading import Event
 from time import monotonic
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -343,36 +343,71 @@ class RunningDriver:
 
 
 class SessionBrowser:
-    def __init__(self):
+    def __init__(self, *, startup_error=None, close_error_type=TimeoutError):
+        self.startup_error = startup_error
+        self.close_error_type = close_error_type
+        self.session_attempts = 0
         self.close_timeouts = []
 
     def call(self, method, path, data=None, *, timeout=12):
         if (method, path) == ("GET", "/status"):
             return {"ready": True}
         if (method, path) == ("POST", "/session"):
+            self.session_attempts += 1
+            if self.startup_error is not None:
+                raise self.startup_error
             return {"sessionId": "fictional"}
         if method == "POST" and path.endswith("/timeouts"):
             return None
         if method == "DELETE":
             self.close_timeouts.append(timeout)
-            raise TimeoutError(PRIVATE_TIMEOUT)
+            raise self.close_error_type(PRIVATE_TIMEOUT)
         raise AssertionError("unexpected session request")
 
 
-class BrowserCloseTests(unittest.TestCase):
-    def test_close_timeout_is_bounded_and_preserves_a_prior_failure(self):
+class BrowserLifecycleTests(unittest.TestCase):
+    @contextlib.contextmanager
+    def scripted_driver(self, browser):
+        with (
+            patch.object(enrollment, "Chrome", return_value=browser),
+            patch.object(enrollment, "running", return_value=contextlib.nullcontext(RunningDriver())),
+        ):
+            yield
+
+    def test_startup_runtime_error_has_a_safe_diagnostic(self):
+        browser = SessionBrowser(startup_error=RuntimeError(PRIVATE_INPUT))
+        output = io.StringIO()
+        with (
+            contextlib.redirect_stdout(output),
+            contextlib.redirect_stderr(output),
+            self.scripted_driver(browser),
+            self.assertRaises(RehearsalError) as raised,
+        ):
+            with enrollment.chrome(Path("fictional-profile")):
+                self.fail("failed startup entered the browser session")
+
+        self.assertGreater(browser.session_attempts, 0)
+        message = str(raised.exception)
+        self.assertRegex(message.lower(), r"start|launch|initiali[sz]|open|session")
+        assert_redacted(self, message + output.getvalue())
+
+    def test_close_failure_is_bounded_and_preserves_a_prior_failure(self):
         prior_failure = RehearsalError("Previous check failed")
-        for body_failure in (None, prior_failure):
-            with self.subTest(has_prior_failure=body_failure is not None):
-                browser = SessionBrowser()
+        cases = (
+            (TimeoutError, None),
+            (TimeoutError, prior_failure),
+            (RuntimeError, prior_failure),
+        )
+        for close_error_type, body_failure in cases:
+            with self.subTest(
+                close_error=close_error_type.__name__, has_prior_failure=body_failure is not None
+            ):
+                browser = SessionBrowser(close_error_type=close_error_type)
                 output = io.StringIO()
                 with (
                     contextlib.redirect_stdout(output),
                     contextlib.redirect_stderr(output),
-                    patch.object(enrollment, "Chrome", return_value=browser),
-                    patch.object(
-                        enrollment, "running", return_value=contextlib.nullcontext(RunningDriver())
-                    ),
+                    self.scripted_driver(browser),
                     self.assertRaises(RehearsalError) as raised,
                 ):
                     with enrollment.chrome(Path("fictional-profile")):
@@ -389,6 +424,26 @@ class BrowserCloseTests(unittest.TestCase):
                     self.assertRegex(message.lower(), r"time|deadline")
                 else:
                     self.assertEqual(message, str(prior_failure))
+
+    def test_unlock_navigation_runtime_error_stops_before_install(self):
+        browser = Mock(spec_set=ScheduledBrowser)
+        browser.call.side_effect = RuntimeError(PRIVATE_INPUT)
+        before_install = Mock()
+        output = io.StringIO()
+        with (
+            contextlib.redirect_stdout(output),
+            contextlib.redirect_stderr(output),
+            patch.object(enrollment, "chrome", return_value=contextlib.nullcontext(browser)),
+            self.assertRaises(RehearsalError) as raised,
+        ):
+            enrollment.enroll_chrome(Path("fictional-profile"), PRIVATE_INPUT, before_install)
+
+        self.assertEqual(browser.call.call_args.args[:2], ("POST", "/url"))
+        browser.click.assert_not_called()
+        before_install.assert_not_called()
+        message = str(raised.exception)
+        self.assertRegex(message.lower(), r"unlock|navigat|load|open|setup")
+        assert_redacted(self, message + output.getvalue())
 
 
 if __name__ == "__main__":
