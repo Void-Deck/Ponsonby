@@ -10,8 +10,11 @@ import json
 import os
 from pathlib import Path
 from select import select
+import socket
+import stat
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event
 from time import monotonic
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -443,29 +446,60 @@ def calendar_paths(peers):
     }
 
 
+def verify_retired_backlog(connection):
+    ready, _, _ = select([connection], [], [], 5)
+    require(ready, "unaccepted connection remained open after its listener was closed")
+    try:
+        remaining = connection.recv(1)
+    except ConnectionResetError:
+        # Closing a listener can reset a connection that was never accepted.
+        return
+    require(remaining == b"", "the unaccepted connection received data before closing")
+
+
 @contextmanager
-def tracked_reader(runtime, stage, peers, final_report_account):
+def tracked_reader(runtime, stage, peers, final_report_account, *, check_backlog=False):
     report = HeldAppointmentReport(final_report_account.address)
+    stop = Event()
     number = peers.reader_lifetime.number + 1
     peers.reader_lifetime = ReaderLifetime(number, "starting")
     stopped_cleanly = False
-    try:
-        with runtime.listening(stage):
-            peers.reader_lifetime = ReaderLifetime(number, "running")
+    with ExitStack() as backlog:
+        queued = None
+        with peers.serve(runtime.relay, stop=stop):
             try:
-                yield
-                peers.restart_report = report
-                report.require_open(POLL_DEADLINE)
+                with runtime.listening(stage):
+                    peers.reader_lifetime = ReaderLifetime(number, "running")
+                    try:
+                        yield
+                        peers.restart_report = report
+                        report.require_open(POLL_DEADLINE)
+                        if check_backlog:
+                            queued = backlog.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+                            queued.settimeout(5)
+                            queued.connect(str(runtime.relay / "https.sock"))
+                            require(not select([queued], [], [], 0)[0],
+                                    "backlog control was already readable while the HTTPS peer was held")
+                        # The HTTPS worker is still inside the held request. It must
+                        # finish that request and leave the remaining queue untouched.
+                        stop.set()
+                    finally:
+                        peers.reader_lifetime = ReaderLifetime(number, "stopping")
+                stopped_cleanly = True
             finally:
-                peers.reader_lifetime = ReaderLifetime(number, "stopping")
-        stopped_cleanly = True
-    finally:
-        peers.reader_lifetime = ReaderLifetime(number, "stopped" if stopped_cleanly else "unverified-stop")
-        report.shutdown_finished.set()
+                peers.reader_lifetime = ReaderLifetime(number, "stopped" if stopped_cleanly else "unverified-stop")
+                report.shutdown_finished.set()
 
-    cancelled = report.cancelled.wait(6)
-    peers.checked_events(0)
-    require(cancelled, "held appointment report cancellation was not observed")
+            cancelled = report.cancelled.wait(6)
+            peers.checked_events(0)
+            require(cancelled, "held appointment report cancellation was not observed")
+
+        for peer in ("https.sock", "imaps.sock"):
+            path = runtime.relay / peer
+            require(stat.S_ISSOCK(path.lstat().st_mode), "retired relay listener path was replaced")
+            path.unlink()
+        if queued is not None:
+            verify_retired_backlog(queued)
     print(f"PASS a held appointment report closed during reader {number} shutdown", flush=True)
 
 
@@ -481,10 +515,10 @@ def exercise(stage, work):
                                  "storeId": storage["storeId"]})
     peers = reader.peers
     directory = work / "notify"
-    with peers.serve(runtime.relay), live.notify_peer(directory) as listener, ThreadPoolExecutor(1) as worker:
+    with live.notify_peer(directory) as listener, ThreadPoolExecutor(1) as worker:
         listener.settimeout(POLL_DEADLINE)
         with patch.dict(os.environ, {trial.TRIAL_ENV: str(directory)}):
-            with tracked_reader(runtime, stage, peers, ALICE):
+            with tracked_reader(runtime, stage, peers, ALICE, check_backlog=True):
                 with patch.object(mail, "SCOPE", INTERACTIVE), patch.object(protocol, "SCOPE", INTERACTIVE):
                     client, alice, bob = approve_connections(reader, listener)
                 list_ref = calendar.native_task_list_ref(reader, bob)
