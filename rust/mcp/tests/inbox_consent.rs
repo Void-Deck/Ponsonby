@@ -16,6 +16,9 @@ use ring::{
 use rusqlite::{Connection, Error, ErrorCode, params};
 use serde_json::{Value, json};
 
+#[path = "support/tool_catalog.rs"]
+mod tool_catalog;
+
 const BINDING: &str = "fixture-consent-binding";
 const MAILBOX: &str = "holder@example.test";
 const ACCESS_ID: &str = "fixture-access-identifier";
@@ -81,10 +84,12 @@ impl Fixture {
         database
             .execute("INSERT INTO enrollment VALUES (1, ?1)", [&holder])
             .unwrap();
+        // The authorization is current even in an older consent schema fixture.
+        let scope = tool_catalog::reviewed_scope("offline_access ponsonby.inbox.interactive");
         database
             .execute(
-                "INSERT INTO session VALUES (?1, ?2, 'offline_access ponsonby.inbox.interactive', ?3)",
-                params![SESSION, "a".repeat(64), NOW + 20],
+                "INSERT INTO session VALUES (?1, ?2, ?3, ?4)",
+                params![SESSION, "a".repeat(64), scope, NOW + 20],
             )
             .unwrap();
         database

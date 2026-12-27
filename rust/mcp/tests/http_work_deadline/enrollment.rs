@@ -22,6 +22,9 @@ use tokio::task::JoinHandle;
 
 use super::dav::DavPeer;
 
+#[path = "../support/tool_catalog.rs"]
+mod tool_catalog;
+
 const NOW: i64 = 1_800_000_000;
 static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
 
@@ -140,7 +143,7 @@ impl Seed {
             );
         }
         for (relative_path, statements) in self.stores {
-            let path = root.join(relative_path);
+            let path = root.join(&relative_path);
             write_private(&path, &[]);
             let connection = Connection::open(path).expect("open an empty fixture SQLite file");
             // SQLite dumps stream tables in name order, including children before parents.
@@ -150,6 +153,9 @@ impl Seed {
             connection
                 .execute_batch(&statements.join("\n"))
                 .expect("restore the frozen logical fixture rows");
+            if relative_path.as_path() == Path::new("session/sign-in.sqlite") {
+                review_fixture_sessions(&connection);
+            }
         }
         write_private(&root.join("anchor/grant-anchor.sqlite-journal"), &[]);
 
@@ -182,6 +188,19 @@ impl Seed {
             _unused_imap: imap,
         }
     }
+}
+
+fn review_fixture_sessions(connection: &Connection) {
+    // These task fixtures start after both approvals. Stamp the restored scopes
+    // without changing the frozen release data or any pre-upgrade credentials.
+    let prefix = tool_catalog::reviewed_scope("");
+    if prefix.is_empty() {
+        return;
+    }
+    let updated = connection
+        .execute("UPDATE session SET scope = ?1 || scope", [&prefix])
+        .expect("stamp only the restored fixture session scopes as reviewed");
+    assert_eq!(updated, 2, "the fixture must restore exactly two approvals");
 }
 
 fn private_dir(path: &Path) {

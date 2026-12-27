@@ -162,8 +162,9 @@ class SyntheticPeers:
                 f"reader {started.number} {started.phase} to {current.number} {current.phase}: {summary}")
 
     @contextmanager
-    def serve(self, directory):
-        stop = threading.Event()
+    def serve(self, directory, *, stop=None):
+        if stop is None:
+            stop = threading.Event()
         listeners = []
         workers = []
         try:

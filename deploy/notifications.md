@@ -33,23 +33,74 @@ Reviewing these choices grants no access. A new connection still needs
 approval and its own subscriptions. The lead time for reminders and
 conversation pairing belong to the subscriptions.
 
-Ask the assistant in the intended private conversation to subscribe. For example,
+Start in the private conversation where you want the alerts. Ask the
+assistant to check before subscribing. For example,
 
-> Subscribe to ponsonby.inbox.arrived for this connection. When new mail
-> arrives, tell me once. Leave the message unopened.
+> Check get_notification_status for this mailbox. Only if the sender is
+> available and the new mail registration is missing,
+> get a private code from get_notification_origin and pass it as origin
+> when subscribing to ponsonby.inbox.arrived. Check the status again.
+> If registration is unknown, stop and tell me. When new mail arrives,
+> tell me once. Leave the message unopened.
 
-> Subscribe to ponsonby.appointment.reminder with minutesBefore set to 15.
-> Remind me about each timed appointment when it is due.
+> Check get_notification_status. Only if the sender is available and reminders
+> are missing, use get_notification_origin to pair a subscription to
+> ponsonby.appointment.reminder with minutesBefore set to 15. If a reminder
+> already exists, tell me its lead time and leave it alone.
 
-> Call get_notification_origin in this chat. If available, use its origin
-> for both ponsonby.task.changed and ponsonby.appointment.changed. Otherwise
-> subscribe without it. Tell me about changes. Ask before taking action.
+> Check get_notification_status for ponsonby.task.changed and
+> ponsonby.appointment.changed. If the sender is available, subscribe only
+> to the missing ones using get_notification_origin in this chat. Leave
+> unknown or registered alerts alone. Tell me about changes. Ask before
+> taking action.
 
 No terminal confirmation or trial code is involved. The client must support
 [MCP events](https://developers.openai.com/plugins/build/mcp-events/).
 An accepted subscription or successful callback does not prove that an
 idle chat woke up. Verify that separately with a fictional arrival or
 appointment you control. Do not post callback details or private records.
+
+## Check whether alerts are set up
+
+In the intended conversation, ask the assistant to call
+`get_notification_status` after connecting or reconnecting, after subscribing,
+or when an alert seems to have stopped. The tool takes no arguments and reports
+only the live feeds currently approved on that connection.
+
+If the result says `senderUnavailable`, Ponsonby can report saved
+registrations but cannot confirm the delivery service is running. Wait for
+the service to recover and check again before changing any subscriptions.
+An installation without event delivery configured omits this tool.
+
+- `missing` means there is no active registration for that feed in this
+  conversation. Expired registrations do not count. The status check does not
+  keep a history of expired or removed subscriptions.
+- `registered` means Ponsonby found a current registration for this
+  conversation. Check `monitoring` for the initial observation and
+  `refreshBefore` for the expiry deadline. Renew through the client before
+  that time. Later outages can still interrupt monitoring.
+- `unknown` means Ponsonby could not establish registration status. The
+  client may have omitted conversation information, registrations may be
+  ambiguous, or the subscription store may be unavailable. Do not subscribe
+  again while the result is unknown.
+- `delivery` is `acknowledged` only after an event callback succeeded and
+  Ponsonby recorded it. Otherwise delivery is `unverified`. Use a fictional
+  alert to verify that an idle chat wakes up.
+
+The client supplies callback details and starts registration through
+[MCP events](https://developers.openai.com/plugins/build/mcp-events/).
+A status check leaves subscriptions and their progress intact. A missing
+subscription cannot wake an idle chat. Create a subscription only when
+the result is `available`, registration is `missing` and the user explicitly
+requested that alert on this connection. Leave deliberately stopped alerts off.
+
+For each live feed, the client can pass the private `origin` code from
+`get_notification_origin` when it subscribes. This lets Ponsonby associate
+the registration with the intended conversation even when the client omits
+conversation information from the subscription request. Use the original
+event name and arguments when renewing or cancelling, including `origin`
+or `minutesBefore` if supplied. A status check still needs the client's
+conversation information on the tool call itself.
 
 ## After an upgrade adds tools
 
@@ -183,7 +234,8 @@ Subscriptions last at most 30 days per registration. Clients must renew by
 volume. Keep it with the rest of that volume in offline backups. Treat a restore
 as a potential replay of both grants and pending deliveries. Stop delivery
 before a rollback. Restore the matching pre-upgrade sessions backup if
-the previous reader cannot interpret the new subscriptions. Recheck
+the previous reader cannot interpret the new subscriptions or their status
+evidence. Recheck
 permissions before resuming. A signing key change can add the original
 registration marker to an existing subscription. Restore the matching backup
 when returning to a reader that predates that marker.
@@ -201,12 +253,20 @@ available independently.
 
 ## Check recovery after a gap
 
-Use two disposable mailboxes. Have each client confirm its own subscriptions
-and then leave both idle. Send one fictional message to each. Count receipts
-per mailbox. After the access token expires, trigger a read-only tool call on
-each connection, check that neither app asks for sign-in, and repeat the
-arrival test. Check rotation separately with the operator diagnostics if
-needed. Receiving a notification alone does not exercise the access token.
+Use one assistant with two disposable mailbox connections. Approve new
+mail for both. Subscribe only on the first. Ask for `get_notification_status`
+on each connection by name in the same conversation. Expect `registered`
+on the first and `missing` on the second. If either is `unknown`, check
+conversation pairing before continuing. Request only the missing
+subscription. Confirm both say `registered` and `ready`. Check that the
+first still has the same renewal deadline.
+
+Leave the conversation idle. Send one fictional message to each mailbox.
+Count receipts separately and check that each reports `acknowledged`.
+After the access tokens expire, call the status tool on each connection,
+check that neither asks for sign-in, and repeat the arrival test. Check
+rotation separately with the operator diagnostics if needed. Receiving a
+notification alone does not exercise the access token.
 
 For the disconnect test, leave one mailbox connected as a control. Disconnect
 the other, send a fictional message to each, then reconnect the disconnected mailbox

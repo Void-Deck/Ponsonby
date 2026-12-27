@@ -6,6 +6,7 @@ from argparse import ArgumentParser
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 import errno
 import json
 import os
@@ -17,7 +18,7 @@ from struct import unpack
 import sys
 from tempfile import TemporaryDirectory
 from threading import Condition
-from time import sleep, time_ns
+from time import monotonic, sleep, time_ns
 from unittest.mock import patch
 from urllib.parse import parse_qs
 
@@ -26,6 +27,7 @@ sys.path[:0] = [str(SOURCE), str(SOURCE.parent)]
 
 import event_trial as trial
 import mailbox_consent as mail
+import notification_status as status
 import reconnect_forms as forms
 from mailbox_peers import MailboxPeers
 from oauth_diagnostics import exchange_rendered_approval
@@ -41,6 +43,9 @@ POLL_WINDOW = 17
 MAX_FRAME = 64 * 1024
 UID_EPOCH = 5_318_641
 BASELINE_UID = 8_831_023
+CHAT = "fictional-inbox-conversation"
+OTHER_CHAT = "fictional-other-inbox-conversation"
+EXPIRY_CHAT = "fictional-expiring-inbox-conversation"
 
 
 @dataclass(frozen=True)
@@ -298,6 +303,8 @@ def check_remembered_inbox(reader, client, listener, other):
     cleared = require_renewable(exchange_rendered_approval(reader, review, {ACTION: False}),
                                 "approval with the inbox alert cleared")
     discover(client, cleared, expected=False)
+    status.require_tool(client, cleared, offered=False)
+    status.require_refused(client, cleared, CHAT, private=(CHAT,))
     discover(client, other, expected=True)
     require_checkbox(inbox_review(reader, mail.BOB), ACTION, checked=False)
     require_checkbox(inbox_review(reader, HOLDER), ACTION, checked=True)
@@ -379,6 +386,77 @@ def revoke_while_waiting(client, session, connection):
     require(answer in {b"", b"-"}, "reader authorized a delivery after its OAuth grant was revoked")
 
 
+def inbox_status(client, session, hint, registration, *, stage, private=(), arguments=status.OMITTED):
+    return status.expect(client, session, hint, {EVENT: registration}, stage=stage, arguments=arguments,
+                         private=(CHAT, OTHER_CHAT, EXPIRY_CHAT, *private))[EVENT]
+
+
+def live_status(client, session, hint, receipt, *, stage, private=()):
+    entries = inbox_status(client, session, hint, "registered", stage=stage, private=(*private, receipt["id"]))
+    return status.single_subscription(entries, receipt)
+
+
+def check_status_before_subscription(client, listener, holder, other, old, holder_parameters, other_parameters):
+    status.require_tool(client, holder, offered=True)
+    status.require_tool(client, other, offered=True)
+    status.require_tool(client, old, offered=False)
+    status.require_refused(client, old, CHAT, private=(CHAT,))
+    status.require_refused(client, holder, CHAT, arguments={"connection": trial.SECRET},
+                           private=(CHAT,), unavailable=False)
+    client.rpc(None, "tools/call", status.tool_request(CHAT), authenticated=False)
+    holder_origin = status.pairing(client, holder, CHAT)
+    other_origin = status.pairing(client, other, CHAT)
+    require(holder_origin != other_origin, "one conversation received a shared cross-account pairing")
+    private = (holder_origin, other_origin, holder_parameters["delivery"]["url"],
+               other_parameters["delivery"]["url"], HOLDER.address, mail.BOB.address,
+               HOLDER.subject, mail.BOB.subject, HOLDER.body, mail.BOB.body)
+    inbox_status(client, holder, CHAT, "missing", stage="holder before subscribing", private=private, arguments={})
+    inbox_status(client, other, CHAT, "missing", stage="other mailbox before subscribing", private=private)
+    inbox_status(client, holder, status.OMITTED, "unknown", stage="absent conversation hint", private=private)
+    inbox_status(client, holder, 17, "unknown", stage="invalid conversation hint", private=private)
+    forged = {**subscription("foreign-pairing"), "arguments": {"origin": holder_origin}}
+    trial.require_error(client.rpc(other, "events/subscribe", forged), "inbox foreign pairing")
+    trial.no_callback(listener, "status with no registration or rejected foreign pairing")
+    require(not client.reader.peers.observations, "status or a refused pairing started mailbox monitoring")
+    return holder_origin, private
+
+
+def check_mixed_registrations(client, worker, listener, session, paired, *, private):
+    before = live_status(client, session, CHAT, paired, stage="before adding an unpaired registration", private=private)
+    unpaired = {**subscription("unpaired-control"), "ttlMs": 15_000}
+    receipt = subscribe(client, worker, listener, session, unpaired)
+    require(receipt["id"] != paired["id"], "mixed-status fixture did not create two distinct registrations")
+    private = (*private, receipt["id"], unpaired["delivery"]["url"])
+    inbox_status(client, session, CHAT, "unknown", stage="paired and unpaired registrations", private=private)
+    require(status.utc_deadline(receipt["refreshBefore"]) > datetime.now(UTC),
+            "unpaired control expired before the mixed registration check")
+    unsubscribe(client, session, unpaired)
+    after = live_status(client, session, CHAT, paired, stage="after canceling only the unpaired registration",
+                        private=private)
+    require(after == before, "removing an unpaired registration changed the retained paired status")
+    expect_no_delivery(listener, 0, "mixed-status check and unpaired cancellation")
+
+
+def expiry_subscription(client, worker, listener, session):
+    parameters = {**subscription("short-lived"), "ttlMs": 5_000}
+    receipt = subscribe(client, worker, listener, session, parameters)
+    private = (receipt["id"], parameters["delivery"]["url"])
+    inbox_status(client, session, EXPIRY_CHAT, "unknown", stage="active unpaired registration", private=private)
+    deadline = status.utc_deadline(receipt["refreshBefore"])
+    require(0 < (deadline - datetime.now(UTC)).total_seconds() <= 6,
+            "short-lived subscription did not receive a bounded deadline")
+    return deadline, private
+
+
+def observe_expiry(client, session, deadline, private):
+    # Wait against the granted deadline, not against a fixed provider poll interval.
+    until = monotonic() + 6
+    while datetime.now(UTC) <= deadline:
+        require(monotonic() < until, "fixture clock never crossed the subscription deadline")
+        sleep(0.1)
+    inbox_status(client, session, EXPIRY_CHAT, "missing", stage="expired unpaired registration", private=private)
+
+
 def exercise(stage, work):
     runtime, reader = mail.install_runtime(work, stage, legacy=True, peer_type=ArrivalPeers)
     activation = runtime.installed(stage, "enable-multi-mailbox")
@@ -396,6 +474,8 @@ def exercise(stage, work):
                 old = forms.approve(reader, review, {"listing": True})
                 client = trial.TrialClient(reader, old, old)
                 require_ineligible(client, listener, old, "disabled installation")
+                status.require_tool(client, old, offered=False)
+                status.require_refused(client, old, CHAT, private=(CHAT,))
 
         with patch.dict(os.environ, {trial.TRIAL_ENV: str(directory)}):
             with runtime.listening(stage):
@@ -407,24 +487,60 @@ def exercise(stage, work):
                 other = approve_monitoring(reader, mail.BOB, first=True)
                 client = trial.TrialClient(reader, holder, other)
                 other = check_remembered_inbox(reader, client, listener, other)
-                deadlines = trial.inactivity_deadlines(runtime)
-                sleep(1.1)  # Make a same-second deadline write observable.
                 discover(client, holder, expected=True)
                 discover(client, other, expected=True)
                 require_ineligible(client, listener, old, "portion of a new grant added to an old session")
+                holder_origin, private = check_status_before_subscription(
+                    client, listener, holder, other, old, holder_parameters, other_parameters,
+                )
                 require(subscribe(client, worker, listener, holder, holder_parameters, challenge=False) is None,
                         "challenge rejection armed a subscription")
                 trial.no_callback(listener, "failed live challenge")
+                inbox_status(client, holder, CHAT, "missing", stage="after a rejected webhook challenge",
+                             private=private)
+                holder_parameters["arguments"]["origin"] = holder_origin
                 holder_receipt = subscribe(client, worker, listener, holder, holder_parameters)
+                entry = live_status(client, holder, CHAT, holder_receipt, stage="accepted holder registration",
+                                    private=private)
+                require(entry["monitoring"] == "ready" and entry["delivery"] == "unverified",
+                        "accepted inbox subscription lacked a quiet baseline or claimed an acknowledgment")
+                private = (*private, holder_receipt["id"])
+                inbox_status(client, other, CHAT, "missing", stage="only the holder is subscribed", private=private)
+                inbox_status(client, holder, OTHER_CHAT, "missing", stage="different chat with a paired registration",
+                             private=private)
+                inbox_status(client, holder, status.OMITTED, "unknown", stage="paired registration without chat hint",
+                             private=private)
+                other_parameters["_meta"] = {"openai/session": CHAT}
                 other_receipt = subscribe(client, worker, listener, other, other_parameters)
                 require(holder_receipt["id"] != other_receipt["id"], "mailboxes shared a subscription identity")
-                replay = client.rpc(holder, "events/subscribe", holder_parameters)
-                repeated = trial.result(replay, "repeat live subscription")
-                require(repeated.get("id") == holder_receipt["id"],
-                        "repeat live subscription changed its identity")
+                private = (*private, other_receipt["id"])
                 peers.wait_for_selection(HOLDER, offline=False)
                 peers.wait_for_selection(mail.BOB, offline=False)
-                expect_no_delivery(listener, 2, "quiet baseline and duplicate subscribe")
+                expect_no_delivery(listener, 2, "quiet baseline")
+                unchanged = live_status(client, holder, CHAT, holder_receipt, stage="status before explicit renewal",
+                                        private=private)
+                require(unchanged == entry, "repeated status changed the unchanged registration")
+                renewed = trial.result(client.rpc(holder, "events/subscribe", holder_parameters), "inbox renewal")
+                require(renewed.get("id") == holder_receipt["id"] and
+                        status.utc_deadline(renewed.get("refreshBefore")) >
+                        status.utc_deadline(holder_receipt.get("refreshBefore")),
+                        "explicit renewal changed the subscription identity or failed to extend its deadline")
+                holder_receipt = renewed
+                expect_no_delivery(listener, 0, "explicit renewal")
+
+                def holder_status():
+                    return live_status(client, holder, CHAT, holder_receipt, stage="holder paired registration",
+                                       private=private)
+
+                def other_status():
+                    return live_status(client, other, CHAT, other_receipt, stage="other mailbox registration",
+                                       private=private)
+
+                status.await_observation(holder_status, monitoring="ready", delivery="unverified")
+                status.await_observation(other_status, monitoring="ready", delivery="unverified")
+                check_mixed_registrations(client, worker, listener, holder, holder_receipt, private=private)
+                deadlines = trial.inactivity_deadlines(runtime)
+                sleep(1.1)  # Make a same-second deadline write observable.
 
                 first_arrival = unix_ms()
                 peers.add(HOLDER, BASELINE_UID + 1)
@@ -437,13 +553,22 @@ def exercise(stage, work):
                 with next_notify(listener, holder_parameters) as (connection, frame):
                     retry = validate_notice(frame, holder_receipt, first_arrival)
                     require(retry == pending_notice, "reader assigned a new event identity after restart")
+                    require(trial.inactivity_deadlines(runtime) == deadlines,
+                            "arrival observation and retry renewed a session's inactivity deadline")
+                    entry = holder_status()
+                    require(entry["delivery"] == "unverified",
+                            "a pending or retried notification was reported as acknowledged")
                     authorize_delivery(connection)
                     connection.sendall(b"+")
-                require(trial.inactivity_deadlines(runtime) == deadlines,
-                        "arrival observation and retry renewed a session's inactivity deadline")
+                private = (*private, pending_notice["event_id"], pending_notice["reference"])
+                status.await_observation(holder_status, monitoring="ready", delivery="acknowledged")
+                require(other_status()["delivery"] == "unverified",
+                        "acknowledging one mailbox changed another mailbox's delivery status")
 
                 holder = rotate(reader, holder)
                 discover(client, holder, expected=True)
+                require(holder_status()["delivery"] == "acknowledged",
+                        "OAuth rotation lost the original conversation's acknowledged registration")
                 independent_arrival = unix_ms()
                 peers.add(mail.BOB, BASELINE_UID + 1, BASELINE_UID + 2)
                 distinct = set()
@@ -460,13 +585,17 @@ def exercise(stage, work):
                         and len({reference for _, reference in distinct}) == 2,
                         "a burst lost a distinct arrival or repeated an existing notice")
 
+                status.await_observation(other_status, monitoring="ready", delivery="acknowledged")
                 peers.set_offline(mail.BOB, True)
                 peers.wait_for_selection(mail.BOB, offline=True)
                 unsubscribe(client, other, other_parameters)
+                inbox_status(client, other, CHAT, "missing", stage="offline unsubscribe", private=private)
+                peers.set_offline(mail.BOB, False)
+                expires, expiry_private = expiry_subscription(client, worker, listener, other)
 
             with runtime.listening(stage):
-                peers.set_offline(mail.BOB, False)
-                peers.add(mail.BOB, BASELINE_UID + 3)
+                require(holder_status()["delivery"] == "acknowledged",
+                        "clean restart lost the original registration's persisted acknowledgment")
                 live_arrival = unix_ms()
                 peers.add(HOLDER, BASELINE_UID + 2)
                 with next_notify(listener, holder_parameters) as (connection, frame):
@@ -475,13 +604,17 @@ def exercise(stage, work):
                             "acknowledged arrival survived restart as pending work")
                     authorize_delivery(connection)
                     connection.sendall(b"+")
-                expect_no_delivery(listener, POLL_WINDOW, "offline unsubscribe followed by restart")
+                observe_expiry(client, other, expires, (*private, *expiry_private))
+                inbox_status(client, other, CHAT, "missing", stage="withdrawn chat after restart", private=private)
+                peers.add(mail.BOB, BASELINE_UID + 3)
+                expect_no_delivery(listener, POLL_WINDOW, "status after unsubscribe and expiration")
 
                 final_arrival = unix_ms()
                 peers.add(HOLDER, BASELINE_UID + 3)
                 with next_notify(listener, holder_parameters) as (connection, frame):
                     validate_notice(frame, holder_receipt, final_arrival)
                     revoke_while_waiting(client, holder, connection)
+                    client.rpc(holder, "tools/call", status.tool_request(CHAT), authenticated=False)
 
 
 def main():

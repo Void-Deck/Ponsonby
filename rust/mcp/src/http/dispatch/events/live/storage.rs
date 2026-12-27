@@ -56,6 +56,22 @@ pub(super) struct Subscription {
     pub delivered: BTreeMap<String, i64>,
     pub failures: u8,
     pub next_check: u64,
+    #[serde(default, skip_serializing_if = "SubscriptionStatus::is_empty")]
+    pub status: SubscriptionStatus,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct SubscriptionStatus {
+    pub reminder_observed: Option<bool>,
+    pub delivery_acknowledged: bool,
+    pub ownership_ambiguous: bool,
+}
+
+impl SubscriptionStatus {
+    fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
 }
 
 impl Subscription {
@@ -180,6 +196,27 @@ impl<'a> Store<'a> {
 }
 
 impl Endpoint {
+    /// Hold the same record locks as the writer through the response handoff.
+    /// A status check never prunes or rewrites the store, even at expiry.
+    pub(super) fn inspect_subscriptions<T>(
+        &self,
+        inspect: impl FnOnce(Option<&Subscriptions>) -> T,
+    ) -> T {
+        // A callback acknowledgment can be committing when the assistant
+        // checks delivery. Serialize with that writer like other local reads.
+        let Ok(_guard) = self.trial.live.records.lock() else {
+            return inspect(None);
+        };
+        let Some(store) = Store::open(self) else {
+            return inspect(None);
+        };
+        let Ok(_lock) = store.directory.lock_records() else {
+            return inspect(None);
+        };
+        let entries = store.load();
+        inspect(entries.as_ref())
+    }
+
     /// Lock order: registration (if needed), records, grant, session, calendar.
     /// Never call a provider or wait for IPC while holding these locks.
     pub(super) fn subscriptions<T>(

@@ -1,2 +1,3 @@
 # Append only. Format each new entry as tool_name | Plain-language access summary.
 # To retire a tool, keep its name and replace its summary with a single -.
+get_notification_status | Check registration, initial monitoring and callback acknowledgment for alerts you approve on this connection. Cannot start or renew alerts.

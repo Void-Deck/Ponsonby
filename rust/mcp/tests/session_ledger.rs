@@ -13,6 +13,9 @@ use ponsonby_mcp::session_ledger::{LedgerUnavailable, SessionLedger};
 use ring::digest::{SHA256, digest};
 use rusqlite::{Connection, Error, ErrorCode, params};
 
+#[path = "support/tool_catalog.rs"]
+mod tool_catalog;
+
 const BINDING: &str = "fixture-enrollment-binding";
 const MAILBOX: &str = "holder@example.invalid";
 const FIRST_ACCESS: &str = "session-access-A";
@@ -134,6 +137,7 @@ fn access_key(domain: &str, access: &str, revision: &str) -> String {
 }
 
 fn insert_session(writer: &Connection, session: &str, scope: &str, expires: i64) {
+    let scope = tool_catalog::reviewed_scope(scope);
     writer
         .execute(
             "INSERT INTO session (session_id, grant_hash, scope, expires_at) VALUES (?1, ?2, ?3, ?4)",
@@ -216,10 +220,12 @@ fn reads_both_holder_key_forms_in_each_release_schema_without_writing() {
             let writer = fixture.writer();
             seed_two_sessions(&writer);
             if version == 3 {
+                let reversed =
+                    tool_catalog::reviewed_scope("ponsonby.inbox.interactive offline_access");
                 writer
                     .execute(
                         "UPDATE session SET scope = ?1 WHERE session_id = ?2",
-                        ["ponsonby.inbox.interactive offline_access", FIRST_SESSION],
+                        params![reversed, FIRST_SESSION],
                     )
                     .unwrap();
                 writer
@@ -508,6 +514,8 @@ fn malformed_session_values_and_unknown_scope_never_reach_the_callback() {
         (malformed_session_id.as_str(), INTERACTIVE, HASH),
         (FIRST_SESSION, INTERACTIVE, malformed_grant_hash.as_str()),
     ] {
+        // A stale tool review would mask the malformed value each case exercises.
+        let scope = tool_catalog::reviewed_scope(scope);
         let fixture = LedgerFixture::new(3);
         let ledger = fixture.open().unwrap();
         let writer = fixture.writer();

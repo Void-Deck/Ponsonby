@@ -3,7 +3,9 @@
 """Rehearse required tool review across an installed reader upgrade."""
 
 import argparse
+from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import partial
 from http.client import HTTPException
 import os
 from pathlib import Path
@@ -18,7 +20,10 @@ from urllib.parse import parse_qs, urlsplit
 SOURCE = Path(__file__).resolve().parent
 sys.path[:0] = [str(SOURCE), str(SOURCE.parent)]
 
+import event_trial as trial
+import live_events as live
 import mailbox_consent as mail
+import notification_status as notification
 import reconnect_forms as forms
 from protocol import RehearsalError, Session
 from renewable_access import CheckFailed, ConsentText, INTERACTIVE, request_refresh, require, require_renewable
@@ -27,6 +32,7 @@ from renewal_upgrade import ApprovedCode, exchange_code, receive_code_grant, req
 
 SEARCH_TOOL = "search_messages"
 SEARCH_ARGUMENTS = {"field": "subject", "query": "Fictional", "limit": 1}
+CONVERSATION = "fictional-two-mailbox-tool-review"
 
 
 @dataclass(frozen=True)
@@ -65,20 +71,55 @@ def exchange_approval(reader, code):
     return require_renewable(tokens, "Reviewed authorization")
 
 
-def check_review(controls, text, *, body):
+def check_status_review_text(words):
+    require(re.search(rf"\b{notification.TOOL}\b", words), "Allow access did not name notification status")
+    tool = rf"\b(?:tools?|{notification.TOOL})\b"
+    change = r"\b(?:new|changed|change|added|updated|now available)\b"
+    require(re.search(rf"{tool}[^.!?]*{change}|{change}[^.!?]*{tool}", words) and
+            re.search(r"\b(?:review|reconnect|sign in again)\b", words),
+            "Allow access did not explain the new tool and ask for review")
+
+    approved = r"\b(?:approv\w*|allow\w*|permi\w*|grant\w*)\b"
+    alerts = r"\b(?:alerts?|notifications?)\b"
+    meaning = (
+        r"\b(?:register\w*|registrations?|subscri\w*)\b",
+        r"\b(?:monitor\w*|baseline|readiness|ready)\b",
+        r"\b(?:callbacks?|deliver\w*)\b",
+        r"\b(?:acknowledg\w*|confirm\w*|receipts?)\b",
+        rf"{approved}[^.!?]*{alerts}|{alerts}[^.!?]*{approved}",
+    )
+    require(all(re.search(part, words) for part in meaning),
+            "Allow access did not explain registration, monitoring and acknowledgment for approved alerts")
+
+    read_only = re.search(r"\bread[- ]only\b|\bonly (?:checks?|reports?|displays?|shows?)\b", words)
+    denial = r"\b(?:cannot|can not|does not|doesn['’]t|never)\b"
+    start = r"\b(?:start\w*|subscrib\w*|creat\w*|enab\w*)\b"
+    renew = r"\b(?:renew\w*|extend\w*)\b"
+    no_start = re.search(rf"{denial}[^.!?]*{start}", words)
+    no_renew = re.search(rf"{denial}[^.!?]*{renew}", words)
+    require(read_only or (no_start and no_renew), "Allow access did not describe status as a read-only capability")
+
+
+def check_review(controls, text, *, body, status_catalog_upgrade=False, inbox_alert=False):
     words = " ".join(" ".join(text.parts).split()).casefold()
     require("allow access" in words, "The changed tool set was not explained on Allow access")
-    require(re.search(r"\bsearch_messages\b", words), "Review did not name search_messages in page text")
-    tool_name = r"\b(?:tools?|search_messages)\b"
-    change = r"\b(?:new|changed|change|added|updated|now available)\b"
-    has_change = re.search(rf"{tool_name}[^.!?]*{change}|{change}[^.!?]*{tool_name}", words)
-    requests_review = re.search(r"\b(?:review|reconnect|sign in again)\b", words)
-    require(has_change and requests_review, "Allow access did not explain the new tool and ask for review")
-    search_descriptions = re.findall(r"\bsearch(?:es|ing)? (?:for )?messages\b[^.!?]*", words)
-    folder_limit = r"\b(?:(?:approved|allowed|chosen|selected) folders?|folders? you (?:approve|allow|choose|select))\b"
-    field_limit = r"\b(?:(?:approved|allowed|chosen|selected) fields?|fields? you (?:approve|allow|choose|select))\b"
-    require(any(re.search(folder_limit, text) and re.search(field_limit, text) for text in search_descriptions),
-            "Allow access did not explain that search uses the mailbox holder's approved folders and fields")
+    if status_catalog_upgrade:
+        check_status_review_text(words)
+        alert = controls.form.control(live.ACTION, "checkbox")
+        require((alert.default() == "on") == inbox_alert,
+                "Allow access did not restore this mailbox's inbox notification choice")
+    else:
+        require(re.search(r"\bsearch_messages\b", words), "Review did not name search_messages in page text")
+        tool_name = r"\b(?:tools?|search_messages)\b"
+        change = r"\b(?:new|changed|change|added|updated|now available)\b"
+        has_change = re.search(rf"{tool_name}[^.!?]*{change}|{change}[^.!?]*{tool_name}", words)
+        requests_review = re.search(r"\b(?:review|reconnect|sign in again)\b", words)
+        require(has_change and requests_review, "Allow access did not explain the new tool and ask for review")
+        search_descriptions = re.findall(r"\bsearch(?:es|ing)? (?:for )?messages\b[^.!?]*", words)
+        folder_limit = r"\b(?:(?:approved|allowed|chosen|selected) folders?|folders? you (?:approve|allow|choose|select))\b"
+        field_limit = r"\b(?:(?:approved|allowed|chosen|selected) fields?|fields? you (?:approve|allow|choose|select))\b"
+        require(any(re.search(folder_limit, text) and re.search(field_limit, text) for text in search_descriptions),
+                "Allow access did not explain that search uses the mailbox holder's approved folders and fields")
     form = controls.form
     listing = form.control("listing", "checkbox")
     body_access = form.control("body", "checkbox")
@@ -99,9 +140,11 @@ def check_review(controls, text, *, body):
             "Allow access preselected an irreversible deletion permission")
 
 
-def previous_session(reader, account, *, body=False, first=False):
+def previous_session(reader, account, *, body=False, first=False, inbox_alert=False):
     review = forms.open_interactive_review(reader, account, first=first)
     edits = {"listing": True, "body": body, "renew": True}
+    if inbox_alert:
+        edits[live.ACTION] = True
     if first:
         edits["password"] = account.password
     return exchange_approval(reader, approve_code(reader, review, edits))
@@ -163,10 +206,12 @@ def renew(reader, session):
     return successor
 
 
-def check_mailbox(reader, account, session, *, body, search):
+def check_mailbox(reader, account, session, *, body, search, notification_tools=False):
     expected = mail.LIST_AND_BODY if body else mail.LIST
     if search:
         expected |= mail.FIELDS
+    if notification_tools:
+        expected |= {notification.TOOL, notification.PAIRING_TOOL}
     reader.check_tools(session.access, expected)
     reference = reader.list_message(session.access, account)
     if body:
@@ -180,18 +225,43 @@ def check_mailbox(reader, account, session, *, body, search):
     return reference
 
 
-def exercise(previous, candidate, work):
+def check_status_scope(reader, original, additional):
+    client = trial.TrialClient(reader, original, additional)
+    notification.require_tool(client, original, offered=True)
+    notification.expect(client, original, CONVERSATION, {live.EVENT: "missing"},
+                        stage="reconnected holder inbox scope", private=(CONVERSATION, mail.HOLDER.address))
+    notification.require_tool(client, additional, offered=False)
+    notification.require_refused(client, additional, CONVERSATION, private=(CONVERSATION, mail.BOB.address))
+
+
+def exercise(previous, candidate, work, *, status_catalog_upgrade=False):
     runtime, reader = mail.install_runtime(
         work, previous, legacy=True, search=True, peer_type=forms.ReconnectSearchPeers,
     )
     activation = runtime.installed(previous, "enable-multi-mailbox")
     require(activation == {"status": "multi-mailbox-enabled"}, "Fixture could not activate mailbox migration")
-    with reader.peers.serve(runtime.relay):
+    additional_search = not status_catalog_upgrade
+    with reader.peers.serve(runtime.relay), ExitStack() as receiver:
+        if status_catalog_upgrade:
+            directory = work / "notify"
+            listener = receiver.enter_context(live.notify_peer(directory))
+            receiver.enter_context(patch.dict(os.environ, {trial.TRIAL_ENV: str(directory)}))
         with runtime.listening(previous):
-            original = previous_session(reader, mail.HOLDER, body=True)
+            original = previous_session(reader, mail.HOLDER, body=True, inbox_alert=status_catalog_upgrade)
             additional = previous_session(reader, mail.BOB, first=True)
             require(original.access != additional.access and original.refresh != additional.refresh,
                     "Predecessor did not issue distinct mailbox credentials")
+            if status_catalog_upgrade:
+                client = trial.TrialClient(reader, original, additional)
+                live.discover(client, original, expected=True)
+                live.discover(client, additional, expected=False)
+                for session in (original, additional):
+                    tools = trial.result(client.rpc(session, "tools/list"), "pre-upgrade inbox tool discovery")["tools"]
+                    names = {tool.get("name") for tool in tools}
+                    require(notification.TOOL not in names, "pre-upgrade catalog already offered notification status")
+                    require(notification.PAIRING_TOOL not in names, "pre-upgrade inbox access offered conversation pairing")
+                    notification.require_refused(client, session, CONVERSATION, private=(CONVERSATION,),
+                                                 previous_catalog=True)
             check_mailbox(reader, mail.HOLDER, original, body=True, search=False)
             check_mailbox(reader, mail.BOB, additional, body=False, search=False)
             original_before = pending_previous_connection(reader, mail.HOLDER, original)
@@ -206,20 +276,25 @@ def exercise(previous, candidate, work):
             require_stale_approval(reader, additional_before, "Additional mailbox")
             require_stale_session(reader, original_before, "Original mailbox")
             require_stale_session(reader, additional_before, "Additional mailbox")
+            if status_catalog_upgrade:
+                for previous in (original_before.session, additional_before.session):
+                    reader.rpc(previous.access, "tools/call", notification.tool_request(CONVERSATION), status=401)
             print("PASS upgrade refused cached calls, discovery, renewal, stale forms and unused codes", flush=True)
 
             original_review, text = open_review(reader, mail.HOLDER)
-            check_review(original_review.controls, text, body=True)
+            check_review(original_review.controls, text, body=True, status_catalog_upgrade=status_catalog_upgrade,
+                         inbox_alert=status_catalog_upgrade)
             require_stale_session(reader, original_before, "Original mailbox")
             require_stale_session(reader, additional_before, "Additional mailbox")
             original = exchange_approval(reader, approve_code(reader, original_review))
-            original_reference = check_mailbox(reader, mail.HOLDER, original, body=True, search=False)
+            original_reference = check_mailbox(reader, mail.HOLDER, original, body=True, search=False,
+                                               notification_tools=status_catalog_upgrade)
             require_stale_session(reader, original_before, "Original mailbox after its review")
             require_stale_session(reader, additional_before, "Other mailbox after original review")
             print("PASS original mailbox kept its prior choices and left search off", flush=True)
 
             additional_review, text = open_review(reader, mail.BOB)
-            check_review(additional_review.controls, text, body=False)
+            check_review(additional_review.controls, text, body=False, status_catalog_upgrade=status_catalog_upgrade)
             before_denial = len(reader.peers.events)
             connections = reader.peers.imap_connections
             denial = forms.review_result(reader, additional_review, "deny")
@@ -229,35 +304,53 @@ def exercise(previous, candidate, work):
                     "Deny reached the mailbox")
             require_stale_session(reader, additional_before, "Additional mailbox after denial")
             additional_review, text = open_review(reader, mail.BOB)
-            check_review(additional_review.controls, text, body=False)
-            additional = exchange_approval(
-                reader, approve_code(reader, additional_review, {forms.INBOX_SEARCH: "search"}),
-            )
-            check_mailbox(reader, mail.BOB, additional, body=False, search=True)
+            check_review(additional_review.controls, text, body=False, status_catalog_upgrade=status_catalog_upgrade)
+            edits = {forms.INBOX_SEARCH: "search"} if additional_search else {}
+            additional = exchange_approval(reader, approve_code(reader, additional_review, edits))
+            check_mailbox(reader, mail.BOB, additional, body=False, search=additional_search)
             reader.denied_body(additional.access, original_reference)
-            check_mailbox(reader, mail.HOLDER, original, body=True, search=False)
+            check_mailbox(reader, mail.HOLDER, original, body=True, search=False,
+                          notification_tools=status_catalog_upgrade)
+            if status_catalog_upgrade:
+                check_status_scope(reader, original, additional)
+                trial.no_callback(listener, "status check after two separate reconnects")
             require_stale_session(reader, additional_before, "Additional mailbox after its review")
             original = renew(reader, original)
             additional = renew(reader, additional)
-            print("PASS separate additional mailbox review opted in to subject search", flush=True)
+            if status_catalog_upgrade:
+                print("PASS both mailbox reviews explained status and preserved their distinct alert scope", flush=True)
+            else:
+                print("PASS separate additional mailbox review opted in to subject search", flush=True)
 
         with runtime.listening(candidate):
-            check_mailbox(reader, mail.HOLDER, original, body=True, search=False)
-            check_mailbox(reader, mail.BOB, additional, body=False, search=True)
-            check_mailbox(reader, mail.HOLDER, renew(reader, original), body=True, search=False)
-            check_mailbox(reader, mail.BOB, renew(reader, additional), body=False, search=True)
+            check_mailbox(reader, mail.HOLDER, original, body=True, search=False,
+                          notification_tools=status_catalog_upgrade)
+            check_mailbox(reader, mail.BOB, additional, body=False, search=additional_search)
+            original = renew(reader, original)
+            check_mailbox(reader, mail.HOLDER, original, body=True, search=False,
+                          notification_tools=status_catalog_upgrade)
+            additional = renew(reader, additional)
+            check_mailbox(reader, mail.BOB, additional, body=False, search=additional_search)
+            if status_catalog_upgrade:
+                check_status_scope(reader, original, additional)
+                trial.no_callback(listener, "status check after restart and renewal")
             require_stale_session(reader, original_before, "Original mailbox after restart")
             require_stale_session(reader, additional_before, "Additional mailbox after restart")
         print("PASS same-build restart and renewal preserved each reviewed tool set", flush=True)
 
 
-def run_upgrade(exercise, *, description, label, scratch_prefix):
+def run_upgrade(exercise, *, description, label, scratch_prefix, offer_status_mode=False):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--previous", type=Path, required=True)
     parser.add_argument("--candidate", type=Path, required=True)
     default_scratch = Path("/private/tmp" if sys.platform == "darwin" else "/tmp")
     parser.add_argument("--scratch-root", type=Path, default=default_scratch)
+    if offer_status_mode:
+        parser.add_argument("--status-catalog-upgrade", action="store_true",
+                            help="verify the addition of notification status instead of subject search")
     options = parser.parse_args()
+    if offer_status_mode and options.status_catalog_upgrade:
+        exercise = partial(exercise, status_catalog_upgrade=True)
     for executable in (options.previous, options.candidate):
         if not (executable.is_absolute() and executable.is_file() and os.access(executable, os.X_OK)):
             parser.error("pass absolute paths to the two executable stages")
@@ -278,7 +371,8 @@ def run_upgrade(exercise, *, description, label, scratch_prefix):
 
 
 def main():
-    return run_upgrade(exercise, description=__doc__, label="Tool review upgrade", scratch_prefix="ptr-")
+    return run_upgrade(exercise, description=__doc__, label="Tool review upgrade", scratch_prefix="ptr-",
+                       offer_status_mode=True)
 
 
 if __name__ == "__main__":

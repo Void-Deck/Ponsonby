@@ -192,12 +192,17 @@ scope and permissions. The app must store and use the refresh token.
 Revocation, reuse of a spent token or reaching the server’s credential
 limits can require an earlier sign-in.
 
-An upgrade preserves existing sessions and their original deadlines.
-A code approved before the upgrade keeps the lifetime you saw. If an
-old consent page is still open, restart sign-in. Reconnect each mailbox
-once to choose the new lifetime. A new ten-minute approval does not
-cancel a previous renewable session. Revoke the previous refresh token
-to end that session.
+When the tool list stays the same, an upgrade preserves existing sessions
+and their original deadlines. A code approved before that upgrade keeps
+the lifetime you saw. If an old consent page is still open, restart sign-in.
+Reconnect each mailbox once to choose the new lifetime.
+
+When an upgrade [adds tools](../notifications.md#after-an-upgrade-adds-tools),
+each mailbox needs fresh approval. Old access tokens, refresh tokens and
+unused codes cannot authorize the new tool list.
+
+A new ten-minute approval does not cancel a previous renewable session.
+Revoke the previous refresh token to end that session.
 
 ### Diagnose renewal
 

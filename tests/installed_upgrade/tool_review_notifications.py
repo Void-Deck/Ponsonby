@@ -18,11 +18,12 @@ import live_change_origins as origins
 import live_changes as changes
 import live_events as events
 import mailbox_consent as mail
+import notification_status as status
 import reconnect_forms as forms
 from protocol import require
 from renewable_access import request_refresh
 from renewal_upgrade import require_invalid_grant
-from tool_review_upgrade import approve_code, exchange_approval, run_upgrade
+from tool_review_upgrade import approve_code, exchange_approval, open_review, run_upgrade
 
 
 CONVERSATION = "fictional-upgrade-conversation"
@@ -66,8 +67,15 @@ def require_old_authority_denied(client, session, request):
     client.rpc(session, "tools/call", {
         "name": "get_notification_origin", "arguments": {}, "_meta": {"openai/session": CONVERSATION},
     }, authenticated=False)
-    status, reply = request_refresh(client.reader, session.refresh)
-    require_invalid_grant(status, reply, "Previous notification connection refresh")
+    client.rpc(session, "tools/call", status.tool_request(CONVERSATION), authenticated=False)
+    http_code, reply = request_refresh(client.reader, session.refresh)
+    require_invalid_grant(http_code, reply, "Previous notification connection refresh")
+
+
+def change_status(client, session, task, *, private=()):
+    return status.expect(client, session, CONVERSATION, {changes.TASK: task, changes.APPOINTMENT: "missing"},
+                         stage="task notification catalog upgrade",
+                         private=(CONVERSATION, TASK_TITLE, mail.BOB.address, *private))[changes.TASK]
 
 
 def exercise(previous, candidate, work):
@@ -83,6 +91,14 @@ def exercise(previous, candidate, work):
             previous_session = origins.open_connection(reader, first=True, notify=True)
             client = trial.TrialClient(reader, previous_session, previous_session)
             changes.require_discovery(client, previous_session, {changes.TASK, changes.APPOINTMENT})
+            tools = trial.result(client.rpc(previous_session, "tools/list"), "previous tool catalog")["tools"]
+            previous_had_status = any(tool.get("name") == status.TOOL for tool in tools)
+            if previous_had_status:
+                change_status(client, previous_session, "missing")
+            else:
+                status.require_refused(client, previous_session, CONVERSATION, private=(CONVERSATION,),
+                                       previous_catalog=True)
+                print("PASS previous notification tool catalog did not include status", flush=True)
             list_ref = calendar.native_task_list_ref(reader, previous_session)
             changes.save_task(reader, previous_session, list_ref, TASK_TITLE, str(uuid4()))
             old_pairing = get_pairing(client, previous_session)
@@ -98,7 +114,12 @@ def exercise(previous, candidate, work):
         with runtime.listening(candidate):
             require_old_authority_denied(client, previous_session, old_request)
             events.expect_no_delivery(listener, events.POLL_WINDOW, "task change with only the previous subscription")
-            review = forms.discover(reader, forms.open_interactive_review(reader, mail.BOB))
+            review, text = open_review(reader, mail.BOB)
+            if not previous_had_status:
+                words = " ".join(" ".join(text.parts).split()).casefold()
+                require("allow access" in words and status.TOOL in words,
+                        "Allow access did not describe the new tool after the catalog change")
+            review = forms.discover(reader, review)
             events.require_checkbox(review, changes.TASK_OPT_IN, checked=True)
             events.require_checkbox(review, "renew", checked=True)
             changes.remembered_calendar_choice(review, "Ponsonby")
@@ -109,6 +130,8 @@ def exercise(previous, candidate, work):
             session = exchange_approval(reader, approve_code(reader, review))
             client = trial.TrialClient(reader, previous_session, session)
             changes.require_discovery(client, session, {changes.TASK, changes.APPOINTMENT})
+            status.require_tool(client, session, offered=True)
+            change_status(client, session, "missing", private=(old_pairing, old_receipt["id"], old_notice))
             require_old_authority_denied(client, previous_session, old_request)
             approved_title = TASK_TITLE + " after approval"
             peers.revise_title(reviewed_title, approved_title)
@@ -121,7 +144,19 @@ def exercise(previous, candidate, work):
             require(new_pairing != old_pairing, "The reviewed connection reused the previous pairing")
             request, receipt = pair_receiver(client, worker, listener, session, new_pairing)
             require(receipt["id"] != old_receipt["id"], "Resubscription reused the previous connection's receipt")
-            origins.renew(client, session, listener, request, receipt, "duplicate resubscription")
+            private = (old_pairing, new_pairing, old_receipt["id"], receipt["id"], old_notice,
+                       request["delivery"]["url"])
+
+            def task_status():
+                entries = change_status(client, session, "registered", private=private)
+                return status.single_subscription(entries, receipt)
+
+            require(task_status()["delivery"] == "unverified", "new subscription inherited a withdrawn delivery")
+            renewed = trial.result(client.rpc(session, "events/subscribe", request), "task subscription renewal")
+            require(renewed.get("id") == receipt["id"], "task subscription renewal changed the subscription ID")
+            events.expect_no_delivery(listener, 0, "task renewal challenge")
+            receipt = renewed
+            require(task_status()["delivery"] == "unverified", "renewal without delivery changed acknowledgment")
 
             list_ref = calendar.native_task_list_ref(reader, session)
             first_title = TASK_TITLE + " first fresh change"
@@ -135,6 +170,8 @@ def exercise(previous, candidate, work):
             require(len({old_notice, first_notice, next_notice}) == 3,
                     "Fresh task changes reused an acknowledged event identity")
 
+            private = (*private, first_notice, next_notice)
+            status.await_observation(task_status, monitoring="ready", delivery="acknowledged")
             paired_title = TASK_TITLE + " from the paired conversation"
             saved = origins.tool(client, session, "create_task", {
                 "listRef": list_ref, "title": paired_title,

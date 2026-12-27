@@ -533,6 +533,7 @@ impl Subscription {
             self.next_check = now + READ_PERIOD;
         }
         self.failures = 0;
+        self.status.reminder_observed = Some(true);
         Some(())
     }
 
@@ -583,6 +584,7 @@ impl Subscription {
                 self.delivered
                     .insert(occurrence.clone(), pending.occurred_ms);
             }
+            self.status.delivery_acknowledged = true;
         } else if self.signing_revision != original.signing_revision {
             return None;
         }

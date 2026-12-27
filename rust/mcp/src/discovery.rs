@@ -165,7 +165,14 @@ pub fn handle_discovery(
     access: &impl DiscoveryAccess,
     send: impl FnOnce(DiscoveryReply),
 ) -> Result<(), InvalidRequest> {
-    discover(body, protocol, access, false, send)
+    discover(
+        body,
+        protocol,
+        access,
+        false,
+        NotificationTools::Disabled,
+        send,
+    )
 }
 
 pub(crate) enum ToolSet<'a> {
@@ -177,13 +184,30 @@ pub(crate) enum ToolSet<'a> {
     },
 }
 
+/// A configured but temporarily unreachable sender still has a local
+/// subscription ledger. Only pairing requires a live sender.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum NotificationTools {
+    Disabled,
+    StatusOnly,
+    StatusAndPairing,
+}
+
 /// Select the entire inventory during a single protected handoff.
 pub(crate) trait InventoryAccess {
-    fn release_inventory(&self, enqueue: impl FnOnce(Option<ToolSet<'_>>));
+    fn release_inventory(
+        &self,
+        notifications: NotificationTools,
+        enqueue: impl FnOnce(Option<ToolSet<'_>>),
+    );
 }
 
 impl<T: DiscoveryAccess> InventoryAccess for T {
-    fn release_inventory(&self, enqueue: impl FnOnce(Option<ToolSet<'_>>)) {
+    fn release_inventory(
+        &self,
+        _notifications: NotificationTools,
+        enqueue: impl FnOnce(Option<ToolSet<'_>>),
+    ) {
         self.release_tools(|current| enqueue(current.map(ToolSet::BodyOnly)));
     }
 }
@@ -193,6 +217,7 @@ pub(crate) fn discover(
     protocol: Option<&str>,
     access: &impl InventoryAccess,
     events: bool,
+    notifications: NotificationTools,
     send: impl FnOnce(DiscoveryReply),
 ) -> Result<(), InvalidRequest> {
     let request: Value = serde_json::from_slice(&body.into_bytes()).map_err(|_| InvalidRequest)?;
@@ -224,7 +249,7 @@ pub(crate) fn discover(
             let list = list_messages_tool();
             let search = search_messages_tool();
             let mark = set_read_state_tool();
-            access.release_inventory(|current| {
+            access.release_inventory(notifications, |current| {
                 let mut visible = Vec::with_capacity(5);
                 match current {
                     None => return send(DiscoveryReply::Unauthorized),

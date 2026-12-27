@@ -60,13 +60,19 @@ python3 -I -B tests/installed_upgrade/fresh_rc3_upgrade.py \
   --previous "$previous_stage" --candidate "$stage" --scratch-root /tmp
 ```
 
+Use the catalog in the checkout that built the candidate. The pinned rc.3
+release predates the first tool addition. When the catalog has no additions,
+the original credentials must still work and renew without another sign-in.
+
 The previous executable initializes a new server-wide installation with two
 fictional Mailcow accounts. One approves listing and message text. The other
 approves listing alone. The rehearsal stops the reader, checks the backup,
-then starts the candidate on the same installation. It checks the owner
-grant revision, the original bearer tokens and message references, and
-rotation of both original fixed refresh grants. Each mailbox keeps its own
-approved access. A new interactive approval omits renewal. A separate
+then starts the candidate on the same installation. The operator grant
+revision must stay unchanged. With a new tool on the candidate, both
+original access and refresh tokens must fail. Each mailbox reviews the new
+catalog and separately approves its previous permissions. The rehearsal
+checks access to the original message references and renewal after review.
+A new interactive approval omits renewal. A separate
 approval adds body access for the second mailbox while its earlier
 list-only connection stays restricted.
 
@@ -158,13 +164,16 @@ unexchanged and the reader restarts, the last exchanged holder approval
 still supplies the subject search choice. Exchanging a new approval
 restores working search while the old bearer remains expired. The optional
 `--previous` accepts a prior stage that supports interactive sign-in and
-inbox field search for the original holder.
+inbox field search for the original holder. Use the same tool catalog in both
+builds so the test can isolate expiry from a new review requirement.
 These local clients cannot establish which scopes a hosted app requests.
 
 ## Check renewal across an upgrade
 
-Build the previous default branch and the candidate in separate directories.
-Use a previous version with multi-mailbox support and fixed offline renewal.
+Use two builds with the same tool catalog for this historical renewal check.
+Build them in separate directories. The previous version needs multi-mailbox
+support and fixed offline renewal. For a catalog change, use the
+[tool review checks](#check-tool-review-across-an-upgrade) instead.
 Keep both native executables available. With absolute paths, run
 
 ```sh
@@ -218,9 +227,25 @@ This exercises the native reader with local peers and one OAuth app.
 Hosted reconnect prompts and browser rendering require separate verification.
 See the [tool-review contract](https://github.com/Void-Deck/Ponsonby/issues/44).
 
+For the notification status catalog change, run the same two-mailbox
+journey against a previous build without `get_notification_status`:
+
+```sh
+python3 -I -B tests/installed_upgrade/tool_review_upgrade.py --status-catalog-upgrade \
+  --previous "$previous_stage" --candidate "$review_stage" --scratch-root /tmp
+```
+
+Both approval screens describe the new tool. The original mailbox keeps
+its inbox alert approval and the other mailbox keeps it off. The journey
+verifies discovery and direct status calls after each mailbox reviews
+access and after renewal and restart.
+
 ### Check notification subscriptions and pairing
 
 Run the notification journey with the same two native executables.
+For a focused status catalog upgrade, use a predecessor that ships
+`get_notification_origin` and omits `get_notification_status`. The
+journey reports whether it observed the prior catalog without status.
 
 ```sh
 python3 -I -B tests/installed_upgrade/tool_review_notifications.py \
@@ -231,7 +256,10 @@ The local peer acknowledges a fictional task change from the previous
 reader's paired subscription. Changes after the upgrade produce no callbacks while
 the connection needs review, while the consent form is open, or after
 approval without a new subscription. The journey verifies that the old
-bearer, refresh token and pairing cannot control delivery.
+bearer, refresh token and pairing cannot control delivery or inspect status.
+The reviewed connection sees the approved feeds as missing until a new
+subscription. A new task subscription starts without an acknowledgment
+and records one after a successful delivery.
 
 After pairing and subscribing again, the reader delivers two distinct
 provider changes on the new subscription. Repeating the subscription does
@@ -295,12 +323,19 @@ changes since the last user open, clean restarts, stale delivery, lost
 acknowledgments, cancellation and withdrawal. These tests use a private
 socket peer. The signed request tests check the external payload separately.
 
-To isolate reader shutdown during an active appointment report, run the same
-change journey with `--case restart-overlap`. The fictional CalDAV peer holds
-one validated background report open before shutdown. After that reader exits
-cleanly, the peer checks the held TLS connection for EOF or a broken pipe when
-reading the close. Other peer failures remain fatal. The restarted reader must
-resume from the last acknowledged revision and report the next edit once.
+The full journey coordinates both reader stops with the fictional CalDAV
+peer. Use `--case restart-overlap` to run this part separately. Before
+shutdown the peer must have received and validated an appointment report.
+The peer stops accepting new connections while it holds that response
+open. Only after the same reader exits cleanly can the peer accept EOF
+or a broken pipe on the held connection. A failed TLS handshake or any
+other unexpected peer error still fails the test.
+
+Before starting the second reader, the test verifies that closing the first
+listener disconnects a deliberately queued client. The peer keeps its calendar
+data but opens new sockets. The reader must resume from the last acknowledged
+revision and report the next edit once. The final stop uses the appointment
+feed that survived withdrawal on the other mailbox.
 Diagnostics identify the peer, operation phase and reader lifetime by ordinal
 and state. They omit request data and provider identifiers.
 
@@ -320,11 +355,22 @@ request is pending. It checks that the affected calendar stays blocked
 after restart, no callback escapes and the independent calendar still works.
 
 The inbox journey exercises separate mailbox approvals, registration,
-pending deliveries, renewal and cancellation. The capacity checks fill the
-subscription limit. They verify recovery after an inbox permission change
-and after a change to the calendar time zone. The reminder journey changes
-an appointment while delivery is pending. It checks restart, rescheduling,
-recurrence, opening a renamed appointment and withdrawal.
+pending deliveries, renewal and cancellation. It queries status before a
+subscription, after registration with a quiet baseline, after an accepted
+delivery and after restart. It checks isolation between mailboxes and
+conversations, ambiguous and missing context, expiration and redaction.
+The capacity checks fill the subscription limit. They verify recovery after
+an inbox permission change and after a change to the calendar time zone.
+At the 32-reminder limit the peer must observe a quiet, authorized calendar
+poll. Before each stop it finishes accepted requests while the reader is
+still running. Each restart uses fresh sockets. An empty request line and
+a malformed request line are separate failures. Neither diagnostic records
+the request contents.
+
+The reminder journey changes an appointment while delivery is pending.
+It checks restart, rescheduling, recurrence, opening a renamed appointment
+and withdrawal. It checks status for two paired reminder lead times on the
+same callback and confirms cancellation leaves only the retained lead.
 The overlap journey holds a background calendar read while the client
 opens or deletes an appointment. It checks the saved revision before and
 after reminder delivery, an intervening edit and a lost response after
@@ -365,7 +411,8 @@ journey cannot establish how a connected assistant translated the response.
 
 ### Compare saved appointment subscriptions across versions
 
-Use a previous reader that supports appointment changes without field names.
+Use two readers with the same tool catalog. The previous reader must support
+appointment changes without field names.
 A revision with only the previous format's baseline cannot identify changed
 fields. After the reader acknowledges the revision, the next edit should
 identify the title. Repeat with an unacknowledged revision across restart

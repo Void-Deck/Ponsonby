@@ -47,6 +47,7 @@ fn subscription(filter: Filter, connection: &str, next_check: u64) -> Subscripti
         registration_id: None,
         cursor: None,
         baseline: None,
+        status: Default::default(),
         waiting: vec![],
         delivered: BTreeMap::new(),
         failures: 0,

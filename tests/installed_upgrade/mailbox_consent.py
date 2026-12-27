@@ -763,11 +763,53 @@ def restore_stopped_fixture(data, backup, snapshot, original):
     require(snapshot(data) == original, "restored fixture differs from the stopped predecessor backup")
 
 
+def rc3_requires_tool_review():
+    # The pinned rc.3 release predates the append-only tool additions catalog.
+    catalog = SOURCE.parent.parent / "rust" / "mcp" / "src" / "session_ledger" / "tool_additions.txt"
+    lines = (line.strip() for line in catalog.read_text(encoding="utf-8").splitlines())
+    return any(line and not line.startswith("#") for line in lines)
+
+
+def require_old_catalog_refusal(reader, session):
+    start = len(reader.peers.events)
+    connections = reader.peers.imap_connections
+    reader.rpc(session.access, "tools/call", {"name": "list_messages", "arguments": {"limit": 1}}, status=401)
+    reader.expect_revoked(session)
+    require(reader.peers.checked_events(start) == [] and reader.peers.imap_connections == connections,
+            "predecessor tool approval reached the mailbox before review")
+
+
+def review_existing_inbox(reader, account, previous, *, body):
+    review = reader.review(account, first=False)
+    choices = {**LISTING, **(BODY if body else {})}
+    if account == HOLDER:
+        choices["inboxChoices"] = review.controls.hidden("inboxChoices")
+        require(choices["inboxChoices"] == "explicit", "original mailbox could not review its inbox choices")
+    renewed = reader.finish(review, choices)
+    require(renewed.access != previous.access and renewed.refresh != previous.refresh,
+            "catalog review did not issue an independent approval")
+    return renewed
+
+
+def review_rc3_inboxes(reader, holder, holder_reference, bob, bob_reference):
+    reviewed_holder = review_existing_inbox(reader, HOLDER, holder, body=True)
+    reader.check_tools(reviewed_holder.access, LIST_AND_BODY)
+    reader.message_body(reviewed_holder.access, holder_reference, HOLDER)
+    require_old_catalog_refusal(reader, bob)
+    reviewed_bob = review_existing_inbox(reader, BOB, bob, body=False)
+    retained_upgrade_access(reader, reviewed_holder, holder_reference, reviewed_bob, bob_reference)
+    reader.denied_body(reviewed_bob.access, holder_reference)
+    require_old_catalog_refusal(reader, holder)
+    require_old_catalog_refusal(reader, bob)
+    return reviewed_holder, reviewed_bob
+
+
 def exercise_upgrade(previous, candidate, work):
     runtime, reader = install_runtime(work, previous, legacy=True, peer_type=FolderPeers)
     fixture = importlib.import_module("check_migration")
     data = runtime.install.data
     enabled = {"status": "multi-mailbox-enabled"}
+    requires_review = rc3_requires_tool_review()
     with reader.peers.serve(runtime.relay):
         with runtime.listening(previous):
             holder = reader.connect(HOLDER)
@@ -793,9 +835,13 @@ def exercise_upgrade(previous, candidate, work):
         require(fixture.snapshot(backup) == original, "stopped predecessor backup differs from installed data")
 
         with runtime.listening(candidate):
-            retained_upgrade_access(reader, holder, holder_reference, old_bob, bob_reference)
-            reader.denied_body(old_bob.access, holder_reference)
-        print("PASS candidate opened the activated rc.3 fixture directly and preserved both sessions", flush=True)
+            if requires_review:
+                require_old_catalog_refusal(reader, holder)
+                require_old_catalog_refusal(reader, old_bob)
+            else:
+                retained_upgrade_access(reader, holder, holder_reference, old_bob, bob_reference)
+                reader.denied_body(old_bob.access, holder_reference)
+        print("PASS candidate opened the activated rc.3 fixture and enforced its tool catalog", flush=True)
 
         require(runtime.installed(candidate, "enable-multi-mailbox") == enabled,
                 "candidate could not reopen the already-activated installation")
@@ -804,13 +850,16 @@ def exercise_upgrade(previous, candidate, work):
                 fixture.snapshot(data / "sessions") == reactivated,
                 "repeated activation changed the already-activated installation")
         with runtime.listening(candidate):
-            retained_upgrade_access(reader, holder, holder_reference, old_bob, bob_reference)
+            active_holder, active_bob = holder, old_bob
+            if requires_review:
+                active_holder, active_bob = review_rc3_inboxes(reader, holder, holder_reference, old_bob, bob_reference)
+            retained_upgrade_access(reader, active_holder, holder_reference, active_bob, bob_reference)
             reconnected = reader.connect_mailbox(BOB, {**LISTING, **BODY})
             reader.check_tools(reconnected.access, LIST_AND_BODY)
             reader.message_body(reconnected.access, bob_reference, BOB)
             reader.denied_body(reconnected.access, holder_reference)
-            reader.check_tools(old_bob.access, LIST)
-            reader.denied_body(old_bob.access, bob_reference)
+            reader.check_tools(active_bob.access, LIST)
+            reader.denied_body(active_bob.access, bob_reference)
 
         # Widen the available folder and draft choices without changing the INBOX ceiling.
         policy = {**MAIL_POLICY, "folders": [{**MAIL_POLICY["folders"][0], "fullTextSearch": True}]}
@@ -831,19 +880,19 @@ def exercise_upgrade(previous, candidate, work):
             require(saved.get("status") == "saved" and isinstance(saved.get("reference"), str) and
                     saved["reference"] and isinstance(saved.get("revision"), str) and saved["revision"],
                     "upgraded mailbox did not get a usable draft receipt")
-            retained_upgrade_access(reader, holder, holder_reference, old_bob, bob_reference)
-            reader.denied_call(old_bob, "list_messages", {"folder": FOLDER_KEY, "limit": 1})
-            reader.denied_body(holder.access, project_reference)
+            retained_upgrade_access(reader, active_holder, holder_reference, active_bob, bob_reference)
+            reader.denied_call(active_bob, "list_messages", {"folder": FOLDER_KEY, "limit": 1})
+            reader.denied_body(active_holder.access, project_reference)
 
         version, count, largest = installed_approval_sizes(runtime)
         require(version == 7 and count > 0 and largest > 128,
                 "expanded account approval did not cross the historical limit on schema 7")
         with runtime.listening(candidate):
-            retained_upgrade_access(reader, holder, holder_reference, old_bob, bob_reference)
-            holder_successor = reader.refresh(holder)
-            old_bob_successor = reader.refresh(old_bob)
-            retained_upgrade_access(reader, holder_successor, holder_reference, old_bob_successor, bob_reference)
-            reader.denied_call(old_bob_successor, "list_messages", {"folder": FOLDER_KEY, "limit": 1})
+            retained_upgrade_access(reader, active_holder, holder_reference, active_bob, bob_reference)
+            holder_successor = reader.refresh(active_holder)
+            bob_successor = reader.refresh(active_bob)
+            retained_upgrade_access(reader, holder_successor, holder_reference, bob_successor, bob_reference)
+            reader.denied_call(bob_successor, "list_messages", {"folder": FOLDER_KEY, "limit": 1})
             expanded_successor = reader.refresh(expanded_bob)
             reader.check_tools(expanded_successor.access, FULL | {"get_draft", "save_draft"})
             reader.private_body(expanded_successor, BOB_PROJECT, project_reference)
@@ -852,7 +901,7 @@ def exercise_upgrade(previous, candidate, work):
             require(reopened.get("status") == "found" and reopened.get("draft") == DRAFT and
                     reopened.get("revision") == saved["revision"],
                     "refreshed expanded session did not reopen its isolated draft")
-        print("PASS schema 5 holder and account sessions survived a schema 7 approval beyond 128 bytes", flush=True)
+        print("PASS current holder and account approvals stayed separate through schema 7 expansion and renewal", flush=True)
 
         configure_ceiling(runtime, candidate, {}, search=True, read_state=True)
         with runtime.listening(candidate):
@@ -900,8 +949,11 @@ def exercise_upgrade(previous, candidate, work):
         with runtime.listening(previous):
             retained_upgrade_access(reader, holder, holder_reference, old_bob, bob_reference)
             reader.denied_body(old_bob.access, holder_reference)
-            for session in (reconnected, holder_successor, old_bob_successor, expanded_bob, expanded_successor,
-                            alice, upgraded_bob, changed_holder):
+            candidate_only = (reconnected, holder_successor, bob_successor, expanded_bob, expanded_successor,
+                              alice, upgraded_bob, changed_holder)
+            if requires_review:
+                candidate_only += (active_holder, active_bob)
+            for session in candidate_only:
                 reader.expect_revoked(session)
             restored_holder = reader.refresh(holder)
             restored_bob = reader.refresh(old_bob)
@@ -910,7 +962,7 @@ def exercise_upgrade(previous, candidate, work):
             reader.denied_body(restored_holder.access, changed_reference)
     print("PASS offline native rc.3 fixture rollback restored both original sessions and denied candidate credentials",
           flush=True)
-    print("PASS upgraded installed mailbox preserves predecessor access and supports isolated choices", flush=True)
+    print("PASS upgraded installed mailbox supports independent review and isolated choices", flush=True)
 
 
 def exercise_calendar_upgrade(previous, candidate, work):
@@ -919,6 +971,7 @@ def exercise_calendar_upgrade(previous, candidate, work):
 
     runtime, reader = install_runtime(work, previous, legacy=True, peer_type=CalendarPeers)
     enabled = {"status": "multi-mailbox-enabled"}
+    requires_review = rc3_requires_tool_review()
     with reader.peers.serve(runtime.relay):
         with runtime.listening(previous):
             holder = reader.connect(HOLDER)
@@ -936,19 +989,24 @@ def exercise_calendar_upgrade(previous, candidate, work):
         configure(runtime, PROFILE)
         available = {"status": "known", "busy": []}
         with runtime.listening(candidate):
+            active_holder, active_bob = holder, old_bob
+            if requires_review:
+                require_old_catalog_refusal(reader, holder)
+                require_old_catalog_refusal(reader, old_bob)
+                active_holder, active_bob = review_rc3_inboxes(reader, holder, holder_reference, old_bob, bob_reference)
             _, prepared_bob, calendar_choice = prepare_read_only(reader, BOB)
             bob_calendar = grant(reader, BOB, prepared_bob, calendar_choice, {"calendarAvailability": "on"})
             read_empty_calendar(reader, bob_calendar, BOB, AVAILABILITY, available)
-            retained_upgrade_access(reader, holder, holder_reference, old_bob, bob_reference)
+            retained_upgrade_access(reader, active_holder, holder_reference, active_bob, bob_reference)
         version, _, _ = installed_approval_sizes(runtime)
         require(version == 7, "upgraded calendar consent did not retain the current schema")
 
         with runtime.listening(candidate):
-            retained_upgrade_access(reader, holder, holder_reference, old_bob, bob_reference)
-            retained_upgrade_access(reader, reader.refresh(holder), holder_reference,
-                                    reader.refresh(old_bob), bob_reference)
+            retained_upgrade_access(reader, active_holder, holder_reference, active_bob, bob_reference)
+            retained_upgrade_access(reader, reader.refresh(active_holder), holder_reference,
+                                    reader.refresh(active_bob), bob_reference)
             read_empty_calendar(reader, reader.refresh(bob_calendar), BOB, AVAILABILITY, available)
-    print("PASS migrated calendar consent preserved the holder and historical account access", flush=True)
+    print("PASS migrated calendar consent preserved the separate inbox and calendar permissions", flush=True)
 
 
 def binary_path(value):
