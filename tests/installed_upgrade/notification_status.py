@@ -12,6 +12,7 @@ from protocol import RehearsalError, require
 TOOL = "get_notification_status"
 PAIRING_TOOL = "get_notification_origin"
 OMITTED = object()
+REGISTRATIONS = ("registered", "unknown", "missing")
 RFC3339_UTC = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|\+00:00)"
 
 
@@ -82,13 +83,14 @@ def utc_deadline(value):
         raise RehearsalError("notification status deadline was not a valid time") from None
 
 
-def expect(client, session, hint, registrations, *, arguments=OMITTED, private=()):
+def expect(client, session, hint, registrations, *, stage, outcome="available", arguments=OMITTED,
+           private=()):
     reply = call(client, session, hint, arguments=arguments, private=private)
     result = trial.result(reply, "notification status")
     require(result.get("isError") is not True, "approved notification status returned a tool error")
     value = client.reader.tool_json(result)
-    require(isinstance(value, dict) and set(value) == {"status", "events"} and value["status"] == "available",
-            "approved notification status omitted its outcome or disclosed extra fields")
+    require(isinstance(value, dict) and set(value) == {"status", "events"} and value["status"] == outcome,
+            f"{stage}: expected notification status {outcome} with permitted event rows")
     rows = value["events"]
     require(isinstance(rows, list) and len(rows) == len(registrations), "wrong number of permitted status rows")
     subscriptions = {}
@@ -99,10 +101,13 @@ def expect(client, session, hint, registrations, *, arguments=OMITTED, private=(
         require(isinstance(name, str) and name in registrations and name not in subscriptions,
                 "notification status included a foreign, trial or duplicate feed")
         registration = row["registration"]
-        require(registration == registrations[name], "notification status reported the wrong registration state")
+        expected = registrations[name]
+        require(expected in REGISTRATIONS, f"{stage}: invalid expected registration state")
+        require(registration in REGISTRATIONS, f"{stage}: expected {expected}, observed an invalid registration state")
+        require(registration == expected, f"{stage}: expected registration {expected}, observed {registration}")
         entries = row["subscriptions"]
         require(isinstance(entries, list) and bool(entries) == (registration == "registered"),
-                "notification status exposed entries outside a known registration or lacked a registered entry")
+                f"{stage}: registration {registration} returned an inconsistent subscription list")
         for entry in entries:
             fields = {"monitoring", "delivery", "refreshBefore"}
             if name == "ponsonby.appointment.reminder":

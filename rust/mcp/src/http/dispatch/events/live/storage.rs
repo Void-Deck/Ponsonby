@@ -202,7 +202,9 @@ impl Endpoint {
         &self,
         inspect: impl FnOnce(Option<&Subscriptions>) -> T,
     ) -> T {
-        let Ok(_guard) = self.trial.live.records.try_lock() else {
+        // A callback acknowledgment can be committing when the assistant
+        // checks delivery. Serialize with that writer like other local reads.
+        let Ok(_guard) = self.trial.live.records.lock() else {
             return inspect(None);
         };
         let Some(store) = Store::open(self) else {

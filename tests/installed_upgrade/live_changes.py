@@ -33,6 +33,7 @@ from live_reminders import acknowledge_release, request_release
 import mailbox_consent as mail
 from mailbox_folders import ALICE_PROJECT, FolderPeers
 from mailbox_peers import ALICE, BOB, HOLDER
+import notification_status as status
 from oauth_diagnostics import exchange_rendered_approval
 import protocol
 from protocol import ReaderLifetime, RehearsalError, require
@@ -728,10 +729,31 @@ def check_private_mail_policy_change(stage, work):
     print("PASS removed private-mail policy invalidated remembered calendar notifications", flush=True)
 
 
+def check_sender_unavailable(client, session, conversation, private):
+    status.require_tool(client, session, offered=True)
+    feeds = {live.EVENT: "missing", APPOINTMENT: "missing"}
+    status.expect(client, session, conversation, feeds, stage="configured sender outage",
+                  outcome="senderUnavailable", private=private)
+    pairing = {"name": status.PAIRING_TOOL, "arguments": {}, "_meta": {"openai/session": conversation}}
+    envelope = client.rpc(session, "tools/call", pairing)
+    if "error" in envelope:
+        trial.require_error(envelope, "pairing during sender outage")
+    else:
+        result = trial.result(envelope, "pairing during sender outage")
+        require(result.get("isError") is True or client.reader.tool_json(result) == {"status": "unavailable"},
+                "sender outage allowed conversation pairing")
+
+    for request in (live.subscription("sender-outage"), parameters(APPOINTMENT, "sender-outage")):
+        trial.require_error(client.rpc(session, "events/subscribe", request), "subscription during sender outage")
+
+
 def check_sender_outage(stage, work):
     runtime, reader = install_additional_calendar(stage, work)
     directory = work / "notify"
     alert_names = {live.ACTION, TASK_OPT_IN, APPOINTMENT_OPT_IN, reminders.ACTION}
+    conversation = "fictional-sender-outage-conversation"
+    private = (conversation, ALICE.address, str(directory))
+    feeds = {live.EVENT: "missing", APPOINTMENT: "missing"}
     with (reader.peers.serve(runtime.relay), patch.dict(os.environ, {trial.TRIAL_ENV: str(directory)}),
           patch.object(mail, "SCOPE", INTERACTIVE), patch.object(protocol, "SCOPE", INTERACTIVE),
           ExitStack() as sender):
@@ -745,6 +767,8 @@ def check_sender_outage(stage, work):
             client = trial.TrialClient(reader, approved, approved)
             live.discover(client, approved, expected=True)
             require_discovery(client, approved, {APPOINTMENT})
+            status.require_tool(client, approved, offered=True)
+            status.expect(client, approved, conversation, feeds, stage="sender before outage", private=private)
 
             cleared = {live.ACTION: False, APPOINTMENT_OPT_IN: False}
             for edits, checked in (({}, True), (cleared, False)):
@@ -756,6 +780,7 @@ def check_sender_outage(stage, work):
                 sender.close()
                 (directory / "notify.sock").unlink()
                 directory.rmdir()
+                check_sender_unavailable(client, approved, conversation, private)
                 unavailable = forms.discover(reader, prepared, edits)
                 remembered_calendar_choice(unavailable, OWN_CALENDAR[ALICE.address][1])
                 for name in ("renew", "listing", "calendarDetails"):
@@ -765,6 +790,7 @@ def check_sender_outage(stage, work):
                         "Check folders and calendars offered notifications while the sender was stopped")
 
                 listener = sender.enter_context(live.notify_peer(directory))
+                status.expect(client, approved, conversation, feeds, stage="sender after recovery", private=private)
                 recovered = forms.discover(reader, unavailable)
                 require_appointment_alert_review(recovered, ALICE, checked=checked)
                 live.require_checkbox(recovered, live.ACTION, checked=checked)
@@ -776,7 +802,12 @@ def check_sender_outage(stage, work):
             live.discover(client, approved, expected=True)
             require_discovery(client, approved, {APPOINTMENT})
             trial.no_callback(listener, "sender recovery without a subscription")
-    print("PASS an unfinished inbox and calendar alert review preserved its edits through sender outage", flush=True)
+        with patch.dict(os.environ):
+            os.environ.pop(trial.TRIAL_ENV, None)
+            with runtime.listening(stage):
+                status.require_tool(client, approved, offered=False)
+                status.require_refused(client, approved, conversation, private=private)
+    print("PASS sender outage preserved alert status and unfinished review without new subscriptions", flush=True)
 
 
 def main():

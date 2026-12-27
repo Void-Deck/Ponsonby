@@ -6,7 +6,8 @@ use chrono::{DateTime, SecondsFormat};
 use serde_json::{Value, json};
 
 use super::{
-    Endpoint, Filter, Kind, LIVE_FEEDS, StoredSearch, feed_permitted, now_ms, only,
+    Endpoint, Filter, Kind, LIVE_FEEDS, NotificationTools, StoredSearch, feed_permitted, now_ms,
+    only,
     origin::{Pairing, conversation},
     storage::{Subscription, Subscriptions},
 };
@@ -33,10 +34,14 @@ impl Endpoint {
         }
 
         let unavailable = || call.success(&json!({"status":"unavailable","events":[]}));
-        if !self.notifications_enabled() {
-            deliver(unavailable()?, false);
-            return Some(());
-        }
+        let status = match self.notification_tools() {
+            NotificationTools::StatusAndPairing => "available",
+            NotificationTools::StatusOnly => "senderUnavailable",
+            NotificationTools::Disabled => {
+                deliver(unavailable()?, false);
+                return Some(());
+            }
+        };
 
         self.inspect_subscriptions(|entries| {
             search
@@ -61,7 +66,7 @@ impl Endpoint {
                             })
                         })
                         .collect::<Vec<_>>();
-                    let bytes = call.success(&json!({"status":"available","events":events}))?;
+                    let bytes = call.success(&json!({"status":status,"events":events}))?;
                     deliver(bytes, entries.is_some());
                     Some(())
                 })
@@ -98,14 +103,15 @@ fn registration_status(
             _ => ambiguous = true,
         }
     }
-    let registration = if !summaries.is_empty() {
-        "registered"
-    } else if ambiguous {
-        "unknown"
+    // A partial list can look like a missed registration and invite a
+    // duplicate subscription, especially when reminder lead times differ.
+    if ambiguous {
+        ("unknown", Vec::new())
+    } else if summaries.is_empty() {
+        ("missing", summaries)
     } else {
-        "missing"
-    };
-    (registration, summaries)
+        ("registered", summaries)
+    }
 }
 
 impl Subscription {

@@ -36,18 +36,23 @@ conversation pairing belong to the subscriptions.
 Start in the private conversation where you want the alerts. Ask the
 assistant to check before subscribing. For example,
 
-> Check get_notification_status for this mailbox. If new mail is missing,
+> Check get_notification_status for this mailbox. Only if the sender is
+> available and the new mail registration is missing,
 > get a private code from get_notification_origin and pass it as origin
 > when subscribing to ponsonby.inbox.arrived. Check the status again.
 > If registration is unknown, stop and tell me. When new mail arrives,
 > tell me once. Leave the message unopened.
 
-> Subscribe to ponsonby.appointment.reminder with minutesBefore set to 15.
-> Remind me about each timed appointment when it is due.
+> Check get_notification_status. Only if the sender is available and reminders
+> are missing, use get_notification_origin to pair a subscription to
+> ponsonby.appointment.reminder with minutesBefore set to 15. If a reminder
+> already exists, tell me its lead time and leave it alone.
 
-> Call get_notification_origin in this chat. If available, use its origin
-> for both ponsonby.task.changed and ponsonby.appointment.changed. Otherwise
-> subscribe without it. Tell me about changes. Ask before taking action.
+> Check get_notification_status for ponsonby.task.changed and
+> ponsonby.appointment.changed. If the sender is available, subscribe only
+> to the missing ones using get_notification_origin in this chat. Leave
+> unknown or registered alerts alone. Tell me about changes. Ask before
+> taking action.
 
 No terminal confirmation or trial code is involved. The client must support
 [MCP events](https://developers.openai.com/plugins/build/mcp-events/).
@@ -62,6 +67,11 @@ In the intended conversation, ask the assistant to call
 or when an alert seems to have stopped. The tool takes no arguments and reports
 only the live feeds currently approved on that connection.
 
+If the result says `senderUnavailable`, Ponsonby can report saved
+registrations but cannot confirm the delivery service is running. Wait for
+the service to recover and check again before changing any subscriptions.
+An installation without event delivery configured omits this tool.
+
 - `missing` means there is no active registration for that feed in this
   conversation. Expired registrations do not count. The status check does not
   keep a history of expired or removed subscriptions.
@@ -70,9 +80,9 @@ only the live feeds currently approved on that connection.
   `refreshBefore` for the expiry deadline. Renew through the client before
   that time. Later outages can still interrupt monitoring.
 - `unknown` means Ponsonby could not establish registration status. The
-  client may have omitted conversation information or the subscription store
-  may be unavailable. Ask the client to check its own registration before
-  creating another one.
+  client may have omitted conversation information, registrations may be
+  ambiguous, or the subscription store may be unavailable. Do not subscribe
+  again while the result is unknown.
 - `delivery` is `acknowledged` only after an event callback succeeded and
   Ponsonby recorded it. Otherwise delivery is `unverified`. Use a fictional
   alert to verify that an idle chat wakes up.
@@ -80,9 +90,9 @@ only the live feeds currently approved on that connection.
 The client supplies callback details and starts registration through
 [MCP events](https://developers.openai.com/plugins/build/mcp-events/).
 A status check leaves subscriptions and their progress intact. A missing
-subscription cannot wake an idle chat. Ask before subscribing unless the
-user already requested the same alert on this connection. Leave deliberately
-stopped alerts off.
+subscription cannot wake an idle chat. Create a subscription only when
+the result is `available`, registration is `missing` and the user explicitly
+requested that alert on this connection. Leave deliberately stopped alerts off.
 
 For each live feed, the client can pass the private `origin` code from
 `get_notification_origin` when it subscribes. This lets Ponsonby associate

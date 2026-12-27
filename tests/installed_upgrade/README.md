@@ -218,6 +218,19 @@ This exercises the native reader with local peers and one OAuth app.
 Hosted reconnect prompts and browser rendering require separate verification.
 See the [tool-review contract](https://github.com/Void-Deck/Ponsonby/issues/44).
 
+For the notification status catalog change, run the same two-mailbox
+journey against a previous build without `get_notification_status`:
+
+```sh
+python3 -I -B tests/installed_upgrade/tool_review_upgrade.py --status-catalog-upgrade \
+  --previous "$previous_stage" --candidate "$review_stage" --scratch-root /tmp
+```
+
+Both approval screens describe the new tool. The original mailbox keeps
+its inbox alert approval and the other mailbox keeps it off. The journey
+verifies discovery and direct status calls after each mailbox reviews
+access and after renewal and restart.
+
 ### Check notification subscriptions and pairing
 
 Run the notification journey with the same two native executables.

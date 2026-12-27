@@ -346,7 +346,8 @@ def require_reminder_opens(reader, session, notice, appointment):
 
 
 def reminder_status(client, session, registration, private):
-    return status.expect(client, session, CHAT, {EVENT: registration}, private=(CHAT, *private))[EVENT]
+    return status.expect(client, session, CHAT, {EVENT: registration}, stage="paired reminder status",
+                         private=(CHAT, *private))[EVENT]
 
 
 def paired_reminder(client, worker, listener, session):

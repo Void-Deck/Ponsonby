@@ -9,7 +9,7 @@ use crate::{
         CalendarClaim, CalendarObservationGuard, CalendarOperation, attempts::Attempts,
         setup::ExistingAuthority,
     },
-    discovery::{InventoryAccess, ToolSet},
+    discovery::{InventoryAccess, NotificationTools, ToolSet},
     imap::{ImapAccount, SearchPage},
     inbox_grants::InboxGrants,
     universal_search::{
@@ -250,7 +250,11 @@ impl StoredSearch<'_> {
 }
 
 impl InventoryAccess for StoredSearch<'_> {
-    fn release_inventory(&self, notifications: bool, enqueue: impl FnOnce(Option<ToolSet<'_>>)) {
+    fn release_inventory(
+        &self,
+        notifications: NotificationTools,
+        enqueue: impl FnOnce(Option<ToolSet<'_>>),
+    ) {
         self.with_inventory(|current, events, decision| {
             let Some(grants) = current.as_ref() else {
                 return enqueue(None);
@@ -262,7 +266,7 @@ impl InventoryAccess for StoredSearch<'_> {
             let Some(inbox) = inbox else {
                 return enqueue(None);
             };
-            let notification_tools = notifications
+            let show_status = notifications != NotificationTools::Disabled
                 && decision.is_some_and(|decision| {
                     self.notification_access_for(grants, events, decision)
                         .is_some()
@@ -282,16 +286,10 @@ impl InventoryAccess for StoredSearch<'_> {
                         ))
                         .chain(draft_tools)
                         .chain(
-                            notification_tools
-                                .then(|| {
-                                    [
-                                        super::notifications::origin_tool(),
-                                        super::notifications::status_tool(),
-                                    ]
-                                })
-                                .into_iter()
-                                .flatten(),
+                            (show_status && notifications == NotificationTools::StatusAndPairing)
+                                .then(super::notifications::origin_tool),
                         )
+                        .chain(show_status.then(super::notifications::status_tool))
                         .chain(events.tasks.into_iter().flat_map(|tasks| {
                             super::tasks::tools(tasks.categories).into_iter().chain(
                                 super::tasks::mutation_tools(

@@ -74,6 +74,7 @@ def require_old_authority_denied(client, session, request):
 
 def change_status(client, session, task, *, private=()):
     return status.expect(client, session, CONVERSATION, {changes.TASK: task, changes.APPOINTMENT: "missing"},
+                         stage="task notification catalog upgrade",
                          private=(CONVERSATION, TASK_TITLE, mail.BOB.address, *private))[changes.TASK]
 
 

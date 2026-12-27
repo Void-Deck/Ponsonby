@@ -23,7 +23,7 @@ use super::{
 };
 use crate::{
     authorization::{AccessValidity, IssuerRequest, RevocationReply},
-    discovery::{DiscoveryReply, discover},
+    discovery::{DiscoveryReply, NotificationTools, discover},
     request_budget,
     stored_session::{StoredSearch, is_task_mutation, is_task_tool},
     universal_search::handle_search,
@@ -572,7 +572,11 @@ impl Endpoint {
                 &search,
                 route["method"] == "initialize"
                     && (self.trial.available() || self.offers_notifications(&search)),
-                route["method"] == "tools/list" && self.notifications_enabled(),
+                if route["method"] == "tools/list" {
+                    self.notification_tools()
+                } else {
+                    NotificationTools::Disabled
+                },
                 |result| {
                     let reply = match result {
                         DiscoveryReply::Json(bytes) => json_bytes(bytes),

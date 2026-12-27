@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use super::{Endpoint, Failure, Request, now_ms, only};
 use crate::{
     appointment_reminder::ReminderLeadTime,
+    discovery::NotificationTools,
     event_calendar::AppointmentField,
     http::trial_callback::{
         callback_target,
@@ -181,6 +182,14 @@ impl Endpoint {
             .as_ref()
             .and_then(|broker| broker.sender())
             .is_some()
+    }
+
+    pub(in crate::http::dispatch) fn notification_tools(&self) -> NotificationTools {
+        match &self.trial.broker {
+            None => NotificationTools::Disabled,
+            Some(broker) if broker.sender().is_some() => NotificationTools::StatusAndPairing,
+            Some(_) => NotificationTools::StatusOnly,
+        }
     }
 
     pub(in crate::http) fn offers_notifications(&self, search: &StoredSearch<'_>) -> bool {

@@ -377,8 +377,9 @@ pub(super) fn status_tool() -> serde_json::Value {
             "After connecting or reconnecting, after subscribing, or after an alert gap, check approved ",
             "alerts for this connection and conversation. Check registration, initial monitoring, ",
             "the renewal deadline and callback acknowledgment. A callback acknowledgment cannot ",
-            "confirm that the chat woke up. Ask before subscribing unless the user already explicitly ",
-            "requested this alert on this connection. Leave intentionally stopped alerts off."
+            "confirm that the chat woke up. Start a subscription only for a missing alert the user ",
+            "explicitly requested on this connection. Stop on unknown, registered or senderUnavailable. ",
+            "Leave intentionally stopped alerts off."
         ),
         "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
         "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}
