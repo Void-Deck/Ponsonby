@@ -4,9 +4,11 @@
 
 from argparse import ArgumentParser
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 import os
 from pathlib import Path
 from select import select
+import stat
 import sys
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -18,12 +20,13 @@ sys.path[:0] = [str(SOURCE), str(SOURCE.parent)]
 import account_calendar as calendar
 from account_calendar_peers import OWN_CALENDAR
 import event_trial as trial
+from live_changes import wait_for_reads
 import live_events as live
 import live_reminders as reminders
 import mailbox_consent as mail
 from mailbox_peers import ALICE
 import protocol
-from protocol import RehearsalError, require
+from protocol import ReaderLifetime, RehearsalError, require
 from renewable_access import INTERACTIVE
 
 SUBSCRIPTION_LIMIT = 32
@@ -93,6 +96,34 @@ def wait_for_slot(client, worker, listener, session, parameters):
     raise RehearsalError("reminder subscriptions pinned capacity after the approved calendar time zone changed")
 
 
+@contextmanager
+def listening(runtime, stage, peers):
+    number = peers.reader_lifetime.number + 1
+    peers.reader_lifetime = ReaderLifetime(number, "starting")
+    stopped_cleanly = False
+    with ExitStack() as relay:
+        relay.enter_context(peers.serve(runtime.relay))
+        try:
+            with runtime.listening(stage):
+                peers.reader_lifetime = ReaderLifetime(number, "running")
+                try:
+                    yield
+                finally:
+                    # Drain requests already accepted while the reader can still
+                    # finish them. Its shutdown must not race another accept.
+                    peers.reader_lifetime = ReaderLifetime(number, "draining")
+                    relay.close()
+                    peers.reader_lifetime = ReaderLifetime(number, "stopping")
+            stopped_cleanly = True
+        finally:
+            peers.reader_lifetime = ReaderLifetime(number, "stopped" if stopped_cleanly else "unverified-stop")
+
+    for name in ("https.sock", "imaps.sock"):
+        path = runtime.relay / name
+        require(stat.S_ISSOCK(path.lstat().st_mode), "retired reminder relay listener path was replaced")
+        path.unlink()
+
+
 def exercise(stage, work):
     runtime, reader = mail.install_runtime(work, stage, legacy=True, peer_type=reminders.ReminderPeers)
     activation = runtime.installed(stage, "enable-multi-mailbox")
@@ -101,10 +132,10 @@ def exercise(stage, work):
     peers = reader.peers
     directory = work / "notify"
     overflow = subscription(SUBSCRIPTION_LIMIT)
-    with peers.serve(runtime.relay), live.notify_peer(directory) as listener, ThreadPoolExecutor(1) as worker:
+    with live.notify_peer(directory) as listener, ThreadPoolExecutor(1) as worker:
         listener.settimeout(EXCHANGE_WAIT)
         with patch.dict(os.environ, {trial.TRIAL_ENV: str(directory)}):
-            with runtime.listening(stage):
+            with listening(runtime, stage, peers):
                 client, session = explicit_approval(reader, first=True)
                 identities = set()
                 for index in range(SUBSCRIPTION_LIMIT):
@@ -115,9 +146,12 @@ def exercise(stage, work):
                     identities.add(receipt["id"])
                 require(subscribe_or_reject(client, worker, listener, session, overflow) is None,
                         "installed reader accepted more than 32 reminder subscriptions")
-                trial.no_callback(listener, "full reminder capacity")
+                since = len(peers.events)
+                reads = {("dav-reminder-inventory", ALICE.address)}
+                wait_for_reads(peers, listener, since, reads, "quiet approved calendar poll at full reminder capacity")
+                print("PASS approved calendar polling stayed quiet at full reminder capacity", flush=True)
 
-            with runtime.listening(stage):
+            with listening(runtime, stage, peers):
                 require(subscribe_or_reject(client, worker, listener, session, overflow) is None,
                         "an ordinary restart unexpectedly cleared reminder capacity under the same grant")
 
@@ -125,7 +159,7 @@ def exercise(stage, work):
             profile_path.chmod(0o600)
             calendar.configure(runtime, {**calendar.PROFILE, "zone": "America/New_York"})
 
-            with runtime.listening(stage):
+            with listening(runtime, stage, peers):
                 current_client, current_session = explicit_approval(reader)
                 identity = wait_for_slot(current_client, worker, listener, current_session, overflow)
                 require(identity not in identities, "fresh approval reused a retired reminder subscription identity")

@@ -133,8 +133,10 @@ class CalendarPeers(MailboxPeers):
 
     def dav(self, tls, line, stream):
         self.exchange_phase("dav-request-line")
+        require(line, "synthetic DAV connection closed before its request line")
+        require(line.isascii() and line.endswith(b"\r\n"), "malformed synthetic DAV request line")
         words = line.decode("ascii").split()
-        require(len(words) == 3 and words[2] == "HTTP/1.1", "unexpected synthetic DAV request line")
+        require(len(words) == 3 and words[2] == "HTTP/1.1", "malformed synthetic DAV request line")
         method, path, _ = words
         operation = {
             "REPORT": "dav-report",

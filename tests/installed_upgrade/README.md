@@ -361,6 +361,12 @@ delivery and after restart. It checks isolation between mailboxes and
 conversations, ambiguous and missing context, expiration and redaction.
 The capacity checks fill the subscription limit. They verify recovery after
 an inbox permission change and after a change to the calendar time zone.
+At the 32-reminder limit the peer must observe a quiet, authorized calendar
+poll. Before each stop it finishes accepted requests while the reader is
+still running. Each restart uses fresh sockets. An empty request line and
+a malformed request line are separate failures. Neither diagnostic records
+the request contents.
+
 The reminder journey changes an appointment while delivery is pending.
 It checks restart, rescheduling, recurrence, opening a renamed appointment
 and withdrawal. It checks status for two paired reminder lead times on the
