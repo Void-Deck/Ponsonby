@@ -19,7 +19,7 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from enrollment import enroll_chrome, enroll_http, wait_for_setup
 from ssh_session import (
-    OUTPUT_LIMIT, SETUP_URL, SSH_ALIAS, RehearsalError, forward,
+    OUTPUT_LIMIT, SETUP_URL, SSH_ALIAS, RehearsalError, forward, idle_installation,
     operator, recorded_command, require, run, terminal,
 )
 from upgrade import exercise_offline_failure, exercise_upgrade
@@ -92,9 +92,12 @@ def admitted_projects(root):
         yield
     finally:
         cleaned = True
-        for project, _ in projects:
+        for project, directory in projects:
             try:
-                remove_project(project)
+                # The client supervisor has reaped its namespace. Refuse to remove
+                # project objects while the corresponding installation is still locked.
+                with idle_installation(directory):
+                    remove_project(project)
             except RehearsalError:
                 cleaned = False
         require(cleaned, "clear both rehearsal projects before releasing fixture networks")

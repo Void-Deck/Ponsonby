@@ -1,4 +1,4 @@
-"""Black-box tests for ponsonby-setup using disposable Docker observations."""
+"""Exercise ponsonby-setup with disposable Docker and local filesystem fixtures."""
 
 import argparse
 from contextlib import contextmanager
@@ -7,6 +7,7 @@ import fcntl
 from html.parser import HTMLParser
 import http.client
 from http.cookies import SimpleCookie
+from importlib import import_module
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,7 @@ import tempfile
 import termios
 import time
 import unittest
+from unittest.mock import patch
 from urllib.parse import urlencode
 
 
@@ -825,6 +827,59 @@ class SetupCLI(unittest.TestCase):
 
     def docker_log(self):
         return (self.root / "docker.calls").read_bytes()
+
+
+class ComposeWriteTests(unittest.TestCase):
+    """Exercise the host module's atomic Compose replacement directly."""
+
+    def test_file_sync_failure_preserves_original_compose(self):
+        checkout = Path(__file__).resolve().parents[1]
+        module_paths = [str(checkout / "setup" / "bundle"), str(checkout / "deploy")]
+        original = b"name: wizard-stack\nservices: {}\n"
+        replacement = b"name: wizard-stack\nservices: {owner: {image: candidate}}\n"
+        sync_file = os.fsync
+        attempted_file_sync = False
+
+        with tempfile.TemporaryDirectory(prefix="ponsonby-compose-") as folder:
+            directory = Path(folder)
+            compose = directory / "compose.yaml"
+            compose.write_bytes(original)
+            compose.chmod(0o600)
+            original_stat = compose.stat()
+
+            def fail_staged_file_sync(descriptor):
+                nonlocal attempted_file_sync
+                staged = os.fstat(descriptor)
+                if not stat.S_ISREG(staged.st_mode):
+                    return sync_file(descriptor)
+                attempted_file_sync = True
+                self.assertNotEqual(staged.st_ino, original_stat.st_ino)
+                self.assertEqual(stat.S_IMODE(staged.st_mode) & 0o077, 0)
+                self.assertEqual(staged.st_size, len(replacement))
+                self.assertEqual(compose.stat().st_ino, original_stat.st_ino)
+                self.assertEqual(compose.read_bytes(), original)
+                raise OSError(errno.ENOSPC, "fixture file sync failure")
+
+            directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with (
+                    patch.object(sys, "path", module_paths + sys.path),
+                    patch.object(os, "fsync", side_effect=fail_staged_file_sync),
+                ):
+                    upgrade = import_module("upgrade")
+                    with self.assertRaises(OSError) as failure:
+                        upgrade.write_compose(directory_fd, replacement)
+            finally:
+                os.close(directory_fd)
+
+            self.assertTrue(attempted_file_sync)
+            self.assertEqual(failure.exception.errno, errno.ENOSPC)
+            self.assertEqual(list(directory.iterdir()), [compose])
+            self.assertEqual(compose.read_bytes(), original)
+            saved = compose.stat()
+            self.assertEqual(saved.st_ino, original_stat.st_ino)
+            self.assertEqual(saved.st_mode, original_stat.st_mode)
+            self.assertEqual(saved.st_mtime_ns, original_stat.st_mtime_ns)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import time
 
 from discovery import docker_engine_id
 from first_install.stack import (
@@ -114,6 +115,7 @@ class Installed(Stack):
     def __init__(self, host, run):
         super().__init__(host)
         self._run = run
+        self._entrypoint = None
 
     def candidate(self, image):
         target = Installed(replace(self.host, image=image), self._run)
@@ -126,6 +128,7 @@ class Installed(Stack):
 
     def check_image(self):
         image = self._inspect_image()
+        self._entrypoint = image["Config"]["Entrypoint"]
         if self.host.image.startswith(_PUBLIC_PACKAGE):
             labels = image["Config"]["Labels"]
             if (labels.get("org.opencontainers.image.source") != "https://github.com/Void-Deck/Ponsonby"
@@ -158,16 +161,31 @@ class Installed(Stack):
     def _check_container(self, container, service):
         view = ('{"health":{{json .State.Health.Status}},"mounts":{{json .Mounts}},'
                 '"labels":{{json .Config.Labels}},"env":{{json .Config.Env}},'
-                '"mode":{{json .HostConfig.NetworkMode}}}')
+                '"entrypoint":{{json .Config.Entrypoint}},"command":{{json .Config.Cmd}},'
+                '"user":{{json .Config.User}},"host":{{json .HostConfig}}}')
         item = _json_object(_docker("container", "inspect", "--format", view, container, error=_CHANGED), _CHANGED)
         labels = item["labels"]
         expected_env = {f"{key}={value}" for key, value in service.get("environment", {}).items()}
+        host = item["host"]
         if (item["health"] != "healthy"
+                or item["user"] != service["user"] or item["command"] != service["command"]
+                or item["entrypoint"] != service.get("entrypoint", self._entrypoint)
+                or host["Privileged"] or not host["ReadonlyRootfs"] or host.get("CapAdd")
+                or host.get("CapDrop") != ["ALL"] or host.get("Init") is not True
+                or host.get("PortBindings") or host.get("PublishAllPorts")
                 or not service["labels"].items() <= labels.items()
                 or not expected_env.issubset(item["env"] or ())
                 or labels.get("com.docker.compose.project.config_files") != str(self.host.directory / "compose.yaml")
-                or (service.get("network_mode") == "none" and item["mode"] != "none")):
+                or (service.get("network_mode") == "none" and host["NetworkMode"] != "none")):
             raise SetupError("Check service health and that every service uses the wizard's Compose file.")
+        # Docker update can change these settings without changing either the
+        # container ID or Compose labels. The wizard sets no resource limits.
+        limits = ("CpuShares", "CpuPeriod", "CpuQuota", "CpuRealtimePeriod", "CpuRealtimeRuntime",
+                  "CpusetCpus", "CpusetMems", "NanoCpus", "Memory", "MemoryReservation",
+                  "MemorySwap", "BlkioWeight", "PidsLimit")
+        if (host["RestartPolicy"]["Name"] != service["restart"] or any(host.get(key) for key in limits)):
+            raise SetupError("The running restart policy or resource limits differ from the wizard. "
+                             "Use the manual upgrade guide to keep your settings.")
         expected = {mount["target"]: (self._volume(mount["source"]), not mount.get("read_only", False))
                     for mount in service["volumes"]}
         for mount in item["mounts"]:
@@ -178,6 +196,30 @@ class Installed(Stack):
                 raise SetupError(_CHANGED)
         if expected:
             raise SetupError(_CHANGED)
+
+    def stop_reviewed(self, reviewed):
+        # Close the public entry points before the reader and leave its
+        # dependencies available during shutdown. Never stop by project name.
+        ids = reviewed["containers"]
+        for group in (("mcp", "sign-in"), ("ponsonby",), ("mail-link", _EVENT_SERVICE)):
+            _docker("container", "stop", "--time", "35", *(ids[key] for key in group if key in ids),
+                    timeout=90, error="Could not stop the reviewed containers. Check the original services.")
+
+    def restart_reviewed(self, reviewed):
+        ids = reviewed["containers"]
+        error = "Could not restart the original services."
+        deadline = time.monotonic() + 120
+        for group in (("mail-link", _EVENT_SERVICE), ("ponsonby",), ("mcp", "sign-in")):
+            selected = [ids[key] for key in group if key in ids]
+            _docker("container", "start", *selected, error=error, timeout=45)
+            while True:
+                states = _docker("container", "inspect", "--format", "{{.State.Health.Status}}",
+                                 *selected, error=error).splitlines()
+                if states == [b"healthy"] * len(selected):
+                    break
+                if time.monotonic() >= deadline or set(states) - {b"healthy", b"starting"}:
+                    raise SetupError(error)
+                time.sleep(1)
 
     def check_stopped(self, reviewed):
         if (self.storage() != reviewed["volumes"] or docker_engine_id() != reviewed["engine"]

@@ -56,7 +56,7 @@ def running(argv, **streams):
                 process.wait(timeout=5)
 
 
-def stop_recorded_command(pid_path, arguments):
+def stop_recorded_command(pid_path, arguments, grace):
     if not pid_path.exists():
         return
     pid = int(pid_path.read_text())
@@ -72,7 +72,7 @@ def stop_recorded_command(pid_path, arguments):
                 and os.readlink(process / "exe") == str(arguments[0])
                 and (process / "cmdline").read_bytes() == expected):
             signal.pidfd_send_signal(handle, signal.SIGTERM)
-            if not select.select([handle], [], [], 8)[0]:
+            if not select.select([handle], [], [], grace)[0]:
                 signal.pidfd_send_signal(handle, signal.SIGKILL)
                 require(select.select([handle], [], [], 5)[0], "stop the abandoned SSH command")
     except (FileNotFoundError, ProcessLookupError):
@@ -82,7 +82,28 @@ def stop_recorded_command(pid_path, arguments):
 
 
 @contextmanager
-def recorded_command(login, pid_path, *arguments, stderr=subprocess.DEVNULL):
+def idle_installation(directory, *, timeout=45):
+    try:
+        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        yield
+        return
+    try:
+        deadline = monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                require(monotonic() < deadline, "wait for the installation transaction before cleanup")
+                sleep(0.2)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def recorded_command(login, pid_path, *arguments, stderr=subprocess.DEVNULL, transaction_directory=None):
     # Closing an SSH client can leave its non-PTY installer command running.
     launch = 'printf "%s\\n" "$$" > "$1"; shift; exec "$@"'
     command = login.command("/bin/sh", "-eu", "-c", launch, "rehearsal-command", pid_path, *arguments)
@@ -90,7 +111,11 @@ def recorded_command(login, pid_path, *arguments, stderr=subprocess.DEVNULL):
         try:
             yield process
         finally:
-            stop_recorded_command(pid_path, arguments)
+            stop_recorded_command(pid_path, arguments, grace=45 if transaction_directory is not None else 8)
+            if transaction_directory is not None:
+                # The remote launcher may have exited before the transaction releases its lock.
+                with idle_installation(transaction_directory):
+                    pass
             pid_path.unlink(missing_ok=True)
 
 

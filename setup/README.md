@@ -98,6 +98,7 @@ code are needed. If the image already matches, setup leaves everything running.
 Use this only for a healthy installation with the original wizard layout and
 local named volumes. Keep the private installation directory unchanged with
 only its original `compose.yaml`. If the recipe differs, you have overrides,
+you changed the running containers' restart policy or resource limits,
 or your deployment predates the wizard, follow the
 [manual upgrade guide](../rust/packaging/README.md#upgrade-a-direct-rc3-installation).
 Do not remove an override to pass the check.
@@ -128,6 +129,17 @@ plan. Do not retry automatically. Keep the path from `backedUp` private.
 Report success only on `verified` **and** exit zero. On `error`, missing output
 or a lost SSH connection, inspect the service state before taking further action.
 
+After downtime begins, an error includes the failed `stage`, the private
+`backup` path and a `recovery` result. A path alone does not prove the backup
+is complete.
+
+| Recovery result | Next step |
+| --- | --- |
+| `originalVerified` | The original services passed the checks. Resolve the reported issue before trying again. |
+| `checkOriginal` | Check the original Compose file and each service. A restart could not be confirmed. |
+| `isolated` | Verify public access and notifications are stopped. Review the backup before recovery. |
+| `isolateNow` | Immediately isolate public access and notifications. The installer could not confirm shutdown. |
+
 ### During the upgrade
 
 Leave the files, Docker project and networks alone until the command exits.
@@ -148,16 +160,30 @@ If the tool catalog changed, [reconnect each mailbox and check its alerts](../de
 
 Keep the previous image and verified backup together. The backup contains
 private keys and mailbox access. Protect it like the server. To check the
-stored files, run `sha256sum --check SHA256SUMS` inside the backup directory.
-Ignore incomplete backups. The archive paths start with the volume role, for
+stored files, run the following inside the backup directory. Both files must
+match the complete checksum list written by setup.
+
+```sh
+actual="$(sha256sum compose.yaml state.tar)" &&
+  printf '%s\n' "$actual" | cmp - SHA256SUMS
+```
+
+Stop on any error, including missing files. Never restore an incomplete
+backup. The archive paths start with the volume role, for
 example `sessions/` and `key/`. The original Compose file maps roles to volumes.
 
-If a check fails before the switch, setup tries to restart the original
-containers only if the stopped project still matches. After a switch failure,
-check the reported state and isolate public access and event delivery. Setup
-does not restore a stale snapshot over potentially newer approvals. Check
-`docker compose ps --all` in the installation folder and review any intervening
-revocations, approvals and deliveries before [offline recovery](../rust/packaging/README.md#upgrade-a-direct-rc3-installation).
+If a check or a file write fails before setup replaces the Compose file,
+setup tries to restart the original containers only if the stopped project
+still matches. After replacement, setup tries to stop public access and
+event delivery on failure. Verify both are isolated. Setup never restores
+a snapshot over potentially newer approvals.
+
+If a step fails or SSH disconnects, confirm the upgrade has exited. In the
+installation folder, compare `docker compose ps --all` with
+`docker compose config --images` and the reviewed plan. If the running images
+and saved settings differ, keep access isolated and check which image last
+had write access. Review any intervening revocations, approvals and deliveries
+before [offline recovery](../rust/packaging/README.md#upgrade-a-direct-rc3-installation).
 With all services stopped, restore the original Compose file and the complete
 contents of each durable role to its original volume, preserving numeric owners
 and modes. Do not mix old and new session or anchor files. Verify the original

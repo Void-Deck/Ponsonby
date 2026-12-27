@@ -1,7 +1,7 @@
 """Check upgrade and recovery artifacts against a real wizard installation."""
 
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from hashlib import file_digest
 import json
@@ -22,16 +22,34 @@ TASK_VOLUMES = {"task-state", "task-anchor"}
 BACKUP_FILES = ("compose.yaml", "state.tar")
 PRIVATE_OVERRIDE = b"x-fixture-private: private-override-contents\n"
 MACHINE_STATUSES = ("ready", "current", "backedUp", "installed", "verified", "error")
+ERROR_STAGES = ("stop", "backup", "originalEnrollment", "targetEnrollment", "compose", "start", "health", "discovery")
+RECOVERY_OUTCOMES = ("originalVerified", "checkOriginal", "isolated", "isolateNow")
+KNOWN_SERVICES = ("ponsonby", "mail-link", "mcp", "sign-in", "event-delivery")
+CONTAINER_STATES = ("created", "running", "paused", "restarting", "removing", "exited", "dead")
+CONTAINER_HEALTH = ("none", "starting", "healthy", "unhealthy")
+
+
+@dataclass(frozen=True)
+class RestartPolicy:
+    name: str
+    maximum_retry_count: int
+
+    def option(self):
+        if self.name == "on-failure" and self.maximum_retry_count:
+            return f"{self.name}:{self.maximum_retry_count}"
+        return self.name
 
 
 @dataclass(frozen=True)
 class ContainerSnapshot:
+    service: str
     image: str
     started_at: str
     restart_count: str
     state: str
     health: str
     mounts: tuple[str, ...]
+    restart_policy: RestartPolicy
 
 
 @dataclass(frozen=True)
@@ -42,12 +60,22 @@ class InstallationSnapshot:
     home_paths: set[Path]
 
 
+def known_value(value, allowed):
+    return value if value in allowed else "unknown"
+
+
+def error_outcome(receipt):
+    stage = known_value(receipt.get("stage"), ERROR_STAGES)
+    recovery = known_value(receipt.get("recovery"), RECOVERY_OUTCOMES)
+    return f"stage={stage}, recovery={recovery}"
+
+
 def upgrade_command(login, binary, directory, operation, *options, expected, stage, timeout=30):
     pid_path = binary.with_suffix(".pid")
     try:
         with recorded_command(
             login, pid_path, binary, "upgrade", operation, "--directory", directory, *options,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.PIPE, transaction_directory=directory if operation == "apply" else None,
         ) as process:
             stdout, stderr = process.communicate(timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
@@ -62,10 +90,12 @@ def upgrade_command(login, binary, directory, operation, *options, expected, sta
         raise RehearsalError(f"{stage} (invalid machine JSON)") from None
     require(all(isinstance(record, dict) for record in records), f"{stage} (invalid machine record)")
     statuses = [record.get("status") for record in records]
-    observed = ", ".join(status if status in MACHINE_STATUSES else "unknown"
-                         for status in statuses[:8])
+    observed = ", ".join(known_value(status, MACHINE_STATUSES) for status in statuses[:8])
+    details = f"expected {expected}, received {observed}, exit {process.returncode}"
+    if statuses[-1] == "error":
+        details += f", {error_outcome(records[-1])}"
     require(statuses[-1] == expected and (process.returncode == 0) == (expected != "error"),
-            f"{stage} (expected {expected}, received {observed}, exit {process.returncode})")
+            f"{stage} ({details})")
     if operation == "plan" and expected != "error":
         require(len(records) == 1, f"{stage} (expected one plan object)")
     return records
@@ -85,17 +115,25 @@ def project_snapshot(login, directory, project):
         "docker", "container", "ls", "--all", "--no-trunc", "--quiet", "--filter", scope,
     ), "list containers owned by this installation").decode().splitlines()
     require(container_ids, "find the installed containers")
-    fields = ('{{.Id}} {{.Image}} {{.State.StartedAt}} {{.RestartCount}} {{.State.Status}} '
-              '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{json .Mounts}}')
-    rows = run(login.command("docker", "inspect", "--format", fields, *container_ids),
-               "read installed container identities, start times, health and mounts").decode().splitlines()
+    template = "\t".join((
+        "{{.Id}}", '{{index .Config.Labels "com.docker.compose.service"}}', "{{.Image}}",
+        "{{.State.StartedAt}}", "{{.RestartCount}}", "{{.State.Status}}",
+        "{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}",
+        "{{json .Mounts}}", "{{json .HostConfig.RestartPolicy}}",
+    ))
+    rows = run(login.command("docker", "inspect", "--format", template, *container_ids),
+               "read installed container state, mounts and restart policies").decode().splitlines()
     containers = {}
     for row in rows:
-        fields = row.split(maxsplit=6)
-        require(len(fields) == 7, "read installed container snapshot")
-        identity, image, started_at, restart_count, state, health, mounts = fields
+        fields = row.split("\t")
+        require(len(fields) == 9, "read installed container snapshot")
+        identity, service, image, started_at, restart_count, state, health, mounts, restart = fields
         mount_records = tuple(sorted(json.dumps(mount, sort_keys=True) for mount in json.loads(mounts)))
-        containers[identity] = ContainerSnapshot(image, started_at, restart_count, state, health, mount_records)
+        policy = json.loads(restart)
+        restart_policy = RestartPolicy(policy["Name"] or "no", policy["MaximumRetryCount"])
+        containers[identity] = ContainerSnapshot(
+            service, image, started_at, restart_count, state, health, mount_records, restart_policy,
+        )
     volumes = run(login.command("docker", "volume", "ls", "--quiet", "--filter", scope),
                   "read installed volume identities")
     files = {}
@@ -222,8 +260,69 @@ def review_upgrade(login, binary, directory, project, current_image, target_imag
     return plan["approval"]
 
 
+def refuse_runtime_drift(login, binary, directory, project, approval):
+    before = project_snapshot(login, directory, project)
+    targets = [identity for identity, container in before.containers.items() if container.service == "mcp"]
+    require(len(targets) == 1, "select the installed MCP service for runtime policy change")
+    identity = targets[0]
+    container = before.containers[identity]
+    original_policy = container.restart_policy
+    updated_policy = RestartPolicy("unless-stopped" if original_policy.name == "no" else "no", 0)
+
+    def update(policy, stage):
+        run(login.command("docker", "container", "update", "--restart", policy.option(), identity), stage)
+
+    changed = replace(before, containers={
+        **before.containers, identity: replace(container, restart_policy=updated_policy),
+    })
+    try:
+        update(updated_policy, "change only the installed MCP service restart policy")
+        require(project_snapshot(login, directory, project) == changed,
+                "observe the live policy change with the same running service and Compose file")
+        upgrade_command(login, binary, directory, "plan", expected="error",
+                        stage="refuse changed restart policy during fresh planning")
+        require(project_snapshot(login, directory, project) == changed,
+                "keep the live restart policy and running services after plan refusal")
+        upgrade_command(login, binary, directory, "apply", "--approve", approval, expected="error",
+                        stage="refuse changed restart policy with prior approval")
+        require(project_snapshot(login, directory, project) == changed,
+                "keep the live restart policy and running services after apply refusal")
+    finally:
+        update(original_policy, "restore the original MCP service restart policy")
+    require(project_snapshot(login, directory, project) == before,
+            "recover the original running installation after restoring its policy")
+
+
 def durable_roles(compose):
     return CORE_VOLUMES | (TASK_VOLUMES & compose["volumes"].keys())
+
+
+def started_later(previous, current):
+    try:
+        return datetime.fromisoformat(current.started_at) > datetime.fromisoformat(previous.started_at)
+    except (TypeError, ValueError):
+        return False
+
+
+def describe_restarts(before, restored, services):
+    results = []
+    for service in KNOWN_SERVICES:
+        if service not in services:
+            continue
+        original = [(identity, container) for identity, container in before.containers.items()
+                    if container.service == service]
+        state, health, advanced = "unknown", "unknown", False
+        if len(original) == 1:
+            identity, previous = original[0]
+            current = restored.containers.get(identity)
+            if current is None:
+                state = "missing"
+            else:
+                state = known_value(current.state, CONTAINER_STATES)
+                health = known_value(current.health, CONTAINER_HEALTH)
+                advanced = started_later(previous, current)
+        results.append(f"{service}[state={state}, health={health}, startedLater={str(advanced).lower()}]")
+    return ", ".join(results)
 
 
 def exercise_offline_failure(login, fixture, binary, directory, project, services):
@@ -236,32 +335,37 @@ def exercise_offline_failure(login, fixture, binary, directory, project, service
     require(project_snapshot(login, directory, project) == before, "plan the failing target without downtime")
     records = upgrade_command(login, binary, directory, "apply", "--approve", approval,
                               expected="error", stage="reject the target after offline verification", timeout=150)
+    outcome = error_outcome(records[-1])
     receipts = [record for record in records[:-1] if record.get("status") == "backedUp"]
     require(len(receipts) == 1
             and not any(record.get("status") in ("installed", "verified") for record in records[:-1]),
-            "report a completed backup before the offline refusal")
+            f"report a completed backup before the offline refusal ({outcome})")
     check_backup(binary.parent, receipts[0], original, durable_roles(compose), enrollment)
 
     deadline = monotonic() + 40
     while True:
         restored = project_snapshot(login, directory, project)
         require(restored.files == before.files and restored.volumes == before.volumes,
-                "keep the original Compose file and volume identities after failed verification")
-        require(restored.containers.keys() == before.containers.keys(),
-                "restart the existing containers after failed verification")
+                f"keep the original Compose file and volume identities after failed verification ({outcome})")
+        if restored.containers.keys() != before.containers.keys():
+            status = describe_restarts(before, restored, services)
+            raise RehearsalError(f"restart the existing containers after failed verification ({outcome}, {status})")
         for identity, previous in before.containers.items():
             current = restored.containers[identity]
             require(current.image == previous.image and current.mounts == previous.mounts,
                     "restart each original image with the same mounts")
         if all(
             current.state == "running" and current.health == "healthy"
-            and datetime.fromisoformat(current.started_at)
-            > datetime.fromisoformat(before.containers[identity].started_at)
+            and started_later(before.containers[identity], current)
             for identity, current in restored.containers.items()
         ):
             break
-        require(monotonic() < deadline, "observe restarted healthy containers after offline refusal")
+        if monotonic() >= deadline:
+            status = describe_restarts(before, restored, services)
+            raise RehearsalError(f"observe restarted healthy containers after offline refusal ({outcome}, {status})")
         sleep(0.5)
+    require(records[-1].get("stage") == "targetEnrollment" and records[-1].get("recovery") == "originalVerified",
+            f"report failed target enrollment and verified recovery ({outcome})")
     require(enrollment_hashes(login, project, fixture.image, config_volume) == enrollment,
             "keep the original enrollment files after failed verification")
 
@@ -289,6 +393,8 @@ def exercise_upgrade(login, fixture, binary, directory, project, services, *, ch
             session.finish(successful=False)
         require(project_snapshot(login, directory, project) == before,
                 "leave the installed services untouched when accepting the No default")
+        refuse_runtime_drift(login, binary, directory, project, approval)
+        approval = review_upgrade(login, binary, directory, project, fixture.image, fixture.upgrade_image, services)
         refuse_changed_installation(login, binary, directory, project, approval, original_compose,
                                     fixture.image, fixture.upgrade_image)
         approval = review_upgrade(login, binary, directory, project, fixture.image, fixture.upgrade_image, services)

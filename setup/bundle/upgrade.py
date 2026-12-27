@@ -15,6 +15,14 @@ from first_install.stack import SetupError, _trusted_parent
 from installed import lock_installation, read_compose, wizard_project
 
 
+class UpgradeFailure(SetupError):
+    """An error after downtime began, with a bounded outcome for SSH clients."""
+
+    def __init__(self, message, stage, recovery, backup):
+        super().__init__(message)
+        self.outcome = dict(stage=stage, recovery=recovery, backup=str(backup))
+
+
 def review(installed, target, observed):
     host = installed.host
     plan = dict(status="ready", directory=str(host.directory), project=host.project,
@@ -33,12 +41,19 @@ def write_compose(fd, content):
     name = ".ponsonby-upgrading"
     temporary = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
     with os.fdopen(temporary, "wb") as stream:
-        os.fchmod(temporary, 0o600)
-        stream.write(content)
-        stream.flush()
-        os.fsync(temporary)
-    os.replace(name, "compose.yaml", src_dir_fd=fd, dst_dir_fd=fd)
-    os.fsync(fd)
+        staged = os.fstat(temporary)
+        try:
+            os.fchmod(temporary, 0o600)
+            stream.write(content)
+            stream.flush()
+            os.fsync(temporary)
+            if not os.path.samestat(staged, os.stat(name, dir_fd=fd, follow_symlinks=False)):
+                raise SetupError("The staged Compose file changed during the upgrade.")
+            os.replace(name, "compose.yaml", src_dir_fd=fd, dst_dir_fd=fd)
+        except OSError:
+            if os.path.samestat(staged, os.stat(name, dir_fd=fd, follow_symlinks=False)):
+                os.unlink(name, dir_fd=fd)
+            raise
 
 
 def _interrupted(_signal, _frame):
@@ -56,10 +71,10 @@ def perform(fd, installed, target, observed, notify, route):
     target._prepare_image()
     target.check_image()
     unchanged()
-    if installed.observe() != observed:
-        raise SetupError("The running project changed. Review a fresh upgrade plan.")
     if not route(installed.host):
         raise SetupError("The existing public addresses failed verification. Check DNS, certificates and Traefik.")
+    if installed.observe() != observed:
+        raise SetupError("The running project changed. Review a fresh upgrade plan.")
     unchanged()
     backup = Path(tempfile.mkdtemp(prefix="ponsonby-backup-", dir=directory.parent))
     notify("stopping", f"Stopping services. The private backup folder is {backup}", backup=str(backup))
@@ -67,18 +82,27 @@ def perform(fd, installed, target, observed, notify, route):
     # A caught signal resets on exec, so Docker retains normal signal handling.
     for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
         signal.signal(sig, lambda *_: None)
+    stage = "stop"
     try:
-        installed._installed_compose("stop", timeout=120, error="The services did not stop.")
+        installed.stop_reviewed(observed)
         installed.check_stopped(observed)
+        stage = "backup"
         save_backup(installed, backup)
         with _trusted_parent(backup) as parent:
             os.fsync(parent)
         notify("backedUp", f"Verified the stopped backup in {backup}", backup=str(backup))
+        stage = "originalEnrollment"
         baseline = installed.owner_checks()
+        stage = "targetEnrollment"
         if target.owner_checks() != baseline:
             raise SetupError("The new image reported different sign-in or mailbox permissions.")
+        stage = "compose"
         installed.check_stopped(observed)
         unchanged()
+        try:
+            write_compose(fd, target._compose_bytes)
+        except OSError:
+            raise SetupError("Could not save the new Compose file. Check disk space and permissions.") from None
     except (SetupError, OSError, ValueError, KeyError, TypeError) as failure:
         # Neither the requested image nor the backup has had writable access.
         # Restart only the original containers if their identity still matches.
@@ -86,22 +110,30 @@ def perform(fd, installed, target, observed, notify, route):
         try:
             unchanged()
             installed.check_stopped(observed)
-            installed._installed_compose("start", "--wait", "--wait-timeout", "120", timeout=135,
-                                         error="Could not restart the original services.")
+            installed.restart_reviewed(observed)
             if installed.observe() != observed or not route(installed.host):
                 raise SetupError("Check the original services.")
         except (SetupError, OSError, ValueError, KeyError, TypeError):
-            raise SetupError(f"{reason} Image unchanged. Check the original services before retrying.") from None
-        raise SetupError(f"{reason} The original services restarted and passed the public checks.") from None
+            raise UpgradeFailure(
+                f"{reason} Check Compose and the original services before retrying. Check the backup folder at {backup}.",
+                stage, "checkOriginal", backup,
+            ) from None
+        raise UpgradeFailure(
+            f"{reason} The original services restarted and passed the public checks.",
+            stage, "originalVerified", backup,
+        ) from None
 
     try:
-        write_compose(fd, target._compose_bytes)
+        os.fsync(fd)
+        stage = "start"
         target._installed_compose("up", "-d", "--wait", "--wait-timeout", "120", timeout=145,
                                   error="The upgraded services did not become healthy.")
+        stage = "health"
         live = target.observe()
         if (any(live[key] != observed[key] for key in ("engine", "networks", "volumes"))
                 or read_compose(directory, fd) != target._compose_bytes):
             raise SetupError("The installation changed during startup.")
+        stage = "discovery"
         if not route(target.host):
             raise SetupError("The upgraded public sign-in checks failed.")
     except (SetupError, OSError, ValueError, KeyError, TypeError) as failure:
@@ -111,10 +143,14 @@ def perform(fd, installed, target, observed, notify, route):
         try:
             target._stop_connections({"mcp", "sign-in", "event-delivery"})
             state = "The public services and notifications were stopped."
+            recovery = "isolated"
         except SetupError:
             state = "Isolate public access and notifications now."
-        raise SetupError(f"{reason} {state} Check the installation and review recovery from {backup}. "
-                         "No backup was restored.") from None
+            recovery = "isolateNow"
+        raise UpgradeFailure(
+            f"{reason} {state} Check the installation and review recovery from {backup}. No backup was restored.",
+            stage, recovery, backup,
+        ) from None
     notify("verified", "The upgraded services and public addresses passed. Keep the backup and previous image. "
            "If prompted, reconnect each mailbox and check its alerts.",
            image=target.host.image, backup=str(backup), project=target.host.project,

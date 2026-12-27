@@ -94,5 +94,5 @@ if __name__ == "__main__":
         if mode in ("interactive", "upgrade-interactive"):
             print(message, file=sys.stderr)
         else:
-            report_status("error", message=message)
+            report_status("error", message=message, **getattr(error, "outcome", {}))
         sys.exit(1)
