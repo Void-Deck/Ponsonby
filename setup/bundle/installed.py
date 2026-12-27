@@ -25,6 +25,15 @@ _LAYOUT = ("Choose an unchanged wizard installation. Use the manual upgrade guid
 _CHANGED = "The installation changed. Check its files and services before reviewing a new plan."
 
 
+class ServiceMismatch(SetupError):
+    """Name only known wizard roles and checks. Never echo a Docker observation."""
+
+    def __init__(self, name, check):
+        super().__init__(f"The {name} service did not match the wizard during the {check} check. "
+                         "Check service health and use the manual upgrade guide for custom settings.")
+        self.outcome = {"service": name, "check": check}
+
+
 @contextmanager
 def lock_installation(path):
     directory = Path(path)
@@ -141,6 +150,22 @@ class Installed(Stack):
             raise SetupError(_CHANGED)
         return volumes
 
+    def service_hashes(self):
+        # Recompute from admitted bytes, never from a file another process
+        # could replace while Compose is reading it. External resources only.
+        error = "Docker Compose could not verify the wizard service settings."
+        raw = _docker(*self._compose_args(Path("-")), "--project-directory", str(self.host.directory),
+                      "config", "--hash", "*", payload=self._compose_bytes, error=error)
+        hashes = {}
+        for row in raw.decode("ascii").splitlines():
+            service, _, digest = row.partition(" ")
+            if service in hashes or not re.fullmatch("[0-9a-f]{64}", digest):
+                raise SetupError(error)
+            hashes[service] = digest
+        if hashes.keys() != self._services - {"owner"}:
+            raise SetupError(error)
+        return hashes
+
     def observe(self):
         self.check_image()
         for name in (self.host.proxy_network, self.host.mail_network, self.host.event_network):
@@ -152,40 +177,54 @@ class Installed(Stack):
         if self.host.event_network:
             self._event_bridge(ids[_EVENT_SERVICE])
         services = json.loads(self._compose_bytes)["services"]
+        hashes = self.service_hashes()
         for service, container in ids.items():
-            self._check_container(container, services[service])
+            self._check_container(service, container, services[service], hashes[service])
         return dict(engine=docker_engine_id(), networks=self._network_ids.copy(),
                     volumes=self.storage(), containers=ids, imageId=self._image_id,
                     compose=sha256(self._compose_bytes).hexdigest())
 
-    def _check_container(self, container, service):
+    def _check_container(self, name, container, service, config_hash):
         view = ('{"health":{{json .State.Health.Status}},"mounts":{{json .Mounts}},'
                 '"labels":{{json .Config.Labels}},"env":{{json .Config.Env}},'
                 '"entrypoint":{{json .Config.Entrypoint}},"command":{{json .Config.Cmd}},'
                 '"user":{{json .Config.User}},"host":{{json .HostConfig}}}')
         item = _json_object(_docker("container", "inspect", "--format", view, container, error=_CHANGED), _CHANGED)
         labels = item["labels"]
+        if labels.get("com.docker.compose.config-hash") != config_hash:
+            raise ServiceMismatch(name, "configuration")
+        if item["health"] != "healthy":
+            raise ServiceMismatch(name, "health")
+        if item["user"] != service["user"]:
+            raise ServiceMismatch(name, "user")
+        if item["command"] != service["command"]:
+            raise ServiceMismatch(name, "command")
+        # Compose serializes an inherited entry point as null. An explicit
+        # empty list, in contrast, clears the entry point from the image.
+        entrypoint = service.get("entrypoint")
+        if item["entrypoint"] != (self._entrypoint if entrypoint is None else entrypoint):
+            raise ServiceMismatch(name, "entrypoint")
         expected_env = {f"{key}={value}" for key, value in service.get("environment", {}).items()}
         host = item["host"]
-        if (item["health"] != "healthy"
-                or item["user"] != service["user"] or item["command"] != service["command"]
-                or item["entrypoint"] != service.get("entrypoint", self._entrypoint)
-                or host["Privileged"] or not host["ReadonlyRootfs"] or host.get("CapAdd")
+        if (host["Privileged"] or not host["ReadonlyRootfs"] or host.get("CapAdd")
                 or host.get("CapDrop") != ["ALL"] or host.get("Init") is not True
                 or host.get("PortBindings") or host.get("PublishAllPorts")
-                or not service["labels"].items() <= labels.items()
-                or not expected_env.issubset(item["env"] or ())
-                or labels.get("com.docker.compose.project.config_files") != str(self.host.directory / "compose.yaml")
                 or (service.get("network_mode") == "none" and host["NetworkMode"] != "none")):
-            raise SetupError("Check service health and that every service uses the wizard's Compose file.")
+            raise ServiceMismatch(name, "security")
+        if (not service["labels"].items() <= labels.items()
+                or labels.get("com.docker.compose.project.config_files") != str(self.host.directory / "compose.yaml")):
+            raise ServiceMismatch(name, "labels")
+        if not expected_env.issubset(item["env"] or ()):
+            raise ServiceMismatch(name, "runtime")
         # Docker update can change these settings without changing either the
         # container ID or Compose labels. The wizard sets no resource limits.
         limits = ("CpuShares", "CpuPeriod", "CpuQuota", "CpuRealtimePeriod", "CpuRealtimeRuntime",
                   "CpusetCpus", "CpusetMems", "NanoCpus", "Memory", "MemoryReservation",
                   "MemorySwap", "BlkioWeight", "PidsLimit")
-        if (host["RestartPolicy"]["Name"] != service["restart"] or any(host.get(key) for key in limits)):
-            raise SetupError("The running restart policy or resource limits differ from the wizard. "
-                             "Use the manual upgrade guide to keep your settings.")
+        if host["RestartPolicy"]["Name"] != service["restart"]:
+            raise ServiceMismatch(name, "restart")
+        if any(host.get(key) for key in limits):
+            raise ServiceMismatch(name, "limits")
         expected = {mount["target"]: (self._volume(mount["source"]), not mount.get("read_only", False))
                     for mount in service["volumes"]}
         for mount in item["mounts"]:
@@ -193,9 +232,9 @@ class Installed(Stack):
                     and service.get("tmpfs")):
                 continue
             if mount["Type"] != "volume" or expected.pop(mount["Destination"], None) != (mount["Name"], mount["RW"]):
-                raise SetupError(_CHANGED)
+                raise ServiceMismatch(name, "mounts")
         if expected:
-            raise SetupError(_CHANGED)
+            raise ServiceMismatch(name, "mounts")
 
     def stop_reviewed(self, reviewed):
         # Close the public entry points before the reader and leave its

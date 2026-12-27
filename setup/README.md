@@ -97,9 +97,12 @@ code are needed. If the image already matches, setup leaves everything running.
 
 Use this only for a healthy installation with the original wizard layout and
 local named volumes. Keep the private installation directory unchanged with
-only its original `compose.yaml`. If the recipe differs, you have overrides,
-you changed the running containers' restart policy or resource limits,
-or your deployment predates the wizard, follow the
+only its original `compose.yaml`. Upgrades need Docker Compose with `config --hash`
+to check that each service still matches the saved settings. Restoring an
+earlier file alone does not undo changes to running containers.
+
+For older deployments, overrides, custom restart policies or resource limits,
+or when Compose cannot confirm a match, use the
 [manual upgrade guide](../rust/packaging/README.md#upgrade-a-direct-rc3-installation).
 Do not remove an override to pass the check.
 
@@ -129,6 +132,8 @@ plan. Do not retry automatically. Keep the path from `backedUp` private.
 Report success only on `verified` **and** exit zero. On `error`, missing output
 or a lost SSH connection, inspect the service state before taking further action.
 
+If a running service differs from the wizard, an error can identify the
+`service` and the failed `check`. It omits the service's settings.
 After downtime begins, an error includes the failed `stage`, the private
 `backup` path and a `recovery` result. A path alone does not prove the backup
 is complete.
@@ -333,7 +338,9 @@ agent commands with explicit addresses for a remote mail server.
 
 The upgrade rehearsal uses distinct local image IDs, checks the private backup
 and inspects the original storage after switching. It exercises both the
-four-service setup and the optional notification service. It does not pull a
+four-service setup and the optional notification service. It checks that
+changed service settings block the plan and that the original containers
+restart when a target refuses the existing enrollment. It does not pull a
 new release or restore production data.
 
 The browser submits the form once. A click can finish before the next

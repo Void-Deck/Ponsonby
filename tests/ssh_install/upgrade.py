@@ -24,6 +24,10 @@ PRIVATE_OVERRIDE = b"x-fixture-private: private-override-contents\n"
 MACHINE_STATUSES = ("ready", "current", "backedUp", "installed", "verified", "error")
 ERROR_STAGES = ("stop", "backup", "originalEnrollment", "targetEnrollment", "compose", "start", "health", "discovery")
 RECOVERY_OUTCOMES = ("originalVerified", "checkOriginal", "isolated", "isolateNow")
+ADMISSION_CHECKS = (
+    "recipe", "configuration", "runtime", "restart", "limits", "mounts", "identity", "labels",
+    "health", "entrypoint", "command", "user", "security",
+)
 KNOWN_SERVICES = ("ponsonby", "mail-link", "mcp", "sign-in", "event-delivery")
 CONTAINER_STATES = ("created", "running", "paused", "restarting", "removing", "exited", "dead")
 CONTAINER_HEALTH = ("none", "starting", "healthy", "unhealthy")
@@ -67,7 +71,11 @@ def known_value(value, allowed):
 def error_outcome(receipt):
     stage = known_value(receipt.get("stage"), ERROR_STAGES)
     recovery = known_value(receipt.get("recovery"), RECOVERY_OUTCOMES)
-    return f"stage={stage}, recovery={recovery}"
+    markers = [f"stage={stage}", f"recovery={recovery}"]
+    for field, allowed in (("check", ADMISSION_CHECKS), ("service", KNOWN_SERVICES)):
+        if field in receipt:
+            markers.append(f"{field}={known_value(receipt[field], allowed)}")
+    return ", ".join(markers)
 
 
 def upgrade_command(login, binary, directory, operation, *options, expected, stage, timeout=30):
@@ -101,11 +109,16 @@ def upgrade_command(login, binary, directory, operation, *options, expected, sta
     return records
 
 
-def compose_config(login, directory, project):
-    output = run(login.command(
+def compose_command(login, directory, project, *arguments):
+    return login.command(
         "docker", "compose", "--project-directory", directory, "-f", directory / "compose.yaml",
-        "--project-name", project, "--profile", "*", "config", "--format", "json",
-    ), "render the on-disk Compose service settings over SSH")
+        "--project-name", project, *arguments,
+    )
+
+
+def compose_config(login, directory, project):
+    output = run(compose_command(login, directory, project, "--profile", "*", "config", "--format", "json"),
+                 "render the on-disk Compose service settings over SSH")
     return json.loads(output)
 
 
@@ -251,12 +264,12 @@ def refuse_changed_installation(login, binary, directory, project, approval, ori
             compose.write_bytes(original_compose)
 
 
-def review_upgrade(login, binary, directory, project, current_image, target_image, services):
-    plan, = upgrade_command(login, binary, directory, "plan", expected="ready", stage="review the upgrade")
+def review_upgrade(login, binary, directory, project, current_image, target_image, services, *, stage):
+    plan, = upgrade_command(login, binary, directory, "plan", expected="ready", stage=stage)
     require(APPROVAL.fullmatch(plan.get("approval", "")) and plan.get("project") == project
             and plan.get("directory") == str(directory) and plan.get("currentImage") == current_image
             and plan.get("image") == target_image and plan.get("services") == sorted(services),
-            "bind plan to the existing and target installations")
+            f"{stage} (plan did not match the existing and target installations)")
     return plan["approval"]
 
 
@@ -291,6 +304,60 @@ def refuse_runtime_drift(login, binary, directory, project, approval):
         update(original_policy, "restore the original MCP service restart policy")
     require(project_snapshot(login, directory, project) == before,
             "recover the original running installation after restoring its policy")
+
+
+def refuse_recreated_mcp(login, binary, directory, project):
+    before = project_snapshot(login, directory, project)
+    compose = directory / "compose.yaml"
+    attributes = compose.stat()
+    original = compose.read_bytes()
+    recipe = compose_config(login, directory, project)
+    label = "example.org.ponsonby.rehearsal-label"
+    labels = recipe["services"]["mcp"].setdefault("labels", {})
+    require(label not in labels, "choose a new fictional label for the MCP service")
+    labels[label] = "fixture-drift"
+
+    def recreate_mcp():
+        run(compose_command(login, directory, project, "up", "--no-deps", "--force-recreate",
+                            "--wait", "--wait-timeout", "45", "mcp"),
+            "recreate and wait for only the MCP service", timeout=60)
+
+    recreate_attempted = False
+    try:
+        try:
+            compose.write_text(json.dumps(recipe), encoding="utf-8")
+            require(compose_config(login, directory, project) == recipe,
+                    "round-trip the recipe with only the extra MCP label")
+            recreate_attempted = True
+            recreate_mcp()
+        finally:
+            compose.write_bytes(original)
+            os.utime(compose, ns=(attributes.st_atime_ns, attributes.st_mtime_ns))
+
+        changed = project_snapshot(login, directory, project)
+        untouched = {identity: container for identity, container in before.containers.items()
+                     if container.service != "mcp"}
+        replaced = set(changed.containers) - untouched.keys()
+        require(len(replaced) == 1 and all(changed.containers.get(identity) == container
+                                          for identity, container in untouched.items())
+                and changed.files == before.files and changed.volumes == before.volumes,
+                "restore the exact Compose file while only MCP has been recreated")
+        identity, = replaced
+        mcp = changed.containers[identity]
+        require(identity not in before.containers and mcp.service == "mcp"
+                and mcp.state == "running" and mcp.health == "healthy",
+                "find the healthy replacement MCP container")
+        label_value = run(login.command("docker", "inspect", "--format", '{{index .Config.Labels "' + label + '"}}',
+                                        identity), "read the replacement MCP fixture label")
+        require(label_value.strip() == b"fixture-drift", "observe the extra MCP label from the temporary recipe")
+
+        upgrade_command(login, binary, directory, "plan", expected="error",
+                        stage="refuse a healthy MCP container recreated from changed Compose settings")
+        require(project_snapshot(login, directory, project) == changed,
+                "keep the replacement MCP and original Compose file untouched after refusal")
+    finally:
+        if recreate_attempted:
+            recreate_mcp()
 
 
 def durable_roles(compose):
@@ -331,7 +398,8 @@ def exercise_offline_failure(login, fixture, binary, directory, project, service
     config_volume = compose["volumes"]["config"]["name"]
     enrollment = enrollment_hashes(login, project, fixture.image, config_volume)
     before = project_snapshot(login, directory, project)
-    approval = review_upgrade(login, binary, directory, project, fixture.image, fixture.failure_image, services)
+    approval = review_upgrade(login, binary, directory, project, fixture.image, fixture.failure_image, services,
+                              stage="review the guided upgrade with the offline refusal target")
     require(project_snapshot(login, directory, project) == before, "plan the failing target without downtime")
     records = upgrade_command(login, binary, directory, "apply", "--approve", approval,
                               expected="error", stage="reject the target after offline verification", timeout=150)
@@ -371,6 +439,7 @@ def exercise_offline_failure(login, fixture, binary, directory, project, service
 
 
 def exercise_upgrade(login, fixture, binary, directory, project, services, *, check_refusals):
+    layout = "remote event-enabled" if "event-delivery" in services else "guided local"
     root = binary.parent
     compose = directory / "compose.yaml"
     original_compose = compose.read_bytes()
@@ -383,7 +452,8 @@ def exercise_upgrade(login, fixture, binary, directory, project, services, *, ch
     before = project_snapshot(login, directory, project)
     require(set(before.files) == {"compose.yaml"}, "begin with only the wizard's Compose file")
 
-    approval = review_upgrade(login, binary, directory, project, fixture.image, fixture.upgrade_image, services)
+    approval = review_upgrade(login, binary, directory, project, fixture.image, fixture.upgrade_image, services,
+                              stage=f"review the initial {layout} upgrade")
     require(project_snapshot(login, directory, project) == before, "plan without changes or downtime")
     if check_refusals:
         with terminal(login, binary, "upgrade", "--directory", directory) as session:
@@ -394,13 +464,16 @@ def exercise_upgrade(login, fixture, binary, directory, project, services, *, ch
         require(project_snapshot(login, directory, project) == before,
                 "leave the installed services untouched when accepting the No default")
         refuse_runtime_drift(login, binary, directory, project, approval)
-        approval = review_upgrade(login, binary, directory, project, fixture.image, fixture.upgrade_image, services)
+        approval = review_upgrade(login, binary, directory, project, fixture.image, fixture.upgrade_image, services,
+                                  stage="review the guided upgrade after restoring the MCP restart policy")
         refuse_changed_installation(login, binary, directory, project, approval, original_compose,
                                     fixture.image, fixture.upgrade_image)
-        approval = review_upgrade(login, binary, directory, project, fixture.image, fixture.upgrade_image, services)
+        refuse_recreated_mcp(login, binary, directory, project)
+        approval = review_upgrade(login, binary, directory, project, fixture.image, fixture.upgrade_image, services,
+                                  stage="review the guided upgrade after recreating MCP from the original recipe")
 
     receipts = upgrade_command(login, binary, directory, "apply", "--approve", approval,
-                               expected="verified", stage="verify the reviewed target upgrade", timeout=150)
+                               expected="verified", stage=f"apply the reviewed {layout} upgrade", timeout=150)
     receipt = receipts[-1]
     require(receipt.get("image") == fixture.upgrade_image, "report the verified target image")
     check_backup(root, receipt, original_compose, roles, enrollment)
@@ -414,5 +487,6 @@ def exercise_upgrade(login, fixture, binary, directory, project, services, *, ch
     after = project_snapshot(login, directory, project)
     require(after.volumes == before.volumes and set(after.files) == {"compose.yaml"},
             "keep volume identities and leave only Compose in the install directory")
-    upgrade_command(login, binary, directory, "plan", expected="current", stage="plan with the target installed")
+    upgrade_command(login, binary, directory, "plan", expected="current",
+                    stage=f"plan with the {layout} target already installed")
     require(project_snapshot(login, directory, project) == after, "read the current plan without downtime or changes")
