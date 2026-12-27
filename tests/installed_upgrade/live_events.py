@@ -457,7 +457,7 @@ def register_pair(client, worker, listener, first, second, *, order, private):
     for connection in (first, second):
         peers.wait_for_selection(connection.account, offline=False, after=checkpoint)
     check_both()
-    expect_no_delivery(listener, 0, f"{order}: quiet poll with both registrations")
+    expect_no_delivery(listener, POLL_WINDOW, f"{order}: quiet poll with both registrations")
     return first_receipt, second_receipt
 
 
@@ -495,7 +495,7 @@ def check_pair_arrivals(client, listener, first, second, *, order, private, firs
     checkpoint = peers.selection_checkpoint()
     for connection, _, _ in (first, second):
         peers.wait_for_selection(connection.account, offline=False, after=checkpoint)
-    expect_no_delivery(listener, 0, f"{order}: one acknowledged arrival per mailbox")
+    expect_no_delivery(listener, POLL_WINDOW, f"{order}: one acknowledged arrival per mailbox")
     require(not any(peers.seen.values()), f"{order}: monitoring changed a mailbox read flag")
     return notices
 
