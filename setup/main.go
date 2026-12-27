@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// ponsonby-setup guides the operator through a first installation. The same
-// versioned host checks and private wizard run for both people and agents.
+// ponsonby-setup installs or upgrades Ponsonby on the local Docker host.
 package main
 
 import (
@@ -12,7 +11,7 @@ import (
 	"golang.org/x/term"
 )
 
-const usage = `Ponsonby setup · Install on a new Docker host
+const usage = `Ponsonby setup · Install or upgrade on a Docker host
 
   ponsonby-setup                 Guided setup in this terminal
   ponsonby-setup --plain         Use simple prompts
@@ -20,11 +19,16 @@ const usage = `Ponsonby setup · Install on a new Docker host
   ponsonby-setup inspect         Show detected settings as JSON
   ponsonby-setup plan --config FILE
   ponsonby-setup apply --config FILE --approve HASH --code-file PATH
+  ponsonby-setup upgrade [--directory ABS] [--plain]
+  ponsonby-setup upgrade plan --directory ABS
+  ponsonby-setup upgrade apply --directory ABS --approve HASH
 
 Use - for a JSON configuration on stdin. Inspect and plan make no changes
 to Docker. Review the plan before using its approval hash. Choose a new
 file inside a private directory for the one-time browser code. Keep the
 installer running while the operator completes setup on their computer.
+Guided upgrades default to $HOME/ponsonby. Review the upgrade plan before
+using its approval hash. Upgrade plans make no changes to Docker.
 `
 
 func main() {
@@ -41,8 +45,9 @@ func main() {
 		fmt.Print(usage)
 		return
 	}
-	machine := len(os.Args) > 1 && os.Args[1] != "--plain"
-	if err := run(os.Args[1:], machine); err != nil {
+	args := os.Args[1:]
+	machine := usesJSON(args)
+	if err := run(args, machine); err != nil {
 		if !errors.Is(err, reportedFailure) {
 			if machine {
 				_ = json.NewEncoder(os.Stdout).Encode(map[string]string{"status": "error", "message": err.Error()})
@@ -54,13 +59,30 @@ func main() {
 	}
 }
 
+func usesJSON(args []string) bool {
+	if len(args) == 0 || args[0] == "--plain" {
+		return false
+	}
+	if args[0] == "upgrade" {
+		return len(args) > 1 && (args[1] == "plan" || args[1] == "apply")
+	}
+	return true
+}
+
+func privateTerminal() bool {
+	return term.IsTerminal(0) && term.IsTerminal(1) && term.IsTerminal(2)
+}
+
 func run(args []string, machine bool) error {
-	if !machine && (len(args) > 1 || !term.IsTerminal(0) || !term.IsTerminal(1) || !term.IsTerminal(2)) {
+	if len(args) > 0 && args[0] == "upgrade" {
+		return runUpgrade(args[1:], machine)
+	}
+	if !machine && (len(args) > 1 || !privateTerminal()) {
 		return errors.New("Use a private terminal for guided setup, or run ponsonby-setup inspect for agent instructions.")
 	}
 	if machine {
 		if args[0] != "inspect" && args[0] != "plan" && args[0] != "apply" {
-			return errors.New("Choose inspect, plan or apply. See --help.")
+			return errors.New("Choose inspect, plan, apply or upgrade. See --help.")
 		}
 		for i := 1; i+1 < len(args); i += 2 {
 			if args[i] == "--config" && args[i+1] == "-" && term.IsTerminal(0) {
@@ -69,11 +91,31 @@ func run(args []string, machine bool) error {
 		}
 		return runHost(args, nil, nil)
 	}
+	plain := len(args) == 1 || os.Getenv("TERM") == "dumb"
+	if directory := defaultInstallDirectory(); hasComposeFile(directory) {
+		prompt := newSetupPrompt(plain)
+		prompt.heading("Ponsonby setup")
+		prompt.row("Existing installation", directory)
+		choice, err := prompt.choose("Choose what to do", "", "cancel", []setupChoice{
+			{"Upgrade existing installation", "upgrade"},
+			{"Start a new installation", "install"},
+			{"Cancel", "cancel"},
+		})
+		if errors.Is(err, errSetupCanceled) || (err == nil && choice == "cancel") {
+			return errors.New("Setup canceled before any changes.")
+		}
+		if err != nil {
+			return err
+		}
+		if choice == "upgrade" {
+			return guidedUpgrade(directory, prompt)
+		}
+	}
 	var inventory Inventory
 	if err := runHost([]string{"inspect"}, nil, &inventory); err != nil {
 		return err
 	}
-	plan, err := guided(inventory, len(args) == 1 || os.Getenv("TERM") == "dumb", makePlan)
+	plan, err := guided(inventory, plain, makePlan)
 	if err != nil {
 		return err
 	}

@@ -10,6 +10,7 @@ import pwd
 import re
 import select
 import shlex
+import signal
 import struct
 import subprocess
 import termios
@@ -53,6 +54,69 @@ def running(argv, **streams):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=5)
+
+
+def stop_recorded_command(pid_path, arguments, grace):
+    if not pid_path.exists():
+        return
+    pid = int(pid_path.read_text())
+    require(pid > 1, "check recorded command process identity")
+    try:
+        handle = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return
+    try:
+        process = Path("/proc") / str(pid)
+        expected = b"".join(os.fsencode(value) + b"\0" for value in arguments)
+        if (process.stat().st_uid == os.getuid()
+                and os.readlink(process / "exe") == str(arguments[0])
+                and (process / "cmdline").read_bytes() == expected):
+            signal.pidfd_send_signal(handle, signal.SIGTERM)
+            if not select.select([handle], [], [], grace)[0]:
+                signal.pidfd_send_signal(handle, signal.SIGKILL)
+                require(select.select([handle], [], [], 5)[0], "stop the abandoned SSH command")
+    except (FileNotFoundError, ProcessLookupError):
+        pass
+    finally:
+        os.close(handle)
+
+
+@contextmanager
+def idle_installation(directory, *, timeout=45):
+    try:
+        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        yield
+        return
+    try:
+        deadline = monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                require(monotonic() < deadline, "wait for the installation transaction before cleanup")
+                sleep(0.2)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def recorded_command(login, pid_path, *arguments, stderr=subprocess.DEVNULL, transaction_directory=None):
+    # Closing an SSH client can leave its non-PTY installer command running.
+    launch = 'printf "%s\\n" "$$" > "$1"; shift; exec "$@"'
+    command = login.command("/bin/sh", "-eu", "-c", launch, "rehearsal-command", pid_path, *arguments)
+    with running(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr) as process:
+        try:
+            yield process
+        finally:
+            stop_recorded_command(pid_path, arguments, grace=45 if transaction_directory is not None else 8)
+            if transaction_directory is not None:
+                # The remote launcher may have exited before the transaction releases its lock.
+                with idle_installation(transaction_directory):
+                    pass
+            pid_path.unlink(missing_ok=True)
 
 
 @dataclass(frozen=True)
@@ -146,12 +210,12 @@ def operator(root, network, edge, ca):
 
 
 @contextmanager
-def terminal(operator, binary):
+def terminal(operator, binary, *arguments):
     master, slave = os.openpty()
     try:
         size = struct.pack("HHHH", 28, 100, 0, 0)
         fcntl.ioctl(slave, termios.TIOCSWINSZ, size)
-        with running(operator.command(binary, "--plain", tty=True),
+        with running(operator.command(binary, *arguments, "--plain", tty=True),
                      stdin=slave, stdout=slave, stderr=slave) as process:
             os.close(slave)
             slave = None
@@ -216,12 +280,12 @@ class Terminal:
     def answer(self, text):
         os.write(self.fd, text.encode() + b"\r")
 
-    def finish(self):
-        stage = "guided installer exits successfully"
+    def finish(self, *, successful=True):
+        stage = "guided installer exits with the expected status"
         deadline = monotonic() + 15
         while self.read(deadline, stage):
             require(monotonic() < deadline, stage)
-        require(self.process.wait(timeout=5) == 0, stage)
+        require((self.process.wait(timeout=5) == 0) == successful, stage)
 
 
 @contextmanager

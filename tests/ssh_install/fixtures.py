@@ -25,6 +25,7 @@ EDGE_IP = "192.0.0.10"
 DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
 TRUST_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
 TRUST_BUNDLE_LIMIT = 1024 * 1024
+STAGE_BINARY = "/opt/ponsonby/ponsonby-stage"
 TRUST_PROBE = rf"""
 [ "$(id -u)" = 62070 ] && [ "$(id -g)" = 62070 ] || exit 10
 [ "$(readlink -f -- "$1")" = "$1" ] && [ -f "$1" ] || exit 11
@@ -63,6 +64,8 @@ MAIL_PEERS = (
 @dataclass(frozen=True)
 class Fixture:
     image: str
+    upgrade_image: str
+    failure_image: str
     pid: int
     edge: str
     ca: Path
@@ -192,6 +195,47 @@ def _install_fixture_ca(directory, ca, image, name, label, tag):
     if verified != "trust-file-verified":
         raise RuntimeError("fixture in-image trust verification receipt missing")
     return derived
+
+
+def _upgrade_image(image, name, label, tag):
+    _docker(
+        "upgrade fixture container creation", "create", "--pull=never",
+        "--network=none", "--name", name, "--label", label, image,
+    )
+    target = _docker(
+        "upgrade fixture image creation", "commit", "--pause=false",
+        "--change", "LABEL io.void-deck.ponsonby.ssh-upgrade-fixture=true", name, tag,
+    )
+    if not IMAGE_ID.fullmatch(target) or target == image:
+        raise RuntimeError("upgrade fixture requires a distinct local image ID")
+    return target
+
+
+def _failure_image(directory, image, name, label, tag):
+    _docker(
+        "failing upgrade fixture container creation", "create", "--pull=never",
+        "--network=none", "--name", name, "--label", label, image,
+    )
+    preserved = directory / "ponsonby-stage-preserved"
+    wrapper = directory / "ponsonby-stage-wrapper"
+    _docker("read exact fixture stage binary", "cp", "-L", f"{name}:{STAGE_BINARY}", preserved)
+    preserved.chmod(0o555)
+    _docker("retain normal fixture stage behavior", "cp", preserved, f"{name}:{STAGE_BINARY}-preserved")
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        'if [ "$#" -eq 3 ] && [ "$1" = owner-installed ] && [ "$2" = /var/lib/ponsonby ] '
+        '&& [ "$3" = verify-upgrade ]; then\n'
+        "    exit 72\n"
+        "fi\n"
+        f'exec {STAGE_BINARY}-preserved "$@"\n',
+        encoding="ascii",
+    )
+    wrapper.chmod(0o555)
+    _docker("install the controlled offline verification refusal", "cp", wrapper, f"{name}:{STAGE_BINARY}")
+    target = _docker("failing upgrade fixture image creation", "commit", "--pause=false", name, tag)
+    if not IMAGE_ID.fullmatch(target) or target == image:
+        raise RuntimeError("failing upgrade fixture requires a distinct local image ID")
+    return target
 
 
 def _remove_containers(label):
@@ -377,6 +421,8 @@ def environment(root: Path, image: str, traefik: str, peer_image: str):
     prefix = f"ponsonby-ssh-{identifier}"
     label = f"io.void-deck.ponsonby.ssh-fixture={identifier}"
     tag = f"ponsonby-ssh-fixture:{identifier}"
+    upgrade_tag = f"ponsonby-ssh-fixture:{identifier}-upgrade"
+    failure_tag = f"ponsonby-ssh-fixture:{identifier}-failure"
     proxy_network = f"{prefix}-proxy"
     mail_network = f"{prefix}-mail"
     event_network = f"{prefix}-event"
@@ -389,6 +435,8 @@ def environment(root: Path, image: str, traefik: str, peer_image: str):
         with ExitStack() as firewall, ExitStack() as docker:
             docker.callback(_remove_networks, label)
             docker.callback(_remove_image, label, tag)
+            docker.callback(_remove_image, label, upgrade_tag)
+            docker.callback(_remove_image, label, failure_tag)
             docker.callback(_remove_containers, label)
             _docker(
                 "fixture ingress bridge creation", "network", "create", "--driver", "bridge",
@@ -407,6 +455,8 @@ def environment(root: Path, image: str, traefik: str, peer_image: str):
             )
             _isolate_event_bridge(firewall, event_bridge, label)
             fixture_image = _install_fixture_ca(directory, ca, image, f"{prefix}-trust", label, tag)
+            target_image = _upgrade_image(fixture_image, f"{prefix}-upgrade", label, upgrade_tag)
+            failure_image = _failure_image(directory, fixture_image, f"{prefix}-failure", label, failure_tag)
             _start_traefik(directory / "edge", traefik, f"{prefix}-traefik", label, proxy_network, user)
             # Keep the network namespace alive without mounting any files or sockets.
             holder = f"{prefix}-holder"
@@ -427,7 +477,8 @@ def environment(root: Path, image: str, traefik: str, peer_image: str):
                 bridge_preflight_passed = True
                 require_mail_handshakes(observations, expected=2)
                 yield Fixture(
-                    fixture_image, pid, EDGE_IP, ca, proxy_network, mail_network, event_network, observations,
+                    fixture_image, target_image, failure_image, pid, EDGE_IP, ca,
+                    proxy_network, mail_network, event_network, observations,
                 )
                 require_mail_handshakes(observations, expected=4)
             except BaseException:

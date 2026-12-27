@@ -1,4 +1,4 @@
-"""Rehearse the packaged Linux first installation over SSH with private peers."""
+"""Rehearse packaged Linux installation and upgrade over SSH with private peers."""
 
 import argparse
 from contextlib import contextmanager
@@ -19,9 +19,10 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from enrollment import enroll_chrome, enroll_http, wait_for_setup
 from ssh_session import (
-    OUTPUT_LIMIT, SETUP_URL, SSH_ALIAS, RehearsalError, forward,
-    operator, require, run, running, terminal,
+    OUTPUT_LIMIT, SETUP_URL, SSH_ALIAS, RehearsalError, forward, idle_installation,
+    operator, recorded_command, require, run, terminal,
 )
+from upgrade import exercise_offline_failure, exercise_upgrade
 
 SERVICES = {"ponsonby", "mail-link", "mcp", "sign-in"}
 MCP = "mcp.example.org"
@@ -29,7 +30,7 @@ ISSUER = "login.example.org"
 IMAGE_ID = re.compile(r"sha256:[a-f0-9]{64}")
 PROJECT = re.compile(r"[a-z0-9][a-z0-9_-]*")
 CODE = r"[A-Za-z0-9_-]{32}"
-CLIENT_TIMEOUT = 600
+CLIENT_TIMEOUT = 900
 CLEANUP_TIMEOUT = 150
 
 
@@ -91,9 +92,12 @@ def admitted_projects(root):
         yield
     finally:
         cleaned = True
-        for project, _ in projects:
+        for project, directory in projects:
             try:
-                remove_project(project)
+                # The client supervisor has reaped its namespace. Refuse to remove
+                # project objects while the corresponding installation is still locked.
+                with idle_installation(directory):
+                    remove_project(project)
             except RehearsalError:
                 cleaned = False
         require(cleaned, "clear both rehearsal projects before releasing fixture networks")
@@ -119,11 +123,12 @@ def check_installation(login, directory, project, image, with_events):
     require(services == expected, "check installed service names")
     compose = directory / "compose.yaml"
     require(compose.is_file(), "find Compose file in the reviewed install directory")
-    run(login.command("docker", "compose", "--project-directory", directory, "-f", compose,
-                      "--project-name", project, "run", "--rm", "--no-deps",
-                      "owner", "doctor-local"), "run owner doctor-local over SSH", timeout=45)
+    doctor = run(login.command("docker", "compose", "--project-directory", directory, "-f", compose,
+                              "--project-name", project, "run", "--rm", "--no-deps",
+                              "owner", "doctor-local"), "run owner doctor-local over SSH", timeout=45)
     run(login.command("python3", "-I", "-B", Path(__file__), "--verify-public"),
         "verify live Traefik HTTPS challenge and OAuth discovery", timeout=30)
+    return json.loads(doctor)
 
 
 def verify_public():
@@ -235,7 +240,7 @@ def exercise_guided(login, fixture, binary, root):
                            "guided installation reports verified public addresses", 30)
             session.finish()
         assert_closed_listener(login)
-        check_installation(login, directory, project, fixture.image, with_events=False)
+        return check_installation(login, directory, project, fixture.image, with_events=False)
 
 
 def read_waiting(process):
@@ -255,44 +260,11 @@ def read_waiting(process):
     raise RehearsalError(stage)
 
 
-def stop_recorded_apply(pid_path, arguments):
-    if not pid_path.exists():
-        return
-    pid = int(pid_path.read_text())
-    require(pid > 1, "check recorded apply process identity")
-    try:
-        handle = os.pidfd_open(pid)
-    except ProcessLookupError:
-        return
-    try:
-        process = Path("/proc") / str(pid)
-        expected = b"".join(os.fsencode(value) + b"\0" for value in arguments)
-        if (process.stat().st_uid == os.getuid()
-                and os.readlink(process / "exe") == str(arguments[0])
-                and (process / "cmdline").read_bytes() == expected):
-            signal.pidfd_send_signal(handle, signal.SIGTERM)
-            if not select.select([handle], [], [], 8)[0]:
-                signal.pidfd_send_signal(handle, signal.SIGKILL)
-                require(select.select([handle], [], [], 5)[0], "stop the abandoned apply process")
-    except (FileNotFoundError, ProcessLookupError):
-        pass
-    finally:
-        os.close(handle)
-
-
-@contextmanager
 def machine_apply(login, binary, settings, approved, code_path):
-    # An exited SSH client does not imply its non-PTY remote command exited.
-    pid_path = code_path.with_name("apply.pid")
-    arguments = [binary, "apply", "--config", settings, "--approve", approved, "--code-file", code_path]
-    launch = 'printf "%s\\n" "$$" > "$1"; shift; exec "$@"'
-    command = login.command("/bin/sh", "-eu", "-c", launch, "rehearsal-apply", pid_path, *arguments)
-    with running(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                 stderr=subprocess.DEVNULL) as process:
-        try:
-            yield process
-        finally:
-            stop_recorded_apply(pid_path, arguments)
+    return recorded_command(
+        login, code_path.with_name("apply.pid"), binary, "apply",
+        "--config", settings, "--approve", approved, "--code-file", code_path,
+    )
 
 
 def exercise_remote(login, fixture, binary, root):
@@ -352,7 +324,19 @@ def exercise_remote(login, fixture, binary, root):
         require(outcomes == ["installed", "verified"], "report installation then public verification")
     require(not code_path.exists(), "remove the operator code on exit")
     assert_closed_listener(login)
-    check_installation(login, directory, project, fixture.image, with_events=True)
+    return check_installation(login, directory, project, fixture.image, with_events=True)
+
+
+def upgrade_installed(login, fixture, binary, installation, original_doctor, *, with_events, failure_binary=None):
+    project, directory = installation
+    services = SERVICES | ({"event-delivery"} if with_events else set())
+    if failure_binary is not None:
+        exercise_offline_failure(login, fixture, failure_binary, directory, project, services)
+        recovered_doctor = check_installation(login, directory, project, fixture.image, with_events=with_events)
+        require(recovered_doctor == original_doctor, "retain the owner findings and grants after offline refusal")
+    exercise_upgrade(login, fixture, binary, directory, project, services, check_refusals=not with_events)
+    doctor = check_installation(login, directory, project, fixture.upgrade_image, with_events=with_events)
+    require(doctor == original_doctor, "retain the owner doctor findings and installed grant settings")
 
 
 def isolated():
@@ -364,18 +348,27 @@ def isolated():
     inputs = json.load(sys.stdin)
     root = Path(inputs.pop("root"))
     binary = Path(inputs.pop("binary"))
+    upgrade_binary = Path(inputs.pop("upgrade_binary"))
+    failure_binary = Path(inputs.pop("failure_binary"))
     fixture = SimpleNamespace(**inputs)
-    require(root.parent == Path("/tmp") and root.is_dir() and binary.parent == root
+    images = {fixture.image, fixture.upgrade_image, fixture.failure_image}
+    require(root.parent == Path("/tmp") and root.is_dir()
+            and binary.parent == upgrade_binary.parent == failure_binary.parent == root
             and stat.S_IMODE(root.stat().st_mode) == 0o700
-            and IMAGE_ID.fullmatch(fixture.image), "use a private fixture directory and immutable image")
+            and len(images) == 3 and all(IMAGE_ID.fullmatch(image) for image in images),
+            "use a private fixture directory and distinct immutable images")
+    guided, remote = rehearsal_projects(root)
     with operator(root, root / "ssh-holder-net", fixture.edge, Path(fixture.ca)) as login:
-        exercise_guided(login, fixture, binary, root)
+        doctor = exercise_guided(login, fixture, binary, root)
         require_mail_handshakes(Path(fixture.observations), expected=3)
+        upgrade_installed(login, fixture, upgrade_binary, guided, doctor, with_events=False,
+                          failure_binary=failure_binary)
         # The two cases use the same public names. Remove the first router before installing the second.
-        remove_project(rehearsal_projects(root)[0][0])
-        print("Guided local installation passed over SSH with headless Chrome.", flush=True)
-        exercise_remote(login, fixture, binary, root)
-        print("Planned remote installation passed over SSH with event delivery enabled.", flush=True)
+        remove_project(guided[0])
+        print("Guided local installation and upgrade passed over SSH with headless Chrome.", flush=True)
+        doctor = exercise_remote(login, fixture, binary, root)
+        upgrade_installed(login, fixture, upgrade_binary, remote, doctor, with_events=True)
+        print("Planned remote installation and upgrade passed over SSH with event delivery enabled.", flush=True)
 
 
 def supervise_client():
@@ -445,13 +438,19 @@ def main():
     with TemporaryDirectory(prefix="ponsonby-ssh-", dir="/tmp") as folder:
         root = Path(folder)
         with environment(root, args.image, args.traefik, args.peer_image) as fixture:
-            binary = root / "ponsonby-setup"
-            run([sys.executable, "-I", "-B", "Scripts/build-setup", "--image", fixture.image,
-                 "--output", str(binary)], "package installer from candidate image", timeout=300)
-            input_values = {name: getattr(fixture, name) for name in
-                            ("image", "edge", "proxy_network", "mail_network", "event_network")}
-            input_values.update(root=str(root), binary=str(binary), ca=str(fixture.ca),
-                                observations=str(fixture.observations))
+            input_values = {name: getattr(fixture, name) for name in (
+                "image", "upgrade_image", "failure_image", "edge", "proxy_network", "mail_network", "event_network",
+            )}
+            for field, filename, image, stage in (
+                ("binary", "ponsonby-setup", fixture.image, "package the installer from the candidate image"),
+                ("upgrade_binary", "ponsonby-setup-upgrade", fixture.upgrade_image, "package the verified target image"),
+                ("failure_binary", "ponsonby-setup-failure", fixture.failure_image, "package the offline refusal image"),
+            ):
+                binary = root / filename
+                run([sys.executable, "-I", "-B", "Scripts/build-setup", "--image", image,
+                     "--output", str(binary)], stage, timeout=300)
+                input_values[field] = str(binary)
+            input_values.update(root=str(root), ca=str(fixture.ca), observations=str(fixture.observations))
             clean_env = [
                 f"PATH={os.environ['PATH']}", f"HOME={root}", "TERM=xterm",
                 *[f"{key}={os.environ[key]}" for key in
@@ -472,7 +471,7 @@ def main():
                 "env", "-i", *clean_env, sys.executable, "-I", "-B", str(Path(__file__)), "--supervise-client",
             ]
             with admitted_projects(root):
-                require(run_isolated_client(command, input_values) == 0, "complete both isolated SSH installations")
+                require(run_isolated_client(command, input_values) == 0, "complete both isolated SSH installations and upgrades")
 
 
 def interrupted(_signal, _frame):

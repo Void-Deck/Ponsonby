@@ -1,4 +1,4 @@
-"""Black-box tests for ponsonby-setup using disposable Docker observations."""
+"""Exercise ponsonby-setup with disposable Docker and local filesystem fixtures."""
 
 import argparse
 from contextlib import contextmanager
@@ -7,6 +7,7 @@ import fcntl
 from html.parser import HTMLParser
 import http.client
 from http.cookies import SimpleCookie
+from importlib import import_module
 import json
 import os
 from pathlib import Path
@@ -23,7 +24,9 @@ import sys
 import tempfile
 import termios
 import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 
 
@@ -379,11 +382,24 @@ class SetupCLI(unittest.TestCase):
     def test_help_and_noninteractive_default(self):
         help_result = self.command("--help")
         self.assertEqual(help_result.returncode, 0)
-        for command in (b"inspect", b"plan", b"apply"):
+        for command in (b"inspect", b"plan", b"apply", b"upgrade"):
             self.assertIn(command, help_result.stdout + help_result.stderr)
         default_result = self.command()
         self.assertNotEqual(default_result.returncode, 0)
         self.assertTrue((default_result.stdout + default_result.stderr).strip())
+
+    def test_upgrade_refuses_invalid_requests_without_creating_an_installation(self):
+        for arguments in (
+            ("plan", "--directory", "relative-installation"),
+            ("plan", "--directory", str(self.installation)),
+            ("apply", "--directory", str(self.installation), "--approve", "invalid-approval"),
+        ):
+            with self.subTest(arguments=arguments):
+                result = self.command("upgrade", *arguments)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(json.loads(result.stdout.splitlines()[-1]).get("status"), "error")
+                self.assertFalse(self.installation.exists())
+                self.assertFalse((self.root / "relative-installation").exists())
 
     def test_inspect_suggests_only_unambiguous_local_settings(self):
         result = self.command("inspect")
@@ -812,6 +828,263 @@ class SetupCLI(unittest.TestCase):
 
     def docker_log(self):
         return (self.root / "docker.calls").read_bytes()
+
+
+class UpgradeSafetyTests(unittest.TestCase):
+    def setUp(self):
+        checkout = Path(__file__).resolve().parents[1]
+        module_paths = [str(checkout / "setup" / "bundle"), str(checkout / "deploy")]
+        with patch.object(sys, "path", module_paths + sys.path):
+            self.installed = import_module("installed")
+            self.upgrade = import_module("upgrade")
+            self.setup_error = import_module("first_install.stack").SetupError
+
+    def shutdown_inspector(self, container_ids, rows):
+        inspected = []
+        state_by_id = dict(zip(container_ids, rows, strict=True))
+
+        def inspect(*args, error, timeout=None):
+            self.assertEqual(args[:3], ("container", "inspect", "--format"))
+            template = args[3]
+            for field in (".State.Status", ".State.ExitCode", ".State.OOMKilled"):
+                self.assertIn(field, template)
+            requested_ids = args[4:]
+            if requested_ids[:1] == ("--",):
+                requested_ids = requested_ids[1:]
+            self.assertTrue(requested_ids)
+            for container_id in requested_ids:
+                self.assertIn(container_id, state_by_id)
+            inspected.extend(requested_ids)
+            return b"".join(state_by_id[container_id] for container_id in requested_ids)
+
+        return inspect, inspected
+
+    def test_every_reviewed_service_has_a_clean_exit(self):
+        for service_count in (4, 5):
+            with self.subTest(service_count=service_count):
+                container_ids = [f"{index:012x}" + "a" * 52 for index in range(1, service_count + 1)]
+                inspect, inspected = self.shutdown_inspector(
+                    container_ids, [b"exited 0 false\n"] * service_count,
+                )
+                with patch.object(self.installed, "_docker", side_effect=inspect):
+                    self.assertIsNone(self.installed.verify_service_shutdown(container_ids))
+                self.assertCountEqual(set(inspected), container_ids)
+
+    def test_refuses_shutdown_without_positive_state_for_every_service(self):
+        container_ids = [f"{index:012x}" + "a" * 52 for index in range(1, 6)]
+        clean_exit = b"exited 0 false\n"
+        for condition, last_row in (
+            ("service still running", b"running 0 false\n"),
+            ("forced exit", b"exited 137 false\n"),
+            ("failed drain", b"exited 1 false\n"),
+            ("OOM despite exit zero", b"exited 0 true\n"),
+            ("missing row", b""),
+            ("extra row", clean_exit + clean_exit),
+            ("truncated row", b"exited 0\n"),
+            ("invalid exit code", b"exited PRIVATE-EXIT-STATE false\n"),
+            ("invalid OOM state", b"exited 0 PRIVATE-OOM-STATE\n"),
+        ):
+            with self.subTest(condition=condition):
+                inspect, _ = self.shutdown_inspector(container_ids, [clean_exit] * 4 + [last_row])
+                with (
+                    patch.object(self.installed, "_docker", side_effect=inspect),
+                    self.assertRaises(self.setup_error) as failure,
+                ):
+                    self.installed.verify_service_shutdown(container_ids)
+
+                message = str(failure.exception)
+                for container_id in container_ids:
+                    self.assertNotIn(container_id[:12], message)
+                for row in last_row.decode().splitlines():
+                    self.assertNotIn(row, message)
+                self.assertNotIn("PRIVATE-", message)
+
+    def test_upgrade_preserves_state_when_shutdown_or_discovery_fails(self):
+        services = ("mcp", "sign-in", "event-delivery", "ponsonby", "mail-link")
+        connection_services = {"mcp", "sign-in", "event-delivery"}
+        resources = {"engine": "fixture-engine", "networks": {}, "volumes": {}}
+        current_observed = {
+            **resources,
+            "containers": {role: f"{index:064x}" for index, role in enumerate(services, start=1)},
+        }
+        target_observed = {
+            **resources,
+            "containers": {role: f"{index:064x}" for index, role in enumerate(services, start=6)},
+        }
+        current_compose = b"name: wizard-stack\nservices: {mcp: {image: original}}\n"
+        target_compose = b"name: wizard-stack\nservices: {mcp: {image: candidate}}\n"
+        target_state = b"fixture state written by the active target\n"
+        for scenario, stage, recovery in (
+            ("forced shutdown", "stop", "checkOriginal"),
+            ("discovery failure with isolation", "discovery", "isolated"),
+            ("discovery and isolation failure", "discovery", "isolateNow"),
+        ):
+            with (
+                self.subTest(scenario=scenario),
+                tempfile.TemporaryDirectory(prefix="ponsonby-upgrade-discovery-") as folder,
+                tempfile.TemporaryDirectory(prefix="ponsonby-upgrade-volume-") as volume,
+            ):
+                parent = Path(folder).resolve()
+                directory = parent / "installation"
+                directory.mkdir(mode=0o700)
+                compose = directory / "compose.yaml"
+                compose.write_bytes(current_compose)
+                compose.chmod(0o600)
+                state_marker = Path(volume) / "target-state"
+                host = {
+                    "directory": directory, "project": "wizard-stack",
+                    "mcp": "mcp.example.invalid", "issuer": "login.example.invalid",
+                }
+                current_host = SimpleNamespace(**host, image="fixture@sha256:" + "a" * 64)
+                target_host = SimpleNamespace(**host, image="fixture@sha256:" + "b" * 64)
+                events = []
+
+                def start_target(*args, **kwargs):
+                    self.assertEqual(args[0], "up")
+                    self.assertIn("current discovery passed", events)
+                    self.assertEqual(compose.read_bytes(), target_compose)
+                    state_marker.write_bytes(target_state)
+                    events.append("target started")
+
+                def route(host):
+                    if host == current_host:
+                        events.append("current discovery passed")
+                        return True
+                    self.assertEqual(host, target_host)
+                    self.assertIn("target started", events)
+                    events.append("target discovery failed")
+                    return False
+
+                def isolate(allowed):
+                    self.assertEqual(allowed, connection_services)
+                    self.assertEqual(compose.read_bytes(), target_compose)
+                    self.assertEqual(state_marker.read_bytes(), target_state)
+                    self.assertIn("target discovery failed", events)
+                    events.append("target isolation attempted")
+                    if recovery == "isolateNow":
+                        raise self.setup_error("Fixture could not isolate the active target")
+
+                def check_stopped(observed):
+                    self.assertEqual(observed, current_observed)
+                    current.stop_reviewed.assert_called_with(current_observed)
+                    if stage == "stop":
+                        raise self.setup_error("Fixture service exited with status 137")
+
+                backup = Mock()
+                current = SimpleNamespace(
+                    host=current_host, _compose_bytes=current_compose,
+                    observe=Mock(return_value=current_observed),
+                    owner_checks=Mock(return_value={"owner": "fixture"}), check_image=Mock(),
+                    stop_reviewed=Mock(), check_stopped=Mock(side_effect=check_stopped),
+                    restart_reviewed=Mock(),
+                )
+                target = SimpleNamespace(
+                    host=target_host, _compose_bytes=target_compose,
+                    observe=Mock(return_value=target_observed),
+                    owner_checks=Mock(return_value={"owner": "fixture"}), check_image=Mock(),
+                    _prepare_image=Mock(), _installed_compose=start_target,
+                    _stop_connections=isolate,
+                )
+                handled_signals = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+                handlers = {kind: signal.getsignal(kind) for kind in handled_signals}
+                directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    with (
+                        patch.object(self.upgrade, "save_backup", backup),
+                        self.assertRaises(self.upgrade.UpgradeFailure) as failure,
+                    ):
+                        self.upgrade.perform(
+                            directory_fd, current, target, current_observed, Mock(), route,
+                        )
+                finally:
+                    os.close(directory_fd)
+                    for kind, handler in handlers.items():
+                        signal.signal(kind, handler)
+
+                outcome = failure.exception.outcome
+                self.assertEqual(outcome["stage"], stage)
+                self.assertEqual(outcome["recovery"], recovery)
+                current.restart_reviewed.assert_not_called()
+                current.stop_reviewed.assert_called_once_with(current_observed)
+                current.check_stopped.assert_any_call(current_observed)
+                if stage == "stop":
+                    backup.assert_not_called()
+                    self.assertNotIn("target started", events)
+                    self.assertEqual(compose.read_bytes(), current_compose)
+                    self.assertFalse(state_marker.exists())
+                    backup_path = outcome.get("backup")
+                else:
+                    self.assertIn("target isolation attempted", events)
+                    self.assertEqual(compose.read_bytes(), target_compose)
+                    self.assertEqual(state_marker.read_bytes(), target_state)
+                    backup.assert_called_once()
+                    backed_up_stack, backup_path = backup.call_args.args
+                    self.assertIs(backed_up_stack, current)
+                siblings = set(parent.iterdir()) - {directory}
+                if backup_path is not None:
+                    backup_directory = Path(backup_path)
+                    self.assertEqual(backup_directory.parent, parent)
+                    self.assertNotEqual(backup_directory, directory)
+                    if backup_directory in siblings:
+                        self.assertTrue(backup_directory.is_dir())
+                        self.assertFalse(backup_directory.is_symlink())
+                        self.assertEqual(stat.S_IMODE(backup_directory.stat().st_mode) & 0o077, 0)
+                        self.assertEqual(list(backup_directory.iterdir()), [])
+                        siblings.remove(backup_directory)
+                self.assertEqual(siblings, set())
+
+
+class ComposeWriteTests(unittest.TestCase):
+    """Exercise the host module's atomic Compose replacement directly."""
+
+    def test_file_sync_failure_preserves_original_compose(self):
+        checkout = Path(__file__).resolve().parents[1]
+        module_paths = [str(checkout / "setup" / "bundle"), str(checkout / "deploy")]
+        original = b"name: wizard-stack\nservices: {}\n"
+        replacement = b"name: wizard-stack\nservices: {owner: {image: candidate}}\n"
+        sync_file = os.fsync
+        attempted_file_sync = False
+
+        with tempfile.TemporaryDirectory(prefix="ponsonby-compose-") as folder:
+            directory = Path(folder)
+            compose = directory / "compose.yaml"
+            compose.write_bytes(original)
+            compose.chmod(0o600)
+            original_stat = compose.stat()
+
+            def fail_staged_file_sync(descriptor):
+                nonlocal attempted_file_sync
+                staged = os.fstat(descriptor)
+                if not stat.S_ISREG(staged.st_mode):
+                    return sync_file(descriptor)
+                attempted_file_sync = True
+                self.assertNotEqual(staged.st_ino, original_stat.st_ino)
+                self.assertEqual(stat.S_IMODE(staged.st_mode) & 0o077, 0)
+                self.assertEqual(staged.st_size, len(replacement))
+                self.assertEqual(compose.stat().st_ino, original_stat.st_ino)
+                self.assertEqual(compose.read_bytes(), original)
+                raise OSError(errno.ENOSPC, "fixture file sync failure")
+
+            directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with (
+                    patch.object(sys, "path", module_paths + sys.path),
+                    patch.object(os, "fsync", side_effect=fail_staged_file_sync),
+                ):
+                    upgrade = import_module("upgrade")
+                    with self.assertRaises(OSError) as failure:
+                        upgrade.write_compose(directory_fd, replacement)
+            finally:
+                os.close(directory_fd)
+
+            self.assertTrue(attempted_file_sync)
+            self.assertEqual(failure.exception.errno, errno.ENOSPC)
+            self.assertEqual(list(directory.iterdir()), [compose])
+            self.assertEqual(compose.read_bytes(), original)
+            saved = compose.stat()
+            self.assertEqual(saved.st_ino, original_stat.st_ino)
+            self.assertEqual(saved.st_mode, original_stat.st_mode)
+            self.assertEqual(saved.st_mtime_ns, original_stat.st_mtime_ns)
 
 
 if __name__ == "__main__":

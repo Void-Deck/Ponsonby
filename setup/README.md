@@ -1,9 +1,9 @@
-# Install Ponsonby over SSH
+# Install or upgrade Ponsonby over SSH
 
-Use this guide for a **new Linux AMD64 installation**. The installer includes
+Use this guide on Linux AMD64. The installer includes
 the exact Docker image address, Compose templates and a private setup page.
 The server needs no browser, Go compiler or source checkout.
-Already running Ponsonby? Follow the [upgrade guide](../rust/packaging/README.md#development-images).
+Already running Ponsonby? See [Upgrade a wizard installation](#upgrade-a-wizard-installation).
 
 ## Prepare the host
 
@@ -72,8 +72,149 @@ run summary. Verify the binary against that separate copy before starting.
 ```sh
 EXPECTED_SHA256='paste the checksum from the run summary here'
 printf '%s  ponsonby-setup\n' "$EXPECTED_SHA256" | sha256sum --check - &&
-  chmod 700 ponsonby-setup && ./ponsonby-setup
+  chmod 700 ponsonby-setup
 ```
+
+## Upgrade a wizard installation
+
+Use the **new version's installer** on the same host and as the same operator.
+Verify the [release download](#download-a-release-over-ssh) or
+[development build](#download-the-development-build) in a separate private
+folder. Keep the previous image on the host. Choose a newer build deliberately.
+The installer targets the image in that download. It does not check version order.
+
+Run `./ponsonby-setup` and select **Upgrade existing installation** if the
+wizard installed the project in `$HOME/ponsonby`. For another location, run
+
+```sh
+./ponsonby-setup upgrade --directory "$HOME/my-ponsonby"
+```
+
+Append `--plain` for simple prompts. Review the folder, project, services,
+installed image, target and backup location. **No** cancels. Choose **Upgrade
+now** during a maintenance window. No browser, mailbox credentials or one-time
+code are needed. If the image already matches, setup leaves everything running.
+
+Use this only for a healthy installation with the original wizard layout and
+local named volumes. Keep the private installation directory unchanged with
+only its original `compose.yaml`. Upgrades need Docker Compose with `config --hash`
+to check that each service still matches the saved settings. Restoring an
+earlier file alone does not undo changes to running containers.
+
+For older deployments, overrides, custom restart policies or resource limits,
+or when Compose cannot confirm a match, use the
+[manual upgrade guide](../rust/packaging/README.md#upgrade-a-direct-rc3-installation).
+Use that guide if the installation path contains a comma. Compose also uses
+commas to separate file names, so setup cannot confirm which files it loaded.
+Do not remove an override to pass the check.
+
+### Upgrade with an agent
+
+Give the agent the verified build and absolute installation path. Follow the
+[download and checksum steps](#instructions-for-an-installation-agent) only.
+No terminal interaction is needed for these commands.
+
+```sh
+INSTALL="$HOME/ponsonby"
+./ponsonby-setup upgrade plan --directory "$INSTALL"
+```
+
+The read-only command prints one JSON object. On `current`, stop. On `ready`,
+show the operator `project`, `directory`, `services`, `currentImage`, `image`,
+`backupParent`, `downtime` and `warnings`. Obtain approval for those exact
+changes. Set `APPROVAL` to the returned `approval` value only for that plan.
+The value detects changes. It does not grant permission.
+
+```sh
+./ponsonby-setup upgrade apply --directory "$INSTALL" --approve "$APPROVAL"
+```
+
+Read one JSON object per line. A changed project or target requires a fresh
+plan. Do not retry automatically. Keep the path from `backedUp` private.
+Report success only on `verified` **and** exit zero. On `error`, missing output
+or a lost SSH connection, inspect the service state before taking further action.
+
+If a running service differs from the wizard, an error can identify the
+`service` and the failed `check`. It omits the service's settings.
+After downtime begins, an error includes the failed `stage`, the private
+`backup` path and a `recovery` result. A path alone does not prove the backup
+is complete.
+
+| Recovery result | Next step |
+| --- | --- |
+| `originalVerified` | The original services passed the checks. Resolve the reported issue before trying again. |
+| `checkOriginal` | Check the original Compose file and each service. A restart could not be confirmed. |
+| `isolated` | Verify public access and notifications are stopped. Review the backup before recovery. |
+| `isolateNow` | Immediately isolate public access and notifications. The installer could not confirm shutdown. |
+
+### During the upgrade
+
+Leave the files, Docker project and networks alone until the command exits.
+Setup verifies the target and existing public routes before downtime.
+It creates a private `ponsonby-backup-…` folder beside the installation and
+stops the services. Each service must exit successfully. If Docker forces
+a service to quit or reports an out-of-memory kill, setup stops before
+copying data or switching images. Inspect the original services before
+restarting them. An empty backup folder is unusable.
+
+Allow space for the previous Compose file and an uncompressed
+copy of all persistent volumes. Setup compares the archive with a second read
+of the stopped volumes. Temporary sockets are excluded.
+
+Both images must accept the stopped enrollment and agree on the inbox
+permissions and sign-in addresses. Setup changes only the image for each
+service, including the owner commands and optional event delivery. It checks
+service health, storage, the anonymous MCP challenge and both discovery
+documents. This does not sign in to Mailcow or verify delivery to an assistant.
+If the tool catalog changed, [reconnect each mailbox and check its alerts](../deploy/notifications.md#after-an-upgrade-adds-tools).
+
+### Recover a stopped installation
+
+Keep the previous image and verified backup together. The backup contains
+private keys and mailbox access. Protect it like the server. To check the
+stored files, run the following inside the backup directory. Both files must
+match the complete checksum list written by setup.
+
+```sh
+actual="$(sha256sum compose.yaml state.tar)" &&
+  printf '%s\n' "$actual" | cmp - SHA256SUMS
+```
+
+Stop on any error, including missing files. Never restore an incomplete
+backup. The archive paths start with the volume role, for
+example `sessions/` and `key/`. The original Compose file maps roles to volumes.
+
+**Keep the original volumes and draft history files.** Ponsonby ties each
+`outbox-ledger.sqlite` to its original file identity (inode). This includes
+draft history under `sessions/account-outboxes`. Replacing a file with a
+byte-for-byte copy can make its drafts inaccessible. The checksums verify
+the backup contents. They cannot recover lost file identities.
+
+If a check or a file write fails before setup replaces the Compose file,
+setup tries to restart the original containers only if the stopped project
+still matches. After replacement, setup tries to stop public access and
+event delivery on failure. Verify both are isolated. Setup never restores
+a snapshot over potentially newer approvals.
+
+If a step fails or SSH disconnects, confirm the upgrade has exited. In the
+installation folder, compare `docker compose ps --all` with
+`docker compose config --images` and the reviewed plan. If the running images
+and saved settings differ, keep access isolated and check which image last
+had write access. Review any intervening revocations, approvals and deliveries
+before [offline recovery](../rust/packaging/README.md#upgrade-a-direct-rc3-installation).
+With all services stopped, check that the original draft ledgers still exist
+and record their device and inode numbers. If a ledger is missing or has
+been replaced, stop and retain the volumes for recovery. Do not recreate it.
+Restore the original Compose file and the complete contents of each durable
+role to its original volume. Preserve numeric owners and modes. Write ledger
+contents into the original files in place. Do not unlink or rename over them.
+Compare device and inode numbers again before restarting. Do not mix old
+and new session or anchor files.
+
+Verify the original enrollment and grants before restarting. Those checks
+do not open drafts. After restart, have the mailbox holder confirm access
+to a previously saved draft. A restore cannot undo mail or calendar changes
+made while the new version was running.
 
 ## Finish in your own browser
 
@@ -113,6 +254,9 @@ Check their state before retrying. A failed public check after installation
 means you should check DNS, certificates and Traefik. Keep the installation.
 
 ## Instructions for an installation agent
+
+For an existing wizard installation, use only step 1 below, then switch to
+[the agent upgrade commands](#upgrade-with-an-agent).
 
 Give the agent this guide, the exact release tag and trusted installer
 checksum. For a development build, give the run ID and exact artifact name
@@ -212,6 +356,13 @@ GitHub-hosted Linux machine. It separates the browser and installer on
 different virtual networks. The operator starts setup over SSH, then opens
 a second connection to reach the setup page. The job also exercises the
 agent commands with explicit addresses for a remote mail server.
+
+The upgrade rehearsal uses distinct local image IDs, checks the private backup
+and inspects the original storage after switching. It exercises both the
+four-service setup and the optional notification service. It checks that
+changed service settings block the plan and that the original containers
+restart when a target refuses the existing enrollment. It does not pull a
+new release or restore production data.
 
 The browser submits the form once. A click can finish before the next
 page loads, so the rehearsal waits for the confirmation within the same

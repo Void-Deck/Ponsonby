@@ -41,8 +41,8 @@ The launcher renders a direct HTTPS Compose project for Traefik. Each
 mailbox holder signs in through Mailcow and chooses access to their own
 mailbox within the configured limits. The published v0.1.0-rc.1 image predates this setup.
 
-The existing upgrade launcher expects an enrolled installation and a verified
-digest from the private package. A local image ID is not a registry manifest digest.
+For an unchanged wizard installation, [use the new version's installer](../../setup/README.md#upgrade-a-wizard-installation).
+The older private launcher expects a digest from the private package. A local image ID is not a registry manifest digest.
 
 ## Enable more mailboxes on an rc.1 installation
 
@@ -180,6 +180,9 @@ For a new installation, check out the same commit and follow
 
 ### Upgrade a direct rc.3 installation
 
+For unchanged wizard installations, use [guided or agent upgrades](../../setup/README.md#upgrade-a-wizard-installation).
+Use the following procedure for older or customized projects.
+
 The [upgrade rehearsals](../../tests/installed_upgrade/README.md) cover both
 ways to reach rc.3. A server configured for several mailboxes from the start
 has a different session layout from a server that enabled additional mailboxes
@@ -227,7 +230,10 @@ session database beyond what rc.3 can read. Earlier builds can also reject
 saved permission suggestions or sessions with an inactivity deadline even
 when the database schema version stays the same. Stop the services, isolate
 client access and restore matching files and volume contents in place, preserving
-ownership and modes. Restore the old image references. Verify the baseline
+ownership and modes. Keep each original `outbox-ledger.sqlite` file. Replacing
+it can break access to saved drafts even if the contents match.
+See [draft history and file identity](../../setup/README.md#recover-a-stopped-installation).
+Restore the old image references. Verify the baseline
 again before reopening access. Reconcile later revocations and approvals first.
 Restoring local state cannot undo changes already made in Mailcow.
 
