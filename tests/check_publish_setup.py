@@ -32,9 +32,15 @@ ASSET_NAMES = (INSTALLER, CHECKSUM)
 TOKEN = "synthetic-setup-publisher-token"
 RAW_ERROR = "synthetic provider diagnostic after a possible write"
 INSTALLER_BYTES = b"\x7fELF fixture only\x00" + IMAGE.encode("ascii") + b"\x00"
+
+
+def checksum_for(installer_bytes):
+    return f"{hashlib.sha256(installer_bytes).hexdigest()}  {INSTALLER}\n".encode("ascii")
+
+
 ASSETS = {
     INSTALLER: INSTALLER_BYTES,
-    CHECKSUM: f"{hashlib.sha256(INSTALLER_BYTES).hexdigest()}  {INSTALLER}\n".encode("ascii"),
+    CHECKSUM: checksum_for(INSTALLER_BYTES),
 }
 
 
@@ -108,6 +114,8 @@ def github_double(args, version, scenario, stored):
     assets = [asset_metadata(path, version) for path in sorted(stored.iterdir())]
     if scenario == "duplicate-asset":
         assets.append(dict(assets[0], id=assets[0]["id"] + 10))
+    if scenario == "shared-asset-id":
+        assets[1]["id"] = assets[0]["id"]
     release = {
         "id": 0 if scenario == "invalid-release-id" else release_id(scenario, stored),
         "tag_name": "v9.9.9" if scenario == "wrong-release-tag" else version,
@@ -132,6 +140,13 @@ def skopeo_double(args, version, scenario, delivered):
     record("inspect-tag")
     if scenario == "registry-error":
         return provider_error()
+    if scenario == "inputs-changed-during-preflight":
+        stage = Path(os.environ["SETUP_TEST_ROOT"]) / "stage"
+        different_image = f"{PACKAGE}@sha256:" + "9" * 64
+        changed_binary = INSTALLER_BYTES.replace(IMAGE.encode("ascii"), different_image.encode("ascii"))
+        (stage / INSTALLER).write_bytes(changed_binary)
+        (stage / CHECKSUM).write_bytes(checksum_for(changed_binary))
+        record("changed-local-inputs")
     changed = scenario == "registry-mismatch" or (scenario == "registry-moved-after-delivery" and delivered)
     sys.stdout.buffer.write(MANIFEST + (b" " if changed else b""))
     return 0
@@ -396,18 +411,43 @@ class PublishSetupContract(unittest.TestCase):
             (fixture.stored / name).write_bytes(content)
         self.assert_published(fixture, *self.publish(fixture), [])
 
-    def test_refuses_existing_assets_with_conflicting_bytes_or_ambiguous_identity(self):
-        for scenario, content in (
-            ("new", b"X" + INSTALLER_BYTES[1:]),
-            ("duplicate-asset", INSTALLER_BYTES),
-        ):
-            with self.subTest(scenario=scenario):
+    def test_checks_any_existing_asset_for_conflicts_before_uploading_missing_asset(self):
+        for name, content in ASSETS.items():
+            with self.subTest(name=name):
                 fixture = self.fixture()
-                stored = fixture.stored / INSTALLER
-                stored.write_bytes(content)
-                reached = f"download:{INSTALLER}" if scenario == "new" else "github-release"
-                self.assert_refused(*self.publish(fixture, scenario), reached=reached)
-                self.assertEqual(stored.read_bytes(), content)
+                conflicting_bytes = bytes([content[0] ^ 1]) + content[1:]
+                stored = fixture.stored / name
+                stored.write_bytes(conflicting_bytes)
+                self.assert_refused(*self.publish(fixture), reached=f"download:{name}")
+                self.assertEqual([asset.name for asset in fixture.stored.iterdir()], [name])
+                self.assertEqual(stored.read_bytes(), conflicting_bytes)
+
+    def test_refuses_ambiguous_asset_names_and_ids(self):
+        for name, content in ASSETS.items():
+            with self.subTest(duplicate_name=name):
+                fixture = self.fixture()
+                (fixture.stored / name).write_bytes(content)
+                self.assert_refused(*self.publish(fixture, "duplicate-asset"), reached="github-release")
+
+        fixture = self.fixture()
+        for name, content in ASSETS.items():
+            (fixture.stored / name).write_bytes(content)
+        self.assert_refused(*self.publish(fixture, "shared-asset-id"), reached="github-release")
+        for name, content in ASSETS.items():
+            self.assertEqual((fixture.stored / name).read_bytes(), content)
+
+    def test_uses_checked_input_bytes_despite_change_during_preflight(self):
+        fixture = self.fixture()
+        result, trace = self.publish(fixture, "inputs-changed-during-preflight")
+        self.assertIn("changed-local-inputs", trace)
+        for name, content in ASSETS.items():
+            self.assertNotEqual((fixture.stage / name).read_bytes(), content)
+        if result.returncode == 0:
+            self.assert_published(fixture, result, trace, [f"upload:{name}" for name in ASSET_NAMES])
+            self.assertLess(trace.index("changed-local-inputs"), trace.index(f"upload:{INSTALLER}"))
+        else:
+            self.assert_refused(result, trace)
+            self.assertEqual(list(fixture.stored.iterdir()), [])
 
     def test_lost_upload_response_stops_and_fresh_run_verifies_partial_progress(self):
         fixture = self.fixture()

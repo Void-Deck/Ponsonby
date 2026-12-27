@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from publication import PACKAGE, REPOSITORY, check_publication, publication_tag, require
@@ -77,15 +78,20 @@ def download(tag, name, expected):
             f"Could not verify the anonymous {name} download.")
 
 
-def upload(release_id, token, path, size):
-    url = f"https://uploads.github.com/repos/{REPOSITORY}/releases/{release_id}/assets?name={path.name}"
-    result = subprocess.run(
-        [*CURL, "--header", "@-", "--header", "Content-Type: application/octet-stream",
-         "--data-binary", f"@{path}", url],
-        input=f"Authorization: Bearer {token}\n".encode("ascii"), capture_output=True, timeout=100,
-    )
-    require(result.returncode == 0, f"Upload of {path.name} uncertain. Inspect the release before retrying.")
-    return asset_id(json.loads(result.stdout), path.name, size)
+def upload(release_id, token, name, data):
+    url = f"https://uploads.github.com/repos/{REPOSITORY}/releases/{release_id}/assets?name={name}"
+    # Stdin carries authorization. Give curl its own copy of the checked
+    # bytes, so a later change in the build directory cannot reach GitHub.
+    with tempfile.TemporaryDirectory(prefix="ponsonby-upload-") as private:
+        snapshot = Path(private) / name
+        snapshot.write_bytes(data)
+        result = subprocess.run(
+            [*CURL, "--header", "@-", "--header", "Content-Type: application/octet-stream",
+             "--data-binary", f"@{snapshot}", url],
+            input=f"Authorization: Bearer {token}\n".encode("ascii"), capture_output=True, timeout=100,
+        )
+    require(result.returncode == 0, f"Upload of {name} uncertain. Inspect the release before retrying.")
+    return asset_id(json.loads(result.stdout), name, len(data))
 
 
 def publish(directory):
@@ -107,7 +113,7 @@ def publish(directory):
         verify_image(tag, image)
         require(inventory(source, tag, token, files) == (release, existing),
                 "Release or assets changed before upload.")
-        existing[name] = upload(release, token, directory / name, len(data))
+        existing[name] = upload(release, token, name, data)
         download(tag, name, data)
 
     verify_image(tag, image)
