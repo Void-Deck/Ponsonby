@@ -729,11 +729,14 @@ def check_private_mail_policy_change(stage, work):
     print("PASS removed private-mail policy invalidated remembered calendar notifications", flush=True)
 
 
-def check_sender_unavailable(client, session, conversation, private):
+def saved_appointment_status(client, session, conversation, receipt, private, *, stage, outcome="available"):
+    feeds = {live.EVENT: "missing", APPOINTMENT: "registered"}
+    entries = status.expect(client, session, conversation, feeds, stage=stage, outcome=outcome, private=private)
+    return status.single_subscription(entries[APPOINTMENT], receipt)
+
+
+def check_sender_unavailable(client, session, conversation):
     status.require_tool(client, session, offered=True)
-    feeds = {live.EVENT: "missing", APPOINTMENT: "missing"}
-    status.expect(client, session, conversation, feeds, stage="configured sender outage",
-                  outcome="senderUnavailable", private=private)
     pairing = {"name": status.PAIRING_TOOL, "arguments": {}, "_meta": {"openai/session": conversation}}
     envelope = client.rpc(session, "tools/call", pairing)
     if "error" in envelope:
@@ -753,11 +756,12 @@ def check_sender_outage(stage, work):
     alert_names = {live.ACTION, TASK_OPT_IN, APPOINTMENT_OPT_IN, reminders.ACTION}
     conversation = "fictional-sender-outage-conversation"
     private = (conversation, ALICE.address, str(directory))
-    feeds = {live.EVENT: "missing", APPOINTMENT: "missing"}
+    missing = {live.EVENT: "missing", APPOINTMENT: "missing"}
     with (reader.peers.serve(runtime.relay), patch.dict(os.environ, {trial.TRIAL_ENV: str(directory)}),
           patch.object(mail, "SCOPE", INTERACTIVE), patch.object(protocol, "SCOPE", INTERACTIVE),
-          ExitStack() as sender):
+          ExitStack() as sender, ThreadPoolExecutor(1) as worker):
         listener = sender.enter_context(live.notify_peer(directory))
+        listener.settimeout(POLL_DEADLINE)
         with runtime.listening(stage):
             initial = prepare(reader, ALICE, first=True)
             choice = initial.controls.choice_for(OWN_CALENDAR[ALICE.address][1])
@@ -768,19 +772,46 @@ def check_sender_outage(stage, work):
             live.discover(client, approved, expected=True)
             require_discovery(client, approved, {APPOINTMENT})
             status.require_tool(client, approved, offered=True)
-            status.expect(client, approved, conversation, feeds, stage="sender before outage", private=private)
+            status.expect(client, approved, conversation, missing, stage="before subscribing", private=private)
+            origin = status.pairing(client, approved, conversation)
+            paired = parameters(APPOINTMENT, "sender-outage-control")
+            paired["arguments"]["origin"] = origin
+            since = len(reader.peers.events)
+            receipt = live.subscribe(client, worker, listener, approved, paired)
+            private = (*private, origin, paired["delivery"]["url"], receipt["id"])
+            inventories = {("changes-inventory", ALICE.address), ("changes-report-VEVENT", ALICE.address)}
+            wait_for_reads(reader.peers, listener, since, inventories, "paired control's quiet baseline")
+
+            def saved_status(stage, *, outcome="available"):
+                return saved_appointment_status(client, approved, conversation, receipt, private,
+                                                stage=stage, outcome=outcome)
+
+            status.await_observation(lambda: saved_status("paired registration before delivery"),
+                                     monitoring="ready", delivery="unverified")
+            title = "Fictional sender outage control appointment"
+            appointment_path = collection_for(ALICE.address) + "outage-control.ics"
+            member = appointment("sender-outage-control@example.invalid", "outage-control", title)
+            private = (*private, title, appointment_path, member.uid, PRIVATE_NOTE, PRIVATE_LOCATION)
+            reader.peers.members[appointment_path] = member
+            delivered = receive_change(listener, paired, receipt, "added", private)
+            private = (*private, delivered["event_id"], delivered["reference"])
+            before = status.await_observation(lambda: saved_status("acknowledged registration before outage"),
+                                              monitoring="ready", delivery="acknowledged")
 
             cleared = {live.ACTION: False, APPOINTMENT_OPT_IN: False}
             for edits, checked in (({}, True), (cleared, False)):
                 prepared = forms.discover(reader, forms.open_review(reader, ALICE))
                 require_appointment_alert_review(prepared, ALICE, checked=True)
                 live.require_checkbox(prepared, live.ACTION, checked=True)
-                trial.no_callback(listener, "notification review without a subscription")
+                trial.no_callback(listener, "notification review without a new appointment change")
 
                 sender.close()
                 (directory / "notify.sock").unlink()
                 directory.rmdir()
-                check_sender_unavailable(client, approved, conversation, private)
+                check_sender_unavailable(client, approved, conversation)
+                require(saved_status("saved registration during configured sender outage", outcome="senderUnavailable")
+                        == before,
+                        "sender outage changed the saved registration's monitoring, acknowledgment or deadline")
                 unavailable = forms.discover(reader, prepared, edits)
                 remembered_calendar_choice(unavailable, OWN_CALENDAR[ALICE.address][1])
                 for name in ("renew", "listing", "calendarDetails"):
@@ -790,7 +821,8 @@ def check_sender_outage(stage, work):
                         "Check folders and calendars offered notifications while the sender was stopped")
 
                 listener = sender.enter_context(live.notify_peer(directory))
-                status.expect(client, approved, conversation, feeds, stage="sender after recovery", private=private)
+                require(saved_status("saved registration after sender recovery") == before,
+                        "sender recovery changed the saved registration's monitoring, acknowledgment or deadline")
                 recovered = forms.discover(reader, unavailable)
                 require_appointment_alert_review(recovered, ALICE, checked=checked)
                 live.require_checkbox(recovered, live.ACTION, checked=checked)
@@ -801,13 +833,16 @@ def check_sender_outage(stage, work):
 
             live.discover(client, approved, expected=True)
             require_discovery(client, approved, {APPOINTMENT})
-            trial.no_callback(listener, "sender recovery without a subscription")
+            trial.no_callback(listener, "sender recovery without a new appointment change")
+            live.unsubscribe(client, approved, paired)
+            status.expect(client, approved, conversation, missing, stage="after removing the paired registration",
+                          private=private)
         with patch.dict(os.environ):
             os.environ.pop(trial.TRIAL_ENV, None)
             with runtime.listening(stage):
                 status.require_tool(client, approved, offered=False)
                 status.require_refused(client, approved, conversation, private=private)
-    print("PASS sender outage preserved alert status and unfinished review without new subscriptions", flush=True)
+    print("PASS sender outage preserved the acknowledged registration and unfinished review", flush=True)
 
 
 def main():
