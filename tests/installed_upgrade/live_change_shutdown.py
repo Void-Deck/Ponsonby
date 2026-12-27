@@ -5,6 +5,7 @@
 from argparse import ArgumentParser
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr
+from http.client import HTTPResponse
 from io import StringIO
 from pathlib import Path
 import socket
@@ -19,6 +20,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import live_changes as changes
+from account_calendar_peers import home
 from live_change_peers import ChangePeers, HeldAppointmentReport, collection_for
 from mailbox_peers import ALICE
 from protocol import ReaderLifetime, RehearsalError, basic, require
@@ -26,6 +28,7 @@ from protocol import ReaderLifetime, RehearsalError, basic, require
 HOST = "mailcow.example.test"
 WAIT = 5
 PROPERTIES = b'<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>'
+INVENTORY = b'<d:propfind xmlns:d="DAV:"><d:prop><d:getetag/></d:prop></d:propfind>'
 APPOINTMENTS = (
     b'<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
     b'<d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR">'
@@ -33,9 +36,9 @@ APPOINTMENTS = (
 )
 
 
-def dav_request(method, depth, body):
+def dav_request(method, depth, body, *, path=None):
     auth = basic(ALICE.address, ALICE.password)
-    path = collection_for(ALICE.address)
+    path = path or collection_for(ALICE.address)
     return (f"{method} {path} HTTP/1.1\r\nDepth: {depth}\r\nAuthorization: {auth}\r\n"
             f"Content-Length: {len(body)}\r\n\r\n").encode("ascii") + body
 
@@ -47,6 +50,7 @@ class PausedRequestPeers(ChangePeers):
         self.read_request_line = Event()
         self.relay_closing = Event()
         self.failure_seen = Event()
+        self.response_completed = Event()
 
     def exchange_phase(self, phase):
         super().exchange_phase(phase)
@@ -66,6 +70,10 @@ class PausedRequestPeers(ChangePeers):
         diagnostic = super().peer_failure(peer, started, outcome, detail)
         self.failure_seen.set()
         return diagnostic
+
+    def respond(self, tls, method, path, headers, query, address):
+        super().respond(tls, method, path, headers, query, address)
+        self.response_completed.set()
 
 
 class ControlledReader:
@@ -165,6 +173,53 @@ class CalendarShutdownTest(unittest.TestCase):
         self.assertTrue(second.stop_requested.is_set())
         self.assertEqual(self.peers.reader_lifetime, ReaderLifetime(2, "stopped"))
         self.assertEqual(self.peers.checked_events(0), [("dav-choice", ALICE.address)])
+
+    def test_fresh_read_sequence_excludes_an_older_response(self):
+        response_started = Event()
+        send_response = Event()
+        multistatus = self.peers.multistatus
+
+        def pause_response(tls, rows):
+            response_started.set()
+            require(send_response.wait(WAIT), "older response was not released")
+            multistatus(tls, rows)
+
+        def require_response(client):
+            with HTTPResponse(client) as response:
+                response.begin()
+                size = response.length
+                self.assertEqual(response.status, 207)
+                self.assertGreater(size, 0)
+                self.assertEqual(len(response.read()), size)
+            self.assertTrue(self.peers.response_completed.wait(WAIT), "provider response was not recorded")
+            self.peers.response_completed.clear()
+
+        account = ALICE.address
+        discovery = dav_request("PROPFIND", 1, PROPERTIES, path=home(account))
+        report = dav_request("REPORT", 1, APPOINTMENTS)
+        inventory = dav_request("PROPFIND", 1, INVENTORY)
+        with self.reader(ControlledReader(self.relay)) as (result, end_body):
+            try:
+                with patch.object(self.peers, "multistatus", side_effect=pause_response), self.client() as old:
+                    old.sendall(inventory)
+                    self.peers.read_request_line.set()
+                    self.assertTrue(response_started.wait(WAIT))
+                    with self.peers.observe_calendar_reads() as completed_reads:
+                        send_response.set()
+                        require_response(old)
+                        self.assertEqual(completed_reads(), [])
+                        for request in (discovery, report, inventory, discovery):
+                            with self.client() as fresh:
+                                fresh.sendall(request)
+                                require_response(fresh)
+                        self.assertEqual(completed_reads(), [
+                            ("dav-home", account), ("changes-report-VEVENT", account),
+                            ("changes-inventory", account), ("dav-home", account),
+                        ])
+            finally:
+                send_response.set()
+            end_body.set()
+            result.result(timeout=WAIT)
 
     def test_running_reader_empty_request_fails(self):
         with self.reader(ControlledReader(self.relay)) as (result, end_body), self.client() as client:

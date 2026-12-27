@@ -339,6 +339,13 @@ feed that survived withdrawal on the other mailbox.
 Diagnostics identify the peer, operation phase and reader lifetime by ordinal
 and state. They omit request data and provider identifiers.
 
+After the sender acknowledges an alert, the reader can check the calendar
+again immediately. Taking the sender offline during that check can cancel
+a connection before the first HTTP request. For each interruption, the
+test waits for a fresh calendar discovery, appointment report, collection
+inventory and final discovery, with no new alert. A pending check or an
+old reply cannot stand in for that sequence.
+
 The sender outage check opens fresh relay sockets for each reader.
 It stops accepting new connections and finishes accepted exchanges
 while the reader is still running. If a check fails before a planned

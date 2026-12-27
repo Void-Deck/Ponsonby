@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Serve fictional CalDAV member versions to the installed change-feed journeys."""
 
+from contextlib import contextmanager
 from dataclasses import replace
 from errno import EPIPE
 from select import select
@@ -100,8 +101,26 @@ class ChangePeers(CalendarWriterPeers):
         self.incomplete_reports = set()
         self.withheld_calendars = set()
         self.restart_report = None
+        self.observed_reads = None
+
+    @contextmanager
+    def observe_calendar_reads(self):
+        require(self.observed_reads is None, "a calendar observation was already active")
+        reads = []
+        self.observed_reads = reads
+
+        def completed_reads():
+            self.require_healthy()
+            return reads.copy()
+
+        try:
+            yield completed_reads
+        finally:
+            self.observed_reads = None
 
     def respond(self, tls, method, path, headers, query, address):
+        # Bind a request to the observation at dispatch, before reading its provider view.
+        observed = self.observed_reads
         if (address in self.withheld_calendars and method == "PROPFIND"
                 and path == home(address) and headers.get("depth") == "1"):
             self.require_metadata(query)
@@ -115,6 +134,9 @@ class ChangePeers(CalendarWriterPeers):
         inventory = method == "PROPFIND" and depth == "1"
         if not (ordinary or managed) or not (inventory or method == "REPORT"):
             super().respond(tls, method, path, headers, query, address)
+            if observed is not None and method == "PROPFIND":
+                if depth == "1" and path == home(address):
+                    observed.append(("dav-home", address))
             return
 
         # Take one provider view per DAV request. Separate requests can see different revisions.
@@ -128,6 +150,8 @@ class ChangePeers(CalendarWriterPeers):
             self.multistatus(tls, [parent, *(member.row(target, with_content=False)
                                              for target, member in members.items())])
             self.events.append(("changes-inventory", address))
+            if observed is not None:
+                observed.append(("changes-inventory", address))
             return
 
         component = query.find(f"{CALDAV}filter/{CALDAV}comp-filter/{CALDAV}comp-filter")
@@ -149,10 +173,14 @@ class ChangePeers(CalendarWriterPeers):
             tls.sendall(b"HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nConnection: close\r\n"
                         + f"Content-Length: {len(body) + 100}\r\n\r\n".encode("ascii") + body)
             self.events.append((f"changes-incomplete-{kind}", address))
+            if observed is not None and match is None:
+                observed.append((f"changes-incomplete-{kind}", address))
             return
         self.multistatus(tls, [member.row(target, with_content=content) for target, member in members.items()
                                if member.kind == kind and (match is None or match.text == member.uid)])
         self.events.append((f"changes-report-{kind}", address))
+        if observed is not None and match is None:
+            observed.append((f"changes-report-{kind}", address))
 
     def respond_member(self, tls, method, path, headers, body, address):
         if method not in {"GET", "HEAD"}:
