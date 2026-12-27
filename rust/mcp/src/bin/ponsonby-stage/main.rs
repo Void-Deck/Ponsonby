@@ -16,7 +16,7 @@ use std::{
 };
 
 use ponsonby_mcp::{
-    http::{InstalledReader, Listeners, diagnostics::watch_oauth},
+    http::{CalendarStorageError, InstalledReader, Listeners, diagnostics::watch_oauth},
     socket_proxy::MailcowLink,
 };
 use tokio::{
@@ -191,7 +191,16 @@ async fn serve(launch: Launch) -> Result<(), &'static str> {
     forwards.shutdown().await;
     outcome
         .map_err(|_| "The private service did not drain in time.")?
-        .map_err(|_| "The reader could not finish shutting down safely.")?;
+        .map_err(|error| {
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<CalendarStorageError>())
+            {
+                CalendarStorageError::MESSAGE
+            } else {
+                "The reader could not finish shutting down safely."
+            }
+        })?;
     stop_reason
 }
 

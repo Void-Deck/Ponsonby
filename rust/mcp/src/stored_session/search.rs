@@ -6,8 +6,8 @@ use super::{Decision, DraftSource, StoredSession, TaskIdentity, tasks::TaskRight
 use crate::{
     caldav::{CalDavAccount, DiscoveryPolicy},
     calendar_claim::{
-        CalendarClaim, CalendarObservationGuard, CalendarOperation, PollCleanup,
-        attempts::Attempts, setup::ExistingAuthority,
+        CalendarClaim, CalendarObservationGuard, CalendarOperation, attempts::Attempts,
+        setup::ExistingAuthority,
     },
     discovery::{InventoryAccess, NotificationTools, ToolSet},
     imap::{ImapAccount, SearchPage},
@@ -79,13 +79,6 @@ impl CalendarSource<'_> {
             return claim.begin_read().map(CalendarObservation::Anchored);
         }
         self.with_current(|active| active.then_some(CalendarObservation::Unclaimed))
-    }
-
-    pub(super) fn begin_poll(&self, cleanup: PollCleanup) -> Option<CalendarObservation<'_>> {
-        match self.claim() {
-            Some(claim) => claim.begin_poll(cleanup).map(CalendarObservation::Anchored),
-            None => self.begin_read(),
-        }
     }
 
     pub(super) async fn wait_for_observation(

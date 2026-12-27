@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 use serde::Deserialize;
 
 use super::{
-    CalendarClaim, Creation, advance_head,
+    CalendarChecks, CalendarClaim, Creation, advance_head,
     attempts::{Phase, Record},
     check_attempt_lock, check_pair, claim_key, fresh_identity, identity, is_retired,
 };
@@ -29,6 +29,7 @@ pub(crate) struct Files {
 }
 
 pub(crate) struct SetupStore {
+    pub(crate) checks: CalendarChecks,
     files: Files,
     state: Arc<DatabaseFile>,
     anchor: Arc<DatabaseFile>,
@@ -96,6 +97,7 @@ impl SetupStore {
                 .ok()?;
         Some(Self {
             files,
+            checks: CalendarChecks::default(),
             state: Arc::new(state),
             anchor: Arc::new(anchor),
             attempt_lock: Arc::new(attempt_lock),
@@ -128,6 +130,7 @@ impl SetupStore {
         let (scope, key) = Self::binding(&self.files, reference_key, mailbox)?;
         self.is_current().then(|| Self {
             files: self.files.clone(),
+            checks: self.checks.clone(),
             state: self.state.clone(),
             anchor: self.anchor.clone(),
             attempt_lock: self.attempt_lock.clone(),
@@ -261,6 +264,7 @@ impl SetupStore {
                 operation: record.reference.clone(),
                 uid: record.uid.clone(),
             },
+            self.checks.clone(),
             owner_uid,
             reference_key,
             mailbox,

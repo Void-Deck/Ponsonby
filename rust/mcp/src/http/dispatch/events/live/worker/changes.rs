@@ -15,7 +15,7 @@ impl Job<'_> {
         self.calendar_read(self.sub.filter.snapshot(
             search,
             self.sub.started,
-            ChangeRead::Poll(self.cleanup.clone()),
+            ChangeRead::Poll,
             || self.current(search),
         ))
     }

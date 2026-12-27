@@ -14,7 +14,7 @@ pub(super) type CalendarIssues = std::collections::BTreeSet<crate::caldav::Calen
 use super::{Endpoint, Settings, trust_anchor};
 use crate::{
     caldav::{CalDavAccount, DiscoveryPolicy},
-    calendar_claim::{CalendarClaim, Creation},
+    calendar_claim::{CalendarChecks, CalendarClaim, Creation},
     event_calendar::valid_zone,
     session_ledger::{
         calendar_consent::CalendarPermissions,
@@ -90,6 +90,7 @@ impl Enrollment {
         }
         let claim = CalendarClaim::open(
             self.creation.as_ref()?,
+            CalendarChecks::default(),
             config.uid,
             &config.reference_key,
             &config.mailbox,
@@ -196,6 +197,22 @@ fn mac(key: &hmac::Key, fields: &[&str]) -> Option<String> {
 }
 
 impl Endpoint {
+    /// Keep the failure signals alive through the final request and worker.
+    /// Include stores that can issue their first claim after startup.
+    pub(super) fn calendar_checks(&self) -> [Option<CalendarChecks>; 3] {
+        [
+            self.calendar
+                .as_ref()
+                .map(|calendar| calendar.claim.checks.clone()),
+            self.calendar_setup
+                .as_ref()
+                .and_then(setup::Setup::calendar_checks),
+            self.account_calendar_setup
+                .as_ref()
+                .and_then(account::AccountSetup::calendar_checks),
+        ]
+    }
+
     fn confirmed_calendar(&self) -> Option<&Confirmed> {
         self.calendar
             .as_ref()

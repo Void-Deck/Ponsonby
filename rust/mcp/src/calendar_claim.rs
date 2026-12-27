@@ -25,7 +25,9 @@ use tokio::{
 };
 
 use crate::{
-    private_storage::{CalendarReadMarker, Database, DatabaseFile, LOCK_WAIT, Unavailable},
+    private_storage::{
+        CalendarReadMarker, Database, DatabaseFile, LOCK_WAIT, StartReadError, Unavailable,
+    },
     session_ledger::opaque_id,
 };
 
@@ -49,6 +51,7 @@ pub(crate) struct CalendarClaim {
     operation: String,
     intent: String,
     uid: String,
+    pub(crate) checks: CalendarChecks,
     observation: Mutex<Observation>,
     observation_changed: Notify,
     policy_current: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -68,14 +71,18 @@ pub(crate) enum CalendarOperation {
     Write,
 }
 
-/// The listener checks this after its last worker exits. A later successful
-/// read cannot establish what happened to a failed cleanup.
+/// A failed check belongs to the running reader, even if the affected
+/// mailbox's last session ends before shutdown. Other calendars stay usable.
 #[derive(Clone, Default)]
-pub(crate) struct PollCleanup {
+pub(crate) struct CalendarChecks {
     failed: Arc<AtomicBool>,
 }
 
-impl PollCleanup {
+impl CalendarChecks {
+    fn record_failure(&self) {
+        self.failed.store(true, Ordering::Release);
+    }
+
     pub(crate) fn failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
     }
@@ -85,16 +92,9 @@ impl PollCleanup {
 /// guard is held over I/O. Drop clears the marker unless access was blocked.
 pub(crate) struct CalendarObservationGuard<'a> {
     claim: &'a CalendarClaim,
-    poll: Option<PollCleanup>,
 }
 
 impl CalendarObservationGuard<'_> {
-    fn cleanup_failed(&self) {
-        if let Some(poll) = &self.poll {
-            poll.failed.store(true, Ordering::Release);
-        }
-    }
-
     pub(crate) fn block(&self) {
         if let Ok(mut state) = self.claim.observation.lock() {
             *state = Observation::Blocked;
@@ -123,7 +123,7 @@ impl CalendarObservationGuard<'_> {
 impl Drop for CalendarObservationGuard<'_> {
     fn drop(&mut self) {
         let Ok(mut state) = self.claim.observation.lock() else {
-            self.cleanup_failed();
+            self.claim.checks.record_failure();
             return;
         };
         // An intentionally blocked or retired calendar stays blocked. Only
@@ -136,7 +136,7 @@ impl Drop for CalendarObservationGuard<'_> {
             {
                 *state = Observation::Idle;
             } else {
-                self.cleanup_failed();
+                self.claim.checks.record_failure();
             }
         }
         self.claim.observation_changed.notify_waiters();
@@ -159,6 +159,7 @@ enum ClaimStatus {
 impl CalendarClaim {
     pub(crate) fn open(
         creation: &Creation,
+        checks: CalendarChecks,
         owner_uid: u32,
         reference_key: &[u8; 32],
         mailbox: &str,
@@ -198,6 +199,7 @@ impl CalendarClaim {
             operation: creation.operation.clone(),
             intent: claim_key(&key, ["ponsonby/calendar-setup/v1", "target", collection])?,
             uid: creation.uid.clone(),
+            checks,
             observation: Mutex::new(Observation::Idle),
             observation_changed: Notify::new(),
             policy_current: None,
@@ -272,12 +274,6 @@ impl CalendarClaim {
         self.try_observe(CalendarOperation::Read)
     }
 
-    pub(crate) fn begin_poll(&self, cleanup: PollCleanup) -> Option<CalendarObservationGuard<'_>> {
-        let mut guard = self.begin_read()?;
-        guard.poll = Some(cleanup);
-        Some(guard)
-    }
-
     pub(crate) async fn begin_task_read(
         &self,
         current: impl Fn() -> bool,
@@ -346,15 +342,21 @@ impl CalendarClaim {
         state: &mut Observation,
         operation: CalendarOperation,
     ) -> Option<CalendarObservationGuard<'_>> {
-        let marker = self.anchor.start_read(&self.operation).ok()?;
+        let marker = match self.anchor.start_read(&self.operation) {
+            Ok(marker) => marker,
+            Err(StartReadError::Refused) => return None,
+            Err(StartReadError::Uncertain) => {
+                *state = Observation::Blocked;
+                self.checks.record_failure();
+                self.observation_changed.notify_waiters();
+                return None;
+            }
+        };
         *state = Observation::Active {
             marker: Arc::new(marker),
             operation,
         };
-        Some(CalendarObservationGuard {
-            claim: self,
-            poll: None,
-        })
+        Some(CalendarObservationGuard { claim: self })
     }
 
     fn persist_retirement(&self) -> Result<(), Unavailable> {

@@ -29,7 +29,7 @@ use crate::{
 /// poll can defer to the next check when the calendar is busy.
 pub(crate) enum ChangeRead {
     Subscribe,
-    Poll(crate::calendar_claim::PollCleanup),
+    Poll,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

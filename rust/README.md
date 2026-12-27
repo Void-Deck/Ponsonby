@@ -146,8 +146,11 @@ defer when the calendar is busy.
 
 On a normal stop, the reader stops accepting notification work and
 cancels background calendar reads. Started workers share the listener's
-shutdown deadline. If a notification worker cannot release its calendar
-check, the reader reports a shutdown failure. A callback already sent
+shutdown deadline. Foreground and background checks share the same storage
+rules. A refusal before creating a marker stops that request. Failure to sync
+or verify a newly created marker blocks that calendar and makes shutdown
+fail, even if the mailbox session ends first. The same applies if a check
+cannot remove its own marker safely. A callback already sent
 can still record its acknowledgment. A crash during a managed calendar
 check or an unresolved retirement still blocks access across restart.
 Starting the reader never clears a previous unfinished check.

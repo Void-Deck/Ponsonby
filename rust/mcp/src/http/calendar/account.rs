@@ -17,7 +17,7 @@ use super::{mac, setup::authenticated};
 use crate::{
     caldav::{CalDavAccount, DiscoveryPolicy, encoded_principal},
     calendar_claim::{
-        CalendarClaim,
+        CalendarChecks, CalendarClaim,
         attempts::Record,
         setup::{AttemptState, ExistingAuthority, ExistingPolicy, Files, SetupStore},
     },
@@ -75,6 +75,10 @@ pub(in crate::http) struct AccountCalendarAccess<'a> {
 const MANAGED_SETUP: &str = "ponsonby/account-calendar-setup/v1";
 
 impl AccountSetup {
+    pub(super) fn calendar_checks(&self) -> Option<CalendarChecks> {
+        self.storage.as_ref().map(|store| store.checks.clone())
+    }
+
     fn account<'a>(
         &'a self,
         reference_key: &[u8; 32],

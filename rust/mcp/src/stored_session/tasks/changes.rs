@@ -65,7 +65,7 @@ impl StoredSearch<'_> {
             }
             let observation = match read {
                 ChangeRead::Subscribe => claim.begin_task_read(current).await?,
-                ChangeRead::Poll(cleanup) => claim.begin_poll(cleanup)?,
+                ChangeRead::Poll => claim.begin_read()?,
             };
             access.observation.replace(Some(observation));
             let mut claims = access.with_notification_notes(|latest, notes| {
