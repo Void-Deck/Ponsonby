@@ -24,7 +24,7 @@ jobs:
         github.event.workflow_run.head_branch == 'main' &&
         github.event.workflow_run.path == '.github/workflows/verify.yml'))
     outputs:
-      development_image: ${{ steps.anonymous.outputs.image }}
+      image: ${{ steps.anonymous.outputs.image }}
     concurrency:
       group: ponsonby-image-${{ github.event.workflow_run.event == 'push' && format('dev-{0}', github.sha) || github.event.workflow_run.display_title }}
       cancel-in-progress: false
@@ -46,9 +46,9 @@ jobs:
       - name: Test the publisher and build a fresh verified image
         run: |
           python3 -I -B tests/check_publish_image.py
+          python3 -I -B tests/check_publish_setup.py
           bash Scripts/build-image --stage "$RUNNER_TEMP/ponsonby"
-      - name: Rehearse the mailbox upgrade with the development image
-        if: github.event.workflow_run.event == 'push'
+      - name: Rehearse the mailbox upgrade with the tested image
         run: bash Scripts/check-image-upgrade "$(cat "$RUNNER_TEMP/ponsonby/image-id")"
       - name: Publish and verify both manifest readbacks
         env:
@@ -56,9 +56,8 @@ jobs:
         shell: bash
         run: |
           python3 -I -B Scripts/publish-image "$RUNNER_TEMP/ponsonby/image" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Verify anonymous pull of the development image
+      - name: Verify anonymous pull of the published image
         id: anonymous
-        if: github.event.workflow_run.event == 'push'
         shell: bash
         run: |
           stage="$RUNNER_TEMP/ponsonby"
@@ -68,7 +67,7 @@ jobs:
           mkdir -m 700 "$stage/anonymous"
           skopeo copy --src-no-creds --preserve-digests "docker://$pin" "dir:$stage/anonymous"
           cmp "$stage/image/manifest.json" "$stage/anonymous/manifest.json"
-          echo "Anonymous development image pull verified." >> "$GITHUB_STEP_SUMMARY"
+          echo "Anonymous image pull verified." >> "$GITHUB_STEP_SUMMARY"
           printf '\n```sh\ndocker pull --platform linux/amd64 %s\n```\n' "$pin" >> "$GITHUB_STEP_SUMMARY"
           echo "image=$pin" >> "$GITHUB_OUTPUT"
       - name: Remove the staged files
@@ -94,19 +93,42 @@ jobs:
           cache: false
       - name: Build and check setup with the verified image
         env:
-          IMAGE: ${{ needs.publish.outputs.development_image }}
-        run: |
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          [[ "$IMAGE" =~ ^ghcr\.io/void-deck/ponsonby-server@sha256:[0-9a-f]{64}$ ]]
-          output="$RUNNER_TEMP/setup"
-          mkdir -m 700 "$output"
-          python3 -I -B Scripts/build-setup --image "$IMAGE" --output "$output/ponsonby-setup" > "$output/SHA256SUMS"
-          python3 -I -B tests/check_setup_cli.py "$output/ponsonby-setup"
-          (cd "$output" && sha256sum --check SHA256SUMS)
-          printf 'Linux AMD64 installer for %s\n\n```\n%s\n```\n' "$GITHUB_SHA" "$(cat "$output/SHA256SUMS")" >> "$GITHUB_STEP_SUMMARY"
+          IMAGE: ${{ needs.publish.outputs.image }}
+        run: bash Scripts/package-setup
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ponsonby-setup-linux-amd64-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/setup/
           if-no-files-found: error
           retention-days: 7
+
+  release_setup:
+    name: Publish the versioned installer
+    needs: publish
+    if: github.event.workflow_run.event == 'release'
+    concurrency:
+      group: ponsonby-setup-${{ github.event.workflow_run.display_title }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: setup/go.mod
+          cache: false
+      - name: Build and check setup with the verified image
+        env:
+          IMAGE: ${{ needs.publish.outputs.image }}
+        run: bash Scripts/package-setup
+      - name: Publish and verify both anonymous downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ needs.publish.outputs.image }}
+        shell: bash
+        run: python3 -I -B Scripts/publish-setup "$RUNNER_TEMP/setup" | tee -a "$GITHUB_STEP_SUMMARY"

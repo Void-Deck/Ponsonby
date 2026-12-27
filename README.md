@@ -13,7 +13,8 @@ This is a **source preview** of 0.2. The server reports the package version
 to MCP clients. Use the source commit and image digest to identify an exact build.
 
 - **New installation** — [Install over SSH](setup/README.md) with the guided
-  development installer, or [set up from source](deploy/first_install/README.md).
+  installer, or [set up from source](deploy/first_install/README.md).
+  Choose a release with both installer files or use a development build.
   Both use Linux AMD64, Docker Compose, Traefik and a private network to Mailcow.
   An [installation agent](setup/README.md#instructions-for-an-installation-agent)
   can prepare the host while you keep credentials in your browser.

@@ -270,6 +270,28 @@ response stops the job. Check the remote version and digest before
 retrying. Rebuilding the same source can produce different image bytes.
 Only this workflow should write those tags.
 
+### Versioned installer
+
+After the mailbox upgrade rehearsal, manifest checks and anonymous image
+pull pass, **Publish the versioned installer** builds the Linux AMD64
+installer from the same commit and verified image digest. Only that release
+job can write repository contents. Development runs continue to produce
+temporary installer downloads.
+
+The [installer publisher](../../Scripts/publish-setup) checks the current
+branch, tag, published release and image digest before each upload. It adds
+`ponsonby-setup` and `SHA256SUMS` to the published release and verifies both
+[public downloads](../../setup/README.md#download-a-release-over-ssh)
+without credentials. Keep the release editable until both files are present
+and verified. An image may be available before its installer.
+
+If the upload result is uncertain, inspect the release first. While the
+approved commit is still current, rerun only the failed installer job.
+It reuses existing files only after verifying their exact bytes. Stop on
+conflicting files or an incomplete upload record. Never delete or overwrite
+an asset to make a retry pass. Announce the release only after verifying both
+downloads and the image. Record the image digest and installer checksum.
+
 ### First release
 
 Confirm that the new package name belongs to this project and that the

@@ -26,6 +26,35 @@ Compose plugin with `up --wait`. Anyone with Docker access can read installed se
 Setup leaves your existing networks, Traefik and Mailcow configuration in place.
 You will need access to register a sign-in client in Mailcow.
 
+## Download a release over SSH
+
+Choose a [release](https://github.com/Void-Deck/Ponsonby/releases) that lists
+both `ponsonby-setup` and `SHA256SUMS`. The installer uses that version’s
+verified Docker image. You do not need a GitHub login or Go. Releases through
+`v0.1.0-rc.3` have no installer. If neither file is available yet, use
+[a development build](#download-the-development-build) or
+[build from source](#build-from-source).
+
+On your Linux AMD64 host, replace `vX.Y.Z` below with the exact release
+tag. The commands download both files into a private directory, verify the
+checksum and leave the installer ready to run. Stop if any command fails.
+
+```sh
+VERSION='vX.Y.Z'
+URL="https://github.com/Void-Deck/Ponsonby/releases/download/$VERSION"
+mkdir -m 700 ponsonby-download &&
+  cd ponsonby-download &&
+  curl -fsSL --proto '=https' "$URL/ponsonby-setup" -o ponsonby-setup &&
+  curl -fsSL --proto '=https' "$URL/SHA256SUMS" -o SHA256SUMS &&
+  printf '%s  ponsonby-setup\n' "$(sha256sum ponsonby-setup | cut -d' ' -f1)" | cmp - SHA256SUMS &&
+  chmod 700 ponsonby-setup
+```
+
+The checksum detects a damaged download. To verify the file independently,
+compare it with the checksum in the **Publish the versioned installer**
+job summary for the trusted commit. Run `./ponsonby-setup` in the download
+directory and [finish in your own browser](#finish-in-your-own-browser).
+
 ## Download the development build
 
 Choose a successful [Publish Docker image run](https://github.com/Void-Deck/Ponsonby/actions/workflows/publish-image.yml)
@@ -85,12 +114,17 @@ means you should check DNS, certificates and Traefik. Keep the installation.
 
 ## Instructions for an installation agent
 
-Give the agent this guide, the trusted run ID, exact artifact name and
-installer checksum. Keep setup codes, browser credentials, logs and mailbox
+Give the agent this guide, the exact release tag and trusted installer
+checksum. For a development build, give the run ID and exact artifact name
+instead of a release tag. Keep setup codes, browser credentials, logs and mailbox
 data out of chat. Use a trusted account. The agent needs Docker access.
 
-1. Download the specified artifact into a fresh private directory. With
-   an already authenticated GitHub CLI, run the following in that directory.
+1. For a release, use [the SSH download commands](#download-a-release-over-ssh)
+   and compare `sha256sum ponsonby-setup` with the supplied checksum.
+   Stop on a mismatch. Continue with step 2 without starting the guided setup.
+
+   For a development build, download the specified artifact into a fresh
+   private directory. With an already authenticated GitHub CLI, run the following there.
    Obtain `EXPECTED_SHA256` from the trusted run summary separately.
    Stop on a mismatch. If the host has no GitHub access, ask the operator
    to transfer the files over SSH.

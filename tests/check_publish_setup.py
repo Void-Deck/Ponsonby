@@ -1,0 +1,448 @@
+"""Exercise installer publication through the CLI using local provider doubles."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from urllib.parse import parse_qs, urlsplit
+
+
+REPOSITORY = "Void-Deck/Ponsonby"
+REPOSITORY_ID = 1507871327
+RELEASE_ID = 18427
+ORIGIN = f"https://github.com/{REPOSITORY}.git"
+SOURCE = "1" * 40
+OTHER_SOURCE = "2" * 40
+TAG_OBJECT = "3" * 40
+MAIN_REF = "refs/heads/main"
+PACKAGE = "ghcr.io/void-deck/ponsonby-server"
+MANIFEST = (
+    b'{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json",'
+    b'"config":{"mediaType":"application/vnd.oci.image.config.v1+json",'
+    b'"digest":"sha256:' + b"4" * 64 + b'","size":512},"layers":[]}\n'
+)
+IMAGE = f"{PACKAGE}@sha256:{hashlib.sha256(MANIFEST).hexdigest()}"
+INSTALLER = "ponsonby-setup"
+CHECKSUM = "SHA256SUMS"
+ASSET_NAMES = (INSTALLER, CHECKSUM)
+TOKEN = "synthetic-setup-publisher-token"
+RAW_ERROR = "synthetic provider diagnostic after a possible write"
+INSTALLER_BYTES = b"\x7fELF fixture only\x00" + IMAGE.encode("ascii") + b"\x00"
+ASSETS = {
+    INSTALLER: INSTALLER_BYTES,
+    CHECKSUM: f"{hashlib.sha256(INSTALLER_BYTES).hexdigest()}  {INSTALLER}\n".encode("ascii"),
+}
+
+
+def record(operation):
+    with (Path(os.environ["SETUP_TEST_ROOT"]) / "trace").open("a", encoding="utf-8") as trace:
+        print(operation, file=trace)
+
+
+def unexpected(reason):
+    record(f"unexpected: {reason}")
+    return 1
+
+
+def provider_error():
+    print(f"{RAW_ERROR}: {TOKEN}", file=sys.stderr)
+    return 56
+
+
+def git_double(args, version, scenario, delivered):
+    if not args or args[0] != "ls-remote" or ORIGIN not in args:
+        return unexpected("Git read")
+    tag = f"refs/tags/{version}"
+    refs = {
+        MAIN_REF: OTHER_SOURCE if scenario == "stale-main" else SOURCE,
+        tag: TAG_OBJECT if scenario == "annotated-tag" else SOURCE,
+    }
+    if scenario == "wrong-tag" or (scenario == "tag-moved-after-delivery" and delivered):
+        refs[tag] = OTHER_SOURCE
+    if scenario == "annotated-tag" and "--refs" not in args:
+        refs[f"{tag}^{{}}"] = SOURCE
+    requested = [arg for arg in args if arg.startswith("refs/")]
+    for ref, commit in refs.items():
+        if not requested or ref in requested:
+            record("git-main" if ref == MAIN_REF else "git-tag")
+            print(f"{commit}\t{ref}")
+    return 0
+
+
+def asset_metadata(path, version):
+    return {
+        "id": RELEASE_ID * 10 + ASSET_NAMES.index(path.name) + 1,
+        "name": path.name,
+        "state": "uploaded",
+        "size": path.stat().st_size,
+        "browser_download_url": f"https://github.com/{REPOSITORY}/releases/download/{version}/{path.name}",
+    }
+
+
+def release_id(scenario, stored):
+    if scenario == "release-replaced-after-first" and (stored / INSTALLER).exists():
+        return RELEASE_ID + 1
+    if scenario == "release-replaced-after-delivery" and (stored / CHECKSUM).exists():
+        return RELEASE_ID + 1
+    return RELEASE_ID
+
+
+def github_double(args, version, scenario, stored):
+    read_api = f"repos/{REPOSITORY}/releases/tags/{version}"
+    permitted_calls = (
+        ["api", read_api],
+        ["api", "-X", "GET", read_api],
+        ["api", read_api, "-X", "GET"],
+        ["api", "--method", "GET", read_api],
+        ["api", read_api, "--method", "GET"],
+    )
+    if args not in permitted_calls or os.environ.get("GH_TOKEN") != TOKEN:
+        return unexpected("GitHub release read")
+    record("github-release")
+    if scenario == "release-read-error":
+        return provider_error()
+    assets = [asset_metadata(path, version) for path in sorted(stored.iterdir())]
+    if scenario == "duplicate-asset":
+        assets.append(dict(assets[0], id=assets[0]["id"] + 10))
+    release = {
+        "id": 0 if scenario == "invalid-release-id" else release_id(scenario, stored),
+        "tag_name": "v9.9.9" if scenario == "wrong-release-tag" else version,
+        "draft": scenario == "draft-release",
+        "published_at": None if scenario == "unpublished-release" else "2026-11-21T12:00:00Z",
+        "prerelease": "-rc." in version,
+        "immutable": False,
+        "assets": assets,
+        "upload_url": "https://fixture.invalid/upload{?name,label}",
+    }
+    print(json.dumps(release))
+    return 0
+
+
+def skopeo_double(args, version, scenario, delivered):
+    refs = [arg for arg in args if arg.startswith("docker://")]
+    if (
+        not args or args[0] != "inspect" or "--raw" not in args or "--no-creds" not in args
+        or refs != [f"docker://{PACKAGE}:{version}"]
+    ):
+        return unexpected("anonymous GHCR tag read")
+    record("inspect-tag")
+    if scenario == "registry-error":
+        return provider_error()
+    changed = scenario == "registry-mismatch" or (scenario == "registry-moved-after-delivery" and delivered)
+    sys.stdout.buffer.write(MANIFEST + (b" " if changed else b""))
+    return 0
+
+
+def curl_double(args, version, scenario, stored):
+    urls = [arg for arg in args if arg.startswith(("http://", "https://"))]
+    if len(urls) != 1:
+        return unexpected("curl URL")
+    url = urlsplit(urls[0])
+    options = list(zip(args, args[1:]))
+    headers = [value for flag, value in options if flag in {"--header", "-H"}]
+    methods = [value for flag, value in options if flag in {"--request", "-X"}]
+    if any("authorization:" in header.lower() or "cookie:" in header.lower() for header in headers):
+        return unexpected("credential header in curl argv")
+    download_prefix = f"/{REPOSITORY}/releases/download/{version}/"
+    download_name = url.path.removeprefix(download_prefix)
+    if url.netloc == "github.com" and url.scheme == "https" and download_name in ASSET_NAMES:
+        credential_flags = {"--user", "-u", "--oauth2-bearer", "--netrc", "-n", "--location-trusted"}
+        if set(args) & credential_flags or any(header.startswith("@") for header in headers):
+            return unexpected("credentials on public download")
+        if methods not in ([], ["GET"]) or "--data-binary" in args or "--upload-file" in args:
+            return unexpected("write to a public download URL")
+        record(f"download:{download_name}")
+        asset = stored / download_name
+        if not asset.exists():
+            return provider_error()
+        content = asset.read_bytes()
+        if scenario == "download-mismatch" and download_name == CHECKSUM:
+            content = b"0" + content[1:]
+        sys.stdout.buffer.write(content)
+        return 0
+
+    # The fixture release deliberately advertises another upload URL.
+    # Only an upload addressed to the checked numeric release can change its assets.
+    upload_path = f"/repos/{REPOSITORY}/releases/{RELEASE_ID}/assets"
+    name = parse_qs(url.query).get("name", [""])[0]
+    if (
+        url.scheme != "https" or url.netloc != "uploads.github.com" or url.path != upload_path
+        or name not in ASSET_NAMES or headers.count("@-") != 1 or "--data-binary" not in args
+    ):
+        return unexpected("asset upload destination or arguments")
+    if methods not in ([], ["POST"]) or any(flag == "--retry" and value != "0" for flag, value in options):
+        return unexpected("invalid upload method or automatic retry")
+    record(f"upload:{name}")
+    stdin = sys.stdin.buffer.read().splitlines()
+    if f"Authorization: Bearer {TOKEN}".encode() not in stdin:
+        return unexpected("missing upload authorization on stdin")
+    input_arg = args[args.index("--data-binary") + 1]
+    asset = stored / name
+    if asset.exists() or not input_arg.startswith("@"):
+        return unexpected("overwrite attempt or missing upload file")
+    content = Path(input_arg[1:]).read_bytes()
+    if content != ASSETS[name]:
+        return unexpected("unexpected upload bytes")
+    asset.write_bytes(content)
+    if scenario == "lost-first-upload-response" and name == INSTALLER:
+        return provider_error()
+    print(json.dumps(asset_metadata(asset, version)))
+    return 0
+
+
+def provider_double(tool, args):
+    if any(TOKEN in arg for arg in args):
+        return unexpected("credential in argv")
+    root = Path(os.environ["SETUP_TEST_ROOT"])
+    scenario = os.environ["SETUP_TEST_SCENARIO"]
+    version = os.environ["SETUP_TEST_VERSION"]
+    stored = root / "public-assets"
+    delivered = all((stored / name).exists() for name in ASSET_NAMES)
+    if tool == "git":
+        return git_double(args, version, scenario, delivered)
+    if tool == "gh":
+        return github_double(args, version, scenario, stored)
+    if tool == "skopeo":
+        return skopeo_double(args, version, scenario, delivered)
+    return curl_double(args, version, scenario, stored)
+
+
+class PublicationFixture:
+    def __init__(self, root):
+        self.root = root
+        self.stage = root / "stage"
+        self.stage.mkdir()
+        self.stored = root / "public-assets"
+        self.stored.mkdir()
+        self.trace = root / "trace"
+        self.tools = root / "tools"
+        self.tools.mkdir()
+        for name, content in ASSETS.items():
+            (self.stage / name).write_bytes(content)
+        (self.stage / INSTALLER).chmod(0o700)
+        for tool in ("git", "gh", "skopeo", "curl"):
+            executable = self.tools / tool
+            executable.write_text(
+                f"#!{sys.executable}\n"
+                "import runpy\n"
+                "import sys\n"
+                f"test = runpy.run_path({str(Path(__file__).resolve())!r})\n"
+                f"raise SystemExit(test['provider_double']({tool!r}, sys.argv[1:]))\n",
+                encoding="utf-8",
+            )
+            executable.chmod(0o700)
+
+    def publish(self, scenario, version, completion_overrides, event_action, env_overrides):
+        self.trace.write_text("", encoding="utf-8")
+        event = self.root / "event.json"
+        completion = {
+            "event": "release",
+            "status": "completed",
+            "conclusion": "success",
+            "path": ".github/workflows/image.yml",
+            "head_repository": {"id": REPOSITORY_ID, "full_name": REPOSITORY},
+            "head_sha": SOURCE,
+            "display_title": version,
+            **(completion_overrides or {}),
+        }
+        event.write_text(
+            json.dumps({
+                "action": event_action,
+                "repository": {"id": REPOSITORY_ID, "full_name": REPOSITORY},
+                "workflow_run": completion,
+            }),
+            encoding="utf-8",
+        )
+        env = {
+            "PATH": str(self.tools),
+            "HOME": str(self.root),
+            "TMPDIR": str(self.root),
+            "GITHUB_REPOSITORY": REPOSITORY,
+            "GITHUB_REPOSITORY_ID": str(REPOSITORY_ID),
+            "GITHUB_EVENT_NAME": "workflow_run",
+            "GITHUB_EVENT_PATH": str(event),
+            "GITHUB_SHA": SOURCE,
+            "GITHUB_REF": MAIN_REF,
+            "GITHUB_ACTOR": "fixture-actor",
+            "GH_TOKEN": TOKEN,
+            "IMAGE": IMAGE,
+            "SETUP_TEST_ROOT": str(self.root),
+            "SETUP_TEST_SCENARIO": scenario,
+            "SETUP_TEST_VERSION": version,
+            **env_overrides,
+        }
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "Scripts/publish-setup", str(self.stage)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+            timeout=15,
+        )
+        return result, self.trace.read_text(encoding="utf-8").splitlines()
+
+
+class PublishSetupContract(unittest.TestCase):
+    def fixture(self):
+        temporary = self.enterContext(tempfile.TemporaryDirectory(prefix="ponsonby-setup-publish-"))
+        return PublicationFixture(Path(temporary))
+
+    def publish(
+        self, fixture, scenario="new", *, version="v1.2.3", completion=None, action="completed", **env
+    ):
+        result, trace = fixture.publish(scenario, version, completion, action, env)
+        output = result.stdout + result.stderr
+        self.assertFalse(TOKEN.encode() in output, "Publisher disclosed the synthetic credential")
+        self.assertFalse(RAW_ERROR.encode() in output, "Publisher disclosed raw provider diagnostics")
+        self.assertEqual([step for step in trace if step.startswith("unexpected:")], [], output)
+        return result, trace
+
+    def assert_refused(self, result, trace, reached=None):
+        self.assertNotEqual(result.returncode, 0)
+        if reached:
+            self.assertIn(reached, trace)
+        self.assertFalse(any(step.startswith("upload:") for step in trace), trace)
+
+    def assert_published(self, fixture, result, trace, expected_uploads):
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([step for step in trace if step.startswith("upload:")], expected_uploads)
+        for name, content in ASSETS.items():
+            self.assertIn(f"download:{name}", trace)
+            self.assertEqual((fixture.stored / name).read_bytes(), content)
+
+    def test_uploads_exact_assets_then_checks_public_delivery(self):
+        fixture = self.fixture()
+        result, trace = self.publish(fixture)
+        self.assert_published(fixture, result, trace, [f"upload:{name}" for name in ASSET_NAMES])
+        before_upload = trace[:trace.index(f"upload:{INSTALLER}")]
+        self.assertTrue({"git-main", "git-tag", "github-release", "inspect-tag"} <= set(before_upload))
+        for name in ASSET_NAMES:
+            self.assertIn(f"download:{name}", trace[trace.index(f"upload:{name}") + 1:])
+
+    def test_accepts_release_candidate_with_peeled_tag(self):
+        fixture = self.fixture()
+        result, trace = self.publish(fixture, "annotated-tag", version="v1.2.3-rc.1")
+        self.assert_published(fixture, result, trace, [f"upload:{name}" for name in ASSET_NAMES])
+
+    def test_refuses_other_events_and_identity(self):
+        for override in (
+            {"GITHUB_EVENT_NAME": "push"},
+            {"GITHUB_EVENT_NAME": "pull_request"},
+            {"GITHUB_REPOSITORY": "Fictional/Ponsonby"},
+            {"GITHUB_REPOSITORY_ID": str(REPOSITORY_ID + 1)},
+            {"GITHUB_REF": "refs/heads/other"},
+            {"GITHUB_SHA": OTHER_SOURCE},
+        ):
+            with self.subTest(override=override):
+                self.assert_refused(*self.publish(self.fixture(), **override))
+
+    def test_refuses_unsuccessful_or_unrelated_parent(self):
+        for completion in (
+            {"event": "push"},
+            {"status": "in_progress"},
+            {"conclusion": "failure"},
+            {"path": ".github/workflows/verify.yml"},
+            {"head_repository": {"id": REPOSITORY_ID + 1}},
+            {"display_title": "v1.2.3/suffix"},
+        ):
+            with self.subTest(completion=completion):
+                self.assert_refused(*self.publish(self.fixture(), completion=completion))
+        self.assert_refused(*self.publish(self.fixture(), action="requested"))
+
+    def test_requires_an_exact_package_digest_embedded_in_installer(self):
+        for image in (
+            "",
+            f"{PACKAGE}:v1.2.3",
+            IMAGE.replace("ponsonby-server", "another-package"),
+            f"{PACKAGE}@sha256:" + "7" * 64,
+        ):
+            with self.subTest(image=image):
+                self.assert_refused(*self.publish(self.fixture(), IMAGE=image))
+
+    def test_rejects_nonexecutable_installer_and_noncanonical_checksum(self):
+        fixture = self.fixture()
+        (fixture.stage / INSTALLER).chmod(0o600)
+        self.assert_refused(*self.publish(fixture))
+        for checksum in (ASSETS[CHECKSUM].rstrip(b"\n"), ASSETS[CHECKSUM].replace(b"  ", b" ")):
+            with self.subTest(checksum=checksum):
+                fixture = self.fixture()
+                (fixture.stage / CHECKSUM).write_bytes(checksum)
+                self.assert_refused(*self.publish(fixture))
+
+    def test_refuses_ineligible_or_unverifiable_release(self):
+        for scenario in (
+            "draft-release", "unpublished-release", "wrong-release-tag", "invalid-release-id", "release-read-error"
+        ):
+            with self.subTest(scenario=scenario):
+                self.assert_refused(*self.publish(self.fixture(), scenario), reached="github-release")
+
+    def test_refuses_upstream_ref_and_registry_conflicts(self):
+        for scenario, reached in (
+            ("stale-main", "git-main"),
+            ("wrong-tag", "git-tag"),
+            ("registry-mismatch", "inspect-tag"),
+            ("registry-error", "inspect-tag"),
+        ):
+            with self.subTest(scenario=scenario):
+                self.assert_refused(*self.publish(self.fixture(), scenario), reached=reached)
+
+    def test_reuses_verified_existing_pair_without_writes(self):
+        fixture = self.fixture()
+        for name, content in ASSETS.items():
+            (fixture.stored / name).write_bytes(content)
+        self.assert_published(fixture, *self.publish(fixture), [])
+
+    def test_refuses_existing_assets_with_conflicting_bytes_or_ambiguous_identity(self):
+        for scenario, content in (
+            ("new", b"X" + INSTALLER_BYTES[1:]),
+            ("duplicate-asset", INSTALLER_BYTES),
+        ):
+            with self.subTest(scenario=scenario):
+                fixture = self.fixture()
+                stored = fixture.stored / INSTALLER
+                stored.write_bytes(content)
+                reached = f"download:{INSTALLER}" if scenario == "new" else "github-release"
+                self.assert_refused(*self.publish(fixture, scenario), reached=reached)
+                self.assertEqual(stored.read_bytes(), content)
+
+    def test_lost_upload_response_stops_and_fresh_run_verifies_partial_progress(self):
+        fixture = self.fixture()
+        result, trace = self.publish(fixture, "lost-first-upload-response")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual([step for step in trace if step.startswith("upload:")], [f"upload:{INSTALLER}"])
+        self.assertEqual((fixture.stored / INSTALLER).read_bytes(), INSTALLER_BYTES)
+        self.assertFalse((fixture.stored / CHECKSUM).exists())
+
+        recovered, retry_trace = self.publish(fixture)
+        self.assert_published(fixture, recovered, retry_trace, [f"upload:{CHECKSUM}"])
+        self.assertLess(retry_trace.index(f"download:{INSTALLER}"), retry_trace.index(f"upload:{CHECKSUM}"))
+
+    def test_refuses_second_write_if_release_identity_changes(self):
+        fixture = self.fixture()
+        result, trace = self.publish(fixture, "release-replaced-after-first")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual([step for step in trace if step.startswith("upload:")], [f"upload:{INSTALLER}"])
+        self.assertFalse((fixture.stored / CHECKSUM).exists())
+
+    def test_refuses_success_when_delivery_readback_or_final_pins_disagree(self):
+        for scenario, operation in (
+            ("download-mismatch", f"download:{CHECKSUM}"),
+            ("release-replaced-after-delivery", "github-release"),
+            ("tag-moved-after-delivery", "git-tag"),
+            ("registry-moved-after-delivery", "inspect-tag"),
+        ):
+            with self.subTest(scenario=scenario):
+                fixture = self.fixture()
+                result, trace = self.publish(fixture, scenario)
+                self.assertNotEqual(result.returncode, 0)
+                uploads = [step for step in trace if step.startswith("upload:")]
+                self.assertEqual(uploads, [f"upload:{name}" for name in ASSET_NAMES])
+                self.assertIn(operation, trace[trace.index(f"upload:{CHECKSUM}") + 1:])
+
+
+if __name__ == "__main__":
+    unittest.main()
