@@ -224,7 +224,13 @@ Press Ctrl+C to cancel before browser setup. For simple prompts, use
 `./ponsonby-setup --plain`. Setup uses simple prompts automatically on very small
 terminals or when a compact menu cannot fit a network name.
 
-Enter both public names without `https://`. Check the Mailcow location and
+Enter both public names without `https://`. Both guided and automated setup
+check DNS when you review the plan and again before opening the setup page.
+If either name is missing or returns a private address on this server,
+correct the name or DNS and review the plan again. No services start during
+this check. Setup checks HTTPS separately once the services are running.
+
+Check the Mailcow location and
 network names beside the mail safety question. Verify the mail policy yourself.
 Scroll up at **Review setup** to check all the settings. Choose an edit option
 to correct an answer, or **Edit advanced settings** to change the folder,
@@ -239,7 +245,8 @@ project name or Traefik settings. Choose **Continue to browser setup** when read
    verified tunnel. Keep port 8766 private and off Traefik.
 3. Open [the setup page](http://127.0.0.1:8766/). Enter the one-time code
    from the first terminal. [Complete enrollment](../deploy/first_install/README.md#complete-enrollment)
-   within 15 minutes. Enter credentials and choose which permissions
+   within 15 minutes. The installer terminal updates the time left once a
+   minute without repeating the code. Enter credentials and choose which permissions
    mailbox holders can grant in the browser.
 4. After you submit the page, setup checks the image and Mailcow connections,
    starts the services and checks both public addresses. Close the tunnel

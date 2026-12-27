@@ -235,9 +235,12 @@ def exercise_guided(login, fixture, binary, root):
         with forward(login, prompted) as connection:
             wait_for_setup(connection)
             enroll_chrome(root / "chrome-profile", code, before_install)
-            session.expect("All four services are healthy", "guided installation reports healthy services", 150)
-            session.expect("Both public addresses passed the sign-in checks",
-                           "guided installation reports verified public addresses", 30)
+            connect = (rf"Connect\s+to\s+https://{re.escape(MCP)}/mcp\s+with\s+OAuth"
+                       r"\s+and\s+approve\s+access\s+in\s+your\s+browser\.")
+            proof = session.expect(r"(?s)(.*?)Both public addresses passed the sign-in checks.*?" + connect,
+                                   "offer assistant connection after public verification", 180)
+            require("All four services are healthy" in proof[1], "report installation before public verification")
+            require(not re.search(connect, proof[1], re.I), "do not offer assistant connection before verification")
             session.finish()
         assert_closed_listener(login)
         return check_installation(login, directory, project, fixture.image, with_events=False)

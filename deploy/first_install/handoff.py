@@ -118,6 +118,11 @@ def _show_browser_instructions(url, code, forward, expires_in):
     print("Keep the installer terminal open. Keep the code and the client secret private.", flush=True)
 
 
+def _show_time_left(minutes):
+    unit = "minute" if minutes == 1 else "minutes"
+    print(f"{minutes} {unit} left to finish setup in your browser.", flush=True)
+
+
 def _serve_setup(host, ssh, code_path, wizard_options):
     code = secrets.token_urlsafe(24)
     with open_wizard(host, code, **wizard_options) as server, _write_code(code_path, code):
@@ -132,7 +137,7 @@ def _serve_setup(host, ssh, code_path, wizard_options):
             if forward:
                 waiting["forward"] = forward
             report_status("waiting", **waiting)
-        server.serve()
+        server.serve(on_minute=_show_time_left if code_path is None else None)
         if not server.completed:
             raise SetupError(server.failure or "Setup closed without confirming activation.")
 
@@ -142,7 +147,6 @@ def _serve_setup(host, ssh, code_path, wizard_options):
     else:
         services = "five" if host.event_network else "four"
         print(f"All {services} services are healthy. Keep {host.directory}/compose.yaml and the Docker volumes.")
-        print(f"Connect to {mcp} with OAuth and approve access in your browser.")
 
 
 def run_install(host: Host, ssh: str = "", code_file: Path | str | None = None, **wizard_options) -> None:
