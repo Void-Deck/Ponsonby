@@ -9,7 +9,7 @@ from threading import Event
 from account_calendar_peers import (
     CALDAV, DAV, OWN_CALENDAR, CalendarMember, CalendarWriterPeers, home, home_row, row,
 )
-from mailbox_peers import ALICE, BOB
+from mailbox_peers import BOB
 from protocol import require
 
 PRIVATE_LOCATION = "Fictional sealed atrium"
@@ -51,7 +51,8 @@ def revise(member, etag, *, before="", after=""):
 class HeldAppointmentReport:
     """Keep one validated response unsent and observe its cancellation at shutdown."""
 
-    def __init__(self):
+    def __init__(self, address):
+        self.address = address
         self.reached = Event()
         self.shutdown_finished = Event()
         self.cancelled = Event()
@@ -129,9 +130,9 @@ class ChangePeers(CalendarWriterPeers):
         properties = {DAV + "getetag", CALDAV + "calendar-data"} if content else {DAV + "getetag"}
         self.require_calendar_query(query, kind, properties)
         match = component.find(f"{CALDAV}prop-filter/{CALDAV}text-match")
-        if (self.restart_report is not None and ordinary and address == ALICE.address and kind == "VEVENT"
-                and match is None):
-            report, self.restart_report = self.restart_report, None
+        report = self.restart_report
+        if report is not None and address == report.address and kind == "VEVENT" and match is None:
+            self.restart_report = None
             self.exchange_phase("dav-appointment-held-response")
             report.hold(self, tls)
             return

@@ -323,12 +323,15 @@ changes since the last user open, clean restarts, stale delivery, lost
 acknowledgments, cancellation and withdrawal. These tests use a private
 socket peer. The signed request tests check the external payload separately.
 
-To isolate reader shutdown during an active appointment report, run the same
-change journey with `--case restart-overlap`. The fictional CalDAV peer holds
-one validated background report open before shutdown. After that reader exits
-cleanly, the peer checks the held TLS connection for EOF or a broken pipe when
-reading the close. Other peer failures remain fatal. The restarted reader must
-resume from the last acknowledged revision and report the next edit once.
+The full journey coordinates both reader stops with the fictional CalDAV
+peer. Use `--case restart-overlap` to run this part separately. Before
+shutdown the peer must have received and validated an appointment report.
+It keeps the response open until the same reader exits cleanly. Only then
+can the peer accept EOF or a broken pipe while checking that connection for
+closure. A failed TLS handshake or any other unexpected peer error still
+fails the test. After restart, the reader must resume from the last
+acknowledged revision and report the next edit once. The final stop uses
+the appointment feed that survived withdrawal on the other mailbox.
 Diagnostics identify the peer, operation phase and reader lifetime by ordinal
 and state. They omit request data and provider identifiers.
 

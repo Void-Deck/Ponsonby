@@ -6,7 +6,6 @@ from argparse import ArgumentParser
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
-from functools import partial
 import json
 import os
 from pathlib import Path
@@ -445,7 +444,8 @@ def calendar_paths(peers):
 
 
 @contextmanager
-def tracked_reader(runtime, stage, peers, report=None):
+def tracked_reader(runtime, stage, peers, final_report_account):
+    report = HeldAppointmentReport(final_report_account.address)
     number = peers.reader_lifetime.number + 1
     peers.reader_lifetime = ReaderLifetime(number, "starting")
     stopped_cleanly = False
@@ -454,16 +454,22 @@ def tracked_reader(runtime, stage, peers, report=None):
             peers.reader_lifetime = ReaderLifetime(number, "running")
             try:
                 yield
+                peers.restart_report = report
+                report.require_open(POLL_DEADLINE)
             finally:
                 peers.reader_lifetime = ReaderLifetime(number, "stopping")
         stopped_cleanly = True
     finally:
         peers.reader_lifetime = ReaderLifetime(number, "stopped" if stopped_cleanly else "unverified-stop")
-        if report is not None:
-            report.shutdown_finished.set()
+        report.shutdown_finished.set()
+
+    cancelled = report.cancelled.wait(6)
+    peers.checked_events(0)
+    require(cancelled, "held appointment report cancellation was not observed")
+    print(f"PASS a held appointment report closed during reader {number} shutdown", flush=True)
 
 
-def exercise(stage, work, *, control_restart_overlap=False):
+def exercise(stage, work):
     runtime, reader = mail.install_runtime(work, stage, legacy=True, peer_type=ChangePeers)
     activation = runtime.installed(stage, "enable-multi-mailbox")
     require(activation.get("status") == "multi-mailbox-enabled", "could not activate the fictional second mailbox")
@@ -474,12 +480,11 @@ def exercise(stage, work, *, control_restart_overlap=False):
                                  "taskWrite": True, "taskDelete": True, "location": True,
                                  "storeId": storage["storeId"]})
     peers = reader.peers
-    report = HeldAppointmentReport() if control_restart_overlap else None
     directory = work / "notify"
     with peers.serve(runtime.relay), live.notify_peer(directory) as listener, ThreadPoolExecutor(1) as worker:
         listener.settimeout(POLL_DEADLINE)
         with patch.dict(os.environ, {trial.TRIAL_ENV: str(directory)}):
-            with tracked_reader(runtime, stage, peers, report):
+            with tracked_reader(runtime, stage, peers, ALICE):
                 with patch.object(mail, "SCOPE", INTERACTIVE), patch.object(protocol, "SCOPE", INTERACTIVE):
                     client, alice, bob = approve_connections(reader, listener)
                 list_ref = calendar.native_task_list_ref(reader, bob)
@@ -583,18 +588,8 @@ def exercise(stage, work, *, control_restart_overlap=False):
                 open_change(reader, alice, reschedule, event_title, start_at=new_start)
                 print("PASS visible revisions, stale title withholding and exact reschedule retry", flush=True)
 
-                if report is not None:
-                    peers.restart_report = report
-                    report.require_open(POLL_DEADLINE)
-
-            if report is not None:
-                cancelled = report.cancelled.wait(6)
-                peers.checked_events(0)
-                require(cancelled, "held appointment report cancellation was not observed")
-                print("PASS a held appointment report closed during reader shutdown", flush=True)
-
             since = len(peers.events)
-            with tracked_reader(runtime, stage, peers):
+            with tracked_reader(runtime, stage, peers, BOB):
                 wait_for_reads(peers, listener, since, inventories, "restart after acknowledged changes")
                 new_title = "Fictional revised remote appointment"
                 hidden_location = "Fictional hidden second annex"
@@ -863,7 +858,7 @@ def main():
         if options.case == "sender-outage":
             cases = (check_sender_outage,)
         elif options.case == "restart-overlap":
-            cases = (partial(exercise, control_restart_overlap=True),)
+            cases = (exercise,)
         for case in cases:
             with TemporaryDirectory(prefix="pnchg-", dir=scratch) as work:
                 case(stage, Path(work))
