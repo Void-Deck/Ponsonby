@@ -201,11 +201,23 @@ def exercise(previous, candidate, work):
     require(verify_owner(runtime, candidate, "candidate") == grant_revision,
             "candidate changed the operator's recorded grant revision")
     verify_directories(installed.data, state_directories)
+    requires_review = consent.rc3_requires_tool_review()
+    active_full, active_limited = full.session, limited.session
     with listening(runtime, candidate, reader):
         discover_scope(reader)
-        check_inboxes(reader, full, limited, full_session=full.session, limited_session=limited.session)
-        renewed_full = reader.refresh(full.session)
-        renewed_limited = reader.refresh(limited.session)
+        if requires_review:
+            consent.require_old_catalog_refusal(reader, full.session)
+            consent.require_old_catalog_refusal(reader, limited.session)
+            active_full = consent.review_existing_inbox(reader, full.account, full.session, body=True)
+            reader.check_tools(active_full.access, TOOLS)
+            reader.message_body(active_full.access, full.reference, full.account)
+            consent.require_old_catalog_refusal(reader, limited.session)
+            active_limited = consent.review_existing_inbox(reader, limited.account, limited.session, body=False)
+            consent.require_old_catalog_refusal(reader, full.session)
+            consent.require_old_catalog_refusal(reader, limited.session)
+        check_inboxes(reader, full, limited, full_session=active_full, limited_session=active_limited)
+        renewed_full = reader.refresh(active_full)
+        renewed_limited = reader.refresh(active_limited)
         check_inboxes(reader, full, limited, full_session=renewed_full, limited_session=renewed_limited)
 
         short_access = approve_without_renewal(reader, BOB)
@@ -216,7 +228,7 @@ def exercise(previous, candidate, work):
         reader.denied_body(renewed_limited.access, limited.reference)
     require(verify_owner(runtime, candidate, "candidate after approvals") == grant_revision,
             "mailbox approvals changed the operator's recorded grant revision")
-    print("PASS candidate preserved grants, references and fixed rc.3 renewal", flush=True)
+    print("PASS candidate enforced tool review and preserved grants, references and independent renewal", flush=True)
 
     require(snapshot(installed.data) != state, "candidate did not change persisted installation state")
     restore_tree(installed.data, state_backup, state, state_directories)
@@ -228,6 +240,11 @@ def exercise(previous, candidate, work):
         reader.rpc(short_access, "tools/list", status=401)
         reader.rpc(expanded.access, "tools/list", status=401)
         refuse_refresh(reader, expanded.refresh, "Candidate-only wider approval after rollback")
+        candidate_only = (renewed_full, renewed_limited)
+        if requires_review:
+            candidate_only += (active_full, active_limited)
+        for session in candidate_only:
+            reader.expect_revoked(session)
         check_inboxes(reader, full, limited, full_session=full.session, limited_session=limited.session)
         check_inboxes(reader, full, limited, full_session=reader.refresh(full.session),
                       limited_session=reader.refresh(limited.session))

@@ -60,13 +60,19 @@ python3 -I -B tests/installed_upgrade/fresh_rc3_upgrade.py \
   --previous "$previous_stage" --candidate "$stage" --scratch-root /tmp
 ```
 
+Use the catalog in the checkout that built the candidate. The pinned rc.3
+release predates the first tool addition. When the catalog has no additions,
+the original credentials must still work and renew without another sign-in.
+
 The previous executable initializes a new server-wide installation with two
 fictional Mailcow accounts. One approves listing and message text. The other
 approves listing alone. The rehearsal stops the reader, checks the backup,
-then starts the candidate on the same installation. It checks the owner
-grant revision, the original bearer tokens and message references, and
-rotation of both original fixed refresh grants. Each mailbox keeps its own
-approved access. A new interactive approval omits renewal. A separate
+then starts the candidate on the same installation. The operator grant
+revision must stay unchanged. With a new tool on the candidate, both
+original access and refresh tokens must fail. Each mailbox reviews the new
+catalog and separately approves its previous permissions. The rehearsal
+checks access to the original message references and renewal after review.
+A new interactive approval omits renewal. A separate
 approval adds body access for the second mailbox while its earlier
 list-only connection stays restricted.
 
@@ -158,13 +164,16 @@ unexchanged and the reader restarts, the last exchanged holder approval
 still supplies the subject search choice. Exchanging a new approval
 restores working search while the old bearer remains expired. The optional
 `--previous` accepts a prior stage that supports interactive sign-in and
-inbox field search for the original holder.
+inbox field search for the original holder. Use the same tool catalog in both
+builds so the test can isolate expiry from a new review requirement.
 These local clients cannot establish which scopes a hosted app requests.
 
 ## Check renewal across an upgrade
 
-Build the previous default branch and the candidate in separate directories.
-Use a previous version with multi-mailbox support and fixed offline renewal.
+Use two builds with the same tool catalog for this historical renewal check.
+Build them in separate directories. The previous version needs multi-mailbox
+support and fixed offline renewal. For a catalog change, use the
+[tool review checks](#check-tool-review-across-an-upgrade) instead.
 Keep both native executables available. With absolute paths, run
 
 ```sh
@@ -389,7 +398,8 @@ journey cannot establish how a connected assistant translated the response.
 
 ### Compare saved appointment subscriptions across versions
 
-Use a previous reader that supports appointment changes without field names.
+Use two readers with the same tool catalog. The previous reader must support
+appointment changes without field names.
 A revision with only the previous format's baseline cannot identify changed
 fields. After the reader acknowledges the revision, the next edit should
 identify the title. Repeat with an unacknowledged revision across restart

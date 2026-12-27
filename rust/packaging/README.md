@@ -206,9 +206,12 @@ later. Keep the existing layout in either case.
    digest on all installed services and the owner profile. Stop on any unexpected
    change to mounts, permissions or identities. Run `docker compose up -d --wait`.
 4. Verify the anonymous MCP HTTP 401 challenge and both OAuth discovery
-   documents. Check existing connections before reconnecting. Existing
-   tokens retain their permissions. Test distinct choices on **Allow access**
-   with fictional records. Compare the offers to the saved limits. INBOX
+   documents. This build adds `get_notification_status` to the rc.3 tool
+   list. Old connections must ask for a new sign-in. Reconnect each mailbox,
+   review the new tool on **Allow access** and refresh discovery. Check
+   [alert subscriptions](../../deploy/notifications.md#after-an-upgrade-adds-tools)
+   in the intended conversation. Test each mailbox’s choices with fictional
+   records. Compare the offers to the saved limits. INBOX
    search and read status require those permissions to be enabled already.
    Folder, draft and calendar choices also depend on the installed policies
    and eligible resources. Record missing options separately from the image test.
@@ -237,9 +240,11 @@ local image ID as the only argument. The script extracts the packaged
 executables from pinned rc.3 and the candidate. It runs them on the Linux
 runner with disposable mail and calendar providers. Separate rehearsals open
 a migrated two-mailbox fixture and a fresh server-wide rc.3 enrollment.
-Each expands permissions on the candidate and restores a stopped backup
-on rc.3. The fresh enrollment also checks access and renewal for both accounts
-before and after restoration. These tests use disposable directories. They
+Both check that the new tool requires fresh approval on each mailbox.
+They check access after review, expand permissions on the candidate and
+restore a stopped backup on rc.3. The fresh enrollment also checks that
+rc.3 accepts the original credentials and can renew them after restoration.
+These tests use disposable directories. They
 do not exercise a live Mailcow server or restore production Docker volumes.
 The publishing job compares the remote manifest by tag and digest with its
 tested export, then pulls by digest without credentials into an empty
