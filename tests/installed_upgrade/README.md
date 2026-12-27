@@ -401,6 +401,12 @@ pending deliveries, renewal and cancellation. It queries status before a
 subscription, after registration with a quiet baseline, after an accepted
 delivery and after restart. It checks isolation between mailboxes and
 conversations, ambiguous and missing context, expiration and redaction.
+One conversation registers two mailboxes in both orders. Until the second
+request reaches the reader, only the first registration can be ready.
+The journey checks each server receipt and its renewal deadline after a
+fresh poll. One fictional arrival per mailbox must reach the right
+subscription exactly once during the observation window. Both messages
+must stay unread. The peer cannot verify what a hosted assistant displays.
 The capacity checks fill the subscription limit. They verify recovery after
 an inbox permission change and after a change to the calendar time zone.
 At the 32-reminder limit the peer must observe a quiet, authorized calendar
