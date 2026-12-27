@@ -325,8 +325,8 @@ pub struct Listeners {
 struct Serving {
     observer: diagnostics::Observer,
     endpoint: Arc<Endpoint>,
-    // The listener lifetime ends on EOF. Its leases must also cover accepted
-    // requests whose blocking workers can outlive their HTTP connections.
+    // Keep the socket leases and shutdown barrier through the last accepted
+    // request or background worker, including work on blocking threads.
     _leases: Option<[Arc<socket::Mount>; 2]>,
     _active: tokio::sync::watch::Receiver<()>,
 }
@@ -400,8 +400,8 @@ impl Listeners {
         self.serve_until(std::future::pending()).await
     }
 
-    /// Close both listeners before draining accepted connections. Each
-    /// connection keeps its original deadline and authorization checks.
+    /// Close both listeners and stop notification polling before draining.
+    /// Accepted requests keep their deadlines and authorization checks.
     pub async fn serve_until(
         self,
         shutdown: impl Future<Output = std::io::Result<()>>,
@@ -429,7 +429,7 @@ impl Listeners {
                 Pair::Private { mcp, issuer } => Some([mcp.lease(), issuer.lease()]),
             },
         });
-        let _monitor = state.endpoint.start_notifications();
+        let _monitor = state.start_notifications();
         match self.pair {
             Pair::Loopback { mcp, issuer } => {
                 serve_pair(

@@ -220,8 +220,20 @@ connection. Unsubscribe works while the mail provider is offline. Revoke the
 connection to withdraw its authority. Other connections have their own grants.
 A request already released to the sender cannot be recalled.
 
-After a clean restart, Ponsonby resumes from the last acknowledged
-changes. If the reader crashes while checking a calendar that also
+During a normal stop, Ponsonby cancels background calendar reads and
+waits for active notification workers to finish. Let the reader exit
+before backing up its files. After a clean restart, Ponsonby resumes from
+the last acknowledged changes.
+
+The running reader handles the first stop during an upgrade. Versions
+without the [shutdown fix](https://github.com/Void-Deck/Ponsonby/issues/72)
+can exit successfully with an unfinished check. First unsubscribe
+from task changes, appointment changes and reminders on each affected
+connection. Allow current checks to finish. Verify access to a known task
+after restarting, then subscribe again. A new subscription starts with
+a fresh baseline, so check for changes made during the gap.
+
+If the reader crashes while checking a calendar that also
 holds managed tasks, it can leave an unfinished check on disk. The
 reader then blocks access to that calendar, including background
 delivery, because it cannot verify that the original calendar survived.

@@ -7,18 +7,8 @@ mod changes;
 #[cfg(test)]
 mod replay;
 
-use std::{
-    collections::BTreeSet,
-    sync::{
-        Arc, Weak,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
-use tokio::{
-    runtime::Handle,
-    task::{JoinHandle, JoinSet},
-};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use tokio::{runtime::Handle, sync::watch, task::JoinSet};
 
 use super::{
     Endpoint, Filter, ReminderLeadTime, StoredSearch, now_ms, random_id, sender,
@@ -26,6 +16,7 @@ use super::{
 };
 use crate::{
     appointment_reminder::{DueAppointment, ReminderWindow},
+    http::Serving,
     imap::{InboxCursor, InboxObservation},
     mail_read::MessageKey,
 };
@@ -36,28 +27,25 @@ const READ_PERIOD: u64 = 15_000;
 const MAX_OCCURRENCES: usize = 2048;
 const MAX_BACKOFF: u64 = 300_000;
 
-pub(in crate::http) struct Monitor {
-    task: JoinHandle<()>,
-    running: Arc<AtomicBool>,
-}
-
-impl Drop for Monitor {
-    fn drop(&mut self) {
-        self.running.store(false, Ordering::Release);
-        self.task.abort();
+impl Serving {
+    // Only the listener owns the receiver. Dropping it cancels calendar reads,
+    // while each started worker keeps Serving alive until its guards are gone.
+    pub(in crate::http) fn start_notifications(self: &Arc<Self>) -> Option<watch::Receiver<()>> {
+        self.endpoint.trial.broker.as_ref()?;
+        let (running, listener) = watch::channel(());
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = running.closed() => (),
+                _ = monitor(&state, &running) => (),
+            }
+        });
+        Some(listener)
     }
 }
 
-impl Endpoint {
-    pub(in crate::http) fn start_notifications(self: &Arc<Self>) -> Option<impl Drop + use<>> {
-        self.trial.broker.as_ref()?;
-        let running = Arc::new(AtomicBool::new(true));
-        let task = tokio::spawn(monitor(Arc::downgrade(self), Arc::clone(&running)));
-        Some(Monitor { task, running })
-    }
-}
-
-async fn monitor(endpoint: Weak<Endpoint>, running: Arc<AtomicBool>) {
+async fn monitor(state: &Arc<Serving>, running: &watch::Sender<()>) {
     let mut work = JoinSet::new();
     let mut busy = BTreeSet::new();
     loop {
@@ -68,17 +56,14 @@ async fn monitor(endpoint: Weak<Endpoint>, running: Arc<AtomicBool>) {
             };
             busy.remove(&id);
         }
-        let Some(reader) = endpoint.upgrade() else {
-            return;
-        };
-        if work.len() >= WORKERS || !reader.notifications_enabled() {
+        if work.len() >= WORKERS || !state.endpoint.notifications_enabled() {
             continue;
         }
         let available = WORKERS - work.len();
-        let mailbox = Arc::clone(&reader);
+        let mailbox = Arc::clone(state);
         let occupied = busy.clone();
         let batch = tokio::task::spawn_blocking(move || {
-            mailbox.subscriptions(
+            mailbox.endpoint.subscriptions(
                 |entries, now| Some(due_subscriptions(entries, &occupied, available, now)),
                 false,
             )
@@ -89,16 +74,19 @@ async fn monitor(endpoint: Weak<Endpoint>, running: Arc<AtomicBool>) {
         };
         for (id, sub) in batch {
             busy.insert(id.clone());
-            let reader = Arc::clone(&reader);
-            let active = Arc::clone(&running);
+            let serving = Arc::clone(state);
+            let active = running.clone();
             work.spawn_blocking(move || {
+                if active.is_closed() {
+                    return id;
+                }
                 let job = Job {
-                    reader: &reader,
+                    reader: &serving.endpoint,
                     id: &id,
                     sub: &sub,
                     running: &active,
                 };
-                if job.run().is_none() {
+                if job.run().is_none() && !active.is_closed() {
                     job.defer();
                 }
                 id
@@ -143,7 +131,7 @@ struct Job<'a> {
     reader: &'a Endpoint,
     id: &'a str,
     sub: &'a Subscription,
-    running: &'a AtomicBool,
+    running: &'a watch::Sender<()>,
 }
 
 impl Job<'_> {
@@ -155,8 +143,7 @@ impl Job<'_> {
         self.reader.subscriptions(
             |entries, now| {
                 let current = entries.get_mut(self.id)?;
-                if current.signing_revision != self.sub.signing_revision
-                    || !self.running.load(Ordering::Acquire)
+                if current.signing_revision != self.sub.signing_revision || self.running.is_closed()
                 {
                     return None;
                 }
@@ -255,7 +242,7 @@ impl Job<'_> {
                         // the subscription and the effective permission are current.
                         search.with_current_notifications(|access| {
                             let now = now_ms()?;
-                            if !self.running.load(Ordering::Acquire)
+                            if self.running.is_closed()
                                 || !sub.permits_delivery(&access, now, due.as_ref())
                             {
                                 return None;
@@ -273,10 +260,22 @@ impl Job<'_> {
             })?
     }
 
+    // Cancel only the read, never settlement of a callback already released.
+    // Dropping the read here lets its observation guard finish on this worker.
+    fn calendar_read<T>(&self, read: impl Future<Output = Option<T>>) -> Option<T> {
+        Handle::current().block_on(async {
+            tokio::select! {
+                biased;
+                _ = self.running.closed() => None,
+                result = read => result,
+            }
+        })
+    }
+
     fn reminders(&self, search: &StoredSearch<'_>, minutes: u16) -> Option<Vec<DueAppointment>> {
         let window =
             ReminderWindow::new(now_ms()?.try_into().ok()?, ReminderLeadTime::new(minutes)?)?;
-        Handle::current().block_on(search.due_appointments(window, || self.current(search)))
+        self.calendar_read(search.due_appointments(window, || self.current(search)))
     }
 
     fn revalidate_pending_reminder(

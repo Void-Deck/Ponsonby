@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Check fail-closed recovery after an interrupted installed combined-calendar observation."""
+"""Check combined-calendar recovery after a crash, idle shutdown, and in-flight shutdown."""
 
 from argparse import ArgumentParser
 from concurrent.futures import ThreadPoolExecutor
@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 from signal import SIGKILL
+import stat
 from subprocess import DEVNULL, Popen, TimeoutExpired
 import sys
 from tempfile import TemporaryDirectory
@@ -24,11 +25,12 @@ import account_calendar as calendar
 import event_trial as trial
 import live_changes as changes
 from live_change_peers import CALDAV, DAV, ChangePeers, OWN_CALENDAR, appointment
+from live_change_peers import HeldAppointmentReport as HeldCalendarReport
 import live_events as live
 import mailbox_consent as mail
 from mailbox_peers import ALICE, BOB
 import protocol
-from protocol import RehearsalError, require
+from protocol import PeerRehearsalError, ReaderLifetime, RehearsalError, require
 from renewable_access import INTERACTIVE
 
 TASK_TITLE = "Fictional task to realign the telescope"
@@ -60,6 +62,28 @@ class InterruptedCalendarPeers(ChangePeers):
                 reached, release = hold
                 reached.set()
                 require(release.wait(10), "the test did not release the interrupted DAV peer")
+                return
+        super().respond(tls, method, path, headers, query, address)
+
+
+class OrderlyCalendarPeers(ChangePeers):
+    def __init__(self, context):
+        super().__init__(context)
+        self.held_task_report = None
+
+    def respond(self, tls, method, path, headers, query, address):
+        report = self.held_task_report
+        if (report is not None and address == report.address and self.private
+                and path == self.created and method == "REPORT"):
+            component = query.find(f"{CALDAV}filter/{CALDAV}comp-filter/{CALDAV}comp-filter")
+            metadata_only = query.find(f"{DAV}prop/{CALDAV}calendar-data") is None
+            if (component is not None and component.get("name") == "VTODO" and metadata_only
+                    and component.find(CALDAV + "prop-filter") is None):
+                require(headers.get("depth") == "1", "held REPORT did not target its collection")
+                self.require_calendar_query(query, "VTODO", {DAV + "getetag"})
+                self.held_task_report = None
+                self.exchange_phase("dav-task-held-response")
+                report.hold(self, tls)
                 return
         super().respond(tls, method, path, headers, query, address)
 
@@ -187,9 +211,118 @@ def exercise(stage, work):
     print("PASS interrupted combined calendar withheld delivery and old task access across reader restart", flush=True)
 
 
+def task_revision(reader, session, arguments, stage):
+    result = reader.call_json(session, "get_task", arguments)
+    require(result.get("status") == "found", f"approved task was unavailable {stage}")
+    return calendar.item_revision(result.get("task"), TASK_TITLE)
+
+
+def exercise_idle_shutdown(stage, work):
+    runtime, reader = calendar.install_tasks(stage, work, ChangePeers, task_writes=True)
+    directory = work / "notify"
+    with (live.notify_peer(directory) as listener, patch.dict(os.environ, {trial.TRIAL_ENV: str(directory)})):
+        with changes.calendar_reader(runtime, stage, reader.peers):
+            alice, bob = approve(reader)
+            check_independent_calendar(reader, alice)
+            list_ref = calendar.native_task_list_ref(reader, bob)
+            changes.save_task(reader, bob, list_ref, TASK_TITLE, "29db5d9f-6fa0-4439-ae1b-e270bf72fa3a")
+            bob = live.rotate(reader, bob)
+            arguments = stored_task_reference(reader, bob, list_ref)
+            before = task_revision(reader, bob, arguments, "before idle shutdown")
+            require(before["reference"] == arguments["reference"], "task open changed the saved reference")
+        with changes.calendar_reader(runtime, stage, reader.peers):
+            check_independent_calendar(reader, alice)
+            require(task_revision(reader, bob, arguments, "after idle restart") == before,
+                    "idle restart did not preserve the saved task and revision")
+            live.expect_no_delivery(listener, 0, "idle restart without a subscription")
+    print("PASS idle shutdown preserved the independent calendar and the same task revision", flush=True)
+
+
+def stop_with_held_report(process, peers, report, stop, listener):
+    wait_for_held_report(report.reached, listener)
+    report.require_open(0)
+    require(process.poll() is None, "reader exited before the orderly shutdown")
+    stop.set()
+    peers.reader_lifetime = ReaderLifetime(1, "stopping")
+    deadline = monotonic() + 10
+    process.terminate()
+    try:
+        exit_code = process.wait(timeout=max(0, deadline - monotonic()))
+    except TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5)
+        raise RehearsalError("orderly reader shutdown exceeded 10 seconds") from None
+    require(exit_code == 0, "orderly reader shutdown did not exit zero")
+    peers.reader_lifetime = ReaderLifetime(1, "stopped")
+    report.shutdown_finished.set()
+    closed = report.cancelled.wait(6)
+    peers.require_healthy()
+    require(closed, "held REPORT closure was not observed after orderly shutdown")
+
+
+def exercise_orderly_shutdown(stage, work):
+    runtime, reader = calendar.install_tasks(stage, work, OrderlyCalendarPeers, task_writes=True)
+    peers = reader.peers
+    directory = work / "notify"
+    report = HeldCalendarReport(BOB.address)
+    stop = Event()
+    poll = {("changes-inventory", BOB.address), ("changes-report-VEVENT", BOB.address),
+            ("changes-report-VTODO", BOB.address)}
+    with (live.notify_peer(directory) as listener, ThreadPoolExecutor(1) as worker,
+          patch.dict(os.environ, {trial.TRIAL_ENV: str(directory)})):
+        listener.settimeout(changes.POLL_DEADLINE)
+        peers.reader_lifetime = ReaderLifetime(1, "starting")
+        with peers.serve(runtime.relay, stop=stop), reader_process(runtime, stage) as process:
+            peers.reader_lifetime = ReaderLifetime(1, "running")
+            alice, bob = approve(reader)
+            check_independent_calendar(reader, alice)
+            list_ref = calendar.native_task_list_ref(reader, bob)
+            client = trial.TrialClient(reader, alice, bob)
+            request = changes.parameters(changes.TASK, "orderly-combined")
+            since = len(peers.events)
+            receipt = live.subscribe(client, worker, listener, bob, request)
+            changes.wait_for_reads(peers, listener, since, poll, "quiet baseline before task addition")
+
+            path = changes.save_task(reader, bob, list_ref, TASK_TITLE, "a85bd79c-5640-4605-a739-219507f7bf70")
+            private = (BOB.address, BOB.password, bob.access, bob.refresh, trial.SECRET,
+                       path, peers.members[path].uid, TASK_TITLE)
+            changes.receive_change(listener, request, receipt, "added", private)
+            bob = live.rotate(reader, bob)
+            arguments = stored_task_reference(reader, bob, list_ref)
+            before = task_revision(reader, bob, arguments, "before orderly shutdown")
+            require(before["reference"] == arguments["reference"], "task open changed the saved reference")
+            changes.require_discovery(client, bob, {changes.TASK})
+
+            peers.held_task_report = report
+            try:
+                stop_with_held_report(process, peers, report, stop, listener)
+            finally:
+                peers.held_task_report = None
+                if not report.shutdown_finished.is_set():
+                    report.abandon()
+
+        # Retire the old relay sockets and any queued connections before restarting with the same calendar.
+        for name in ("https.sock", "imaps.sock"):
+            path = runtime.relay / name
+            require(stat.S_ISSOCK(path.lstat().st_mode), "prior relay listener path was replaced")
+            path.unlink()
+
+        with changes.calendar_reader(runtime, stage, peers):
+            check_independent_calendar(reader, alice)
+            require(task_revision(reader, bob, arguments, "immediately after orderly restart") == before,
+                    "orderly restart did not preserve the saved task and revision")
+            # No foreground calendar requests occur during this check. The same subscription must resume
+            # its provider reads without replaying the already acknowledged addition.
+            changes.wait_for_fresh_reads(peers, listener, poll, "quiet change-feed recovery after orderly restart")
+            require(task_revision(reader, bob, arguments, "after change-feed recovery") == before,
+                    "resumed polling did not preserve the saved task and revision")
+    print("PASS orderly shutdown cancelled the held read and preserved the task and its acknowledged feed", flush=True)
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", required=True)
+    parser.add_argument("--case", choices=("crash", "idle", "orderly"))
     parser.add_argument("--scratch-root", default=Path("/tmp").resolve(), type=Path)
     options = parser.parse_args()
     if os.geteuid() == 0:
@@ -198,15 +331,33 @@ def main():
     if not scratch.is_absolute() or scratch.resolve() != scratch or not scratch.is_dir():
         parser.error("--scratch-root must be an existing canonical absolute directory")
     os.umask(0o077)
-    try:
-        with TemporaryDirectory(prefix="pncrash-", dir=scratch) as work:
-            exercise(mail.binary_path(options.candidate), Path(work))
-    except RehearsalError as failure:
-        print(f"Installed interrupted calendar changes failed: {failure}", file=sys.stderr)
-        return 1
-    except Exception as failure:
-        print(f"Installed interrupted calendar fixture failed ({type(failure).__name__})", file=sys.stderr)
-        return 1
+    if options.case in (None, "crash"):
+        try:
+            with TemporaryDirectory(prefix="pncrash-", dir=scratch) as work:
+                exercise(mail.binary_path(options.candidate), Path(work))
+        except RehearsalError as failure:
+            print(f"Installed interrupted calendar changes failed: {failure}", file=sys.stderr)
+            return 1
+        except Exception as failure:
+            print(f"Installed interrupted calendar fixture failed ({type(failure).__name__})", file=sys.stderr)
+            return 1
+    shutdown_cases = {"idle": exercise_idle_shutdown, "orderly": exercise_orderly_shutdown}
+    for case, run in shutdown_cases.items():
+        if options.case not in (None, case):
+            continue
+        try:
+            with TemporaryDirectory(prefix="pnstop-", dir=scratch) as work:
+                run(mail.binary_path(options.candidate), Path(work))
+        except PeerRehearsalError as failure:
+            print(f"Installed {case} calendar shutdown failed: {failure.peer_failure.safe_diagnostic()}",
+                  file=sys.stderr)
+            return 1
+        except RehearsalError as failure:
+            print(f"Installed {case} calendar shutdown failed: {failure}", file=sys.stderr)
+            return 1
+        except Exception as failure:
+            print(f"Installed {case} calendar fixture failed ({type(failure).__name__})", file=sys.stderr)
+            return 1
     return 0
 
 

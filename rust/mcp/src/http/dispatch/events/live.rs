@@ -102,21 +102,20 @@ impl Filter {
         feed_permitted(self.kind(), grant)
     }
 
-    fn snapshot(
+    async fn snapshot(
         self,
         search: &StoredSearch<'_>,
         start: u64,
         read: ChangeRead,
         current: impl Fn() -> bool,
     ) -> Option<Projection> {
-        let runtime = tokio::runtime::Handle::current();
         match self {
-            Self::TaskChanges => runtime.block_on(search.notification_tasks(read, current)),
-            Self::AppointmentChanges => runtime.block_on(search.notification_appointments(
-                start.try_into().ok()?,
-                read,
-                current,
-            )),
+            Self::TaskChanges => search.notification_tasks(read, current).await,
+            Self::AppointmentChanges => {
+                search
+                    .notification_appointments(start.try_into().ok()?, read, current)
+                    .await
+            }
             Self::Inbox | Self::Appointment { .. } => None,
         }
     }
@@ -392,12 +391,12 @@ impl Endpoint {
             };
             let baseline = match filter {
                 Filter::TaskChanges | Filter::AppointmentChanges => {
-                    let Some(snapshot) =
-                        filter.snapshot(search, start, ChangeRead::Subscribe, || {
-                            claim.active()
-                                && super::reply_open(request.send)
-                                && filter.authorized(search).as_deref() == Some(&binding)
-                        })
+                    let baseline = filter.snapshot(search, start, ChangeRead::Subscribe, || {
+                        claim.active()
+                            && super::reply_open(request.send)
+                            && filter.authorized(search).as_deref() == Some(&binding)
+                    });
+                    let Some(snapshot) = tokio::runtime::Handle::current().block_on(baseline)
                     else {
                         return request.reject(-32000, "Calendar baseline unavailable.");
                     };

@@ -377,9 +377,16 @@ writes, while the other conversation, unpaired and ambiguous subscriptions recei
 them. Visible SOGo edits and writes without a conversation ID reach all five.
 The journey also covers an unknown deletion outcome after the provider commits.
 
-The interruption journey kills its own disposable reader while a provider
-request is pending. It checks that the affected calendar stays blocked
-after restart, no callback escapes and the independent calendar still works.
+The interruption journey compares normal stops with a forced crash.
+Add `--case idle` to the `live_change_crash.py` command to check an idle
+restart. Use `--case orderly` for a stop during a task report. In both
+cases the saved task must reopen at the same revision. In the second case
+the subscription must resume polling without repeating the acknowledged
+change. With `--case crash`, the fixture kills its own disposable reader
+during a pending provider request.
+The affected calendar must stay blocked after restart, no callback may
+escape and the independent calendar must still work. Omit `--case` to
+run all three checks.
 
 The inbox journey exercises separate mailbox approvals, registration,
 pending deliveries, renewal and cancellation. It queries status before a

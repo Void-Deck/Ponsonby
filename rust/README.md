@@ -144,6 +144,13 @@ deadline. It checks access again before reading. An active write or
 unresolved read marker still blocks the subscription. Background checks
 defer when the calendar is busy.
 
+On a normal stop, the reader stops accepting notification work and
+cancels background calendar reads. Started workers share the listener's
+shutdown deadline. Each worker releases its own calendar check before
+it finishes. A callback already sent can still record its acknowledgment.
+A crash or an unresolved calendar retirement still blocks access across
+restart. Starting the reader never clears a previous unfinished check.
+
 The provider library also compares task and appointment inventories.
 Those comparisons do not authorize alerts. Run the detector tests
 from this directory with fictional mail and calendars.
