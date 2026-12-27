@@ -8,6 +8,7 @@ from contextlib import contextmanager, redirect_stderr
 from http.client import HTTPResponse
 from io import StringIO
 from pathlib import Path
+from queue import Queue
 import socket
 import ssl
 import subprocess
@@ -174,15 +175,40 @@ class CalendarShutdownTest(unittest.TestCase):
         self.assertEqual(self.peers.reader_lifetime, ReaderLifetime(2, "stopped"))
         self.assertEqual(self.peers.checked_events(0), [("dav-choice", ALICE.address)])
 
-    def test_fresh_read_sequence_excludes_an_older_response(self):
+    def test_sender_interruption_waits_for_a_fresh_quiet_sequence(self):
+        pause_next_response = Event()
         response_started = Event()
         send_response = Event()
+        waiting_for_reads = Queue()
+        next_read_check = Event()
+        quiet_started = Event()
+        check_quiet = Event()
+        interrupted = Event()
+        abandon_check = Event()
         multistatus = self.peers.multistatus
+        expect_no_delivery = changes.live.expect_no_delivery
+        select = changes.select
 
         def pause_response(tls, rows):
-            response_started.set()
-            require(send_response.wait(WAIT), "older response was not released")
+            if pause_next_response.is_set():
+                pause_next_response.clear()
+                response_started.set()
+                require(send_response.wait(WAIT), "provider response was not released")
+                send_response.clear()
             multistatus(tls, rows)
+
+        def wait_for_more_reads(readers, writers, exceptional, _timeout):
+            waiting_for_reads.put(self.peers.observed_reads.copy())
+            require(next_read_check.wait(WAIT), "provider read check was not advanced")
+            next_read_check.clear()
+            require(not abandon_check.is_set(), "provider read control was abandoned")
+            return select(readers, writers, exceptional, 0)
+
+        def wait_for_quiet(*arguments):
+            quiet_started.set()
+            waiting_for_reads.put(None)
+            require(check_quiet.wait(WAIT), "notification quiet check was not released")
+            expect_no_delivery(*arguments)
 
         def require_response(client):
             with HTTPResponse(client) as response:
@@ -198,28 +224,76 @@ class CalendarShutdownTest(unittest.TestCase):
         discovery = dav_request("PROPFIND", 1, PROPERTIES, path=home(account))
         report = dav_request("REPORT", 1, APPOINTMENTS)
         inventory = dav_request("PROPFIND", 1, INVENTORY)
-        with self.reader(ControlledReader(self.relay)) as (result, end_body):
+        poll = (("dav-home", account), ("changes-report-VEVENT", account),
+                ("changes-inventory", account), ("dav-home", account))
+
+        def expect_waiting(reads):
+            observed = waiting_for_reads.get(timeout=WAIT)
+            self.assertIsNotNone(observed, "quiet check started before a complete fresh sequence")
+            self.assertEqual(observed, reads)
+            self.assertFalse(quiet_started.is_set())
+            self.assertFalse(interrupted.is_set())
+
+        def send_requests(requests):
+            for request in requests:
+                with self.client() as client:
+                    client.sendall(request)
+                    require_response(client)
+
+        listener, sender = socket.socketpair()
+        with (listener, sender, ThreadPoolExecutor(1) as worker,
+              self.reader(ControlledReader(self.relay)) as (result, end_body),
+              patch.object(self.peers, "multistatus", side_effect=pause_response),
+              patch.object(changes, "select", side_effect=wait_for_more_reads),
+              patch.object(changes.live, "expect_no_delivery", side_effect=wait_for_quiet)):
+            def interrupt_sender():
+                changes.wait_for_fresh_reads(self.peers, listener, poll, "sender interruption control")
+                sender.close()
+                interrupted.set()
+
             try:
-                with patch.object(self.peers, "multistatus", side_effect=pause_response), self.client() as old:
-                    old.sendall(inventory)
+                pause_next_response.set()
+                with self.client() as old:
+                    old.sendall(discovery)
                     self.peers.read_request_line.set()
                     self.assertTrue(response_started.wait(WAIT))
-                    with self.peers.observe_calendar_reads() as completed_reads:
-                        send_response.set()
-                        require_response(old)
-                        self.assertEqual(completed_reads(), [])
-                        for request in (discovery, report, inventory, discovery):
-                            with self.client() as fresh:
-                                fresh.sendall(request)
-                                require_response(fresh)
-                        self.assertEqual(completed_reads(), [
-                            ("dav-home", account), ("changes-report-VEVENT", account),
-                            ("changes-inventory", account), ("dav-home", account),
-                        ])
+                    outcome = worker.submit(interrupt_sender)
+                    expect_waiting([])
+                    send_response.set()
+                    require_response(old)
+                next_read_check.set()
+                expect_waiting([])
+
+                send_requests((discovery, inventory, report, discovery))
+                out_of_order = [poll[0], poll[2], poll[1], poll[3]]
+                next_read_check.set()
+                expect_waiting(out_of_order)
+
+                send_requests((discovery, report, inventory))
+                response_started.clear()
+                pause_next_response.set()
+                with self.client() as final:
+                    final.sendall(discovery)
+                    self.assertTrue(response_started.wait(WAIT))
+                    next_read_check.set()
+                    expect_waiting([*out_of_order, *poll[:-1]])
+                    send_response.set()
+                    require_response(final)
+
+                next_read_check.set()
+                self.assertTrue(quiet_started.wait(WAIT))
+                self.assertFalse(interrupted.is_set())
+                check_quiet.set()
+                outcome.result(timeout=WAIT)
+                self.assertTrue(interrupted.is_set())
+                self.assertEqual(listener.recv(1), b"")
+                end_body.set()
+                result.result(timeout=WAIT)
             finally:
+                abandon_check.set()
                 send_response.set()
-            end_body.set()
-            result.result(timeout=WAIT)
+                next_read_check.set()
+                check_quiet.set()
 
     def test_running_reader_empty_request_fails(self):
         with self.reader(ControlledReader(self.relay)) as (result, end_body), self.client() as client:
