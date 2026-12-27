@@ -1,9 +1,9 @@
-# Install Ponsonby over SSH
+# Install or upgrade Ponsonby over SSH
 
-Use this guide for a **new Linux AMD64 installation**. The installer includes
+Use this guide on Linux AMD64. The installer includes
 the exact Docker image address, Compose templates and a private setup page.
 The server needs no browser, Go compiler or source checkout.
-Already running Ponsonby? Follow the [upgrade guide](../rust/packaging/README.md#development-images).
+Already running Ponsonby? See [Upgrade a wizard installation](#upgrade-a-wizard-installation).
 
 ## Prepare the host
 
@@ -72,8 +72,97 @@ run summary. Verify the binary against that separate copy before starting.
 ```sh
 EXPECTED_SHA256='paste the checksum from the run summary here'
 printf '%s  ponsonby-setup\n' "$EXPECTED_SHA256" | sha256sum --check - &&
-  chmod 700 ponsonby-setup && ./ponsonby-setup
+  chmod 700 ponsonby-setup
 ```
+
+## Upgrade a wizard installation
+
+Use the **new version's installer** on the same host and as the same operator.
+Verify the [release download](#download-a-release-over-ssh) or
+[development build](#download-the-development-build) in a separate private
+folder. Keep the previous image on the host. Choose a newer build deliberately.
+The installer targets the image in that download. It does not check version order.
+
+Run `./ponsonby-setup` and select **Upgrade existing installation** if the
+wizard installed the project in `$HOME/ponsonby`. For another location, run
+
+```sh
+./ponsonby-setup upgrade --directory "$HOME/my-ponsonby"
+```
+
+Append `--plain` for simple prompts. Review the folder, project, services,
+installed image, target and backup location. **No** cancels. Choose **Upgrade
+now** during a maintenance window. No browser, mailbox credentials or one-time
+code are needed. If the image already matches, setup leaves everything running.
+
+Use this only for a healthy installation with the original wizard layout and
+local named volumes. Keep the private installation directory unchanged with
+only its original `compose.yaml`. If the recipe differs, you have overrides,
+or your deployment predates the wizard, follow the
+[manual upgrade guide](../rust/packaging/README.md#upgrade-a-direct-rc3-installation).
+Do not remove an override to pass the check.
+
+### Upgrade with an agent
+
+Give the agent the verified build and absolute installation path. Follow the
+[download and checksum steps](#instructions-for-an-installation-agent) only.
+No terminal interaction is needed for these commands.
+
+```sh
+INSTALL="$HOME/ponsonby"
+./ponsonby-setup upgrade plan --directory "$INSTALL"
+```
+
+The read-only command prints one JSON object. On `current`, stop. On `ready`,
+show the operator `project`, `directory`, `services`, `currentImage`, `image`,
+`backupParent`, `downtime` and `warnings`. Obtain approval for those exact
+changes. Set `APPROVAL` to the returned `approval` value only for that plan.
+The value detects changes. It does not grant permission.
+
+```sh
+./ponsonby-setup upgrade apply --directory "$INSTALL" --approve "$APPROVAL"
+```
+
+Read one JSON object per line. A changed project or target requires a fresh
+plan. Do not retry automatically. Keep the path from `backedUp` private.
+Report success only on `verified` **and** exit zero. On `error`, missing output
+or a lost SSH connection, inspect the service state before taking further action.
+
+### During the upgrade
+
+Leave the files, Docker project and networks alone until the command exits.
+Setup verifies the target and existing public routes before downtime.
+It stops the project and creates a private `ponsonby-backup-…` folder beside
+the installation. Allow space for the previous Compose file and an uncompressed
+copy of all persistent volumes. Setup compares the archive with a second read
+of the stopped volumes. Temporary sockets are excluded.
+
+Both images must accept the stopped enrollment and agree on the inbox
+permissions and sign-in addresses. Setup changes only the image for each
+service, including the owner commands and optional event delivery. It checks
+service health, storage, the anonymous MCP challenge and both discovery
+documents. This does not sign in to Mailcow or verify delivery to an assistant.
+If the tool catalog changed, [reconnect each mailbox and check its alerts](../deploy/notifications.md#after-an-upgrade-adds-tools).
+
+### Recover a stopped installation
+
+Keep the previous image and verified backup together. The backup contains
+private keys and mailbox access. Protect it like the server. To check the
+stored files, run `sha256sum --check SHA256SUMS` inside the backup directory.
+Ignore incomplete backups. The archive paths start with the volume role, for
+example `sessions/` and `key/`. The original Compose file maps roles to volumes.
+
+If a check fails before the switch, setup tries to restart the original
+containers only if the stopped project still matches. After a switch failure,
+check the reported state and isolate public access and event delivery. Setup
+does not restore a stale snapshot over potentially newer approvals. Check
+`docker compose ps --all` in the installation folder and review any intervening
+revocations, approvals and deliveries before [offline recovery](../rust/packaging/README.md#upgrade-a-direct-rc3-installation).
+With all services stopped, restore the original Compose file and the complete
+contents of each durable role to its original volume, preserving numeric owners
+and modes. Do not mix old and new session or anchor files. Verify the original
+enrollment and grants before restarting. A restore cannot undo mail or
+calendar changes made while the new version was running.
 
 ## Finish in your own browser
 
@@ -113,6 +202,9 @@ Check their state before retrying. A failed public check after installation
 means you should check DNS, certificates and Traefik. Keep the installation.
 
 ## Instructions for an installation agent
+
+For an existing wizard installation, use only step 1 below, then switch to
+[the agent upgrade commands](#upgrade-with-an-agent).
 
 Give the agent this guide, the exact release tag and trusted installer
 checksum. For a development build, give the run ID and exact artifact name
@@ -212,6 +304,11 @@ GitHub-hosted Linux machine. It separates the browser and installer on
 different virtual networks. The operator starts setup over SSH, then opens
 a second connection to reach the setup page. The job also exercises the
 agent commands with explicit addresses for a remote mail server.
+
+The upgrade rehearsal uses distinct local image IDs, checks the private backup
+and inspects the original storage after switching. It exercises both the
+four-service setup and the optional notification service. It does not pull a
+new release or restore production data.
 
 The browser submits the form once. A click can finish before the next
 page loads, so the rehearsal waits for the confirmation within the same

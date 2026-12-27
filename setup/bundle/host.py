@@ -40,6 +40,9 @@ def options(args):
 
 
 def execute(command, args):
+    if command in ("upgrade-plan", "upgrade-interactive", "upgrade-apply"):
+        from upgrade import run_upgrade
+        return run_upgrade(command, args, (ROOT / "image").read_text().strip(), route)
     if command == "inspect" and not args:
         print(json.dumps(inspect_host()))
         return 0
@@ -86,7 +89,9 @@ if __name__ == "__main__":
             message = "Setup was interrupted. Keep any installation files."
         else:
             message = "Check the settings file, Docker access, parent folder and availability of local port 8766."
-        if mode == "interactive":
+        if mode.startswith("upgrade-") and not isinstance(error, (SetupError, KeyboardInterrupt)):
+            message = "Check the private wizard installation folder, Docker access and available disk space."
+        if mode in ("interactive", "upgrade-interactive"):
             print(message, file=sys.stderr)
         else:
             report_status("error", message=message)

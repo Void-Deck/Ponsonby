@@ -38,7 +38,7 @@ type setupInput struct {
 	clearable   bool
 }
 
-func guided(host Inventory, plain bool, makePlan func(Config) (Plan, error)) (Plan, error) {
+func newSetupPrompt(plain bool) setupPrompt {
 	width, height, _ := term.GetSize(int(os.Stdout.Fd()))
 	prompt := setupPrompt{
 		plain:  plain || (height > 0 && height < 14) || (width > 0 && width < 36),
@@ -49,6 +49,11 @@ func guided(host Inventory, plain bool, makePlan func(Config) (Plan, error)) (Pl
 	if prompt.width == 0 {
 		prompt.width = 76
 	}
+	return prompt
+}
+
+func guided(host Inventory, plain bool, makePlan func(Config) (Plan, error)) (Plan, error) {
+	prompt := newSetupPrompt(plain)
 	// In a short menu a wrapped bridge name can scroll its selection
 	// marker out of view. Use one consistent prompt style for the whole run.
 	if prompt.compact() {

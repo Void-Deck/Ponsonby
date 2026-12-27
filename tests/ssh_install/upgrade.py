@@ -1,0 +1,312 @@
+"""Check upgrade and recovery artifacts against a real wizard installation."""
+
+from copy import deepcopy
+from dataclasses import dataclass
+from datetime import datetime
+from hashlib import file_digest
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import stat
+import subprocess
+import tarfile
+from time import monotonic, sleep
+
+from ssh_session import OUTPUT_LIMIT, RehearsalError, recorded_command, require, run, terminal
+
+
+APPROVAL = re.compile(r"[0-9a-f]{64}")
+CORE_VOLUMES = {"config", "key", "reader", "grants", "anchor", "sessions"}
+TASK_VOLUMES = {"task-state", "task-anchor"}
+BACKUP_FILES = ("compose.yaml", "state.tar")
+PRIVATE_OVERRIDE = b"x-fixture-private: private-override-contents\n"
+MACHINE_STATUSES = ("ready", "current", "backedUp", "installed", "verified", "error")
+
+
+@dataclass(frozen=True)
+class ContainerSnapshot:
+    image: str
+    started_at: str
+    restart_count: str
+    state: str
+    health: str
+    mounts: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class InstallationSnapshot:
+    containers: dict[str, ContainerSnapshot]
+    volumes: tuple[bytes, ...]
+    files: dict[str, tuple[int, int, int, bytes]]
+    home_paths: set[Path]
+
+
+def upgrade_command(login, binary, directory, operation, *options, expected, stage, timeout=30):
+    pid_path = binary.with_suffix(".pid")
+    try:
+        with recorded_command(
+            login, pid_path, binary, "upgrade", operation, "--directory", directory, *options,
+            stderr=subprocess.PIPE,
+        ) as process:
+            stdout, stderr = process.communicate(timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        raise RehearsalError(f"{stage} (SSH command did not complete)") from None
+    require(len(stdout) + len(stderr) <= OUTPUT_LIMIT and stdout.strip(),
+            f"{stage} (missing or oversized machine output)")
+    require(b"private-override-contents" not in stdout + stderr,
+            f"{stage} (configuration content appeared in output)")
+    try:
+        records = [json.loads(line) for line in stdout.splitlines()]
+    except (UnicodeError, json.JSONDecodeError):
+        raise RehearsalError(f"{stage} (invalid machine JSON)") from None
+    require(all(isinstance(record, dict) for record in records), f"{stage} (invalid machine record)")
+    statuses = [record.get("status") for record in records]
+    observed = ", ".join(status if status in MACHINE_STATUSES else "unknown"
+                         for status in statuses[:8])
+    require(statuses[-1] == expected and (process.returncode == 0) == (expected != "error"),
+            f"{stage} (expected {expected}, received {observed}, exit {process.returncode})")
+    if operation == "plan" and expected != "error":
+        require(len(records) == 1, f"{stage} (expected one plan object)")
+    return records
+
+
+def compose_config(login, directory, project):
+    output = run(login.command(
+        "docker", "compose", "--project-directory", directory, "-f", directory / "compose.yaml",
+        "--project-name", project, "--profile", "*", "config", "--format", "json",
+    ), "render the on-disk Compose service settings over SSH")
+    return json.loads(output)
+
+
+def project_snapshot(login, directory, project):
+    scope = f"label=com.docker.compose.project={project}"
+    container_ids = run(login.command(
+        "docker", "container", "ls", "--all", "--no-trunc", "--quiet", "--filter", scope,
+    ), "list containers owned by this installation").decode().splitlines()
+    require(container_ids, "find the installed containers")
+    fields = ('{{.Id}} {{.Image}} {{.State.StartedAt}} {{.RestartCount}} {{.State.Status}} '
+              '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{json .Mounts}}')
+    rows = run(login.command("docker", "inspect", "--format", fields, *container_ids),
+               "read installed container identities, start times, health and mounts").decode().splitlines()
+    containers = {}
+    for row in rows:
+        fields = row.split(maxsplit=6)
+        require(len(fields) == 7, "read installed container snapshot")
+        identity, image, started_at, restart_count, state, health, mounts = fields
+        mount_records = tuple(sorted(json.dumps(mount, sort_keys=True) for mount in json.loads(mounts)))
+        containers[identity] = ContainerSnapshot(image, started_at, restart_count, state, health, mount_records)
+    volumes = run(login.command("docker", "volume", "ls", "--quiet", "--filter", scope),
+                  "read installed volume identities")
+    files = {}
+    for file in directory.iterdir():
+        metadata = file.lstat()
+        require(stat.S_ISREG(metadata.st_mode), "inspect only regular installation files")
+        files[file.name] = (metadata.st_mode, metadata.st_ino, metadata.st_mtime_ns, file.read_bytes())
+    home_paths = {path.relative_to(login.home) for path in login.home.rglob("*")}
+    return InstallationSnapshot(containers, tuple(sorted(volumes.splitlines())), files, home_paths)
+
+
+def enrollment_hashes(login, project, image, volume):
+    output = run(login.command(
+        "docker", "run", "--rm", "--pull=never", "--network=none", "--read-only",
+        "--user", "62070:62070", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+        "--log-driver=none", "--label", f"com.docker.compose.project={project}",
+        "--mount", f"type=volume,src={volume},dst=/state/config,readonly,volume-nocopy",
+        "--workdir", "/state", "--entrypoint", "/bin/sh", image, "-ec",
+        'exec find config -type f -exec sha256sum "{}" +',
+    ), "read only hashes of the fixture's existing enrollment files")
+    hashes = {}
+    for line in output.decode().splitlines():
+        digest, separator, path = line.partition("  ")
+        require(separator and APPROVAL.fullmatch(digest) and path.startswith("config/") and path not in hashes,
+                "read one digest per enrollment file")
+        hashes[path] = digest
+    require(hashes, "find persisted enrollment files before upgrade")
+    return hashes
+
+
+def backup_checksums(backup):
+    sums = {}
+    for line in (backup / "SHA256SUMS").read_text(encoding="ascii").splitlines():
+        entry = re.fullmatch(r"([0-9a-f]{64}) [ *](\S+)", line)
+        require(entry, "read the checksum and relative filename")
+        digest, name = entry.groups()
+        name = name.removeprefix("./")
+        require(name not in sums, "record one checksum per backup file")
+        sums[name] = digest
+    return sums
+
+
+def check_backup(root, receipt, original_compose, roles, enrollment):
+    backup = Path(receipt.get("backup", ""))
+    require(backup.is_absolute() and backup.resolve().is_relative_to(root)
+            and backup.is_dir() and not backup.is_symlink(), "keep the backup in the private SSH fixture")
+    attributes = backup.stat()
+    require(stat.S_IMODE(attributes.st_mode) == 0o700 and attributes.st_uid == os.getuid(),
+            "restrict backup directory access to the operator")
+    require(all((backup / filename).is_file() and not (backup / filename).is_symlink()
+                for filename in (*BACKUP_FILES, "SHA256SUMS")), "produce original Compose, state and checksums")
+    require((backup / "compose.yaml").read_bytes() == original_compose, "back up the exact original Compose file")
+    stored = {}
+    for name in BACKUP_FILES:
+        with (backup / name).open("rb") as contents:
+            stored[name] = file_digest(contents, "sha256").hexdigest()
+    require(backup_checksums(backup) == stored, "match both backup checksums to the stored bytes")
+
+    archived_roles = set()
+    archived_enrollment = {}
+    names = set()
+    with tarfile.open(backup / "state.tar", mode="r:*") as archive:
+        for member in archive:
+            path = PurePosixPath(member.name)
+            if path == PurePosixPath(".") and member.isdir():
+                continue
+            require(not path.is_absolute() and ".." not in path.parts and path.parts
+                    and path.parts[0] in roles and path not in names
+                    and (member.isdir() or member.isfile()),
+                    "archive each durable path once and omit ephemeral sockets")
+            names.add(path)
+            archived_roles.add(path.parts[0])
+            if path.parts[0] == "config" and member.isfile():
+                with archive.extractfile(member) as contents:
+                    archived_enrollment[str(path)] = file_digest(contents, "sha256").hexdigest()
+    require(archived_roles == roles, "include every durable volume in the backup")
+    require(archived_enrollment == enrollment, "back up the original enrollment file contents")
+
+
+def refuse_changed_installation(login, binary, directory, project, approval, original_compose,
+                                current_image, target_image):
+    compose = directory / "compose.yaml"
+    override = directory / "compose.override.yaml"
+    unrelated = directory / "notes.txt"
+    wrong = ("0" if approval[0] != "0" else "1") + approval[1:]
+    ready = project_snapshot(login, directory, project)
+    upgrade_command(login, binary, directory, "apply", "--approve", wrong, expected="error",
+                    stage="reject wrong approval")
+    require(project_snapshot(login, directory, project) == ready, "reject wrong approval without downtime")
+
+    for extra in (override, unrelated):
+        extra.write_bytes(PRIVATE_OVERRIDE)
+        try:
+            changed = project_snapshot(login, directory, project)
+            upgrade_command(login, binary, directory, "plan", expected="error", stage="reject extra install file")
+            upgrade_command(login, binary, directory, "apply", "--approve", approval, expected="error",
+                            stage="reject approval made stale by an extra install file")
+            require(project_snapshot(login, directory, project) == changed,
+                    "reject a stale approval with extra files without downtime")
+        finally:
+            extra.unlink()
+
+    for change, content in (
+        ("changed public settings", original_compose.replace(b"mcp.example.org", b"other-mcp.example.org")),
+        ("mixed image pins", original_compose.replace(current_image.encode(), target_image.encode(), 1)),
+    ):
+        require(content != original_compose, "change an actual wizard setting or image pin for refusal")
+        compose.write_bytes(content)
+        try:
+            changed = project_snapshot(login, directory, project)
+            upgrade_command(login, binary, directory, "plan", expected="error", stage=f"reject {change}")
+            require(project_snapshot(login, directory, project) == changed,
+                    "reject modified settings or mixed pins without downtime")
+        finally:
+            compose.write_bytes(original_compose)
+
+
+def review_upgrade(login, binary, directory, project, current_image, target_image, services):
+    plan, = upgrade_command(login, binary, directory, "plan", expected="ready", stage="review the upgrade")
+    require(APPROVAL.fullmatch(plan.get("approval", "")) and plan.get("project") == project
+            and plan.get("directory") == str(directory) and plan.get("currentImage") == current_image
+            and plan.get("image") == target_image and plan.get("services") == sorted(services),
+            "bind plan to the existing and target installations")
+    return plan["approval"]
+
+
+def durable_roles(compose):
+    return CORE_VOLUMES | (TASK_VOLUMES & compose["volumes"].keys())
+
+
+def exercise_offline_failure(login, fixture, binary, directory, project, services):
+    compose = compose_config(login, directory, project)
+    original = (directory / "compose.yaml").read_bytes()
+    config_volume = compose["volumes"]["config"]["name"]
+    enrollment = enrollment_hashes(login, project, fixture.image, config_volume)
+    before = project_snapshot(login, directory, project)
+    approval = review_upgrade(login, binary, directory, project, fixture.image, fixture.failure_image, services)
+    require(project_snapshot(login, directory, project) == before, "plan the failing target without downtime")
+    records = upgrade_command(login, binary, directory, "apply", "--approve", approval,
+                              expected="error", stage="reject the target after offline verification", timeout=150)
+    receipts = [record for record in records[:-1] if record.get("status") == "backedUp"]
+    require(len(receipts) == 1
+            and not any(record.get("status") in ("installed", "verified") for record in records[:-1]),
+            "report a completed backup before the offline refusal")
+    check_backup(binary.parent, receipts[0], original, durable_roles(compose), enrollment)
+
+    deadline = monotonic() + 40
+    while True:
+        restored = project_snapshot(login, directory, project)
+        require(restored.files == before.files and restored.volumes == before.volumes,
+                "keep the original Compose file and volume identities after failed verification")
+        require(restored.containers.keys() == before.containers.keys(),
+                "restart the existing containers after failed verification")
+        for identity, previous in before.containers.items():
+            current = restored.containers[identity]
+            require(current.image == previous.image and current.mounts == previous.mounts,
+                    "restart each original image with the same mounts")
+        if all(
+            current.state == "running" and current.health == "healthy"
+            and datetime.fromisoformat(current.started_at)
+            > datetime.fromisoformat(before.containers[identity].started_at)
+            for identity, current in restored.containers.items()
+        ):
+            break
+        require(monotonic() < deadline, "observe restarted healthy containers after offline refusal")
+        sleep(0.5)
+    require(enrollment_hashes(login, project, fixture.image, config_volume) == enrollment,
+            "keep the original enrollment files after failed verification")
+
+
+def exercise_upgrade(login, fixture, binary, directory, project, services, *, check_refusals):
+    root = binary.parent
+    compose = directory / "compose.yaml"
+    original_compose = compose.read_bytes()
+    original = compose_config(login, directory, project)
+    require(set(original["services"]) == services | {"owner"}
+            and {service["image"] for service in original["services"].values()} == {fixture.image},
+            "begin with the wizard's original pinned services and owner profile")
+    roles = durable_roles(original)
+    enrollment = enrollment_hashes(login, project, fixture.image, original["volumes"]["config"]["name"])
+    before = project_snapshot(login, directory, project)
+    require(set(before.files) == {"compose.yaml"}, "begin with only the wizard's Compose file")
+
+    approval = review_upgrade(login, binary, directory, project, fixture.image, fixture.upgrade_image, services)
+    require(project_snapshot(login, directory, project) == before, "plan without changes or downtime")
+    if check_refusals:
+        with terminal(login, binary, "upgrade", "--directory", directory) as session:
+            session.expect(r"\bNo\b[^\n]*\n\s*[^\n]*\bUpgrade now\b",
+                           "show the default No choice at the SSH upgrade preview")
+            session.answer("")
+            session.finish(successful=False)
+        require(project_snapshot(login, directory, project) == before,
+                "leave the installed services untouched when accepting the No default")
+        refuse_changed_installation(login, binary, directory, project, approval, original_compose,
+                                    fixture.image, fixture.upgrade_image)
+        approval = review_upgrade(login, binary, directory, project, fixture.image, fixture.upgrade_image, services)
+
+    receipts = upgrade_command(login, binary, directory, "apply", "--approve", approval,
+                               expected="verified", stage="verify the reviewed target upgrade", timeout=150)
+    receipt = receipts[-1]
+    require(receipt.get("image") == fixture.upgrade_image, "report the verified target image")
+    check_backup(root, receipt, original_compose, roles, enrollment)
+    expected = deepcopy(original)
+    for service in expected["services"].values():
+        service["image"] = fixture.upgrade_image
+    require(compose_config(login, directory, project) == expected,
+            "change only the Compose image pins, including the owner and any event service")
+    require(enrollment_hashes(login, project, fixture.upgrade_image, original["volumes"]["config"]["name"])
+            == enrollment, "retain the original enrollment files on the upgraded installation")
+    after = project_snapshot(login, directory, project)
+    require(after.volumes == before.volumes and set(after.files) == {"compose.yaml"},
+            "keep volume identities and leave only Compose in the install directory")
+    upgrade_command(login, binary, directory, "plan", expected="current", stage="plan with the target installed")
+    require(project_snapshot(login, directory, project) == after, "read the current plan without downtime or changes")

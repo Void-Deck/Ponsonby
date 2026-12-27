@@ -379,11 +379,24 @@ class SetupCLI(unittest.TestCase):
     def test_help_and_noninteractive_default(self):
         help_result = self.command("--help")
         self.assertEqual(help_result.returncode, 0)
-        for command in (b"inspect", b"plan", b"apply"):
+        for command in (b"inspect", b"plan", b"apply", b"upgrade"):
             self.assertIn(command, help_result.stdout + help_result.stderr)
         default_result = self.command()
         self.assertNotEqual(default_result.returncode, 0)
         self.assertTrue((default_result.stdout + default_result.stderr).strip())
+
+    def test_upgrade_refuses_invalid_requests_without_creating_an_installation(self):
+        for arguments in (
+            ("plan", "--directory", "relative-installation"),
+            ("plan", "--directory", str(self.installation)),
+            ("apply", "--directory", str(self.installation), "--approve", "invalid-approval"),
+        ):
+            with self.subTest(arguments=arguments):
+                result = self.command("upgrade", *arguments)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(json.loads(result.stdout.splitlines()[-1]).get("status"), "error")
+                self.assertFalse(self.installation.exists())
+                self.assertFalse((self.root / "relative-installation").exists())
 
     def test_inspect_suggests_only_unambiguous_local_settings(self):
         result = self.command("inspect")

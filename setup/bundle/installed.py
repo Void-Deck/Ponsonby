@@ -1,0 +1,216 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Admit only the exact local project produced by first installation."""
+
+from contextlib import contextmanager
+from dataclasses import replace
+import fcntl
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import stat
+
+from discovery import docker_engine_id
+from first_install.stack import (
+    Host, SetupError, Stack, _DIRECTORY_FLAGS, _EVENT_SERVICE, _RUN_LABEL,
+    _PUBLIC_PACKAGE, _STATE, _docker, _json_object, _mount, _trusted_parent,
+)
+from plan import unique_settings
+
+
+_LAYOUT = ("Choose an unchanged wizard installation. Use the manual upgrade guide "
+           "for older or customized projects.")
+_CHANGED = "The installation changed. Check its files and services before reviewing a new plan."
+
+
+@contextmanager
+def lock_installation(path):
+    directory = Path(path)
+    if (directory.anchor != "/" or not directory.name or ".." in directory.parts
+            or not path.isprintable() or "," in path):
+        raise SetupError("Choose the absolute path to the private installation folder.")
+    with _trusted_parent(directory) as parent:
+        fd = os.open(directory.name, _DIRECTORY_FLAGS, dir_fd=parent)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise SetupError(_LAYOUT)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise SetupError("Another upgrade is using this installation.") from None
+            if not os.access(".", os.W_OK | os.X_OK, dir_fd=parent):
+                raise SetupError("The upgrade needs space for a private backup beside the installation.")
+            yield directory, fd
+        finally:
+            os.close(fd)
+
+
+def read_compose(directory, fd):
+    if not os.path.samestat(os.fstat(fd), directory.lstat()) or os.listdir(fd) != ["compose.yaml"]:
+        raise SetupError(_LAYOUT)
+    source = os.open("compose.yaml", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    with os.fdopen(source, "rb") as stream:
+        info = os.fstat(source)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > 1024 * 1024):
+            raise SetupError(_LAYOUT)
+        return stream.read(1024 * 1024 + 1)
+
+
+def wizard_project(directory, raw):
+    # Extract only validated inputs. Never hand an unrecognized file to Compose,
+    # which could resolve extra files, environment variables or other resources.
+    try:
+        model = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_settings)
+        project = model["name"]
+        services = model["services"]
+        networks = model["networks"]
+        mail = services["mail-link"]["environment"]
+        sign_in = services["sign-in"]["labels"]
+        router = f"traefik.http.routers.{project}-sign-in"
+
+        def domain(service):
+            rule = services[service]["labels"][f"traefik.http.routers.{project}-{service}.rule"]
+            match = re.match(r"Host\(`([a-z0-9.-]+)`\) && ", rule)
+            if not match:
+                raise SetupError(_LAYOUT)
+            return match[1]
+
+        host = Host(directory=directory, project=project, image=services["ponsonby"]["image"],
+                    mcp=domain("mcp"), issuer=domain("sign-in"), mailcow="",
+                    proxy_network=networks["traefik"]["name"], mail_network=networks["mailcow"]["name"],
+                    event_network=networks["event-egress"]["name"] if _EVENT_SERVICE in services else "",
+                    imaps=mail["PONSONBY_MAILCOW_IMAPS_HOST"], https=mail["PONSONBY_MAILCOW_HTTPS_HOST"],
+                    entrypoint=sign_in[router + ".entrypoints"], resolver=sign_in.get(router + ".tls.certresolver", ""),
+                    calendar_storage="task-state" in model["volumes"])
+        host.validate(system_only=True)
+        run = sign_in[_RUN_LABEL]
+        if not re.fullmatch("[a-f0-9]{32}", run):
+            raise SetupError(_LAYOUT)
+        stack = Installed(host, run)
+        # Match the original encoding as well as the entire recipe. This rejects
+        # YAML extensions, extra services, changed mounts and mixed image pins.
+        if (json.dumps(model, indent=2) + "\n").encode() != raw:
+            raise SetupError(_LAYOUT)
+        recipe = json.loads(stack._render())
+        # Compose exports the original YAML anchor as an unused extension.
+        # Its digest stays at the first installation. Only services run images.
+        if "x-application" in recipe:
+            anchor = model["x-application"]["image"]
+            if not re.fullmatch(r"ghcr\.io/void-deck/ponsonby@sha256:[0-9a-f]{64}", anchor):
+                raise SetupError(_LAYOUT)
+            recipe["x-application"]["image"] = anchor
+        if (json.dumps(recipe, indent=2) + "\n").encode() != raw:
+            raise SetupError(_LAYOUT)
+        stack._compose_bytes = raw
+        return stack
+    except (KeyError, AttributeError, ValueError, TypeError, RecursionError):
+        raise SetupError(_LAYOUT) from None
+
+
+class Installed(Stack):
+    def __init__(self, host, run):
+        super().__init__(host)
+        self._run = run
+
+    def candidate(self, image):
+        target = Installed(replace(self.host, image=image), self._run)
+        target.host.validate(system_only=True)
+        model = json.loads(self._compose_bytes)
+        for service in model["services"].values():
+            service["image"] = image
+        target._compose_bytes = (json.dumps(model, indent=2) + "\n").encode()
+        return target
+
+    def check_image(self):
+        image = self._inspect_image()
+        if self.host.image.startswith(_PUBLIC_PACKAGE):
+            labels = image["Config"]["Labels"]
+            if (labels.get("org.opencontainers.image.source") != "https://github.com/Void-Deck/Ponsonby"
+                    or not re.fullmatch("[0-9a-f]{40}", labels.get("org.opencontainers.image.revision", ""))):
+                raise SetupError("Check the source and revision of the installed Ponsonby image.")
+
+    def storage(self):
+        volumes = self._check_volume_ownership(require_event=bool(self.host.event_network))
+        if not all(volumes.values()):
+            raise SetupError(_CHANGED)
+        return volumes
+
+    def observe(self):
+        self.check_image()
+        for name in (self.host.proxy_network, self.host.mail_network, self.host.event_network):
+            if name:
+                self._inspect_bridge(name, _CHANGED)
+        ids = self._owned_project()
+        if ids.keys() != self._services - {"owner"}:
+            raise SetupError("Start all installed services and check their health before upgrading.")
+        if self.host.event_network:
+            self._event_bridge(ids[_EVENT_SERVICE])
+        services = json.loads(self._compose_bytes)["services"]
+        for service, container in ids.items():
+            self._check_container(container, services[service])
+        return dict(engine=docker_engine_id(), networks=self._network_ids.copy(),
+                    volumes=self.storage(), containers=ids, imageId=self._image_id,
+                    compose=sha256(self._compose_bytes).hexdigest())
+
+    def _check_container(self, container, service):
+        view = ('{"health":{{json .State.Health.Status}},"mounts":{{json .Mounts}},'
+                '"labels":{{json .Config.Labels}},"env":{{json .Config.Env}},'
+                '"mode":{{json .HostConfig.NetworkMode}}}')
+        item = _json_object(_docker("container", "inspect", "--format", view, container, error=_CHANGED), _CHANGED)
+        labels = item["labels"]
+        expected_env = {f"{key}={value}" for key, value in service.get("environment", {}).items()}
+        if (item["health"] != "healthy"
+                or not service["labels"].items() <= labels.items()
+                or not expected_env.issubset(item["env"] or ())
+                or labels.get("com.docker.compose.project.config_files") != str(self.host.directory / "compose.yaml")
+                or (service.get("network_mode") == "none" and item["mode"] != "none")):
+            raise SetupError("Check service health and that every service uses the wizard's Compose file.")
+        expected = {mount["target"]: (self._volume(mount["source"]), not mount.get("read_only", False))
+                    for mount in service["volumes"]}
+        for mount in item["mounts"]:
+            if (mount["Type"] == "tmpfs" and mount["Destination"] == "/run/ponsonby-control"
+                    and service.get("tmpfs")):
+                continue
+            if mount["Type"] != "volume" or expected.pop(mount["Destination"], None) != (mount["Name"], mount["RW"]):
+                raise SetupError(_CHANGED)
+        if expected:
+            raise SetupError(_CHANGED)
+
+    def check_stopped(self, reviewed):
+        if (self.storage() != reviewed["volumes"] or docker_engine_id() != reviewed["engine"]
+                or set(self._containers()) != set(reviewed["containers"].values())):
+            raise SetupError(_CHANGED)
+        for name, identity in reviewed["networks"].items():
+            if self._inspect_bridge(name, _CHANGED)["Id"] != identity:
+                raise SetupError(_CHANGED)
+        ids = reviewed["containers"].values()
+        states = _docker("container", "inspect", "--format", "{{.State.Status}}", *ids, error=_CHANGED)
+        if states.splitlines() != [b"exited"] * len(ids):
+            raise SetupError("The project did not stop cleanly. Check the services before continuing.")
+        for role in self._state_volumes:
+            if _docker("container", "ls", "--quiet", "--filter", "volume=" + self._volume(role), error=_CHANGED):
+                raise SetupError("Another container is using Ponsonby's storage. Leave the installation stopped.")
+
+    def owner_checks(self):
+        mounts = ["--user", "62070:62070"]
+        for role in self._state_volumes:
+            mounts.extend(("--mount", _mount(self._volume(role), f"{_STATE}/{role}", read_only=True)))
+        error = "The offline enrollment or permission check failed."
+
+        def owner(command):
+            raw = self._helper(tuple(mounts), f"exec /opt/ponsonby/ponsonby-stage owner-installed {_STATE} {command}",
+                               error=error)
+            return _json_object(raw, error)
+
+        if owner("verify-upgrade") != {"status": "verified", "consent": "unchanged"}:
+            raise SetupError(error)
+        grant = owner("inbox-access --status")
+        read = owner("inbox-read-state status")
+        doctor = owner("doctor-local --route-identity")
+        if (not grant.get("revision") or grant["revision"] != read.get("revision")
+                or doctor["route"][:2] != [f"https://{self.host.mcp}/mcp", f"https://{self.host.issuer}"]):
+            raise SetupError(error)
+        return grant, read, doctor

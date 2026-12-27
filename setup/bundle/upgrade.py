@@ -1,0 +1,155 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Review and perform one operator-approved, image-only upgrade."""
+
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import signal
+import tempfile
+
+from backup import save_backup
+from discovery import prerequisites
+from first_install.handoff import report_status
+from first_install.stack import SetupError, _trusted_parent
+from installed import lock_installation, read_compose, wizard_project
+
+
+def review(installed, target, observed):
+    host = installed.host
+    plan = dict(status="ready", directory=str(host.directory), project=host.project,
+                backupParent=str(host.directory.parent), services=sorted(observed["containers"]),
+                currentImage=host.image, image=target.host.image, downtime=True,
+                warnings=["A new tool can require fresh approval and alert subscriptions for each mailbox."])
+    if host.image == target.host.image:
+        plan.update(status="current", downtime=False, warnings=[])
+    else:
+        reviewed = json.dumps([plan, observed], sort_keys=True, separators=(",", ":"))
+        plan["approval"] = sha256(reviewed.encode()).hexdigest()
+    return plan
+
+
+def write_compose(fd, content):
+    name = ".ponsonby-upgrading"
+    temporary = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+    with os.fdopen(temporary, "wb") as stream:
+        os.fchmod(temporary, 0o600)
+        stream.write(content)
+        stream.flush()
+        os.fsync(temporary)
+    os.replace(name, "compose.yaml", src_dir_fd=fd, dst_dir_fd=fd)
+    os.fsync(fd)
+
+
+def _interrupted(_signal, _frame):
+    raise KeyboardInterrupt
+
+
+def perform(fd, installed, target, observed, notify, route):
+    directory = installed.host.directory
+
+    def unchanged():
+        if read_compose(directory, fd) != installed._compose_bytes:
+            raise SetupError("The installation files changed during the upgrade.")
+
+    notify("preparing", "Checking the new image before stopping services.")
+    target._prepare_image()
+    target.check_image()
+    unchanged()
+    if installed.observe() != observed:
+        raise SetupError("The running project changed. Review a fresh upgrade plan.")
+    if not route(installed.host):
+        raise SetupError("The existing public addresses failed verification. Check DNS, certificates and Traefik.")
+    unchanged()
+    backup = Path(tempfile.mkdtemp(prefix="ponsonby-backup-", dir=directory.parent))
+    notify("stopping", f"Stopping services. The private backup folder is {backup}", backup=str(backup))
+    # Finish or recover even if the SSH session disconnects during downtime.
+    # A caught signal resets on exec, so Docker retains normal signal handling.
+    for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, lambda *_: None)
+    try:
+        installed._installed_compose("stop", timeout=120, error="The services did not stop.")
+        installed.check_stopped(observed)
+        save_backup(installed, backup)
+        with _trusted_parent(backup) as parent:
+            os.fsync(parent)
+        notify("backedUp", f"Verified the stopped backup in {backup}", backup=str(backup))
+        baseline = installed.owner_checks()
+        if target.owner_checks() != baseline:
+            raise SetupError("The new image reported different sign-in or mailbox permissions.")
+        installed.check_stopped(observed)
+        unchanged()
+    except (SetupError, OSError, ValueError, KeyError, TypeError) as failure:
+        # Neither the requested image nor the backup has had writable access.
+        # Restart only the original containers if their identity still matches.
+        reason = str(failure) if isinstance(failure, SetupError) else "Could not verify the stopped installation."
+        try:
+            unchanged()
+            installed.check_stopped(observed)
+            installed._installed_compose("start", "--wait", "--wait-timeout", "120", timeout=135,
+                                         error="Could not restart the original services.")
+            if installed.observe() != observed or not route(installed.host):
+                raise SetupError("Check the original services.")
+        except (SetupError, OSError, ValueError, KeyError, TypeError):
+            raise SetupError(f"{reason} Image unchanged. Check the original services before retrying.") from None
+        raise SetupError(f"{reason} The original services restarted and passed the public checks.") from None
+
+    try:
+        write_compose(fd, target._compose_bytes)
+        target._installed_compose("up", "-d", "--wait", "--wait-timeout", "120", timeout=145,
+                                  error="The upgraded services did not become healthy.")
+        live = target.observe()
+        if (any(live[key] != observed[key] for key in ("engine", "networks", "volumes"))
+                or read_compose(directory, fd) != target._compose_bytes):
+            raise SetupError("The installation changed during startup.")
+        if not route(target.host):
+            raise SetupError("The upgraded public sign-in checks failed.")
+    except (SetupError, OSError, ValueError, KeyError, TypeError) as failure:
+        # Never rewind a session ledger after the candidate could have served
+        # requests. Even a failed external probe cannot establish that it didn't.
+        reason = str(failure) if isinstance(failure, SetupError) else "Could not verify the upgrade."
+        try:
+            target._stop_connections({"mcp", "sign-in", "event-delivery"})
+            state = "The public services and notifications were stopped."
+        except SetupError:
+            state = "Isolate public access and notifications now."
+        raise SetupError(f"{reason} {state} Check the installation and review recovery from {backup}. "
+                         "No backup was restored.") from None
+    notify("verified", "The upgraded services and public addresses passed. Keep the backup and previous image. "
+           "If prompted, reconnect each mailbox and check its alerts.",
+           image=target.host.image, backup=str(backup), project=target.host.project,
+           mcp=f"https://{target.host.mcp}/mcp")
+
+
+def run_upgrade(command, options, image, route):
+    plan_only = command == "upgrade-plan"
+    if options.keys() != ({"--directory"} if plan_only else {"--directory", "--approve"}):
+        raise SetupError("Check the required upgrade options with --help.")
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, _interrupted)
+
+    def notify(status, text, **fields):
+        try:
+            if command == "upgrade-interactive":
+                print(text, flush=True)
+            else:
+                report_status(status, **fields)
+        except OSError:
+            # Losing the progress stream must not interrupt a stopped upgrade.
+            if status in {"preparing", "stopping", "verified"}:
+                raise
+
+    with lock_installation(options["--directory"]) as (directory, fd):
+        raw = read_compose(directory, fd)
+        prerequisites()
+        installed = wizard_project(directory, raw)
+        target = installed.candidate(image)
+        observed = installed.observe()
+        plan = review(installed, target, observed)
+        if plan_only:
+            print(json.dumps(plan))
+            return 0
+        if options["--approve"] != plan.get("approval"):
+            raise SetupError("The installation or target differs from the approved plan. Review a new upgrade plan.")
+        perform(fd, installed, target, observed, notify, route)
+        return 0

@@ -18,8 +18,9 @@ to MCP clients. Use the source commit and image digest to identify an exact buil
   Both use Linux AMD64, Docker Compose, Traefik and a private network to Mailcow.
   An [installation agent](setup/README.md#instructions-for-an-installation-agent)
   can prepare the host while you keep credentials in your browser.
-- **Existing installation** — Keep your configuration and volumes. Review
-  [the upgrade and rollback steps](rust/packaging/README.md#development-images)
+- **Existing installation** — [Upgrade a wizard installation](setup/README.md#upgrade-a-wizard-installation)
+  over SSH or [review a plan with an agent](setup/README.md#upgrade-with-an-agent).
+  For older or customized deployments, review [the manual upgrade and rollback steps](rust/packaging/README.md#development-images)
   before changing the image. An [rc.1 installation](rust/packaging/README.md#enable-more-mailboxes-on-an-rc1-installation)
   needs a one-time activation to accept other mailboxes.
 - **Try it locally** — [Run the tests](#build-and-test) with fictional data

@@ -387,6 +387,12 @@ class Stack:
         error = "Could not verify the selected Linux AMD64 Ponsonby image."
         if public:
             _docker("pull", "--platform", _PLATFORM, reference, timeout=300, error=error)
+        self._inspect_image()
+
+    def _inspect_image(self) -> dict:
+        reference = self.host.image
+        public = reference.startswith(_PUBLIC_PACKAGE)
+        error = "Could not verify the selected Linux AMD64 Ponsonby image."
         raw = _docker("image", "inspect", "--format", "{{json .}}", reference, error=error)
         image = _json_object(raw, error)
         image_id = image.get("Id")
@@ -399,8 +405,9 @@ class Stack:
         if not public and image_id != reference:
             raise SetupError(error)
         self._image_id = image_id
+        return image
 
-    def _verify_volume(self, name: str) -> None:
+    def _verify_volume(self, name: str) -> str:
         error = "A Docker project volume is missing or belongs to another installation."
         raw = _docker("volume", "inspect", "--format", "{{json .}}", name, error=error)
         item = _json_object(raw, error)
@@ -415,8 +422,9 @@ class Stack:
                 raise SetupError(error)
         elif options not in (None, {}):
             raise SetupError(error)
+        return item.get("CreatedAt", "")
 
-    def _check_volume_ownership(self, *, require_event: bool = False) -> None:
+    def _check_volume_ownership(self, *, require_event: bool = False) -> dict[str, str]:
         names = {self._volume(role) for role in self._volumes}
         project_volumes = self._project_volumes()
         event_volume = self._volume(_EVENT_VOLUME)
@@ -425,8 +433,7 @@ class Stack:
             names.add(event_volume)
         if project_volumes != {name.encode("ascii") for name in names}:
             raise SetupError("The Docker project volume inventory changed.")
-        for name in sorted(names):
-            self._verify_volume(name)
+        return {name: self._verify_volume(name) for name in sorted(names)}
 
     def _provision(self) -> None:
         mounts, check, provision = [], [], []

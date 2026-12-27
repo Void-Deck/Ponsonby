@@ -98,7 +98,7 @@ func runHost(args []string, config *Config, result any) error {
 		cmd.Stdout = &output
 	} else {
 		cmd.Stdout = os.Stdout
-		if config != nil {
+		if config != nil || args[0] == "upgrade-interactive" {
 			cmd.Stderr = os.Stderr
 		}
 	}
