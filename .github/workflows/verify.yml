@@ -29,9 +29,8 @@ jobs:
           go -C setup mod verify
       - name: Exercise a packaged installer against simulated Docker hosts
         run: |
-          binary="$RUNNER_TEMP/ponsonby-setup"
-          python3 -I -B Scripts/build-setup --image "sha256:$(printf '%064d' 1)" --output "$binary"
-          python3 -I -B tests/check_setup_cli.py "$binary"
+          export IMAGE="ghcr.io/void-deck/ponsonby-server@sha256:$(printf '%064d' 1)"
+          bash Scripts/package-setup
 
   install:
     name: First installation

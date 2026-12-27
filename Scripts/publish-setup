@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Attach one checked installer to a published version. Never replace an asset."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from publication import PACKAGE, REPOSITORY, check_publication, publication_tag, require
+
+
+BINARY = "ponsonby-setup"
+CHECKSUMS = "SHA256SUMS"
+CURL = ["curl", "--disable", "--fail", "--silent", "--proto", "=https", "--max-time", "90"]
+
+
+def inputs(directory, image):
+    binary = directory / BINARY
+    checksums = directory / CHECKSUMS
+    for path in (binary, checksums):
+        require(path.is_file() and not path.is_symlink() and path.stat().st_size <= 64 * 1024**2,
+                "Invalid installer file.")
+    require(os.access(binary, os.X_OK), "The installer is not executable.")
+    data = binary.read_bytes()
+    require(re.fullmatch(re.escape(PACKAGE) + r"@sha256:[0-9a-f]{64}", image)
+            and image.encode("ascii") in data, "The installer lacks the verified image digest.")
+    line = f"{hashlib.sha256(data).hexdigest()}  {BINARY}\n".encode("ascii")
+    require(checksums.read_bytes() == line, "Installer checksum mismatch.")
+    return {BINARY: data, CHECKSUMS: line}
+
+
+def verify_image(tag, image):
+    manifest = subprocess.check_output(
+        ["skopeo", "inspect", "--raw", "--no-creds", f"docker://{PACKAGE}:{tag}"],
+        stderr=subprocess.PIPE, timeout=90,
+    )
+    require(image == f"{PACKAGE}@sha256:{hashlib.sha256(manifest).hexdigest()}",
+            "The release image differs from the verified package.")
+
+
+def asset_id(asset, name, size):
+    identifier = asset["id"]
+    require(type(identifier) is int and identifier > 0 and asset["name"] == name
+            and asset["state"] == "uploaded" and type(asset["size"]) is int
+            and asset["size"] == size, "Unexpected release asset identity, state or size.")
+    return identifier
+
+
+def inventory(source, tag, token, files):
+    release = check_publication(source, tag, token)
+    identifier = release["id"]
+    require(type(identifier) is int and identifier > 0 and isinstance(release["assets"], list),
+            "Invalid release identity or asset list.")
+    existing = {}
+    for asset in release["assets"]:
+        name = asset["name"]
+        if name in files:
+            number = asset_id(asset, name, len(files[name]))
+            require(name not in existing and number not in existing.values(), "Ambiguous release assets.")
+            existing[name] = number
+    return identifier, existing
+
+
+def download(tag, name, expected):
+    url = f"https://github.com/{REPOSITORY}/releases/download/{tag}/{name}"
+    result = subprocess.run(
+        [*CURL, "--location", "--proto-redir", "=https", "--max-redirs", "5",
+         "--max-filesize", str(len(expected)), url],
+        capture_output=True, timeout=100,
+    )
+    require(result.returncode == 0 and result.stdout == expected,
+            f"Could not verify the anonymous {name} download.")
+
+
+def upload(release_id, token, name, data):
+    url = f"https://uploads.github.com/repos/{REPOSITORY}/releases/{release_id}/assets?name={name}"
+    # Stdin carries authorization. Give curl its own copy of the checked
+    # bytes, so a later change in the build directory cannot reach GitHub.
+    with tempfile.TemporaryDirectory(prefix="ponsonby-upload-") as private:
+        snapshot = Path(private) / name
+        snapshot.write_bytes(data)
+        result = subprocess.run(
+            [*CURL, "--header", "@-", "--header", "Content-Type: application/octet-stream",
+             "--data-binary", f"@{snapshot}", url],
+            input=f"Authorization: Bearer {token}\n".encode("ascii"), capture_output=True, timeout=100,
+        )
+    require(result.returncode == 0, f"Upload of {name} uncertain. Inspect the release before retrying.")
+    return asset_id(json.loads(result.stdout), name, len(data))
+
+
+def publish(directory):
+    source = os.environ["GITHUB_SHA"]
+    tag = publication_tag(source, release_only=True)
+    token = os.environ.pop("GH_TOKEN")
+    require(token and len(token.splitlines()) == 1 and token.isascii() and token.isprintable(),
+            "Invalid release credential.")
+    image = os.environ["IMAGE"]
+    files = inputs(directory, image)
+    release, existing = inventory(source, tag, token, files)
+
+    # Reconcile the whole pair first, even when only the checksum survived.
+    for name in existing:
+        download(tag, name, files[name])
+    for name, data in files.items():
+        if name in existing:
+            continue
+        verify_image(tag, image)
+        require(inventory(source, tag, token, files) == (release, existing),
+                "Release or assets changed before upload.")
+        existing[name] = upload(release, token, name, data)
+        download(tag, name, data)
+
+    verify_image(tag, image)
+    require(inventory(source, tag, token, files) == (release, existing),
+            "Release or assets changed during verification.")
+    print(f"Verified both public installer downloads for {tag} at {source}")
+    print(files[CHECKSUMS].decode("ascii").strip())
+
+
+if __name__ == "__main__":
+    require(len(sys.argv) == 2, "Usage: python3 -I -B Scripts/publish-setup DIR")
+    try:
+        publish(Path(sys.argv[1]))
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        sys.exit("Installer publication could not be verified. Check the release and image before retrying.")
