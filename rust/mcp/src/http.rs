@@ -28,6 +28,7 @@ use tokio::net::TcpListener;
 use crate::private_socket as socket;
 use crate::{
     authorization::{INTERACTIVE, Issuer, SigningKey},
+    calendar_claim::PollCleanup,
     grant_snapshot::GrantStore,
     imap::ImapAccount,
     inbox_reference::InboxScope,
@@ -328,7 +329,7 @@ struct Serving {
     // Keep the socket leases and shutdown barrier through the last accepted
     // request or background worker, including work on blocking threads.
     _leases: Option<[Arc<socket::Mount>; 2]>,
-    _active: tokio::sync::watch::Receiver<()>,
+    active: tokio::sync::watch::Receiver<PollCleanup>,
 }
 
 enum Pair {
@@ -406,24 +407,30 @@ impl Listeners {
         self,
         shutdown: impl Future<Output = std::io::Result<()>>,
     ) -> std::io::Result<()> {
-        let (drain, active) = tokio::sync::watch::channel(());
+        let (drain, active) = tokio::sync::watch::channel(PollCleanup::default());
         let result = tokio::select! {
             biased;
             result = shutdown => result,
             result = self.accept_connections(active) => result,
         };
         drain.closed().await;
-        result
+        result?;
+        if drain.borrow().failed() {
+            return Err(std::io::Error::other(
+                "A background calendar check could not finish safely.",
+            ));
+        }
+        Ok(())
     }
 
     async fn accept_connections(
         self,
-        active: tokio::sync::watch::Receiver<()>,
+        active: tokio::sync::watch::Receiver<PollCleanup>,
     ) -> std::io::Result<()> {
         let state = Arc::new(Serving {
             observer: diagnostics::Observer::start(&self.endpoint.config),
             endpoint: Arc::new(self.endpoint),
-            _active: active,
+            active,
             _leases: match &self.pair {
                 Pair::Loopback { .. } => None,
                 Pair::Private { mcp, issuer } => Some([mcp.lease(), issuer.lease()]),

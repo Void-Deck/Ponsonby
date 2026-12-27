@@ -27,10 +27,9 @@ use crate::{
 
 /// A new subscription needs a baseline before it can reply. A background
 /// poll can defer to the next check when the calendar is busy.
-#[derive(Clone, Copy)]
 pub(crate) enum ChangeRead {
     Subscribe,
-    Poll,
+    Poll(crate::calendar_claim::PollCleanup),
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

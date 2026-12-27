@@ -191,7 +191,7 @@ async fn serve(launch: Launch) -> Result<(), &'static str> {
     forwards.shutdown().await;
     outcome
         .map_err(|_| "The private service did not drain in time.")?
-        .map_err(|_| "A private HTTP listener failed.")?;
+        .map_err(|_| "The reader could not finish shutting down safely.")?;
     stop_reason
 }
 

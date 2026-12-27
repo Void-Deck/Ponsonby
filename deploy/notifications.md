@@ -221,9 +221,10 @@ connection to withdraw its authority. Other connections have their own grants.
 A request already released to the sender cannot be recalled.
 
 During a normal stop, Ponsonby cancels background calendar reads and
-waits for active notification workers to finish. Let the reader exit
-before backing up its files. After a clean restart, Ponsonby resumes from
-the last acknowledged changes.
+waits for active notification workers to finish. If a worker cannot
+release its calendar check, the reader reports a shutdown failure. Stop
+the upgrade and check the storage before continuing. After a clean
+restart, Ponsonby resumes from the last acknowledged changes.
 
 The running reader handles the first stop during an upgrade. Versions
 without the [shutdown fix](https://github.com/Void-Deck/Ponsonby/issues/72)

@@ -8,7 +8,10 @@ pub(crate) mod tasks;
 
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -65,13 +68,33 @@ pub(crate) enum CalendarOperation {
     Write,
 }
 
+/// The listener checks this after its last worker exits. A later successful
+/// read cannot establish what happened to a failed cleanup.
+#[derive(Clone, Default)]
+pub(crate) struct PollCleanup {
+    failed: Arc<AtomicBool>,
+}
+
+impl PollCleanup {
+    pub(crate) fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+}
+
 /// One exclusive DAV observation for this creation. No SQLite or mutex
 /// guard is held over I/O. Drop clears the marker unless access was blocked.
 pub(crate) struct CalendarObservationGuard<'a> {
     claim: &'a CalendarClaim,
+    poll: Option<PollCleanup>,
 }
 
 impl CalendarObservationGuard<'_> {
+    fn cleanup_failed(&self) {
+        if let Some(poll) = &self.poll {
+            poll.failed.store(true, Ordering::Release);
+        }
+    }
+
     pub(crate) fn block(&self) {
         if let Ok(mut state) = self.claim.observation.lock() {
             *state = Observation::Blocked;
@@ -100,14 +123,21 @@ impl CalendarObservationGuard<'_> {
 impl Drop for CalendarObservationGuard<'_> {
     fn drop(&mut self) {
         let Ok(mut state) = self.claim.observation.lock() else {
+            self.cleanup_failed();
             return;
         };
+        // An intentionally blocked or retired calendar stays blocked. Only
+        // the guard for an active check may remove its own reservation.
         if let Observation::Active { marker, .. } =
             std::mem::replace(&mut *state, Observation::Blocked)
-            && let Ok(marker) = Arc::try_unwrap(marker)
-            && marker.clear(&self.claim.anchor).is_ok()
         {
-            *state = Observation::Idle;
+            if let Ok(marker) = Arc::try_unwrap(marker)
+                && marker.clear(&self.claim.anchor).is_ok()
+            {
+                *state = Observation::Idle;
+            } else {
+                self.cleanup_failed();
+            }
         }
         self.claim.observation_changed.notify_waiters();
     }
@@ -242,6 +272,12 @@ impl CalendarClaim {
         self.try_observe(CalendarOperation::Read)
     }
 
+    pub(crate) fn begin_poll(&self, cleanup: PollCleanup) -> Option<CalendarObservationGuard<'_>> {
+        let mut guard = self.begin_read()?;
+        guard.poll = Some(cleanup);
+        Some(guard)
+    }
+
     pub(crate) async fn begin_task_read(
         &self,
         current: impl Fn() -> bool,
@@ -315,7 +351,10 @@ impl CalendarClaim {
             marker: Arc::new(marker),
             operation,
         };
-        Some(CalendarObservationGuard { claim: self })
+        Some(CalendarObservationGuard {
+            claim: self,
+            poll: None,
+        })
     }
 
     fn persist_retirement(&self) -> Result<(), Unavailable> {

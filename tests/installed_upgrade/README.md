@@ -385,8 +385,16 @@ the subscription must resume polling without repeating the acknowledged
 change. With `--case crash`, the fixture kills its own disposable reader
 during a pending provider request.
 The affected calendar must stay blocked after restart, no callback may
-escape and the independent calendar must still work. Omit `--case` to
-run all three checks.
+escape and the independent calendar must still work.
+
+Use `--case anchor` to take write access away from the disposable
+calendar storage during a held report. The reader must exit with a
+failure. Restoring write access must leave the unresolved task blocked.
+Use `--case acknowledgment` to send a delivery receipt after the listener
+has stopped accepting connections. The reader must finish recording
+the receipt before it exits. After restart, the subscription must show
+the acknowledgment and resume checking without repeating the alert.
+Omit `--case` to run all five checks.
 
 The inbox journey exercises separate mailbox approvals, registration,
 pending deliveries, renewal and cancellation. It queries status before a

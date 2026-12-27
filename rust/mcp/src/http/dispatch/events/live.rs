@@ -391,12 +391,13 @@ impl Endpoint {
             };
             let baseline = match filter {
                 Filter::TaskChanges | Filter::AppointmentChanges => {
-                    let baseline = filter.snapshot(search, start, ChangeRead::Subscribe, || {
-                        claim.active()
-                            && super::reply_open(request.send)
-                            && filter.authorized(search).as_deref() == Some(&binding)
-                    });
-                    let Some(snapshot) = tokio::runtime::Handle::current().block_on(baseline)
+                    let baseline_read =
+                        filter.snapshot(search, start, ChangeRead::Subscribe, || {
+                            claim.active()
+                                && super::reply_open(request.send)
+                                && filter.authorized(search).as_deref() == Some(&binding)
+                        });
+                    let Some(snapshot) = tokio::runtime::Handle::current().block_on(baseline_read)
                     else {
                         return request.reject(-32000, "Calendar baseline unavailable.");
                     };

@@ -4,12 +4,14 @@
 
 from argparse import ArgumentParser
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 import json
 import os
 from pathlib import Path
+from select import select
 from signal import SIGKILL
+import socket
 import stat
 from subprocess import DEVNULL, Popen, TimeoutExpired
 import sys
@@ -29,11 +31,14 @@ from live_change_peers import HeldAppointmentReport as HeldCalendarReport
 import live_events as live
 import mailbox_consent as mail
 from mailbox_peers import ALICE, BOB
+import notification_status as status
 import protocol
 from protocol import PeerRehearsalError, ReaderLifetime, RehearsalError, require
 from renewable_access import INTERACTIVE
 
 TASK_TITLE = "Fictional task to realign the telescope"
+COMBINED_POLL = frozenset({("changes-inventory", BOB.address), ("changes-report-VEVENT", BOB.address),
+                           ("changes-report-VTODO", BOB.address)})
 
 
 class InterruptedCalendarPeers(ChangePeers):
@@ -238,20 +243,45 @@ def exercise_idle_shutdown(stage, work):
     print("PASS idle shutdown preserved the independent calendar and the same task revision", flush=True)
 
 
-def stop_with_held_report(process, peers, report, stop, listener):
-    wait_for_held_report(report.reached, listener)
-    report.require_open(0)
-    require(process.poll() is None, "reader exited before the orderly shutdown")
-    stop.set()
-    peers.reader_lifetime = ReaderLifetime(1, "stopping")
+@contextmanager
+def unwritable_anchor(anchor):
+    original_mode = stat.S_IMODE(anchor.stat().st_mode)
+    try:
+        anchor.chmod(original_mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+        require(not os.access(anchor, os.W_OK), "disposable calendar anchor is still writable")
+        yield
+    finally:
+        anchor.chmod(original_mode)
+
+
+def start_shutdown(process):
+    require(process.poll() is None, "reader exited before SIGTERM")
     deadline = monotonic() + 10
     process.terminate()
+    return deadline
+
+
+def wait_for_shutdown(process, deadline):
     try:
-        exit_code = process.wait(timeout=max(0, deadline - monotonic()))
+        return process.wait(timeout=max(0, deadline - monotonic()))
     except TimeoutExpired:
         process.kill()
         process.wait(timeout=5)
-        raise RehearsalError("orderly reader shutdown exceeded 10 seconds") from None
+        raise RehearsalError("reader shutdown exceeded 10 seconds") from None
+
+
+def stop_with_held_report(process, peers, report, stop, listener, *, anchor=None):
+    wait_for_held_report(report.reached, listener)
+    report.require_open(0)
+    with nullcontext() if anchor is None else unwritable_anchor(anchor):
+        stop.set()
+        peers.reader_lifetime = ReaderLifetime(1, "stopping")
+        exit_code = wait_for_shutdown(process, start_shutdown(process))
+    if anchor is not None:
+        require(exit_code > 0, "blocked calendar anchor did not cause a normal nonzero shutdown")
+        peers.reader_lifetime = ReaderLifetime(1, "unverified-stop")
+        report.abandon()
+        return
     require(exit_code == 0, "orderly reader shutdown did not exit zero")
     peers.reader_lifetime = ReaderLifetime(1, "stopped")
     report.shutdown_finished.set()
@@ -260,14 +290,21 @@ def stop_with_held_report(process, peers, report, stop, listener):
     require(closed, "held REPORT closure was not observed after orderly shutdown")
 
 
-def exercise_orderly_shutdown(stage, work):
+def retire_relay_sockets(runtime):
+    # The new reader must have fresh listeners, without any connections queued by its predecessor.
+    for name in ("https.sock", "imaps.sock"):
+        path = runtime.relay / name
+        require(stat.S_ISSOCK(path.lstat().st_mode), "prior relay listener path was replaced")
+        path.unlink()
+
+
+def exercise_orderly_shutdown(stage, work, *, deny_anchor=False):
     runtime, reader = calendar.install_tasks(stage, work, OrderlyCalendarPeers, task_writes=True)
     peers = reader.peers
     directory = work / "notify"
     report = HeldCalendarReport(BOB.address)
     stop = Event()
-    poll = {("changes-inventory", BOB.address), ("changes-report-VEVENT", BOB.address),
-            ("changes-report-VTODO", BOB.address)}
+    anchor = runtime.install.data / "task-anchor" if deny_anchor else None
     with (live.notify_peer(directory) as listener, ThreadPoolExecutor(1) as worker,
           patch.dict(os.environ, {trial.TRIAL_ENV: str(directory)})):
         listener.settimeout(changes.POLL_DEADLINE)
@@ -281,7 +318,7 @@ def exercise_orderly_shutdown(stage, work):
             request = changes.parameters(changes.TASK, "orderly-combined")
             since = len(peers.events)
             receipt = live.subscribe(client, worker, listener, bob, request)
-            changes.wait_for_reads(peers, listener, since, poll, "quiet baseline before task addition")
+            changes.wait_for_reads(peers, listener, since, COMBINED_POLL, "quiet baseline before task addition")
 
             path = changes.save_task(reader, bob, list_ref, TASK_TITLE, "a85bd79c-5640-4605-a739-219507f7bf70")
             private = (BOB.address, BOB.password, bob.access, bob.refresh, trial.SECRET,
@@ -295,34 +332,116 @@ def exercise_orderly_shutdown(stage, work):
 
             peers.held_task_report = report
             try:
-                stop_with_held_report(process, peers, report, stop, listener)
+                stop_with_held_report(process, peers, report, stop, listener, anchor=anchor)
             finally:
                 peers.held_task_report = None
                 if not report.shutdown_finished.is_set():
                     report.abandon()
 
-        # Retire the old relay sockets and any queued connections before restarting with the same calendar.
-        for name in ("https.sock", "imaps.sock"):
-            path = runtime.relay / name
-            require(stat.S_ISSOCK(path.lstat().st_mode), "prior relay listener path was replaced")
-            path.unlink()
-
+        retire_relay_sockets(runtime)
         with changes.calendar_reader(runtime, stage, peers):
             check_independent_calendar(reader, alice)
-            require(task_revision(reader, bob, arguments, "immediately after orderly restart") == before,
-                    "orderly restart did not preserve the saved task and revision")
-            # No foreground calendar requests occur during this check. The same subscription must resume
-            # its provider reads without replaying the already acknowledged addition.
-            changes.wait_for_fresh_reads(peers, listener, poll, "quiet change-feed recovery after orderly restart")
-            require(task_revision(reader, bob, arguments, "after change-feed recovery") == before,
-                    "resumed polling did not preserve the saved task and revision")
+            if deny_anchor:
+                check_task_refused(reader, bob, arguments)
+                live.expect_no_delivery(listener, 0, "restart after failed calendar shutdown")
+            else:
+                require(task_revision(reader, bob, arguments, "immediately after orderly restart") == before,
+                        "orderly restart did not preserve the saved task and revision")
+                # With no foreground reads, only the resumed subscription can supply this sequence.
+                changes.wait_for_fresh_reads(peers, listener, COMBINED_POLL, "quiet change-feed recovery")
+                require(task_revision(reader, bob, arguments, "after change-feed recovery") == before,
+                        "resumed polling did not preserve the saved task and revision")
+    if deny_anchor:
+        print("PASS unwritable calendar anchor caused shutdown failure and preserved fail-closed task refusal",
+              flush=True)
+        return
     print("PASS orderly shutdown cancelled the held read and preserved the task and its acknowledged feed", flush=True)
+
+
+def exercise_unwritable_anchor(stage, work):
+    exercise_orderly_shutdown(stage, work, deny_anchor=True)
+
+
+def wait_for_listener_retirement(path, process, callback, deadline):
+    while monotonic() < deadline:
+        require(process.poll() is None, "reader exited before retiring the listener")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.setblocking(False)
+            try:
+                probe.connect(str(path))
+            except (FileNotFoundError, ConnectionRefusedError):
+                require(process.poll() is None, "reader exited before the acknowledgment")
+                require(not select([callback], [], [], 0)[0], "notification callback closed before acknowledgment")
+                return
+            except BlockingIOError:
+                # A full listener backlog does not establish stopped admission.
+                pass
+        wait = min(0.02, max(0, deadline - monotonic()))
+        require(not select([callback], [], [], wait)[0], "notification callback closed before listener retirement")
+    raise RehearsalError("reader listener did not retire while the notification awaited acknowledgment")
+
+
+def task_delivery(client, bob, conversation, receipt, private):
+    reply = status.call(client, bob, conversation, private=private)
+    result = trial.result(reply, "task notification status")
+    require(result.get("isError") is not True, "task notification status returned a tool error")
+    value = client.reader.tool_json(result)
+    require(value.get("status") == "available" and isinstance(value.get("events"), list),
+            "task notification status was unavailable")
+    rows = [row for row in value["events"] if isinstance(row, dict) and row.get("name") == changes.TASK]
+    require(len(rows) == 1 and rows[0].get("registration") == "registered"
+            and isinstance(rows[0].get("subscriptions"), list),
+            "task notification status did not identify its registration")
+    return status.single_subscription(rows[0]["subscriptions"], receipt).get("delivery")
+
+
+def exercise_shutdown_acknowledgment(stage, work):
+    runtime, reader = calendar.install_tasks(stage, work, ChangePeers, task_writes=True)
+    peers = reader.peers
+    directory = work / "notify"
+    conversation = "fictional-shutdown-acknowledgment"
+    with (live.notify_peer(directory) as listener, ThreadPoolExecutor(1) as worker,
+          patch.dict(os.environ, {trial.TRIAL_ENV: str(directory)})):
+        listener.settimeout(changes.POLL_DEADLINE)
+        with peers.serve(runtime.relay), reader_process(runtime, stage) as process:
+            alice, bob = approve(reader)
+            list_ref = calendar.native_task_list_ref(reader, bob)
+            client = trial.TrialClient(reader, alice, bob)
+            request = changes.parameters(changes.TASK, "shutdown-acknowledgment")
+            origin = status.pairing(client, bob, conversation)
+            request["arguments"]["origin"] = origin
+            since = len(peers.events)
+            receipt = live.subscribe(client, worker, listener, bob, request)
+            changes.wait_for_reads(peers, listener, since, COMBINED_POLL, "quiet baseline before task addition")
+
+            path = changes.save_task(reader, bob, list_ref, TASK_TITLE, "9d38caba-c428-486f-99f6-2a90a49b7091")
+            private = (BOB.address, BOB.password, bob.access, bob.refresh, trial.SECRET,
+                       path, peers.members[path].uid, TASK_TITLE, conversation, origin)
+            with changes.next_change(listener, request, receipt, "added", private) as (callback, notice):
+                require(changes.request_release(callback) == b"+", "current change was not released for delivery")
+                status_private = (*private, receipt["id"], notice["event_id"], notice["reference"])
+                require(task_delivery(client, bob, conversation, receipt, status_private) == "unverified",
+                        "delivery was marked acknowledged before the sender responded")
+                deadline = start_shutdown(process)
+                wait_for_listener_retirement(runtime.mcp_socket, process, callback, deadline)
+                remaining = deadline - monotonic()
+                require(remaining > 0, "shutdown deadline expired before acknowledgment")
+                callback.settimeout(remaining)
+                changes.acknowledge_release(callback)
+                require(wait_for_shutdown(process, deadline) == 0, "shutdown with an acknowledged delivery did not exit zero")
+
+        retire_relay_sockets(runtime)
+        with changes.calendar_reader(runtime, stage, peers):
+            changes.wait_for_fresh_reads(peers, listener, COMBINED_POLL, "restart after shutdown acknowledgment")
+            require(task_delivery(client, bob, conversation, receipt, status_private) == "acknowledged",
+                    "the reader did not retain the acknowledgment received during shutdown")
+    print("PASS shutdown settled the authorized delivery after listener retirement and did not replay it", flush=True)
 
 
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", required=True)
-    parser.add_argument("--case", choices=("crash", "idle", "orderly"))
+    parser.add_argument("--case", choices=("crash", "idle", "orderly", "anchor", "acknowledgment"))
     parser.add_argument("--scratch-root", default=Path("/tmp").resolve(), type=Path)
     options = parser.parse_args()
     if os.geteuid() == 0:
@@ -341,7 +460,12 @@ def main():
         except Exception as failure:
             print(f"Installed interrupted calendar fixture failed ({type(failure).__name__})", file=sys.stderr)
             return 1
-    shutdown_cases = {"idle": exercise_idle_shutdown, "orderly": exercise_orderly_shutdown}
+    shutdown_cases = {
+        "idle": exercise_idle_shutdown,
+        "orderly": exercise_orderly_shutdown,
+        "anchor": exercise_unwritable_anchor,
+        "acknowledgment": exercise_shutdown_acknowledgment,
+    }
     for case, run in shutdown_cases.items():
         if options.case not in (None, case):
             continue
