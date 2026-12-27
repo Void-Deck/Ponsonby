@@ -167,6 +167,7 @@ class SyntheticPeers:
             stop = threading.Event()
         listeners = []
         workers = []
+        primary_failure = None
         try:
             for name, protocol in (("https", self.https), ("imaps", self.imaps)):
                 listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -178,14 +179,22 @@ class SyntheticPeers:
                 worker.start()
                 workers.append(worker)
             yield self
+        except BaseException as failure:
+            primary_failure = failure
+            raise
         finally:
             stop.set()
             for worker in workers:
                 worker.join(timeout=7)
             for listener in listeners:
                 listener.close()
-            require(not any(worker.is_alive() for worker in workers), "synthetic peer did not stop")
-            require(not self.errors, self.errors[0] if self.errors else "synthetic peer failed")
+            try:
+                require(not any(worker.is_alive() for worker in workers), "synthetic peer did not stop")
+                require(not self.errors, self.errors[0] if self.errors else "synthetic peer failed")
+            except RehearsalError as failure:
+                if primary_failure is None:
+                    raise
+                primary_failure.add_note(str(failure))
 
     def accept(self, listener, name, protocol, stop):
         while not stop.is_set():
@@ -197,10 +206,13 @@ class SyntheticPeers:
             except OSError as error:
                 self.errors.append(self.peer_failure(name, self.reader_lifetime, type(error).__name__))
                 return
-            started = self.reader_lifetime
-            if name == "imaps":
-                self.imap_connections += 1
             with connection:
+                # An accept already in progress can return after retirement begins.
+                if stop.is_set():
+                    return
+                started = self.reader_lifetime
+                if name == "imaps":
+                    self.imap_connections += 1
                 connection.settimeout(5)
                 try:
                     self.exchange_phase("tls-handshake")

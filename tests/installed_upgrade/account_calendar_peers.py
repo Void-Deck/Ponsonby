@@ -124,7 +124,9 @@ class CalendarPeers(MailboxPeers):
 
     def https(self, tls):
         with tls.makefile("rb") as stream:
+            self.exchange_phase("https-request-line")
             line = stream.readline(2049)
+            require(line, "synthetic HTTPS connection closed before its request line")
             if line.startswith((b"GET /oauth/", b"POST /oauth/")):
                 self.exchange_phase("oauth")
                 super().https(OAuthConnection(tls, line, stream))
@@ -133,7 +135,6 @@ class CalendarPeers(MailboxPeers):
 
     def dav(self, tls, line, stream):
         self.exchange_phase("dav-request-line")
-        require(line, "synthetic DAV connection closed before its request line")
         require(line.isascii() and line.endswith(b"\r\n"), "malformed synthetic DAV request line")
         words = line.decode("ascii").split()
         require(len(words) == 3 and words[2] == "HTTP/1.1", "malformed synthetic DAV request line")

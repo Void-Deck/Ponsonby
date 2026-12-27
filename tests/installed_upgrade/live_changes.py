@@ -12,6 +12,7 @@ from pathlib import Path
 from select import select
 import socket
 import stat
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -342,13 +343,15 @@ def save_task(reader, session, list_ref, title, request_id):
 
 def wait_for_reads(peers, listener, since, expected, operation):
     deadline = monotonic() + POLL_DEADLINE
+    missing = expected
     while monotonic() < deadline:
-        if expected.issubset(peers.checked_events(since)):
+        missing = expected.difference(peers.checked_events(since))
+        if not missing:
             live.expect_no_delivery(listener, QUIET_GRACE, operation)
             return
-        ready, _, _ = select([listener], [], [], 0.1)
+        ready, _, _ = select([listener], [], [], max(0, min(0.1, deadline - monotonic())))
         require(not ready, f"{operation} started an unexpected notification exchange")
-    require(False, f"{operation} did not reach the expected provider reads")
+    require(False, f"{operation} missed {len(missing)} of {len(expected)} expected provider reads")
 
 
 def change_notice(frame, request, receipt, change, private, *, fields=None):
@@ -458,20 +461,21 @@ def verify_retired_backlog(connection):
 
 
 @contextmanager
-def tracked_reader(runtime, stage, peers, final_report_account, *, check_backlog=False):
-    report = HeldAppointmentReport(final_report_account.address)
+def calendar_reader(runtime, stage, peers, final_report_account=None, *, check_backlog=False):
+    report = None if final_report_account is None else HeldAppointmentReport(final_report_account.address)
     stop = Event()
     number = peers.reader_lifetime.number + 1
     peers.reader_lifetime = ReaderLifetime(number, "starting")
     stopped_cleanly = False
-    with ExitStack() as backlog:
+    with ExitStack() as backlog, ExitStack() as relay:
         queued = None
-        with peers.serve(runtime.relay, stop=stop):
-            try:
-                with runtime.listening(stage):
-                    peers.reader_lifetime = ReaderLifetime(number, "running")
-                    try:
-                        yield
+        relay.enter_context(peers.serve(runtime.relay, stop=stop))
+        try:
+            with runtime.listening(stage):
+                peers.reader_lifetime = ReaderLifetime(number, "running")
+                try:
+                    yield
+                    if report is not None:
                         peers.restart_report = report
                         report.require_open(POLL_DEADLINE)
                         if check_backlog:
@@ -480,27 +484,43 @@ def tracked_reader(runtime, stage, peers, final_report_account, *, check_backlog
                             queued.connect(str(runtime.relay / "https.sock"))
                             require(not select([queued], [], [], 0)[0],
                                     "backlog control was already readable while the HTTPS peer was held")
-                        # The HTTPS worker is still inside the held request. It must
-                        # finish that request and leave the remaining queue untouched.
-                        stop.set()
-                    finally:
-                        peers.reader_lifetime = ReaderLifetime(number, "stopping")
-                stopped_cleanly = True
-            finally:
-                peers.reader_lifetime = ReaderLifetime(number, "stopped" if stopped_cleanly else "unverified-stop")
+                except BaseException as failure:
+                    if report is not None:
+                        peers.restart_report = None
+                        report.abandon()
+                    peers.reader_lifetime = ReaderLifetime(number, "draining")
+                    # Give relay cleanup the primary failure before the reader is stopped.
+                    relay.__exit__(type(failure), failure, failure.__traceback__)
+                    raise
+
+                if report is None:
+                    # Let accepted exchanges finish while the reader can still send their requests.
+                    peers.reader_lifetime = ReaderLifetime(number, "draining")
+                    relay.close()
+                else:
+                    # The HTTPS worker is still inside the validated report.
+                    stop.set()
+                peers.reader_lifetime = ReaderLifetime(number, "stopping")
+            stopped_cleanly = True
+        finally:
+            peers.reader_lifetime = ReaderLifetime(number, "stopped" if stopped_cleanly else "unverified-stop")
+            if report is not None:
                 report.shutdown_finished.set()
 
+        if report is not None:
             cancelled = report.cancelled.wait(6)
             peers.checked_events(0)
             require(cancelled, "held appointment report cancellation was not observed")
 
+        relay.close()
         for peer in ("https.sock", "imaps.sock"):
             path = runtime.relay / peer
             require(stat.S_ISSOCK(path.lstat().st_mode), "retired relay listener path was replaced")
             path.unlink()
         if queued is not None:
             verify_retired_backlog(queued)
-    print(f"PASS a held appointment report closed during reader {number} shutdown", flush=True)
+    if report is not None:
+        print(f"PASS a held appointment report closed during reader {number} shutdown", flush=True)
 
 
 def exercise(stage, work):
@@ -518,7 +538,7 @@ def exercise(stage, work):
     with live.notify_peer(directory) as listener, ThreadPoolExecutor(1) as worker:
         listener.settimeout(POLL_DEADLINE)
         with patch.dict(os.environ, {trial.TRIAL_ENV: str(directory)}):
-            with tracked_reader(runtime, stage, peers, ALICE, check_backlog=True):
+            with calendar_reader(runtime, stage, peers, ALICE, check_backlog=True):
                 with patch.object(mail, "SCOPE", INTERACTIVE), patch.object(protocol, "SCOPE", INTERACTIVE):
                     client, alice, bob = approve_connections(reader, listener)
                 list_ref = calendar.native_task_list_ref(reader, bob)
@@ -623,7 +643,7 @@ def exercise(stage, work):
                 print("PASS visible revisions, stale title withholding and exact reschedule retry", flush=True)
 
             since = len(peers.events)
-            with tracked_reader(runtime, stage, peers, BOB):
+            with calendar_reader(runtime, stage, peers, BOB):
                 wait_for_reads(peers, listener, since, inventories, "restart after acknowledged changes")
                 new_title = "Fictional revised remote appointment"
                 hidden_location = "Fictional hidden second annex"
@@ -781,17 +801,18 @@ def check_sender_unavailable(client, session, conversation):
 
 def check_sender_outage(stage, work):
     runtime, reader = install_additional_calendar(stage, work)
+    peers = reader.peers
     directory = work / "notify"
     alert_names = {live.ACTION, TASK_OPT_IN, APPOINTMENT_OPT_IN, reminders.ACTION}
     conversation = "fictional-sender-outage-conversation"
     private = (conversation, ALICE.address, str(directory))
     missing = {live.EVENT: "missing", APPOINTMENT: "missing"}
-    with (reader.peers.serve(runtime.relay), patch.dict(os.environ, {trial.TRIAL_ENV: str(directory)}),
+    with (patch.dict(os.environ, {trial.TRIAL_ENV: str(directory)}),
           patch.object(mail, "SCOPE", INTERACTIVE), patch.object(protocol, "SCOPE", INTERACTIVE),
           ExitStack() as sender, ThreadPoolExecutor(1) as worker):
         listener = sender.enter_context(live.notify_peer(directory))
         listener.settimeout(POLL_DEADLINE)
-        with runtime.listening(stage):
+        with calendar_reader(runtime, stage, peers):
             initial = prepare(reader, ALICE, first=True)
             choice = initial.controls.choice_for(OWN_CALENDAR[ALICE.address][1])
             approved = calendar.grant(reader, ALICE, initial, choice,
@@ -868,7 +889,7 @@ def check_sender_outage(stage, work):
                           private=private)
         with patch.dict(os.environ):
             os.environ.pop(trial.TRIAL_ENV, None)
-            with runtime.listening(stage):
+            with calendar_reader(runtime, stage, peers):
                 status.require_tool(client, approved, offered=False)
                 status.require_refused(client, approved, conversation, private=private)
     print("PASS sender outage preserved the acknowledged registration and unfinished review", flush=True)
@@ -893,6 +914,10 @@ def main():
             cases = (check_sender_outage,)
         elif options.case == "restart-overlap":
             cases = (exercise,)
+        else:
+            controls = subprocess.run((sys.executable, "-I", "-B", str(SOURCE / "live_change_shutdown.py"),
+                                       "--scratch-root", str(scratch)), check=False, timeout=45)
+            require(controls.returncode == 0, "calendar shutdown controls failed")
         for case in cases:
             with TemporaryDirectory(prefix="pnchg-", dir=scratch) as work:
                 case(stage, Path(work))

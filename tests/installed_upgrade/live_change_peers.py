@@ -58,6 +58,7 @@ class HeldAppointmentReport:
         self.cancelled = Event()
         self.connection = None
         self.was_open = False
+        self.abandoned = False
 
     def hold(self, peers, connection):
         lifetime = peers.reader_lifetime
@@ -65,6 +66,8 @@ class HeldAppointmentReport:
         self.connection = connection
         self.reached.set()
         require(self.shutdown_finished.wait(12), "held appointment report did not reach the reader's stop result")
+        if self.abandoned:
+            return
         current = peers.reader_lifetime
         require(self.was_open and current.number == lifetime.number and current.phase == "stopped",
                 "held appointment report did not span a verified shutdown of the same reader")
@@ -78,6 +81,11 @@ class HeldAppointmentReport:
         else:
             require(remaining == b"", "held appointment report received more data after its reader stopped")
         self.cancelled.set()
+
+    def abandon(self):
+        # A failed rehearsal cannot use this connection as evidence of a clean stop.
+        self.abandoned = True
+        self.shutdown_finished.set()
 
     def require_open(self, timeout):
         require(self.reached.wait(timeout), "reader did not start the held appointment report")
