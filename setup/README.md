@@ -179,6 +179,12 @@ different virtual networks. The operator starts setup over SSH, then opens
 a second connection to reach the setup page. The job also exercises the
 agent commands with explicit addresses for a remote mail server.
 
+The browser submits the form once. A click can finish before the next
+page loads, so the rehearsal waits for the confirmation within the same
+155-second limit. Run `python3 -I -B tests/ssh_install/check_confirmation.py`
+from the repository root to check delayed responses and timeouts with a
+simulated clock. This check needs neither Docker nor a browser.
+
 The test runs real Docker Compose services behind Traefik. Temporary HTTPS
 and IMAP servers stand in for Mailcow. A copy of the candidate image trusts
 the temporary test certificate authority. The original image and runner
