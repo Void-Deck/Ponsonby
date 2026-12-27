@@ -39,7 +39,7 @@ from mailbox_peers import ALICE, BOB, HOLDER
 import notification_status as status
 from oauth_diagnostics import exchange_rendered_approval
 import protocol
-from protocol import ReaderLifetime, RehearsalError, require
+from protocol import PeerFailure, ReaderLifetime, RehearsalError, require
 import reconnect_forms as forms
 from renewable_access import INTERACTIVE, require_renewable
 
@@ -921,11 +921,14 @@ def main():
         for case in cases:
             with TemporaryDirectory(prefix="pnchg-", dir=scratch) as work:
                 case(stage, Path(work))
-    except RehearsalError as failure:
-        print(f"Installed calendar changes failed: {failure}", file=sys.stderr)
-        return 1
     except Exception as failure:
-        print(f"Installed calendar change fixture failed ({type(failure).__name__})", file=sys.stderr)
+        if isinstance(failure, RehearsalError):
+            print(f"Installed calendar changes failed: {failure}", file=sys.stderr)
+        else:
+            print(f"Installed calendar change fixture failed ({type(failure).__name__})", file=sys.stderr)
+        peer_failure = getattr(failure, "coincident_peer_failure", None)
+        if isinstance(peer_failure, PeerFailure):
+            print(f"Coincident {peer_failure.safe_diagnostic()}", file=sys.stderr)
         return 1
     if options.case is None:
         print("PASS installed calendar change feeds")

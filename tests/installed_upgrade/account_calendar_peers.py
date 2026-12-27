@@ -10,7 +10,7 @@ from xml.etree import ElementTree
 from xml.sax.saxutils import escape
 
 from mailbox_peers import ALICE, BOB, MailboxPeers
-from protocol import basic, require
+from protocol import RequestLineClosed, basic, require
 
 OWN_CALENDAR = {
     ALICE.address: ("alice-calendar", "Fictional Alice compass calendar"),
@@ -126,7 +126,8 @@ class CalendarPeers(MailboxPeers):
         with tls.makefile("rb") as stream:
             self.exchange_phase("https-request-line")
             line = stream.readline(2049)
-            require(line, "synthetic HTTPS connection closed before its request line")
+            if not line:
+                raise RequestLineClosed("synthetic HTTPS connection closed before its request line")
             if line.startswith((b"GET /oauth/", b"POST /oauth/")):
                 self.exchange_phase("oauth")
                 super().https(OAuthConnection(tls, line, stream))

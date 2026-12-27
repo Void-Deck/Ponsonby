@@ -3,6 +3,7 @@
 from base64 import b64encode, urlsafe_b64encode
 from collections import namedtuple
 from contextlib import contextmanager
+from dataclasses import dataclass
 from enum import Enum, auto
 from hashlib import sha256
 from hmac import compare_digest
@@ -38,6 +39,44 @@ MAX_HTTP = 65536
 
 class RehearsalError(Exception):
     """An operator-safe stage and failure reason."""
+
+
+class RequestLineClosed(RehearsalError):
+    """The peer received EOF before any request-line bytes."""
+
+
+class PeerOutcome(Enum):
+    REQUEST_LINE_CLOSED = "connection closed before its request line"
+    PROTOCOL_CHECK_FAILED = "protocol check failed"
+    TRANSPORT_FAILED = "transport failed"
+    WORKER_DID_NOT_STOP = "worker did not stop"
+
+
+@dataclass(frozen=True)
+class PeerFailure:
+    peer: str
+    operation: str
+    started: ReaderLifetime
+    current: ReaderLifetime
+    outcome: PeerOutcome
+    detail: str
+
+    def diagnostic(self):
+        return f"{self.exchange_label()}: {self.detail}"
+
+    def safe_diagnostic(self):
+        return f"{self.exchange_label()}: {self.outcome.value}"
+
+    def exchange_label(self):
+        # The listener name, operation and lifetime are assigned by the fixture.
+        return (f"synthetic peer {self.peer}, operation {self.operation}, "
+                f"reader {self.started.number} {self.started.phase} to {self.current.number} {self.current.phase}")
+
+
+class PeerRehearsalError(RehearsalError):
+    def __init__(self, peer_failure):
+        super().__init__(peer_failure.diagnostic())
+        self.peer_failure = peer_failure
 
 
 class ConsentFlow(Enum):
@@ -156,10 +195,8 @@ class SyntheticPeers:
     def exchange_phase(self, phase):
         self._exchange.phase = phase
 
-    def peer_failure(self, peer, started, summary):
-        current = self.reader_lifetime
-        return (f"synthetic peer {peer}, operation {self._exchange.phase}, "
-                f"reader {started.number} {started.phase} to {current.number} {current.phase}: {summary}")
+    def peer_failure(self, peer, started, outcome, detail):
+        return PeerFailure(peer, self._exchange.phase, started, self.reader_lifetime, outcome, detail)
 
     @contextmanager
     def serve(self, directory, *, stop=None):
@@ -188,13 +225,20 @@ class SyntheticPeers:
                 worker.join(timeout=7)
             for listener in listeners:
                 listener.close()
-            try:
-                require(not any(worker.is_alive() for worker in workers), "synthetic peer did not stop")
-                require(not self.errors, self.errors[0] if self.errors else "synthetic peer failed")
-            except RehearsalError as failure:
-                if primary_failure is None:
-                    raise
-                primary_failure.add_note(str(failure))
+            workers_running = any(worker.is_alive() for worker in workers)
+            if primary_failure is None:
+                require(not workers_running, "synthetic peer did not stop")
+                self.require_healthy()
+            elif getattr(primary_failure, "coincident_peer_failure", None) is None:
+                reported = primary_failure.peer_failure if isinstance(primary_failure, PeerRehearsalError) else None
+                coincident = next((failure for failure in self.errors if failure is not reported), None)
+                if coincident is not None:
+                    primary_failure.coincident_peer_failure = coincident
+                elif workers_running:
+                    lifetime = self.reader_lifetime
+                    primary_failure.coincident_peer_failure = PeerFailure(
+                        "relay", "drain", lifetime, lifetime, PeerOutcome.WORKER_DID_NOT_STOP, "",
+                    )
 
     def accept(self, listener, name, protocol, stop):
         while not stop.is_set():
@@ -204,7 +248,8 @@ class SyntheticPeers:
             except socket.timeout:
                 continue
             except OSError as error:
-                self.errors.append(self.peer_failure(name, self.reader_lifetime, type(error).__name__))
+                self.errors.append(self.peer_failure(name, self.reader_lifetime, PeerOutcome.TRANSPORT_FAILED,
+                                                     type(error).__name__))
                 return
             with connection:
                 # An accept already in progress can return after retirement begins.
@@ -220,9 +265,13 @@ class SyntheticPeers:
                         self.exchange_phase("request")
                         protocol(tls)
                 except RehearsalError as error:
-                    self.errors.append(self.peer_failure(name, started, str(error)))
+                    outcome = PeerOutcome.PROTOCOL_CHECK_FAILED
+                    if isinstance(error, RequestLineClosed):
+                        outcome = PeerOutcome.REQUEST_LINE_CLOSED
+                    self.errors.append(self.peer_failure(name, started, outcome, str(error)))
                 except (OSError, ValueError) as error:
-                    self.errors.append(self.peer_failure(name, started, f"transport failed ({type(error).__name__})"))
+                    self.errors.append(self.peer_failure(name, started, PeerOutcome.TRANSPORT_FAILED,
+                                                         f"transport failed ({type(error).__name__})"))
 
     def approve(self, account, challenge):
         require(self.approved_transaction is None and self.pending_profile is None,
@@ -351,8 +400,12 @@ class SyntheticPeers:
         return (f"* {MESSAGE_SEQUENCE} FETCH (UID {MESSAGE_UID} BODY[{section}]{origin} {{{len(literal)}}}\r\n"
                 f"{literal})\r\n{tag} OK FETCH\r\n")
 
+    def require_healthy(self):
+        if self.errors:
+            raise PeerRehearsalError(self.errors[0])
+
     def checked_events(self, start):
-        require(not self.errors, self.errors[0] if self.errors else "synthetic peer failed")
+        self.require_healthy()
         return self.events[start:]
 
 

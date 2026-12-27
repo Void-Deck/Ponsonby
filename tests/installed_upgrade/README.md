@@ -342,9 +342,12 @@ and state. They omit request data and provider identifiers.
 The sender outage check opens fresh relay sockets for each reader.
 It stops accepting new connections and finishes accepted exchanges
 while the reader is still running. If a check fails before a planned
-stop, the rehearsal reports that failure even if cleanup also fails.
+stop, the rehearsal reports that failure first. If cleanup also fails,
+the next line identifies one additional failure by peer, operation,
+reader lifetime and outcome. It omits request data and exception notes.
 
-To check the handoff directly, run the following from the repository root.
+The full journey runs the shutdown controls automatically. To run just
+those controls from the repository root, use
 
 ```sh
 python3 -I -B tests/installed_upgrade/live_change_shutdown.py

@@ -4,7 +4,8 @@
 
 from argparse import ArgumentParser
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
+from io import StringIO
 from pathlib import Path
 import socket
 import ssl
@@ -61,8 +62,8 @@ class PausedRequestPeers(ChangePeers):
             finally:
                 self.relay_closing.set()
 
-    def peer_failure(self, peer, started, summary):
-        diagnostic = super().peer_failure(peer, started, summary)
+    def peer_failure(self, peer, started, outcome, detail):
+        diagnostic = super().peer_failure(peer, started, outcome, detail)
         self.failure_seen.set()
         return diagnostic
 
@@ -114,7 +115,7 @@ class CalendarShutdownTest(unittest.TestCase):
         self.peers = PausedRequestPeers(self.server_tls)
 
     @contextmanager
-    def reader(self, runtime, *, abort=False, final_report=False):
+    def reader(self, runtime, *, failure=None, final_report=False, invoke=None):
         ready = Event()
         end_body = Event()
 
@@ -122,10 +123,11 @@ class CalendarShutdownTest(unittest.TestCase):
             with changes.calendar_reader(runtime, None, self.peers, ALICE if final_report else None):
                 ready.set()
                 require(end_body.wait(WAIT), "control did not finish the rehearsal body")
-                require(not abort, "controlled rehearsal body failed before shutdown")
+                if failure is not None:
+                    raise failure
 
         with ThreadPoolExecutor(1) as worker:
-            result = worker.submit(rehearse)
+            result = worker.submit(rehearse) if invoke is None else worker.submit(invoke, rehearse)
             try:
                 self.assertTrue(ready.wait(WAIT), "reader did not start")
                 yield result, end_body
@@ -188,17 +190,39 @@ class CalendarShutdownTest(unittest.TestCase):
         self.assertFalse(runtime.stop_requested.is_set())
 
     def test_unrelated_empty_request_does_not_mask_body_failure(self):
+        def invoke_command(rehearse):
+            arguments = ["live_changes.py", "--candidate", "fictional", "--case", "restart-overlap",
+                         "--scratch-root", str(self.scratch)]
+            with (patch.object(sys, "argv", arguments),
+                  patch.object(changes.mail, "binary_path", return_value="fictional"),
+                  patch.object(changes, "exercise", lambda _stage, _work: rehearse())):
+                return changes.main()
+
+        record_failure = self.peers.peer_failure
+
+        def record_failure_with_unsafe_detail(peer, started, outcome, _detail):
+            return record_failure(peer, started, outcome, "raw fixture detail /fictional/request?token=secret")
+
+        primary = RehearsalError("controlled rehearsal body failed before shutdown")
+        primary.add_note("unrelated fixture note /fictional/do-not-print")
         runtime = ControlledReader(self.relay)
-        with self.reader(runtime, abort=True, final_report=True) as (result, end_body), self.client() as client:
+        stderr = StringIO()
+        with (redirect_stderr(stderr),
+              patch.object(self.peers, "peer_failure", side_effect=record_failure_with_unsafe_detail),
+              self.reader(runtime, failure=primary, final_report=True, invoke=invoke_command) as (result, end_body),
+              self.client() as client):
             end_body.set()
             self.assertTrue(self.peers.relay_closing.wait(WAIT), "body failure did not start draining the relay")
             client.shutdown(socket.SHUT_WR)
             self.peers.read_request_line.set()
-            with self.assertRaisesRegex(RehearsalError, "^controlled rehearsal body failed before shutdown$") as failure:
-                result.result(timeout=WAIT)
+            self.assertEqual(result.result(timeout=WAIT), 1)
         self.assertFalse(runtime.stop_requested.is_set())
         self.assertEqual(self.peers.reader_lifetime, ReaderLifetime(1, "unverified-stop"))
-        self.assertRegex(failure.exception.__notes__[0], "https-request-line, reader 1 running to 1 draining:.*closed")
+        self.assertEqual(stderr.getvalue().splitlines(), [
+            "Installed calendar changes failed: controlled rehearsal body failed before shutdown",
+            "Coincident synthetic peer https, operation https-request-line, reader 1 running to 1 draining: "
+            "connection closed before its request line",
+        ])
 
     def test_only_clean_stop_allows_cancellation_of_validated_report(self):
         for clean in (True, False):
@@ -221,8 +245,8 @@ class CalendarShutdownTest(unittest.TestCase):
                             expected = "^controlled reader did not stop cleanly$"
                             with self.assertRaisesRegex(RehearsalError, expected) as failure:
                                 result.result(timeout=WAIT)
-                            note = "held appointment report did not span a verified shutdown"
-                            self.assertIn(note, failure.exception.__notes__[0])
+                            detail = "held appointment report did not span a verified shutdown"
+                            self.assertIn(detail, failure.exception.coincident_peer_failure.diagnostic())
                     self.assertTrue(report.reached.is_set())
                     self.assertEqual(report.cancelled.is_set(), clean)
 
