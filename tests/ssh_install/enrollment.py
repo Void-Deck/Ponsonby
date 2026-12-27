@@ -4,9 +4,11 @@ from contextlib import contextmanager
 from html.parser import HTMLParser
 from http.client import HTTPConnection, HTTPException
 import json
+from math import isfinite
 import re
 from pathlib import Path
 import secrets
+import signal
 import socket
 import subprocess
 from time import monotonic, sleep
@@ -15,6 +17,10 @@ from urllib.parse import urlencode
 from ssh_session import RehearsalError, SETUP_URL, require, running
 
 FORM_ORIGIN = SETUP_URL.rstrip("/")
+UNLOCK_URL = f"{FORM_ORIGIN}/unlock"
+INSTALL_URL = f"{FORM_ORIGIN}/install"
+INSTALL_TIMEOUT = 155
+CONFIRMATION_POLL_INTERVAL = 0.2
 OAUTH_CALLBACK = "https://chatgpt.com/connector_platform_oauth_redirect"
 ELEMENT_KEY = "element-6066-11e4-a52e-4f735466cecf"
 CONTROL_TYPES = {"text", "password", "url", "email", "checkbox", "radio", "hidden", "select-one"}
@@ -182,26 +188,88 @@ def enroll_http(code, before_install):
     confirm_healthy_services(" ".join(confirmation.text), with_events=True)
 
 
+def _time_left(deadline):
+    seconds = deadline - monotonic()
+    if seconds <= 0:
+        raise TimeoutError
+    return seconds
+
+
+@contextmanager
+def _browser_timeout(stage):
+    try:
+        yield
+    except TimeoutError:
+        raise RehearsalError(f"{stage} timed out") from None
+
+
+@contextmanager
+def _browser_transport_failure(stage):
+    try:
+        yield
+    except TimeoutError:
+        raise
+    except Exception as error:
+        if type(error) is RehearsalError and error.args == ("rehearsal interrupted",):
+            raise
+        raise RehearsalError(stage) from None
+
+
+@contextmanager
+def _browser_operation(stage):
+    with _browser_timeout(stage), _browser_transport_failure(stage):
+        yield
+
+
+@contextmanager
+def _chrome_call_deadline(timeout):
+    require(isfinite(timeout) and timeout > 0, "use a positive browser call deadline")
+    require(signal.getitimer(signal.ITIMER_REAL) == (0, 0),
+            "start the browser call with no active real-time timer")
+    handler = signal.getsignal(signal.SIGALRM)
+    require(handler is not None, "preserve the prior browser timer handler")
+    deadline = monotonic() + timeout
+
+    def expired(_signum, _frame):
+        raise TimeoutError
+
+    try:
+        signal.signal(signal.SIGALRM, expired)
+        signal.setitimer(signal.ITIMER_REAL, _time_left(deadline))
+        yield
+        _time_left(deadline)
+    finally:
+        try:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        finally:
+            signal.signal(signal.SIGALRM, handler)
+
+
 class Chrome:
     def __init__(self, port):
         self.port = port
         self.session = None
 
     def call(self, method, path, data=None, *, timeout=12):
-        connection = HTTPConnection("127.0.0.1", self.port, timeout=timeout)
-        path = f"/session/{self.session}{path}" if self.session else path
-        try:
-            body = json.dumps(data).encode() if data is not None else None
-            connection.request(method, path, body, {"Content-Type": "application/json"})
-            response = connection.getresponse()
-            output = json.loads(response.read(256 * 1024))["value"]
-            require(response.status == 200, "operate the headless browser")
-            return output
-        finally:
-            connection.close()
+        with _chrome_call_deadline(timeout):
+            connection = HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+            path = f"/session/{self.session}{path}" if self.session else path
+            try:
+                body = json.dumps(data).encode() if data is not None else None
+                connection.request(method, path, body, {"Content-Type": "application/json"})
+                response = connection.getresponse()
+                output = json.loads(response.read(256 * 1024))["value"]
+                if (response.status != 200 and isinstance(output, dict)
+                        and output.get("error") in ("timeout", "script timeout")):
+                    raise TimeoutError
+                require(response.status == 200, "operate the headless browser")
+                return output
+            finally:
+                connection.close()
 
-    def element(self, selector, using="css selector"):
-        return self.call("POST", "/element", {"using": using, "value": selector})[ELEMENT_KEY]
+    def element(self, selector, using="css selector", *, timeout=12):
+        return self.call("POST", "/element", {"using": using, "value": selector},
+                         timeout=timeout)[ELEMENT_KEY]
 
     def fill(self, name, value):
         element = self.element(f'input[name="{name}"]')
@@ -209,11 +277,34 @@ class Chrome:
         self.call("POST", f"/element/{element}/value", {"text": value})
 
     def click(self, selector, *, using="css selector", timeout=12):
-        element = self.element(selector, using)
-        self.call("POST", f"/element/{element}/click", {}, timeout=timeout)
+        deadline = monotonic() + timeout
+        element = self.element(selector, using, timeout=min(12, _time_left(deadline)))
+        self.call("POST", f"/element/{element}/click", {}, timeout=_time_left(deadline))
 
-    def evaluate(self, script):
-        return self.call("POST", "/execute/sync", {"script": script, "args": []})
+    def evaluate(self, script, *, timeout=12):
+        return self.call("POST", "/execute/sync", {"script": script, "args": []}, timeout=timeout)
+
+
+@contextmanager
+def _chrome_driver(command):
+    prior_failure = None
+    started = False
+    try:
+        with running(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL) as driver:
+            started = True
+            try:
+                yield driver
+            except BaseException as error:
+                prior_failure = error
+                raise
+    except Exception as error:
+        if prior_failure is not None:
+            raise prior_failure from None
+        stage = "close the headless browser" if started else "start the headless browser"
+        if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
+            raise RehearsalError(f"{stage} timed out") from None
+        raise RehearsalError(stage) from None
 
 
 @contextmanager
@@ -222,34 +313,47 @@ def chrome(profile):
         reserved.bind(("127.0.0.1", 0))
         port = reserved.getsockname()[1]
     command = ["chromedriver", f"--port={port}", "--allowed-ips=127.0.0.1"]
-    with running(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                 stderr=subprocess.DEVNULL) as driver:
+    with _chrome_driver(command) as driver:
         browser = Chrome(port)
         deadline = monotonic() + 12
         while monotonic() < deadline:
             require(driver.poll() is None, "start local ChromeDriver")
-            try:
-                if browser.call("GET", "/status", timeout=1)["ready"]:
-                    break
-            except OSError:
-                pass
+            stage = "read local ChromeDriver status"
+            with _browser_operation(stage):
+                try:
+                    status = browser.call("GET", "/status", timeout=1)
+                except OSError:
+                    pass
+                else:
+                    require(isinstance(status, dict) and isinstance(status.get("ready"), bool), stage)
+                    if status["ready"]:
+                        break
             sleep(0.2)
         else:
-            raise RehearsalError("start local ChromeDriver")
+            raise RehearsalError("start local ChromeDriver timed out")
         options = ["--headless", "--disable-background-networking", "--no-first-run",
                    f"--user-data-dir={profile}", "--disable-dev-shm-usage"]
-        browser.session = browser.call("POST", "/session", {"capabilities": {
-            "alwaysMatch": {"browserName": "chrome", "goog:chromeOptions": {"args": options}},
-        }}, timeout=30)["sessionId"]
+        stage = "create the headless browser session"
+        with _browser_operation(stage):
+            session = browser.call("POST", "/session", {"capabilities": {
+                "alwaysMatch": {"browserName": "chrome", "goog:chromeOptions": {"args": options}},
+            }}, timeout=30)
+            require(isinstance(session, dict) and isinstance(session.get("sessionId"), str)
+                    and session["sessionId"], stage)
+            browser.session = session["sessionId"]
         failed = True
         try:
-            browser.call("POST", "/timeouts", {"pageLoad": 150000})
+            with _browser_operation("configure the headless browser session"):
+                browser.call("POST", "/timeouts", {"pageLoad": 150000})
             yield browser
             failed = False
         finally:
             try:
-                browser.call("DELETE", "", timeout=10)
-            except (OSError, HTTPException, ValueError, KeyError, RehearsalError):
+                with _browser_operation("close the headless browser"):
+                    deadline = monotonic() + 10
+                    browser.call("DELETE", "", timeout=_time_left(deadline))
+                    _time_left(deadline)
+            except RehearsalError:
                 # A session close error must not hide a prior enrollment diagnosis.
                 if not failed:
                     raise
@@ -257,55 +361,122 @@ def chrome(profile):
 
 def enroll_chrome(profile: Path, code, before_install):
     with chrome(profile) as browser:
-        browser.call("POST", "/url", {"url": SETUP_URL})
-        browser.fill("code", code)
-        browser.click('form[action="/unlock"] button[type="submit"], '
-                      'form[action="/unlock"] button:not([type]), '
-                      'form[action="/unlock"] input[type="submit"]')
-        require(browser.call("GET", "/url").startswith(SETUP_URL),
+        with _browser_operation("open the browser setup page"):
+            browser.call("POST", "/url", {"url": SETUP_URL})
+        with _browser_operation("unlock the browser setup form"):
+            browser.fill("code", code)
+            browser.click('form[action="/unlock"] button[type="submit"], '
+                          'form[action="/unlock"] button:not([type]), '
+                          'form[action="/unlock"] input[type="submit"]')
+            url = browser.call("GET", "/url")
+        require(isinstance(url, str) and url.startswith(SETUP_URL),
                 "keep unlocked enrollment on the loopback origin")
-        for name, value in registration().items():
-            browser.fill(name, value)
-        saved = 'input[name="saved"]'
-        if not browser.evaluate("return document.querySelector('input[name=saved]').checked;"):
-            browser.click(saved)
-        require(browser.evaluate("return document.querySelector('input[name=saved]').checked;"),
-                "confirm the fictional assistant registration was saved")
+        details = registration()
+        stage = "fill the browser enrollment form"
+        with _browser_operation(stage):
+            for name, value in details.items():
+                browser.fill(name, value)
+            saved = 'input[name="saved"]'
+            script = "return document.querySelector('input[name=saved]').checked;"
+            checked = browser.evaluate(script)
+            require(isinstance(checked, bool), stage)
+            if not checked:
+                browser.click(saved)
+            checked = browser.evaluate(script)
+        require(checked is True, "confirm the fictional assistant registration was saved")
         before_install()
-        control = ('//form[@action="/install"]//*['
-                   '(self::button and contains(normalize-space(.), "Verify and start")) or '
-                   '(self::input and @type="submit" and contains(@value, "Verify and start"))]')
-        browser.click(control, using="xpath", timeout=155)
-        require(browser.call("GET", "/url").startswith(SETUP_URL),
-                "keep completed enrollment on the loopback origin")
-        confirmation = browser.evaluate("""
-            const form = document.querySelector('form[action="/install"]');
-            const submitted = location.pathname === '/install';
-            const responseStatus = submitted ? performance.getEntriesByType('navigation')[0]?.responseStatus : null;
-            const status = Number.isInteger(responseStatus) && responseStatus >= 400 && responseStatus <= 599
-              ? responseStatus : null;
-            const alerts = submitted ? Array.from(document.querySelectorAll(
-                '[role="alert"], [aria-live="assertive"], .error, .alert-error'))
-              .filter(node => node.getClientRects().length > 0)
-              .map(node => node.innerText ?? '') : [];
-            return {form: Boolean(form), submitted, status, alerts,
-              invalid: form && !submitted ? Array.from(form.elements).filter(
-                field => field.willValidate && !field.validity.valid).map(field => field.type) : [],
-              text: form ? '' : document.body.innerText};
-        """)
-        if confirmation["submitted"] and (confirmation["form"] or confirmation["status"] is not None):
-            raise RehearsalError(enrollment_failure(
-                set(), confirmation["alerts"], browser_status=confirmation["status"]))
-        if confirmation["form"]:
-            invalid = confirmation["invalid"]
-            if invalid:
-                counts = {kind: invalid.count(kind) for kind in CONTROL_TYPES if kind in invalid}
-                summary = ", ".join(f"{kind}={min(99, counts[kind])}" for kind in sorted(counts))
-                raise RehearsalError(f"browser validity rejected controls ({summary or 'other'})")
-            raise RehearsalError("submit the Verify and start browser form")
-        try:
-            confirm_healthy_services(confirmation["text"], with_events=False)
-        except RehearsalError:
-            if confirmation["alerts"]:
-                raise RehearsalError(enrollment_failure(set(), confirmation["alerts"])) from None
-            raise
+        submit_install(browser)
+
+
+def _read_confirmation(browser, *, timeout):
+    return browser.evaluate("""
+        const form = document.querySelector('form[action="/install"]');
+        const submitted = location.pathname === '/install';
+        const responseStatus = submitted ? performance.getEntriesByType('navigation')[0]?.responseStatus : null;
+        const status = Number.isInteger(responseStatus) && responseStatus >= 400 && responseStatus <= 599
+          ? responseStatus : null;
+        const alerts = submitted ? Array.from(document.querySelectorAll(
+            '[role="alert"], [aria-live="assertive"], .error, .alert-error'))
+          .filter(node => node.getClientRects().length > 0)
+          .map(node => node.innerText ?? '') : [];
+        const ready = document.readyState === 'complete';
+        const text = submitted && ready && !form ? (document.body?.innerText ?? '') : '';
+        return {url: location.href, ready,
+          form: Boolean(form), submitted, status, alerts,
+          invalid: form && !submitted ? Array.from(form.elements).filter(
+            field => field.willValidate && !field.validity.valid).map(field => field.type) : [],
+          text};
+    """, timeout=timeout)
+
+
+def _validate_confirmation(confirmation):
+    stage = "read a valid browser confirmation document"
+    fields = {"url": str, "ready": bool, "form": bool, "alerts": list, "invalid": list, "text": str}
+    require(isinstance(confirmation, dict) and all(
+        isinstance(confirmation.get(name), kind) for name, kind in fields.items()
+    ) and "status" in confirmation, stage)
+    status = confirmation["status"]
+    require(status is None or (type(status) is int and 400 <= status <= 599), stage)
+    require(all(isinstance(item, str) for name in ("alerts", "invalid") for item in confirmation[name]), stage)
+
+
+def submit_install(browser):
+    """Submit the filled form once and verify confirmation before the shared deadline."""
+    control = ('//form[@action="/install"]//*['
+               '(self::button and contains(normalize-space(.), "Verify and start")) or '
+               '(self::input and @type="submit" and contains(@value, "Verify and start"))]')
+    started = monotonic()
+    deadline = started + INSTALL_TIMEOUT
+    with _browser_operation("submit the Verify and start browser form"):
+        browser.click(control, using="xpath", timeout=_time_left(deadline))
+        _time_left(deadline)
+    submitted_at = monotonic()
+
+    max_url_read = 0.0
+    max_dom_read = 0.0
+    with _browser_timeout("wait for browser installation confirmation"):
+        while True:
+            url_started = monotonic()
+            with _browser_transport_failure("read the browser confirmation URL"):
+                url = browser.call("GET", "/url", timeout=_time_left(deadline))
+            max_url_read = max(max_url_read, monotonic() - url_started)
+            _time_left(deadline)
+            require(url in (UNLOCK_URL, INSTALL_URL), "keep enrollment on the expected loopback page")
+            dom_started = monotonic()
+            with _browser_transport_failure("read the browser confirmation document"):
+                confirmation = _read_confirmation(browser, timeout=_time_left(deadline))
+            max_dom_read = max(max_dom_read, monotonic() - dom_started)
+            _time_left(deadline)
+            _validate_confirmation(confirmation)
+            document_url = confirmation["url"]
+            require(document_url in (UNLOCK_URL, INSTALL_URL), "keep enrollment on the expected loopback page")
+
+            if document_url == INSTALL_URL:
+                if confirmation["status"] is not None or (confirmation["ready"] and confirmation["form"]):
+                    raise RehearsalError(enrollment_failure(
+                        set(), confirmation["alerts"], browser_status=confirmation["status"]))
+                if confirmation["ready"]:
+                    try:
+                        confirm_healthy_services(confirmation["text"], with_events=False)
+                    except RehearsalError:
+                        if confirmation["alerts"]:
+                            raise RehearsalError(enrollment_failure(set(), confirmation["alerts"])) from None
+                        raise
+                    _time_left(deadline)
+                    print(
+                        f"Browser enrollment seconds submit={submitted_at - started:.3f} "
+                        f"confirmation={monotonic() - submitted_at:.3f} "
+                        f"max_url_read={max_url_read:.3f} max_dom_read={max_dom_read:.3f}",
+                        flush=True,
+                    )
+                    return
+            else:
+                require(confirmation["form"], "find the pending enrollment form")
+                invalid = confirmation["invalid"]
+                if invalid:
+                    counts = {kind: invalid.count(kind) for kind in CONTROL_TYPES if kind in invalid}
+                    summary = ", ".join(f"{kind}={min(99, counts[kind])}" for kind in sorted(counts))
+                    raise RehearsalError(f"browser validity rejected controls ({summary or 'other'})")
+
+            # An acknowledged click can leave a valid old form or a document still loading.
+            sleep(min(CONFIRMATION_POLL_INTERVAL, _time_left(deadline)))
