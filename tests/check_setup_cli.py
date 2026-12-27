@@ -61,14 +61,20 @@ elif args[:4] == ["network", "inspect", "--format", "{{json .}}"] and len(args) 
         replacement.unlink()
     print(json.dumps(network))
 elif args[:2] in (["container", "ls"], ["volume", "ls"]) or args[:1] == ["ps"]:
-    project_filter = "label=com.docker.compose.project=setup-fixture"
-    if project_filter in args or f"--filter={project_filter}" in args:
+    filters = []
+    for index, option in enumerate(args[:-1]):
+        if option in ("--filter", "-f"):
+            filters.append(args[index + 1])
+    filters.extend(option.split("=", 1)[1] for option in args if option.startswith(("--filter=", "-f=")))
+    project_prefix = "label=com.docker.compose.project="
+    project = next((value.removeprefix(project_prefix) for value in filters if value.startswith(project_prefix)), None)
+    networks = [value.removeprefix("network=") for value in filters if value.startswith("network=")]
+    if project is not None:
         kind = "volume" if args[0] == "volume" else "container"
-        if state["occupied"] == kind:
-            print("setup-fixture-old")
-    elif any(arg.startswith(("network=", "--filter=network=")) for arg in args):
-        for arg in args:
-            network = arg.removeprefix("--filter=").removeprefix("network=")
+        for owned in state["projects"].get(project, {}).get(kind, []):
+            print(owned)
+    elif networks:
+        for network in networks:
             if network in state["networks"]:
                 print(*state["networks"][network]["Containers"], sep="\n", end="")
     elif args[0] != "volume":
@@ -77,6 +83,59 @@ elif args[:2] in (["container", "ls"], ["volume", "ls"]) or args[:1] == ["ps"]:
 else:
     (root / "unsupported.docker").write_text(json.dumps(args))
     sys.exit("Docker call outside fixture contract")
+'''
+
+
+PYTHON_DNS_FIXTURE = r'''
+import json
+import os
+from pathlib import Path
+import runpy
+import socket
+import sys
+
+arguments = sys.argv[1:]
+entry_index = next((index for index, value in enumerate(arguments) if value not in ("-I", "-B")), len(arguments))
+entry = arguments[entry_index:]
+if "-I" not in arguments[:entry_index] or not entry or (entry[0].startswith("-") and entry[0] != "-c"):
+    os.execv(sys.executable, [sys.executable, *arguments])
+
+root = Path(__file__).resolve().parent.parent
+sys.executable = str(root / "bin/python3")
+numeric_lookup = socket.getaddrinfo
+
+
+def fixture_lookup(host, port, family=0, type=0, proto=0, flags=0):
+    with socket.socket() as connection:
+        connection.settimeout(1)
+        listening = connection.connect_ex(("127.0.0.1", 8766)) == 0
+    observation = {
+        "host": host,
+        "port": port,
+        "listening": listening,
+        "directory": any((root / path).exists() for path in ("install", "home/ponsonby")),
+        "codeFile": (root / "private/setup-code").exists(),
+    }
+    with (root / "dns.calls").open("a", encoding="utf-8") as log:
+        print(json.dumps(observation), file=log)
+    answers = json.loads((root / "dns.json").read_text(encoding="utf-8")).get(host)
+    if answers is None:
+        raise socket.gaierror(socket.EAI_NONAME, "PRIVATE-FIXTURE-RESOLVER-DIAGNOSTIC")
+    return [
+        entry for address in answers
+        for entry in numeric_lookup(address, port, family, type, proto, flags | socket.AI_NUMERICHOST)
+    ]
+
+
+if entry[0] == "-c":
+    if len(entry) == 4 and (entry[-1].isdecimal() or entry[-1] == "https"):
+        socket.getaddrinfo = fixture_lookup
+    sys.argv = ["-c", *entry[2:]]
+    exec(compile(entry[1], "<string>", "exec"), {"__name__": "__main__"})
+else:
+    # Keep child invocations through sys.executable on the same fixture.
+    sys.argv = entry
+    runpy.run_path(entry[0], run_name="__main__")
 '''
 
 
@@ -113,7 +172,7 @@ def docker_observations():
     return {
         "platform": "linux/amd64",
         "machine": "48900699-6a1b-4abc-8f91-4341cd10ec56",
-        "occupied": "",
+        "projects": {},
         "networks": networks,
         "containers": containers,
     }
@@ -196,6 +255,8 @@ def claim_controlling_terminal():
 TERMINAL_CSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 TERMINAL_SGR = re.compile(rb"\x1b\[([\d;:]*)m")
 SAFE_MAIL_CHOICE = "I still need to check"
+SETUP_CODE = re.compile(r"(?m)^[ \t]*([A-Za-z0-9_-]{32})[ \t]*\r?$")
+TIME_LEFT = re.compile(r"(?i)\b(\d+) minutes? left to finish setup in your browser\b")
 
 
 def terminal_text(content):
@@ -248,6 +309,21 @@ def read_terminal(terminal, *, ready=None, expected=None, timeout=10):
     raise AssertionError(f"Terminal did not show {expected}")
 
 
+def plain_setup_prompt(terminal, title, *, option=None):
+    def prompt_shown(content):
+        screen = terminal_text(content).rstrip()
+        return title in screen and (option is None or option in screen) and screen.endswith((":", ">"))
+
+    return terminal_text(read_terminal(terminal, ready=prompt_shown, expected=title))
+
+
+def choose_setup_option(terminal, screen, option):
+    row = re.search(rf"(?m)^[ \t]*(\d+)[.)]\s+{re.escape(option)}\b", screen)
+    if row is None:
+        raise AssertionError(f"Terminal did not offer {option}")
+    os.write(terminal, row[1].encode() + b"\r")
+
+
 def has_terminal_color(content):
     foreground_or_background = set(range(30, 39)) | set(range(40, 49))
     foreground_or_background |= set(range(90, 98)) | set(range(100, 108))
@@ -277,12 +353,18 @@ class SetupCLI(unittest.TestCase):
         self.root = Path(workspace.name).resolve()
         tools = self.root / "bin"
         tools.mkdir()
-        for name, executable in (
-            ("python3", sys.executable), ("openssl", shutil.which("openssl")),
-        ):
-            if executable is None:
-                self.fail(f"Install the CLI prerequisite {name} before running this suite")
-            (tools / name).symlink_to(executable)
+        openssl = shutil.which("openssl")
+        if openssl is None:
+            self.fail("Install the CLI prerequisite openssl before running this suite")
+        (tools / "openssl").symlink_to(openssl)
+        dns_fixture = tools / "fixture_dns.py"
+        dns_fixture.write_text(PYTHON_DNS_FIXTURE, encoding="utf-8")
+        python = tools / "python3"
+        python.write_text(
+            f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -I -B {shlex.quote(str(dns_fixture))} "$@"\n',
+            encoding="utf-8",
+        )
+        python.chmod(0o755)
         docker = tools / "docker"
         docker.write_text("#!/usr/bin/env python3\n" + DOCKER_FIXTURE, encoding="utf-8")
         docker.chmod(0o755)
@@ -310,6 +392,39 @@ class SetupCLI(unittest.TestCase):
             "mailNetwork": "mail-client",
             "relayChecked": True,
         }
+        self.public_dns = {
+            self.config["mcp"]: ["93.184.215.14"],
+            self.config["issuer"]: ["2606:4700:4700::1111"],
+            "changed.example.invalid": ["93.184.215.14"],
+        }
+        self.set_dns_answers()
+
+    def set_dns_answers(self, **overrides):
+        answers = self.public_dns | overrides
+        (self.root / "dns.json").write_text(json.dumps(answers), encoding="utf-8")
+
+    def dns_lookups(self):
+        log = self.root / "dns.calls"
+        if not log.exists():
+            return []
+        return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+
+    def assert_public_dns_checks(self, observations, *, hosts):
+        self.assertEqual({observation["host"] for observation in observations}, set(hosts))
+        self.assert_dns_checked_before_setup(observations)
+
+    def assert_dns_checked_before_setup(self, observations):
+        for observation in observations:
+            self.assertIn(str(observation["port"]), ("443", "https"))
+            self.assertFalse(observation["listening"], "Setup listened before the public DNS checks")
+            self.assertFalse(observation["directory"], "Setup created an installation before the DNS checks")
+            self.assertFalse(observation["codeFile"], "Setup created a code before the public DNS checks")
+
+    def assert_safe_dns_error(self, output, field, *addresses):
+        role = r"\b(?:assistant|MCP|Ponsonby name)\b" if field == "mcp" else r"\b(?:issuer|sign[ -]in)\b"
+        self.assertRegex(output, re.compile(role, re.I))
+        for secret in ("PRIVATE-FIXTURE-RESOLVER-DIAGNOSTIC", *addresses):
+            self.assertNotIn(secret, output)
 
     def save_docker_observations(self):
         (self.root / "docker.json").write_text(json.dumps(self.observations), encoding="utf-8")
@@ -465,6 +580,7 @@ class SetupCLI(unittest.TestCase):
             eventNetwork="events-client", eventsChecked=True,
         )
         self.assertEqual(self.plan(remote)["config"]["eventNetwork"], "events-client")
+        self.assert_public_dns_checks(self.dns_lookups(), hosts=(config["mcp"], config["issuer"]))
 
     def test_plan_rejects_invalid_config_without_echoing_it(self):
         cases = {
@@ -504,21 +620,63 @@ class SetupCLI(unittest.TestCase):
             for final_label in ("123456", "123-456"):
                 with self.subTest(field=field, final_label=final_label):
                     hostname = f"service.example.{final_label}"
+                    self.set_dns_answers(**{hostname: ["93.184.215.14"]})
                     config = dict(self.config, **{field: hostname})
                     refused = self.command("plan", "--config", "-", input=json.dumps(config))
                     self.machine_response(refused, error=True)
                     self.assertNotIn(hostname.encode(), refused.stdout + refused.stderr)
         self.assertFalse(self.installation.exists())
 
+    def test_plan_refuses_unresolved_or_nonpublic_host_answers(self):
+        for field, answers in (
+            ("mcp", None),
+            ("issuer", None),
+            ("mcp", ["10.7.1.8"]),
+            ("issuer", ["fd12::8"]),
+            ("mcp", ["2606:4700:4700::1111", "100.64.1.8"]),
+            ("issuer", ["93.184.215.14", "fd12::8"]),
+        ):
+            with self.subTest(field=field, answers=answers):
+                hostname = self.config[field]
+                earlier_lookups = len(self.dns_lookups())
+                self.set_dns_answers(**{hostname: answers})
+                refused = self.command("plan", "--config", "-", input=json.dumps(self.config))
+                self.machine_response(refused, error=True)
+                self.assert_safe_dns_error(
+                    (refused.stdout + refused.stderr).decode(), field, *(answers or []),
+                )
+                observations = self.dns_lookups()[earlier_lookups:]
+                self.assertIn(hostname, {item["host"] for item in observations})
+                self.assert_dns_checked_before_setup(observations)
+                self.assert_setup_not_started()
+
+    def test_apply_refuses_dns_drift_before_waiting(self):
+        approval = self.plan()["approval"]
+        earlier_lookups = len(self.dns_lookups())
+        blocked = ["93.184.215.14", "fd12::8"]
+        self.set_dns_answers(**{self.config["issuer"]: blocked})
+
+        refused = self.command(*self.apply_args(approval))
+
+        self.machine_response(refused, error=True)
+        self.assert_safe_dns_error((refused.stdout + refused.stderr).decode(), "issuer", *blocked)
+        observations = self.dns_lookups()[earlier_lookups:]
+        self.assertIn(
+            self.config["issuer"], {item["host"] for item in observations},
+            "Apply did not recheck the approved sign-in name",
+        )
+        self.assert_dns_checked_before_setup(observations)
+        self.assert_setup_not_started()
+
     def test_plan_rejects_existing_installation_or_compose_project(self):
         for kind in ("container", "volume"):
             with self.subTest(kind=kind):
-                self.observations["occupied"] = kind
+                self.observations["projects"] = {self.config["project"]: {kind: ["setup-fixture-old"]}}
                 self.save_docker_observations()
                 self.machine_response(
                     self.command("plan", "--config", "-", input=json.dumps(self.config)), error=True,
                 )
-        self.observations["occupied"] = ""
+        self.observations["projects"] = {}
         self.save_docker_observations()
         self.installation.mkdir()
         marker = self.installation / "keep"
@@ -584,8 +742,13 @@ class SetupCLI(unittest.TestCase):
     def test_apply_opens_loopback_with_private_code_and_cancels(self):
         self.config["ssh"] = "operator@relay.example.invalid"
         for signum in (signal.SIGINT, signal.SIGTERM):
-            with self.subTest(signum=signum), self.start_apply(self.plan()["approval"]) as process:
+            approval = self.plan()["approval"]
+            planned_lookups = len(self.dns_lookups())
+            with self.subTest(signum=signum), self.start_apply(approval) as process:
                 waiting_line, buffered = first_line(process.stdout, 15)
+                self.assert_public_dns_checks(
+                    self.dns_lookups()[planned_lookups:], hosts=(self.config["mcp"], self.config["issuer"]),
+                )
                 waiting = json.loads(waiting_line)
                 self.assertEqual(waiting["status"], "waiting")
                 self.assertEqual(waiting["url"], "http://127.0.0.1:8766/")
@@ -727,6 +890,106 @@ class SetupCLI(unittest.TestCase):
         self.assert_docker_calls_read_only()
         with self.assertRaises(ConnectionRefusedError):
             socket.create_connection(("127.0.0.1", 8766), timeout=2)
+
+    def enter_plain_setup_settings(self, terminal):
+        plain_setup_prompt(terminal, "Ponsonby name")
+        os.write(terminal, self.config["mcp"].encode() + b"\r")
+        plain_setup_prompt(terminal, "Sign-in name")
+        os.write(terminal, self.config["issuer"].encode() + b"\r")
+        confirm = "I verified that sending mail requires sign-in"
+        safety = plain_setup_prompt(terminal, "Mail safety", option=confirm)
+        choose_setup_option(terminal, safety, confirm)
+        skip = "Leave notifications off"
+        notifications = plain_setup_prompt(terminal, "Notification network", option=skip)
+        choose_setup_option(terminal, notifications, skip)
+
+    def test_guided_dns_retry_retains_settings(self):
+        blocked = ["93.184.215.14", "fd12::8"]
+        self.set_dns_answers(**{self.config["issuer"]: blocked})
+        with self.start_interactive("--plain") as (terminal, process):
+            self.enter_plain_setup_settings(terminal)
+            attention = plain_setup_prompt(terminal, "Settings need attention", option="Check again")
+            self.assert_safe_dns_error(attention, "issuer", *blocked)
+            failed_lookups = self.dns_lookups()
+            self.assertIn(self.config["issuer"], {item["host"] for item in failed_lookups})
+            self.assert_dns_checked_before_setup(failed_lookups)
+            self.assertIsNone(SETUP_CODE.search(attention), "The terminal displayed a code before DNS passed")
+            self.assert_setup_not_started()
+
+            self.set_dns_answers()
+            choose_setup_option(terminal, attention, "Check again")
+            review = plain_setup_prompt(terminal, "Review setup", option="Continue to browser setup")
+            for field in ("mcp", "issuer", "proxyNetwork", "mailNetwork"):
+                self.assertIn(self.config[field], review)
+            self.assert_public_dns_checks(
+                self.dns_lookups()[len(failed_lookups):], hosts=(self.config["mcp"], self.config["issuer"]),
+            )
+            self.assert_setup_not_started()
+            os.write(terminal, b"\x03")
+            process.wait(timeout=5)
+            self.assert_setup_not_started()
+
+    def test_guided_dns_drift_requires_fresh_review_before_browser_setup(self):
+        with self.start_interactive("--plain") as (terminal, process):
+            self.enter_plain_setup_settings(terminal)
+            proceed = "Continue to browser setup"
+            review = plain_setup_prompt(terminal, "Review setup", option=proceed)
+            planned_lookups = len(self.dns_lookups())
+
+            self.set_dns_answers(**{self.config["mcp"]: ["10.7.1.8"]})
+            choose_setup_option(terminal, review, proceed)
+            attention = plain_setup_prompt(terminal, "Settings need attention", option="Check again")
+            self.assert_safe_dns_error(attention, "mcp", "10.7.1.8")
+            self.assertRegex(attention, r"(?im)^[ \t]*\d+[.)]\s+Edit\b")
+            self.assertIsNone(SETUP_CODE.search(attention), "DNS drift exposed a browser setup code")
+            observed = self.dns_lookups()[planned_lookups:]
+            self.assertIn(self.config["mcp"], {item["host"] for item in observed})
+            self.assert_dns_checked_before_setup(observed)
+            self.assert_setup_not_started()
+
+            self.set_dns_answers()
+            choose_setup_option(terminal, attention, "Check again")
+            revised = plain_setup_prompt(terminal, "Review setup", option=proceed)
+            for field in ("mcp", "issuer", "proxyNetwork", "mailNetwork"):
+                self.assertIn(self.config[field], revised)
+            self.assert_setup_not_started()
+            os.write(terminal, b"\x03")
+            process.wait(timeout=5)
+            self.assert_setup_not_started()
+
+    def test_guided_browser_wait_reports_time_left_without_repeating_code(self):
+        with self.start_interactive("--plain") as (terminal, process):
+            self.enter_plain_setup_settings(terminal)
+            proceed = "Continue to browser setup"
+            review = plain_setup_prompt(terminal, "Review setup", option=proceed)
+            planned_lookups = len(self.dns_lookups())
+            choose_setup_option(terminal, review, proceed)
+            waiting = terminal_text(read_terminal(
+                terminal, ready=lambda content: SETUP_CODE.search(terminal_text(content)),
+                expected="a one-time code for the browser",
+            ))
+            waiting_since = time.monotonic()
+            code, = SETUP_CODE.findall(waiting)
+            self.assert_public_dns_checks(
+                self.dns_lookups()[planned_lookups:], hosts=(self.config["mcp"], self.config["issuer"]),
+            )
+            connect_prompt = f"Connect to https://{self.config['mcp']}/mcp with OAuth"
+
+            quiet = terminal_text(read_terminal(terminal, timeout=45))
+            self.assertIsNone(TIME_LEFT.search(quiet), "The countdown repeated before the first minute")
+            progress = terminal_text(read_terminal(
+                terminal, ready=lambda content: TIME_LEFT.search(terminal_text(content)),
+                expected="the first minute's browser setup countdown", timeout=30,
+            ))
+            self.assertIn(TIME_LEFT.findall(progress), (["14"], ["13"]))
+            self.assertGreaterEqual(time.monotonic() - waiting_since, 53)
+            self.assertFalse(code in quiet + progress, "The countdown repeated the one-time code")
+            self.assertNotIn(connect_prompt, review + waiting + quiet + progress)
+            self.assertIsNone(process.poll(), "The countdown interrupted the browser wizard")
+            self.assertEqual(setup_page()[0], 200)
+            os.write(terminal, b"\x03")
+            process.wait(timeout=8)
+            self.assert_setup_not_started()
 
     def test_guided_setup_at_ssh_terminal_size(self):
         for no_color in (False, True):
@@ -899,6 +1162,82 @@ class UpgradeSafetyTests(unittest.TestCase):
                     self.assertNotIn(row, message)
                 self.assertNotIn("PRIVATE-", message)
 
+    def test_upgrade_preflight_refusal_preserves_the_running_installation(self):
+        for preflight in ("existingRoute", "image"):
+            with (
+                self.subTest(preflight=preflight),
+                tempfile.TemporaryDirectory(prefix="ponsonby-upgrade-preflight-") as folder,
+            ):
+                parent = Path(folder).resolve()
+                directory = parent / "installation"
+                directory.mkdir(mode=0o700)
+                compose = directory / "compose.yaml"
+                original_compose = b"name: wizard-stack\nservices: {mcp: {image: original}}\n"
+                compose.write_bytes(original_compose)
+                compose.chmod(0o600)
+                volume = parent / "volume"
+                volume.mkdir(mode=0o700)
+                enrollment = volume / "enrollment"
+                original_state = b"original enrolled state\n"
+                enrollment.write_bytes(original_state)
+                existing_paths = set(parent.rglob("*"))
+                original_identities = (compose.stat().st_ino, enrollment.stat().st_ino)
+                host_fields = {
+                    "directory": directory, "project": "wizard-stack",
+                    "mcp": "mcp.example.invalid", "issuer": "login.example.invalid",
+                }
+                original_host = SimpleNamespace(**host_fields, image="fixture@sha256:" + "a" * 64)
+                target_host = SimpleNamespace(**host_fields, image="fixture@sha256:" + "b" * 64)
+                observed = {
+                    "engine": "fixture-engine", "networks": {}, "volumes": {},
+                    "containers": {"mcp": "c" * 64},
+                }
+                current = SimpleNamespace(
+                    host=original_host, _compose_bytes=original_compose, observe=Mock(return_value=observed),
+                    owner_checks=Mock(), check_image=Mock(), stop_reviewed=Mock(), check_stopped=Mock(),
+                    restart_reviewed=Mock(),
+                )
+                image_error = self.setup_error("Fixture image preflight refusal") if preflight == "image" else None
+                target = SimpleNamespace(
+                    host=target_host, _compose_bytes=b"name: pending-upgrade\n",
+                    _prepare_image=Mock(side_effect=image_error), _installed_compose=Mock(),
+                    _stop_connections=Mock(), check_image=Mock(),
+                )
+                public_routes = Mock(return_value=preflight != "existingRoute")
+                notify = Mock()
+                backup = Mock()
+                handled_signals = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+                handlers = {kind: signal.getsignal(kind) for kind in handled_signals}
+                directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    with (
+                        patch.object(self.upgrade, "save_backup", backup),
+                        self.assertRaises(self.setup_error) as refusal,
+                    ):
+                        self.upgrade.perform(directory_fd, current, target, observed, notify, public_routes)
+                finally:
+                    os.close(directory_fd)
+                    for kind, handler in handlers.items():
+                        signal.signal(kind, handler)
+
+                outcome = refusal.exception.outcome
+                self.assertEqual(outcome["preflight"], preflight)
+                self.assertFalse({"stage", "recovery", "backup"} & outcome.keys())
+                self.assertEqual([report.args[0] for report in notify.call_args_list], ["preparing"])
+                if preflight == "existingRoute":
+                    public_routes.assert_called_once_with(original_host)
+                else:
+                    target._prepare_image.assert_called_once()
+                current.stop_reviewed.assert_not_called()
+                current.restart_reviewed.assert_not_called()
+                target._installed_compose.assert_not_called()
+                target._stop_connections.assert_not_called()
+                backup.assert_not_called()
+                self.assertEqual(set(parent.rglob("*")), existing_paths)
+                self.assertEqual(compose.read_bytes(), original_compose)
+                self.assertEqual(enrollment.read_bytes(), original_state)
+                self.assertEqual((compose.stat().st_ino, enrollment.stat().st_ino), original_identities)
+
     def test_upgrade_preserves_state_when_shutdown_or_discovery_fails(self):
         services = ("mcp", "sign-in", "event-delivery", "ponsonby", "mail-link")
         connection_services = {"mcp", "sign-in", "event-delivery"}
@@ -1004,6 +1343,7 @@ class UpgradeSafetyTests(unittest.TestCase):
                 outcome = failure.exception.outcome
                 self.assertEqual(outcome["stage"], stage)
                 self.assertEqual(outcome["recovery"], recovery)
+                self.assertNotIn("preflight", outcome)
                 current.restart_reviewed.assert_not_called()
                 current.stop_reviewed.assert_called_once_with(current_observed)
                 current.check_stopped.assert_any_call(current_observed)

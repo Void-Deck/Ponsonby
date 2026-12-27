@@ -35,7 +35,10 @@ def options():
 
 if __name__ == "__main__":
     try:
-        run_install(*options())
+        host, ssh = options()
+        run_install(host, ssh)
+        print(f"After checking both public addresses, connect to https://{host.mcp}/mcp with OAuth "
+              "and approve access in your browser.")
     except (SetupError, KeyboardInterrupt, OSError) as error:
         print(str(error) if isinstance(error, SetupError) else
               "Setup interrupted. Check the installation directory and local port 8766.",

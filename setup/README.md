@@ -136,6 +136,12 @@ or a lost SSH connection, inspect the service state before taking further action
 
 If a running service differs from the wizard, an error can identify the
 `service` and the failed `check`. It omits the service's settings.
+Between `preparing` and `stopping`, a failed check includes `preflight` with
+one of `image`, `existingRoute`, `installation` or `backupDirectory`.
+Check the new image, the current public addresses, the running installation
+or the space and permissions beside it, respectively. The upgrade has not
+stopped services at this point.
+
 After downtime begins, an error includes the failed `stage`, the private
 `backup` path and a `recovery` result. A path alone does not prove the backup
 is complete.
@@ -224,7 +230,13 @@ Press Ctrl+C to cancel before browser setup. For simple prompts, use
 `./ponsonby-setup --plain`. Setup uses simple prompts automatically on very small
 terminals or when a compact menu cannot fit a network name.
 
-Enter both public names without `https://`. Check the Mailcow location and
+Enter both public names without `https://`. Both guided and automated setup
+check DNS when you review the plan and again before opening the setup page.
+If either name is missing or returns a private address on this server,
+correct the name or DNS and review the plan again. No services start during
+this check. Setup checks HTTPS separately once the services are running.
+
+Check the Mailcow location and
 network names beside the mail safety question. Verify the mail policy yourself.
 Scroll up at **Review setup** to check all the settings. Choose an edit option
 to correct an answer, or **Edit advanced settings** to change the folder,
@@ -239,11 +251,14 @@ project name or Traefik settings. Choose **Continue to browser setup** when read
    verified tunnel. Keep port 8766 private and off Traefik.
 3. Open [the setup page](http://127.0.0.1:8766/). Enter the one-time code
    from the first terminal. [Complete enrollment](../deploy/first_install/README.md#complete-enrollment)
-   within 15 minutes. Enter credentials and choose which permissions
+   within 15 minutes. While waiting for your input, the terminal updates
+   the time left once a minute without repeating the code. Enter credentials
+   and choose which permissions
    mailbox holders can grant in the browser.
 4. After you submit the page, setup checks the image and Mailcow connections,
    starts the services and checks both public addresses. Close the tunnel
-   with Ctrl+C. [Connect your assistant](../deploy/first_install/README.md#connect-and-check)
+   with Ctrl+C. Wait for both public checks to pass in the installer
+   terminal. [Connect your assistant](../deploy/first_install/README.md#connect-and-check)
    using the address the installer prints. The public checks do not sign
    in to a mailbox or test your assistant. Each mailbox needs its own consent.
    [Subscribe to alerts](../deploy/notifications.md) separately for each mailbox.

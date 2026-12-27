@@ -6,6 +6,7 @@ from html.parser import HTMLParser
 from http.client import HTTPConnection
 from io import StringIO
 from pathlib import Path
+import re
 import secrets
 from socket import SO_LINGER, SOL_SOCKET, create_connection
 from struct import pack
@@ -72,6 +73,7 @@ class Page(HTMLParser):
         self.inputs = []
         self.forms = []
         self.resources = []
+        self.links = []
         self.text = []
         self.feed(body)
 
@@ -81,6 +83,8 @@ class Page(HTMLParser):
             self.inputs.append(attributes)
         if tag == "form":
             self.forms.append(attributes)
+        if tag == "a" and attributes.get("href"):
+            self.links.append(attributes["href"])
         for name in ("src", "srcset", "poster"):
             if attributes.get(name):
                 self.resources.append(attributes[name])
@@ -181,18 +185,19 @@ class Browser:
 
 class BrowserContract(unittest.TestCase):
     @contextmanager
-    def wizard(self, *, lifetime=4):
+    def wizard(self, *, lifetime=4, with_events=False):
         provider = StackProbe()
         code = secrets.token_urlsafe(24)
         stdout = StringIO()
         stderr = StringIO()
         worker_errors = []
+        event_settings = {"event_network": "example-events"} if with_events else {}
         with TemporaryDirectory() as directory, redirect_stdout(stdout), redirect_stderr(stderr):
             host = Host(
                 directory=Path(directory), project="ponsonby", mcp=MCP, issuer=ISSUER,
                 mailcow="", proxy_network="example-proxy", mail_network="example-mail",
                 imaps="example-imaps", https="example-https", resolver="example-resolver",
-                entrypoint="example-entrypoint", image=LOCAL_IMAGE,
+                entrypoint="example-entrypoint", image=LOCAL_IMAGE, **event_settings,
             )
             with open_wizard(
                 host, code, port=0, lifetime=lifetime,
@@ -317,6 +322,51 @@ class BrowserContract(unittest.TestCase):
             self.assert_secrets_omitted(str(second_unlock[1]) + second_unlock[2],
                                         code, client.secret, token)
             self.assert_secrets_omitted(str(response[1]) + response[2], code, token)
+
+    def test_install_confirmation_defers_assistant_connection_until_public_verification(self):
+        for with_events, service_count in ((False, "four|4"), (True, "five|5")):
+            with self.subTest(with_events=with_events), self.wizard(with_events=with_events) as (
+                server, browser, code, provider, worker
+            ):
+                token, _ = self.unlock(browser, code)
+                response = browser.request("POST", "/install", {**REGISTRATION_FIELDS, "token": token})
+                worker.join(timeout=2)
+                self.assertFalse(worker.is_alive())
+                self.assertTrue(server.completed)
+                self.assertEqual(provider.calls, ["prepare", "check", "install", "start"])
+                self.assertEqual(response[0], 200)
+                page = Page(response[2])
+                self.assert_secrets_omitted(str(response[1]) + response[2], code, token)
+                text = " ".join(page.text)
+                self.assertRegex(text, rf"(?i)\b(?:{service_count}) services are healthy\b")
+                self.assertRegex(
+                    text, r"(?i)\b(?:return|go back|check|look)[^.!?]{0,70}\b(?:installer )?terminal\b",
+                )
+                requirement = re.search(
+                    r"(?i)(?=[^.!?]{0,180}\bboth public addresses\b)"
+                    r"(?=[^.!?]{0,180}\b(?:verif\w+|pass(?:ed)?)\b)"
+                    r"[^.!?]{0,180}\b(?:before (?:you )?connect(?:ing)?|"
+                    r"connect only (?:after|once)|do not connect[^.!?]{0,70}\buntil)\b[^.!?]*",
+                    text,
+                )
+                self.assertIsNotNone(requirement, "The browser did not defer connection until both public checks")
+                self.assertNotRegex(text, r"(?i)\b(?:you can now connect|connect your assistant now)\b")
+                for block in page.text:
+                    self.assertNotRegex(
+                        block, r"(?i)^\s*(?:Ponsonby|setup|installation)(?: is)? ready(?: to connect)?[.!]?\s*$",
+                    )
+                self.assertNotIn(f"https://{MCP}/mcp", page.links)
+                after_checks = text[requirement.end():]
+                self.assertRegex(after_checks, r"(?i)\b(?:consent|(?:approve|allow) access)\b")
+                if with_events:
+                    self.assertRegex(
+                        after_checks, r"(?i)\b(?:to receive notifications[,\s]+approve them|approve notifications)"
+                        r"\s+on\s+allow\s+access\b",
+                    )
+                    self.assertRegex(
+                        after_checks, r"(?i)\bsubscribe\s+(?:to\s+notifications\s+)?(?:separately\s+)?"
+                        r"(?:for\s+(?:each|every)\s+mailbox|per\s+mailbox)\b",
+                    )
 
     def test_unlock_requires_exact_host_and_same_origin(self):
         with self.wizard(lifetime=2) as (server, browser, code, provider, _):

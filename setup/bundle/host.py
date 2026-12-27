@@ -4,6 +4,7 @@
 import json
 from pathlib import Path
 import runpy
+import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent
@@ -19,11 +20,27 @@ from first_install.stack import SetupError, Stack
 from plan import build_plan, read_settings, settings
 
 
-def route(host):
+def route_probe():
     # Reuse the existing pinned-target, no-redirect checks. The upgrade
     # launcher's fragments are loaded only from the private bundled tree.
     common = runpy.run_path(str(ROOT / "deploy/install-project.py"), init_globals={"sys": sys})
-    probe = runpy.run_path(str(ROOT / "deploy/doctor-route.py"), init_globals=common)
+    return runpy.run_path(str(ROOT / "deploy/doctor-route.py"), init_globals=common)
+
+
+def check_public_names(host):
+    probe = route_probe()
+    for role, name in (("assistant", host.mcp), ("sign-in", host.issuer)):
+        try:
+            address = probe["doctor_https_address"](f"https://{name}", origin_only=True)
+            probe["doctor_resolve_public"](address)
+        except (ValueError, OSError, subprocess.SubprocessError):
+            raise SetupError(
+                f"Check DNS for the {role} name. It must resolve only to public addresses from this server."
+            ) from None
+
+
+def route(host):
+    probe = route_probe()
     observed = {}
     probe["doctor_check_route"](observed.__setitem__,
                                 (f"https://{host.mcp}/mcp", f"https://{host.issuer}", False))
@@ -53,6 +70,14 @@ def execute(command, args):
     data = args["--settings"] if command == "interactive" else read_settings(args["--config"])
     config = settings(data)
     host, plan, reviewed_engine, reviewed_networks = build_plan(config, (ROOT / "image").read_text().strip())
+    try:
+        check_public_names(host)
+    except SetupError as problem:
+        if command != "interactive":
+            raise
+        # Only this pre-listener failure can return to the guided review.
+        print(problem, file=sys.stderr)
+        return 3
     if command == "plan":
         print(json.dumps(plan))
         return 0
@@ -75,6 +100,7 @@ def execute(command, args):
         report_status("verified", mcp=f"https://{host.mcp}/mcp")
     else:
         print("Both public addresses passed the sign-in checks.")
+        print(f"Connect to https://{host.mcp}/mcp with OAuth and approve access in your browser.")
     return 0
 
 

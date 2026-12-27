@@ -52,7 +52,7 @@ func newSetupPrompt(plain bool) setupPrompt {
 	return prompt
 }
 
-func guided(host Inventory, plain bool, makePlan func(Config) (Plan, error)) (Plan, error) {
+func guided(host Inventory, plain bool) error {
 	prompt := newSetupPrompt(plain)
 	// In a short menu a wrapped bridge name can scroll its selection
 	// marker out of view. Use one consistent prompt style for the whole run.
@@ -79,7 +79,7 @@ func guided(host Inventory, plain bool, makePlan func(Config) (Plan, error)) (Pl
 		}
 	}
 	if len(host.Networks) < 2 {
-		return Plan{}, errors.New("setup needs existing local Docker bridges for Traefik and Mailcow")
+		return errors.New("setup needs existing local Docker bridges for Traefik and Mailcow")
 	}
 
 	mailEndpoints := map[string][2]string{
@@ -108,7 +108,7 @@ func guided(host Inventory, plain bool, makePlan func(Config) (Plan, error)) (Pl
 	for i, step := range steps {
 		prompt.step = i + 1
 		if err := step(); err != nil {
-			return Plan{}, err
+			return err
 		}
 	}
 
@@ -143,10 +143,16 @@ func guided(host Inventory, plain bool, makePlan func(Config) (Plan, error)) (Pl
 		}},
 	}
 
+	var handoffError error
 	for {
 		prompt.step = prompt.total
-		prompt.line("Checking your settings…")
-		plan, err := makePlan(config)
+		var plan Plan
+		err := handoffError
+		handoffError = nil
+		if err == nil {
+			prompt.line("Checking your settings…")
+			plan, err = makePlan(config)
+		}
 		var next setupChoice
 		if err != nil {
 			prompt.reviewHeading("Settings need attention")
@@ -169,18 +175,21 @@ func guided(host Inventory, plain bool, makePlan func(Config) (Plan, error)) (Pl
 		options = append(options, setupChoice{label: "Cancel setup", value: "cancel"})
 		switch action, err := prompt.choose("Next step", "", "", options); {
 		case err != nil:
-			return Plan{}, err
+			return err
 		case action == "cancel":
-			return Plan{}, errSetupCanceled
+			return errSetupCanceled
 		case action == "check":
 			continue
 		case action == "continue":
-			return plan, nil
+			handoffError = runHost([]string{"interactive", "--approve", plan.Approval}, &plan.Config, nil)
+			if !errors.Is(handoffError, errPublicDNS) {
+				return handoffError
+			}
 		default:
 			prompt.step = 0 // Editing a section from review.
 			index, _ := strconv.Atoi(action)
 			if err := sections[index].edit(); err != nil {
-				return Plan{}, err
+				return err
 			}
 		}
 	}

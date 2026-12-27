@@ -115,9 +115,5 @@ func run(args []string, machine bool) error {
 	if err := runHost([]string{"inspect"}, nil, &inventory); err != nil {
 		return err
 	}
-	plan, err := guided(inventory, plain, makePlan)
-	if err != nil {
-		return err
-	}
-	return runHost([]string{"interactive", "--approve", plan.Approval}, &plan.Config, nil)
+	return guided(inventory, plain)
 }

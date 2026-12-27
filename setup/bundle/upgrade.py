@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Review and perform one operator-approved, image-only upgrade."""
 
+from contextlib import contextmanager
 from hashlib import sha256
 import json
 import os
@@ -21,6 +22,23 @@ class UpgradeFailure(SetupError):
     def __init__(self, message, stage, recovery, backup):
         super().__init__(message)
         self.outcome = dict(stage=stage, recovery=recovery, backup=str(backup))
+
+
+@contextmanager
+def preflight(check):
+    """Name a failed check without claiming downtime, a backup or recovery."""
+    try:
+        yield
+    except SetupError as error:
+        error.outcome = {**getattr(error, "outcome", {}), "preflight": check}
+        raise
+    except (OSError, ValueError, KeyError, TypeError):
+        message = "Check the installation files and Docker access before planning another upgrade."
+        if check == "backupDirectory":
+            message = "Check the available space and permissions beside the installation folder."
+        error = SetupError(message)
+        error.outcome = {"preflight": check}
+        raise error from None
 
 
 def review(installed, target, observed):
@@ -68,15 +86,20 @@ def perform(fd, installed, target, observed, notify, route):
             raise SetupError("The installation files changed during the upgrade.")
 
     notify("preparing", "Checking the new image before stopping services.")
-    target._prepare_image()
-    target.check_image()
-    unchanged()
-    if not route(installed.host):
-        raise SetupError("The existing public addresses failed verification. Check DNS, certificates and Traefik.")
-    if installed.observe() != observed:
-        raise SetupError("The running project changed. Review a fresh upgrade plan.")
-    unchanged()
-    backup = Path(tempfile.mkdtemp(prefix="ponsonby-backup-", dir=directory.parent))
+    with preflight("image"):
+        target._prepare_image()
+        target.check_image()
+    with preflight("installation"):
+        unchanged()
+    with preflight("existingRoute"):
+        if not route(installed.host):
+            raise SetupError("The existing public addresses failed verification. Check DNS, certificates and Traefik.")
+    with preflight("installation"):
+        if installed.observe() != observed:
+            raise SetupError("The running project changed. Review a fresh upgrade plan.")
+        unchanged()
+    with preflight("backupDirectory"):
+        backup = Path(tempfile.mkdtemp(prefix="ponsonby-backup-", dir=directory.parent))
     notify("stopping", f"Stopping services. The private backup folder is {backup}", backup=str(backup))
     # Finish or recover even if the SSH session disconnects during downtime.
     # A caught signal resets on exec, so Docker retains normal signal handling.

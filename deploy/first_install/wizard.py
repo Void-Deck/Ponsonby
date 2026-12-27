@@ -5,6 +5,7 @@ from contextlib import suppress
 from dataclasses import replace
 from html import escape
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import math
 import re
 import secrets
 import socket
@@ -47,11 +48,19 @@ class _Wizard(HTTPServer):
         super().__init__(("127.0.0.1", port), _Handler)
         self.authority = f"127.0.0.1:{self.server_port}"
 
-    def serve(self):
+    def serve(self, *, on_minute=None):
         # Serial admission. A second request cannot enter while a save is running.
         try:
-            while not self.closed and time.monotonic() < self.deadline:
-                self.timeout = min(0.25, max(0, self.deadline - time.monotonic()))
+            previous = math.ceil((self.deadline - time.monotonic()) / 60)
+            while not self.closed:
+                remaining = self.deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                minutes = math.ceil(remaining / 60)
+                if on_minute and minutes < previous:
+                    on_minute(minutes)
+                    previous = minutes
+                self.timeout = min(0.25, remaining)
                 self.handle_request()
             if not self.closed:
                 self.failure = "The 15-minute setup session expired before activation."
