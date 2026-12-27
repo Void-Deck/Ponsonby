@@ -7,11 +7,9 @@ pub(crate) mod setup;
 pub(crate) mod tasks;
 
 use std::{
+    collections::HashSet,
     path::PathBuf,
-    sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
@@ -75,16 +73,26 @@ pub(crate) enum CalendarOperation {
 /// mailbox's last session ends before shutdown. Other calendars stay usable.
 #[derive(Clone, Default)]
 pub(crate) struct CalendarChecks {
-    failed: Arc<AtomicBool>,
+    // Claims can be reopened after the last request releases its Arc.
+    // Keep only the opaque operation for each failed calendar, never a session.
+    blocked: Arc<Mutex<HashSet<String>>>,
 }
 
 impl CalendarChecks {
-    fn record_failure(&self) {
-        self.failed.store(true, Ordering::Release);
+    fn record_failure(&self, operation: &str) {
+        if let Ok(mut blocked) = self.blocked.lock() {
+            blocked.insert(operation.to_owned());
+        }
+    }
+
+    fn allows(&self, operation: &str) -> bool {
+        self.blocked
+            .lock()
+            .is_ok_and(|blocked| !blocked.contains(operation))
     }
 
     pub(crate) fn failed(&self) -> bool {
-        self.failed.load(Ordering::Acquire)
+        !self.blocked.lock().is_ok_and(|blocked| blocked.is_empty())
     }
 }
 
@@ -123,7 +131,7 @@ impl CalendarObservationGuard<'_> {
 impl Drop for CalendarObservationGuard<'_> {
     fn drop(&mut self) {
         let Ok(mut state) = self.claim.observation.lock() else {
-            self.claim.checks.record_failure();
+            self.claim.checks.record_failure(&self.claim.operation);
             return;
         };
         // An intentionally blocked or retired calendar stays blocked. Only
@@ -136,7 +144,7 @@ impl Drop for CalendarObservationGuard<'_> {
             {
                 *state = Observation::Idle;
             } else {
-                self.claim.checks.record_failure();
+                self.claim.checks.record_failure(&self.claim.operation);
             }
         }
         self.claim.observation_changed.notify_waiters();
@@ -218,7 +226,7 @@ impl CalendarClaim {
     }
 
     fn readable(&self, state: &Observation) -> bool {
-        if !self.policy_is_current() {
+        if !self.checks.allows(&self.operation) || !self.policy_is_current() {
             return false;
         }
         match state {
@@ -342,12 +350,15 @@ impl CalendarClaim {
         state: &mut Observation,
         operation: CalendarOperation,
     ) -> Option<CalendarObservationGuard<'_>> {
+        if !self.checks.allows(&self.operation) {
+            return None;
+        }
         let marker = match self.anchor.start_read(&self.operation) {
             Ok(marker) => marker,
             Err(StartReadError::Refused) => return None,
             Err(StartReadError::Uncertain) => {
                 *state = Observation::Blocked;
-                self.checks.record_failure();
+                self.checks.record_failure(&self.operation);
                 self.observation_changed.notify_waiters();
                 return None;
             }

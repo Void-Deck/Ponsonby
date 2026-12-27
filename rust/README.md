@@ -150,7 +150,10 @@ shutdown deadline. Foreground and background checks share the same storage
 rules. A refusal before creating a marker stops that request. Failure to sync
 or verify a newly created marker blocks that calendar and makes shutdown
 fail, even if the mailbox session ends first. The same applies if a check
-cannot remove its own marker safely. A callback already sent
+cannot remove its own marker safely. The running reader remembers each
+failed calendar even if the marker disappears and another request opens a
+fresh claim. Only records that survive on disk can protect a new process.
+A callback already sent
 can still record its acknowledgment. A crash during a managed calendar
 check or an unresolved retirement still blocks access across restart.
 Starting the reader never clears a previous unfinished check.

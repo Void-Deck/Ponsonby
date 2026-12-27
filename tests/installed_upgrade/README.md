@@ -406,9 +406,11 @@ python3 -I -B tests/installed_upgrade/live_change_pending_storage.py --candidate
 A test library intercepts file operations only in the disposable child.
 The fixture verifies that the intended operation was reached. It checks
 refusal before creation, failure to sync a new record or its directory,
-and replacement before verification. It also interrupts a background
-check and runs a healthy control. After each stop a fresh reader without
-the library checks the original task and an independent calendar.
+and replacement or disappearance before verification. It also interrupts
+a background check and runs a healthy control. A fresh reader without the
+library checks the original task and an independent calendar after restart.
+In the disappearance case the fixture deliberately removes the only durable
+record. It retries the task on the same reader and makes no restart claim.
 These simulated faults do not exercise a physical disk failure.
 
 The inbox journey exercises separate mailbox approvals, registration,

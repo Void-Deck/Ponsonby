@@ -26,10 +26,10 @@ import live_changes as changes
 import live_events as live
 import mailbox_consent as mail
 from mailbox_peers import ALICE, BOB
-from protocol import PeerRehearsalError, RehearsalError, require
+from protocol import PeerRehearsalError, RehearsalError, Session, require
 
 CASES = ("clean", "create", "existing", "file-sync", "directory-open", "directory-sync",
-         "replacement", "background-file-sync")
+         "replacement", "missing-marker", "background-file-sync")
 BEFORE_CREATION = {"create", "existing"}
 SHIM = SOURCE / "calendar_pending_fault.c"
 
@@ -181,7 +181,8 @@ def exercise(stage, library, work, case):
                     operation_failure = failure
 
             marker_name, inode = wait_for_injection(receipt, fault, timeout=25 if background else 12)
-            require((inode == 0) == (fault == "create"), "marker existence disagreed with the injected phase")
+            require((inode == 0) == (fault in {"create", "missing-marker"}),
+                    "marker existence disagreed with the injected phase")
             if operation_failure is not None:
                 raise operation_failure
             marker = anchor / marker_name
@@ -190,6 +191,17 @@ def exercise(stage, library, work, case):
             if fault == "existing":
                 require(marker.read_bytes() == b"fictional preexisting marker\n",
                         "the reader changed the preexisting marker")
+
+            if fault == "missing-marker":
+                require_empty_anchor(anchor)
+                credentials = (bob.access, bob.refresh)
+                del bob
+                # The first HTTP exchange has closed. Use the same authorization on a
+                # fresh connection so a revoked token cannot explain the second refusal.
+                bob = Session(*credentials)
+                retry = reader.call_json(bob, "get_task", arguments)
+                require(retry == {"status": "unavailable", "message": "Task unavailable."},
+                        "the same reader reopened the task after its pending marker disappeared")
 
             crash.check_independent_calendar(reader, alice)
             shutdown_stderr_start = os.fstat(stderr.fileno()).st_size
@@ -220,6 +232,10 @@ def exercise(stage, library, work, case):
             marker.unlink()
         if not post_create:
             require(not any(anchor.glob("calendar-*.pending")), "a successful or pre-create check left a new marker")
+
+        if fault == "missing-marker":
+            # This fault removed the durable marker, so only the live reader was tested.
+            return
 
         crash.retire_relay_sockets(runtime)
         restart_stdout_start = os.fstat(stdout.fileno()).st_size

@@ -17,6 +17,7 @@
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static char created[PATH_MAX];
+static struct stat created_identity;
 static bool witnessed;
 
 static bool selected(const char *name)
@@ -135,7 +136,8 @@ static int after_open(const char *path, int flags, bool seeded, int fd, int resu
             record("existing", path);
         if (fd >= 0 && !created[0] &&
             (selected("clean") || selected("file-sync") || selected("directory-open")
-             || selected("directory-sync") || selected("replacement")))
+             || selected("directory-sync") || selected("replacement") || selected("missing-marker"))
+            && fstat(fd, &created_identity) == 0)
             snprintf(created, sizeof(created), "%s", path);
     }
     pthread_mutex_unlock(&lock);
@@ -235,6 +237,14 @@ static bool replace_marker(const char *path)
     return replaced;
 }
 
+static bool remove_created_marker(void)
+{
+    struct stat current;
+    return lstat(created, &current) == 0 && S_ISREG(current.st_mode)
+           && current.st_dev == created_identity.st_dev && current.st_ino == created_identity.st_ino
+           && unlink(created) == 0;
+}
+
 static int inject_sync(int fd, int (*real_sync)(int))
 {
     const char *anchor = getenv("PONSONBY_FIXTURE_ANCHOR");
@@ -257,6 +267,8 @@ static int inject_sync(int fd, int (*real_sync)(int))
             record("clean", created);
         if (selected("replacement") && replace_marker(created))
             record("replacement", created);
+        if (selected("missing-marker") && remove_created_marker())
+            record("missing-marker", created);
     }
     pthread_mutex_unlock(&lock);
     errno = result_errno;
