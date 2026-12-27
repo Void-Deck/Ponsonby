@@ -58,7 +58,7 @@ class TrialClient:
             mail.ALICE.password, mail.BOB.password,
         ))
 
-    def rpc(self, session, method, parameters=None, *, authenticated=True):
+    def rpc(self, session, method, parameters=None, *, authenticated=True, allow_bad_request=False):
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
                    "MCP-Protocol-Version": "2025-11-25"}
         if session is not None:
@@ -71,6 +71,8 @@ class TrialClient:
         fields = [body, *(value.encode("utf-8") for _, value in response_headers.items())]
         require(not any(secret in field for secret in self.hidden for field in fields),
                 f"{method} response disclosed a synthetic credential")
+        if authenticated and allow_bad_request and status == 400:
+            return None
         require(status == (200 if authenticated else 401), f"{method} returned unexpected HTTP {status}")
         if not authenticated:
             return None

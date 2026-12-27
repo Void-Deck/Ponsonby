@@ -13,12 +13,16 @@ use ring::{
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
-use super::{Principal, Request, RequestAuthority, StoredInbox, StoredSearch, StoredSession};
+use super::{
+    Decision, Principal, Request, RequestAuthority, StoredInbox, StoredSearch, StoredSession,
+    search::EventRights,
+};
 use crate::{
     authorization::browser::is_canonical_32_byte_base64url,
     event_calendar::{AppointmentField, ChangedAppointmentFields},
     inbox_reference::Purpose,
     mail_read::MessageKey,
+    universal_search::Grants,
 };
 
 /// A new subscription needs a baseline before it can reply. A background
@@ -289,37 +293,46 @@ impl StoredSearch<'_> {
         use_access: impl FnOnce(NotificationAccess) -> T,
     ) -> Option<T> {
         self.with_access(|grants, rights, latest| {
-            let grants = grants?;
-            let decision = latest?;
-            let inbox = decision.notifications.inbox() && decision.grant.permissions.can_list();
-            let current = self
-                .calendar
-                .as_ref()
-                .is_some_and(|source| source.policy_is_current());
-            if self.session.request.now()? >= decision.session_expires_at {
-                return None;
-            }
-            let details = current && grants.calendar.is_some();
-            let reminders = details && decision.notifications.reminders();
-            let appointment_changes = details && decision.notifications.appointment_changes();
-            let tasks = current && rights.tasks.is_some() && decision.notifications.tasks();
-            if !inbox && !reminders && !tasks && !appointment_changes {
-                return None;
-            }
-            let principal = principal_key(self.session.request.principal);
-            let session_id = &self.session.session_id;
-            let tag = Binding::tag(
-                &self.session.request,
-                session_id,
-                decision.authorization_revision,
-            )?;
-            Some(use_access(NotificationAccess {
-                binding: format!("{principal}.{session_id}.{tag}"),
-                inbox,
-                reminders,
-                tasks,
-                appointment_changes,
-            }))
+            Some(use_access(
+                self.notification_access_for(&grants?, rights, latest?)?,
+            ))
+        })
+    }
+
+    pub(super) fn notification_access_for(
+        &self,
+        grants: &Grants<'_>,
+        rights: EventRights,
+        decision: &Decision<'_>,
+    ) -> Option<NotificationAccess> {
+        let inbox = decision.notifications.inbox() && decision.grant.permissions.can_list();
+        let current = self
+            .calendar
+            .as_ref()
+            .is_some_and(|source| source.policy_is_current());
+        if self.session.request.now()? >= decision.session_expires_at {
+            return None;
+        }
+        let details = current && grants.calendar.is_some();
+        let reminders = details && decision.notifications.reminders();
+        let appointment_changes = details && decision.notifications.appointment_changes();
+        let tasks = current && rights.tasks.is_some() && decision.notifications.tasks();
+        if !inbox && !reminders && !tasks && !appointment_changes {
+            return None;
+        }
+        let principal = principal_key(self.session.request.principal);
+        let session_id = &self.session.session_id;
+        let tag = Binding::tag(
+            &self.session.request,
+            session_id,
+            decision.authorization_revision,
+        )?;
+        Some(NotificationAccess {
+            binding: format!("{principal}.{session_id}.{tag}"),
+            inbox,
+            reminders,
+            tasks,
+            appointment_changes,
         })
     }
 
@@ -347,7 +360,26 @@ impl StoredSearch<'_> {
 pub(super) fn origin_tool() -> serde_json::Value {
     serde_json::json!({
         "name":"get_notification_origin",
-        "description":"Before subscribing to task or appointment changes, get a private pairing code for this conversation. Use it as the subscription’s origin to skip your own confirmed changes. Never show or share the code. If unavailable, omit origin.",
+        "description":concat!(
+            "Get a private pairing code before subscribing in this conversation. Pass it as origin ",
+            "so notification status can identify the subscription. For task and appointment change ",
+            "alerts it also skips this conversation’s own confirmed changes. Keep the code private."
+        ),
+        "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
+        "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}
+    })
+}
+
+pub(super) fn status_tool() -> serde_json::Value {
+    serde_json::json!({
+        "name":"get_notification_status",
+        "description":concat!(
+            "After connecting or reconnecting, after subscribing, or after an alert gap, check approved ",
+            "alerts for this connection and conversation. Check registration, initial monitoring, ",
+            "the renewal deadline and callback acknowledgment. A callback acknowledgment cannot ",
+            "confirm that the chat woke up. Ask before subscribing unless the user already explicitly ",
+            "requested this alert on this connection. Leave intentionally stopped alerts off."
+        ),
         "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
         "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}
     })

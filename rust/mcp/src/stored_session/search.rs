@@ -250,7 +250,7 @@ impl StoredSearch<'_> {
 }
 
 impl InventoryAccess for StoredSearch<'_> {
-    fn release_inventory(&self, enqueue: impl FnOnce(Option<ToolSet<'_>>)) {
+    fn release_inventory(&self, notifications: bool, enqueue: impl FnOnce(Option<ToolSet<'_>>)) {
         self.with_inventory(|current, events, decision| {
             let Some(grants) = current.as_ref() else {
                 return enqueue(None);
@@ -262,6 +262,11 @@ impl InventoryAccess for StoredSearch<'_> {
             let Some(inbox) = inbox else {
                 return enqueue(None);
             };
+            let notification_tools = notifications
+                && decision.is_some_and(|decision| {
+                    self.notification_access_for(grants, events, decision)
+                        .is_some()
+                });
             let publish = |draft_tools| {
                 if self.session.request.now().is_none() {
                     return enqueue(None);
@@ -277,13 +282,15 @@ impl InventoryAccess for StoredSearch<'_> {
                         ))
                         .chain(draft_tools)
                         .chain(
-                            decision
-                                .filter(|d| {
-                                    (events.tasks.is_some() && d.notifications.tasks())
-                                        || (grants.calendar.is_some()
-                                            && d.notifications.appointment_changes())
+                            notification_tools
+                                .then(|| {
+                                    [
+                                        super::notifications::origin_tool(),
+                                        super::notifications::status_tool(),
+                                    ]
                                 })
-                                .map(|_| super::notifications::origin_tool()),
+                                .into_iter()
+                                .flatten(),
                         )
                         .chain(events.tasks.into_iter().flat_map(|tasks| {
                             super::tasks::tools(tasks.categories).into_iter().chain(

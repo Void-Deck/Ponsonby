@@ -491,6 +491,9 @@ impl Endpoint {
                 }
             };
             match name {
+                Some("get_notification_status") => self
+                    .notification_status(&search, &route, version, deliver)
+                    .ok_or(Failure::Invalid),
                 Some("get_notification_origin") => self
                     .notification_origin(&search, &route, version, deliver)
                     .ok_or(Failure::Invalid),
@@ -569,6 +572,7 @@ impl Endpoint {
                 &search,
                 route["method"] == "initialize"
                     && (self.trial.available() || self.offers_notifications(&search)),
+                route["method"] == "tools/list" && self.notifications_enabled(),
                 |result| {
                     let reply = match result {
                         DiscoveryReply::Json(bytes) => json_bytes(bytes),

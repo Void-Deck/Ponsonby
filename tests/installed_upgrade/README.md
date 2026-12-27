@@ -221,6 +221,9 @@ See the [tool-review contract](https://github.com/Void-Deck/Ponsonby/issues/44).
 ### Check notification subscriptions and pairing
 
 Run the notification journey with the same two native executables.
+For a focused status catalog upgrade, use a predecessor that ships
+`get_notification_origin` and omits `get_notification_status`. The
+journey reports whether it observed the prior catalog without status.
 
 ```sh
 python3 -I -B tests/installed_upgrade/tool_review_notifications.py \
@@ -231,7 +234,10 @@ The local peer acknowledges a fictional task change from the previous
 reader's paired subscription. Changes after the upgrade produce no callbacks while
 the connection needs review, while the consent form is open, or after
 approval without a new subscription. The journey verifies that the old
-bearer, refresh token and pairing cannot control delivery.
+bearer, refresh token and pairing cannot control delivery or inspect status.
+The reviewed connection sees the approved feeds as missing until a new
+subscription. A new task subscription starts without an acknowledgment
+and records one after a successful delivery.
 
 After pairing and subscribing again, the reader delivers two distinct
 provider changes on the new subscription. Repeating the subscription does
@@ -320,11 +326,16 @@ request is pending. It checks that the affected calendar stays blocked
 after restart, no callback escapes and the independent calendar still works.
 
 The inbox journey exercises separate mailbox approvals, registration,
-pending deliveries, renewal and cancellation. The capacity checks fill the
-subscription limit. They verify recovery after an inbox permission change
-and after a change to the calendar time zone. The reminder journey changes
-an appointment while delivery is pending. It checks restart, rescheduling,
-recurrence, opening a renamed appointment and withdrawal.
+pending deliveries, renewal and cancellation. It queries status before a
+subscription, after registration with a quiet baseline, after an accepted
+delivery and after restart. It checks isolation between mailboxes and
+conversations, ambiguous and missing context, expiration and redaction.
+The capacity checks fill the subscription limit. They verify recovery after
+an inbox permission change and after a change to the calendar time zone.
+The reminder journey changes an appointment while delivery is pending.
+It checks restart, rescheduling, recurrence, opening a renamed appointment
+and withdrawal. It checks status for two paired reminder lead times on the
+same callback and confirms cancellation leaves only the retained lead.
 The overlap journey holds a background calendar read while the client
 opens or deletes an appointment. It checks the saved revision before and
 after reminder delivery, an intervening edit and a lost response after

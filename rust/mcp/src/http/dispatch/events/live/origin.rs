@@ -12,7 +12,7 @@ use base64::prelude::{BASE64_URL_SAFE_NO_PAD as URL, Engine as _};
 use ring::hmac;
 use serde_json::{Value, json};
 
-fn conversation(params: &Value) -> Option<&str> {
+pub(super) fn conversation(params: &Value) -> Option<&str> {
     let hint = params["_meta"]["openai/session"].as_str()?;
     (!hint.is_empty()
         && hint.len() <= 256
@@ -20,13 +20,13 @@ fn conversation(params: &Value) -> Option<&str> {
     .then_some(hint)
 }
 
-struct Pairing<'a> {
+pub(super) struct Pairing<'a> {
     key: hmac::Key,
     binding: &'a str,
 }
 
 impl<'a> Pairing<'a> {
-    fn new(endpoint: &Endpoint, binding: &'a str) -> Self {
+    pub(super) fn new(endpoint: &Endpoint, binding: &'a str) -> Self {
         Self {
             key: hmac::Key::new(hmac::HMAC_SHA256, &endpoint.config.reference_key),
             binding,
@@ -37,7 +37,7 @@ impl<'a> Pairing<'a> {
         json!([domain, self.binding, value]).to_string()
     }
 
-    fn fingerprint(&self, chat: &str) -> String {
+    pub(super) fn fingerprint(&self, chat: &str) -> String {
         let input = self.message("ponsonby/change-origin/v1", chat);
         URL.encode(hmac::sign(&self.key, input.as_bytes()))
     }
@@ -66,14 +66,10 @@ impl<'a> Pairing<'a> {
 impl Endpoint {
     pub(super) fn subscription_origin(
         &self,
-        filter: Filter,
         binding: &str,
         params: &Value,
         subscribing: bool,
     ) -> Result<Option<String>, ()> {
-        if !matches!(filter, Filter::TaskChanges | Filter::AppointmentChanges) {
-            return Ok(None);
-        }
         let pairing = Pairing::new(self, binding);
         let automatic = conversation(params).map(|hint| pairing.fingerprint(hint));
         let Some(value) = params["arguments"].get("origin") else {
@@ -117,7 +113,6 @@ impl Endpoint {
         }
         search.with_current_notifications(|access| {
             let origin = conversation(call.params)
-                .filter(|_| access.tasks || access.appointment_changes)
                 .map(|hint| Pairing::new(self, &access.binding).issue(hint));
             release(origin)
         })?

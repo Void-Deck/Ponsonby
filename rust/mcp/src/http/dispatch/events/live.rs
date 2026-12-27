@@ -4,6 +4,7 @@
 
 mod origin;
 mod sender;
+mod status;
 mod storage;
 mod worker;
 
@@ -35,7 +36,7 @@ use crate::{
         notifications::{ChangeRead, NotificationAccess},
     },
 };
-use storage::{Projection, Subscription};
+use storage::{Projection, Subscription, SubscriptionStatus};
 
 const ARRIVAL: &str = "ponsonby.inbox.arrived";
 const REMINDER: &str = "ponsonby.appointment.reminder";
@@ -65,9 +66,7 @@ impl Filter {
         let args = &params["arguments"];
         match params["name"].as_str()? {
             name @ (ARRIVAL | TASK_CHANGE | APPOINTMENT_CHANGE)
-                if only(args, &[])
-                    || params.get("arguments").is_none()
-                    || (name != ARRIVAL && only(args, &["origin"])) =>
+                if params.get("arguments").is_none() || only(args, &["origin"]) =>
             {
                 Some(match name {
                     TASK_CHANGE => Self::TaskChanges,
@@ -75,7 +74,7 @@ impl Filter {
                     _ => Self::Inbox,
                 })
             }
-            REMINDER if only(args, &["minutesBefore"]) => {
+            REMINDER if only(args, &["minutesBefore", "origin"]) => {
                 let minutes = args["minutesBefore"].as_u64()?.try_into().ok()?;
                 ReminderLeadTime::new(minutes)?;
                 Some(Self::Appointment { minutes })
@@ -99,12 +98,7 @@ impl Filter {
     }
 
     fn permitted(self, grant: &NotificationAccess) -> bool {
-        match self {
-            Self::Inbox => grant.inbox,
-            Self::Appointment { .. } => grant.reminders,
-            Self::TaskChanges => grant.tasks,
-            Self::AppointmentChanges => grant.appointment_changes,
-        }
+        feed_permitted(self.kind(), grant)
     }
 
     fn snapshot(
@@ -142,6 +136,22 @@ impl Filter {
         };
         let key = hmac::Key::new(hmac::HMAC_SHA256, key);
         BASE64_URL_SAFE_NO_PAD.encode(hmac::sign(&key, input.to_string().as_bytes()))
+    }
+}
+
+const LIVE_FEEDS: [Kind; 4] = [
+    Kind::Arrival,
+    Kind::TaskChange,
+    Kind::AppointmentChange,
+    Kind::Reminder,
+];
+
+fn feed_permitted(kind: Kind, grant: &NotificationAccess) -> bool {
+    match kind {
+        Kind::Arrival => grant.inbox,
+        Kind::TaskChange => grant.tasks,
+        Kind::AppointmentChange => grant.appointment_changes,
+        Kind::Reminder => grant.reminders,
     }
 }
 
@@ -189,31 +199,31 @@ impl Endpoint {
         };
         let payload = json!({"type":"object","properties":{"reference":{"type":"string"}},
             "required":["reference"],"additionalProperties":false});
-        if grant.inbox {
+        let origin = json!({"type":"string",
+            "description":"Use the private code returned by get_notification_origin in this conversation if available."});
+        if feed_permitted(Kind::Arrival, &grant) {
             events.push(json!({"name":ARRIVAL,
                 "description":"Receive a reference when a new message arrives in this inbox, including a reply. Check current access before opening it.",
-                "delivery":["webhook"],"inputSchema":{"type":"object","properties":{},"additionalProperties":false},
+                "delivery":["webhook"],"inputSchema":{"type":"object","properties":{"origin":origin},"additionalProperties":false},
                 "payloadSchema":payload}));
         }
-        for (name, allowed, description) in [
+        for (kind, description) in [
             (
-                TASK_CHANGE,
-                grant.tasks,
+                Kind::TaskChange,
                 "Get changes to managed tasks in this calendar. No longer listed can mean a task moved or became inaccessible.",
             ),
             (
-                APPOINTMENT_CHANGE,
-                grant.appointment_changes,
+                Kind::AppointmentChange,
                 "Get changes to appointments in this calendar. No longer listed can mean an appointment moved or became inaccessible.",
             ),
         ] {
-            if !allowed {
+            if !feed_permitted(kind, &grant) {
                 continue;
             }
             let mut schema = json!({"type":"object","properties":{"reference":{"type":"string"},
                 "change":{"type":"string","enum":[Change::Added,Change::Revised,Change::NoLongerListed]}},
                 "required":["reference","change"],"additionalProperties":false});
-            if name == APPOINTMENT_CHANGE {
+            if kind == Kind::AppointmentChange {
                 schema["properties"]["changedFields"] = json!({
                     "type":"array","items":{"type":"string","enum":AppointmentField::ALL},
                     "minItems":1,"maxItems":AppointmentField::ALL.len(),"uniqueItems":true,
@@ -223,18 +233,18 @@ impl Endpoint {
                 schema["then"] = json!({"properties":{"change":{"const":Change::Revised}}});
             }
             events.push(
-                json!({"name":name,"description":description,"delivery":["webhook"],
+                json!({"name":kind,"description":description,"delivery":["webhook"],
                 "inputSchema":{"type":"object","properties":{"origin":{"type":"string",
-                    "description":"To skip this conversation’s own confirmed changes, pass the origin from get_notification_origin in this conversation. If unavailable, omit it."}},
+                    "description":"Use the private code returned by get_notification_origin in this conversation to identify this subscription and skip this conversation’s own confirmed changes."}},
                     "additionalProperties":false},
                 "payloadSchema":schema}),
             );
         }
-        if grant.reminders {
+        if feed_permitted(Kind::Reminder, &grant) {
             events.push(json!({"name":REMINDER,
                 "description":"Receive a reference before each timed appointment in the approved calendar. Choose the lead time in whole minutes. All-day appointments are excluded.",
                 "delivery":["webhook"],"inputSchema":{"type":"object","properties":{"minutesBefore":{
-                    "type":"integer","minimum":1,"maximum":1440,"description":"How many minutes before the appointment to send the reminder."}},
+                    "type":"integer","minimum":1,"maximum":1440,"description":"How many minutes before the appointment to send the reminder."},"origin":origin},
                     "required":["minutesBefore"],"additionalProperties":false},"payloadSchema":payload}));
         }
     }
@@ -264,8 +274,7 @@ impl Endpoint {
         let Some(binding) = filter.authorized(search) else {
             return unavailable();
         };
-        let Ok(origin) =
-            self.subscription_origin(filter, &binding, params, method == "events/subscribe")
+        let Ok(origin) = self.subscription_origin(&binding, params, method == "events/subscribe")
         else {
             return invalid();
         };
@@ -442,6 +451,11 @@ impl Endpoint {
                             if !cached {
                                 current.verified = start;
                             }
+                            // A renewal with no conversation evidence cannot confirm
+                            // exclusive ownership for subsequent status reads.
+                            if origin.is_none() && current.origin.is_some() {
+                                current.status.ownership_ambiguous = true;
+                            }
                             // A callback with no origin argument can be shared. Once
                             // hints disagree, keep notifications on until cancellation.
                             if origin
@@ -520,6 +534,11 @@ impl Registration {
             delivered: BTreeMap::new(),
             failures: 0,
             next_check: self.started,
+            status: SubscriptionStatus {
+                reminder_observed: matches!(self.filter, Filter::Appointment { .. })
+                    .then_some(false),
+                ..SubscriptionStatus::default()
+            },
         })
     }
 }

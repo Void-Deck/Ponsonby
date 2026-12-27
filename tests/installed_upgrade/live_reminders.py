@@ -25,6 +25,7 @@ import event_trial as trial
 import live_events as live
 import mailbox_consent as mail
 from mailbox_peers import ALICE
+import notification_status as status
 import protocol
 from protocol import RehearsalError, require
 import reconnect_forms as forms
@@ -36,6 +37,7 @@ FIXTURE_TITLE = "Fictional checkpoint for the umbrella workshop"
 FIXTURE_LOCATION = "Fictional violet reading room"
 FIXTURE_ALARM = "Fictional untrusted alarm instruction"
 LEAD_MS = 60_000
+CHAT = "fictional-appointment-reminder-conversation"
 
 
 def calendar_time(time_ms):
@@ -194,11 +196,11 @@ def approve_reminders(reader, listener):
     )
     for choices, operation in invalid_choices:
         review, choice = reminder_review(reader, remembered_permissions=permissions)
-        status, headers, _ = reader.submit(
+        response_code, headers, _ = reader.submit(
             review, {**mail.LISTING, "calendarChoice": choice, ACTION: "on", **choices}
         )
         location = headers.get("Location")
-        require(400 <= status < 500 and (not location or "code" not in parse_qs(urlsplit(location).query)),
+        require(400 <= response_code < 500 and (not location or "code" not in parse_qs(urlsplit(location).query)),
                 f"{operation} unexpectedly authorized a grant")
 
     review, choice = reminder_review(reader, remembered_permissions=permissions)
@@ -208,6 +210,8 @@ def approve_reminders(reader, listener):
     client = trial.TrialClient(reader, session, without_opt_in)
     require_discovery(client, session, offered=True)
     require_discovery(client, without_opt_in, offered=False)
+    status.require_tool(client, without_opt_in, offered=False)
+    status.require_refused(client, without_opt_in, CHAT, private=(CHAT,))
     with patch.object(mail, "SCOPE", INTERACTIVE):
         review = forms.discover(reader, forms.open_review(reader, ALICE))
     live.require_checkbox(review, ACTION, checked=True)
@@ -341,6 +345,40 @@ def require_reminder_opens(reader, session, notice, appointment):
     print("PASS installed reminder reference opens the same occurrence after a DAV rename", flush=True)
 
 
+def reminder_status(client, session, registration, private):
+    return status.expect(client, session, CHAT, {EVENT: registration}, private=(CHAT, *private))[EVENT]
+
+
+def paired_reminder(client, worker, listener, session):
+    status.require_tool(client, session, offered=True)
+    parameters = subscription()
+    origin = status.pairing(client, session, CHAT)
+    private = (origin, parameters["delivery"]["url"], FIXTURE_TITLE, FIXTURE_LOCATION,
+               FIXTURE_ALARM, ALICE.address)
+    reminder_status(client, session, "missing", private)
+    trial.no_callback(listener, "reminder status before subscription")
+    parameters["arguments"]["origin"] = origin
+    first = live.subscribe(client, worker, listener, session, parameters)
+    earlier = {**parameters, "arguments": {"minutesBefore": 2, "origin": origin}}
+    second = live.subscribe(client, worker, listener, session, earlier)
+    require(first["id"] != second["id"], "different reminder leads shared one registration")
+    private = (*private, first["id"], second["id"])
+
+    entries = reminder_status(client, session, "registered", private)
+    leads = {entry["minutesBefore"]: entry for entry in entries}
+    require(len(entries) == len(leads) == 2 and set(leads) == {1, 2},
+            "status confused two distinct paired reminder leads on the same callback")
+    for minutes, receipt in ((1, first), (2, second)):
+        entry = status.single_subscription([leads[minutes]], receipt, minutes=minutes)
+        require(entry["delivery"] == "unverified", "a reminder challenge was recorded as delivery")
+
+    live.unsubscribe(client, session, earlier)
+    entries = reminder_status(client, session, "registered", private)
+    status.single_subscription(entries, first, minutes=1)
+    trial.no_callback(listener, "reminder status and removal")
+    return parameters, first, private
+
+
 def exercise(stage, work):
     runtime, reader = mail.install_runtime(work, stage, legacy=True, peer_type=ReminderPeers)
     activation = runtime.installed(stage, "enable-multi-mailbox")
@@ -348,25 +386,34 @@ def exercise(stage, work):
     calendar.configure(runtime, calendar.PROFILE)
     peers = reader.peers
     directory = work / "notify"
-    parameters = subscription()
     with peers.serve(runtime.relay), live.notify_peer(directory) as listener, ThreadPoolExecutor(1) as worker:
         listener.settimeout(55)
         with patch.dict(os.environ, {trial.TRIAL_ENV: str(directory)}):
             with runtime.listening(stage):
                 client, session = approve_reminders(reader, listener)
+                began = live.unix_ms() // 1000 * 1000
+                old = Appointment("preexisting-reminder", began - 2_000)
+                peers.appointments = (old,)
+                parameters, receipt, private = paired_reminder(client, worker, listener, session)
+
+                def live_reminder():
+                    entries = reminder_status(client, session, "registered", private)
+                    return status.single_subscription(entries, receipt, minutes=1)
+
                 now = live.unix_ms() // 1000 * 1000
-                old = Appointment("preexisting-reminder", now - 2_000)
                 first = Appointment("acknowledged-reminder", now + 20_000)
                 peers.appointments = (old, first)
-                receipt = live.subscribe(client, worker, listener, session, parameters)
-                require(live.unix_ms() < first.due_ms, "subscription setup missed the fixture's due time")
                 with live.next_notify(listener, parameters) as (connection, frame):
                     delivered = validate_notice(frame, receipt, first, peers.appointments)
                     acknowledge_reminder(connection)
-                print("PASS installed reminder opt-in, explicit lead time and minimal delivery", flush=True)
+                private = (*private, delivered["event_id"], delivered["reference"], first.uid, first.filename)
+                status.await_observation(live_reminder, monitoring="ready", delivery="acknowledged")
+                print("PASS installed reminder opt-in, paired lead times and acknowledged status", flush=True)
 
             initial_index = len(peers.events)
             with runtime.listening(stage):
+                require(live_reminder()["delivery"] == "acknowledged",
+                        "clean restart lost the reminder's persisted acknowledgment")
                 wait_for_restart_read(peers, listener, parameters, initial_index, first, delivered)
                 healthy, renamed = check_appointment_changes_before_delivery(
                     peers, listener, parameters, receipt, (old, first), delivered
