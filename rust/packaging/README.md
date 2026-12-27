@@ -230,7 +230,10 @@ session database beyond what rc.3 can read. Earlier builds can also reject
 saved permission suggestions or sessions with an inactivity deadline even
 when the database schema version stays the same. Stop the services, isolate
 client access and restore matching files and volume contents in place, preserving
-ownership and modes. Restore the old image references. Verify the baseline
+ownership and modes. Keep each original `outbox-ledger.sqlite` file. Replacing
+it can break access to saved drafts even if the contents match.
+See [draft history and file identity](../../setup/README.md#recover-a-stopped-installation).
+Restore the old image references. Verify the baseline
 again before reopening access. Reconcile later revocations and approvals first.
 Restoring local state cannot undo changes already made in Mailcow.
 

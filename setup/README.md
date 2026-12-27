@@ -104,6 +104,8 @@ earlier file alone does not undo changes to running containers.
 For older deployments, overrides, custom restart policies or resource limits,
 or when Compose cannot confirm a match, use the
 [manual upgrade guide](../rust/packaging/README.md#upgrade-a-direct-rc3-installation).
+Use that guide if the installation path contains a comma. Compose also uses
+commas to separate file names, so setup cannot confirm which files it loaded.
 Do not remove an override to pass the check.
 
 ### Upgrade with an agent
@@ -149,8 +151,13 @@ is complete.
 
 Leave the files, Docker project and networks alone until the command exits.
 Setup verifies the target and existing public routes before downtime.
-It stops the project and creates a private `ponsonby-backup-…` folder beside
-the installation. Allow space for the previous Compose file and an uncompressed
+It creates a private `ponsonby-backup-…` folder beside the installation and
+stops the services. Each service must exit successfully. If Docker forces
+a service to quit or reports an out-of-memory kill, setup stops before
+copying data or switching images. Inspect the original services before
+restarting them. An empty backup folder is unusable.
+
+Allow space for the previous Compose file and an uncompressed
 copy of all persistent volumes. Setup compares the archive with a second read
 of the stopped volumes. Temporary sockets are excluded.
 
@@ -177,6 +184,12 @@ Stop on any error, including missing files. Never restore an incomplete
 backup. The archive paths start with the volume role, for
 example `sessions/` and `key/`. The original Compose file maps roles to volumes.
 
+**Keep the original volumes and draft history files.** Ponsonby ties each
+`outbox-ledger.sqlite` to its original file identity (inode). This includes
+draft history under `sessions/account-outboxes`. Replacing a file with a
+byte-for-byte copy can make its drafts inaccessible. The checksums verify
+the backup contents. They cannot recover lost file identities.
+
 If a check or a file write fails before setup replaces the Compose file,
 setup tries to restart the original containers only if the stopped project
 still matches. After replacement, setup tries to stop public access and
@@ -189,11 +202,19 @@ installation folder, compare `docker compose ps --all` with
 and saved settings differ, keep access isolated and check which image last
 had write access. Review any intervening revocations, approvals and deliveries
 before [offline recovery](../rust/packaging/README.md#upgrade-a-direct-rc3-installation).
-With all services stopped, restore the original Compose file and the complete
-contents of each durable role to its original volume, preserving numeric owners
-and modes. Do not mix old and new session or anchor files. Verify the original
-enrollment and grants before restarting. A restore cannot undo mail or
-calendar changes made while the new version was running.
+With all services stopped, check that the original draft ledgers still exist
+and record their device and inode numbers. If a ledger is missing or has
+been replaced, stop and retain the volumes for recovery. Do not recreate it.
+Restore the original Compose file and the complete contents of each durable
+role to its original volume. Preserve numeric owners and modes. Write ledger
+contents into the original files in place. Do not unlink or rename over them.
+Compare device and inode numbers again before restarting. Do not mix old
+and new session or anchor files.
+
+Verify the original enrollment and grants before restarting. Those checks
+do not open drafts. After restart, have the mailbox holder confirm access
+to a previously saved draft. A restore cannot undo mail or calendar changes
+made while the new version was running.
 
 ## Finish in your own browser
 

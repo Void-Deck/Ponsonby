@@ -731,6 +731,40 @@ fi
         self.assertEqual(json.loads(self.compose("run", "--rm", "--no-deps", "owner", "doctor-local")),
                          {"listEnabled": True, "plainTextBody": True})
 
+        isolated_services = {"mcp", "sign-in", "event-delivery"}
+        compose_path = self.host.directory / "compose.yaml"
+        compose_bytes = compose_path.read_bytes()
+        compose_stat = compose_path.stat()
+        project_volumes = self.docker_volume_names() & set(self.volume_names.values())
+        volumes = {name: object_inspect("volume", name) for name in project_volumes}
+        container_ids = [container["Id"] for container in running.values()]
+
+        stack._stop_connections(isolated_services)
+
+        self.assertCountEqual(self.project_containers(), container_ids)
+        for service, previous in running.items():
+            with self.subTest(service=service):
+                current = object_inspect("container", previous["Id"])
+                state = current["State"]
+                self.assertCountEqual(current["Mounts"], previous["Mounts"])
+                self.assertEqual(state["StartedAt"], previous["State"]["StartedAt"])
+                if service in isolated_services:
+                    self.assertEqual(state["Status"], "exited")
+                    self.assertFalse(state["Running"])
+                else:
+                    self.assertEqual(state["Status"], "running")
+                    self.assertTrue(state["Running"])
+                    self.assertEqual(state["Health"]["Status"], "healthy")
+        self.assertTrue(compose_path.read_bytes() == compose_bytes, "isolation changed Compose configuration")
+        self.assertEqual(compose_path.stat().st_ino, compose_stat.st_ino)
+        self.assertEqual(compose_path.stat().st_mtime_ns, compose_stat.st_mtime_ns)
+        self.assertEqual(self.docker_volume_names() & set(self.volume_names.values()), project_volumes)
+        for name, volume in volumes.items():
+            with self.subTest(volume=name):
+                current = object_inspect("volume", name)
+                for field in ("Name", "CreatedAt", "Driver", "Labels", "Mountpoint", "Options", "Scope"):
+                    self.assertEqual(current.get(field), volume.get(field), field)
+
     def enroll_advanced_wizard(self):
         code = secrets.token_urlsafe(24)
         captured = io.StringIO()

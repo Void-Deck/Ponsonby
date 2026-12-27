@@ -38,8 +38,13 @@ class ServiceMismatch(SetupError):
 def lock_installation(path):
     directory = Path(path)
     if (directory.anchor != "/" or not directory.name or ".." in directory.parts
-            or not path.isprintable() or "," in path):
+            or not path.isprintable()):
         raise SetupError("Choose the absolute path to the private installation folder.")
+    # Compose joins config_files with commas. A single path containing one
+    # cannot be distinguished from multiple files using the running labels.
+    if "," in path:
+        raise SetupError("The folder path contains a comma. Use the manual upgrade guide "
+                         "so you can check the Compose files.")
     with _trusted_parent(directory) as parent:
         fd = os.open(directory.name, _DIRECTORY_FLAGS, dir_fd=parent)
         try:
@@ -99,7 +104,7 @@ def wizard_project(directory, raw):
         run = sign_in[_RUN_LABEL]
         if not re.fullmatch("[a-f0-9]{32}", run):
             raise SetupError(_LAYOUT)
-        stack = Installed(host, run)
+        stack = WizardProject(host, run)
         # Match the original encoding as well as the entire recipe. This rejects
         # YAML extensions, extra services, changed mounts and mixed image pins.
         if (json.dumps(model, indent=2) + "\n").encode() != raw:
@@ -120,14 +125,26 @@ def wizard_project(directory, raw):
         raise SetupError(_LAYOUT) from None
 
 
-class Installed(Stack):
+def verify_service_shutdown(container_ids: list[str]) -> None:
+    # Docker stop can succeed after forcing a stuck service to exit. The
+    # reader also returns a failure if it could not finish accepted requests.
+    error = "Could not confirm a clean shutdown. Check the original services before continuing."
+    if not container_ids:
+        raise SetupError(error)
+    view = "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}"
+    states = _docker("container", "inspect", "--format", view, *container_ids, error=error)
+    if states.splitlines() != [b"exited 0 false"] * len(container_ids):
+        raise SetupError(error)
+
+
+class WizardProject(Stack):
     def __init__(self, host, run):
         super().__init__(host)
         self._run = run
         self._entrypoint = None
 
     def candidate(self, image):
-        target = Installed(replace(self.host, image=image), self._run)
+        target = WizardProject(replace(self.host, image=image), self._run)
         target.host.validate(system_only=True)
         model = json.loads(self._compose_bytes)
         for service in model["services"].values():
@@ -267,10 +284,7 @@ class Installed(Stack):
         for name, identity in reviewed["networks"].items():
             if self._inspect_bridge(name, _CHANGED)["Id"] != identity:
                 raise SetupError(_CHANGED)
-        ids = reviewed["containers"].values()
-        states = _docker("container", "inspect", "--format", "{{.State.Status}}", *ids, error=_CHANGED)
-        if states.splitlines() != [b"exited"] * len(ids):
-            raise SetupError("The project did not stop cleanly. Check the services before continuing.")
+        verify_service_shutdown(list(reviewed["containers"].values()))
         for role in self._state_volumes:
             if _docker("container", "ls", "--quiet", "--filter", "volume=" + self._volume(role), error=_CHANGED):
                 raise SetupError("Another container is using Ponsonby's storage. Leave the installation stopped.")
