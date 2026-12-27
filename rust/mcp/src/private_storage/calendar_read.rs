@@ -17,6 +17,11 @@ pub(crate) struct CalendarReadMarker {
     path: PathBuf,
 }
 
+pub(crate) enum StartReadError {
+    Refused,
+    Uncertain,
+}
+
 impl DatabaseFile {
     // Only the opaque, validated local operation reference identifies this check.
     fn marker_path(&self, operation: &str) -> PathBuf {
@@ -31,23 +36,34 @@ impl DatabaseFile {
                 Err(e) if e.kind() == ErrorKind::NotFound)
     }
 
-    pub(crate) fn start_read(&self, operation: &str) -> Result<CalendarReadMarker, Unavailable> {
-        self.directory.verify()?;
+    pub(crate) fn start_read(&self, operation: &str) -> Result<CalendarReadMarker, StartReadError> {
+        self.directory
+            .verify()
+            .map_err(|_| StartReadError::Refused)?;
         let path = self.marker_path(operation);
         let file = OpenOptions::new()
             .create_new(true)
             .write(true)
             .mode(0o600)
-            .open(&path)?;
-        file.sync_all()?;
-        File::open(&self.directory.canonical)?.sync_all()?;
+            .open(&path)
+            .map_err(|_| StartReadError::Refused)?;
+        // After exclusive creation, even an error can leave a durable reservation.
+        // Never unlink a path whose identity or persistence we could not verify.
         let marker = CalendarReadMarker { file, path };
-        marker.verify(self)?;
+        marker
+            .persist(self)
+            .map_err(|_| StartReadError::Uncertain)?;
         Ok(marker)
     }
 }
 
 impl CalendarReadMarker {
+    fn persist(&self, anchor: &DatabaseFile) -> Result<(), Unavailable> {
+        self.file.sync_all()?;
+        File::open(&anchor.directory.canonical)?.sync_all()?;
+        self.verify(anchor)
+    }
+
     pub(crate) fn verify(&self, anchor: &DatabaseFile) -> Result<(), Unavailable> {
         anchor.directory.verify()?;
         let uid = anchor.directory.uid;

@@ -396,6 +396,23 @@ the receipt before it exits. After restart, the subscription must show
 the acknowledgment and resume checking without repeating the alert.
 Omit `--case` to run all five checks.
 
+On Linux with glibc and a C compiler, run the storage check as an
+unprivileged user against the native reader.
+
+```sh
+python3 -I -B tests/installed_upgrade/live_change_pending_storage.py --candidate "$stage" --scratch-root /tmp
+```
+
+A test library intercepts file operations only in the disposable child.
+The fixture verifies that the intended operation was reached. It checks
+refusal before creation, failure to sync a new record or its directory,
+and replacement or disappearance before verification. It also interrupts
+a background check and runs a healthy control. A fresh reader without the
+library checks the original task and an independent calendar after restart.
+In the disappearance case the fixture deliberately removes the only durable
+record. It retries the task on the same reader and makes no restart claim.
+These simulated faults do not exercise a physical disk failure.
+
 The inbox journey exercises separate mailbox approvals, registration,
 pending deliveries, renewal and cancellation. It queries status before a
 subscription, after registration with a quiet baseline, after an accepted

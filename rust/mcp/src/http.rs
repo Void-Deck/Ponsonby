@@ -28,7 +28,6 @@ use tokio::net::TcpListener;
 use crate::private_socket as socket;
 use crate::{
     authorization::{INTERACTIVE, Issuer, SigningKey},
-    calendar_claim::PollCleanup,
     grant_snapshot::GrantStore,
     imap::ImapAccount,
     inbox_reference::InboxScope,
@@ -323,13 +322,31 @@ pub struct Listeners {
     pair: Pair,
 }
 
+/// A reader must not report a clean stop after losing storage evidence.
+/// This diagnostic is safe to show without exposing the underlying I/O error.
+#[derive(Debug)]
+pub struct CalendarStorageError;
+
+impl CalendarStorageError {
+    pub const MESSAGE: &'static str =
+        "Calendar storage could not confirm a check. Inspect storage before upgrading.";
+}
+
+impl std::fmt::Display for CalendarStorageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(Self::MESSAGE)
+    }
+}
+
+impl std::error::Error for CalendarStorageError {}
+
 struct Serving {
     observer: diagnostics::Observer,
     endpoint: Arc<Endpoint>,
     // Keep the socket leases and shutdown barrier through the last accepted
     // request or background worker, including work on blocking threads.
     _leases: Option<[Arc<socket::Mount>; 2]>,
-    active: tokio::sync::watch::Receiver<PollCleanup>,
+    _active: tokio::sync::watch::Receiver<()>,
 }
 
 enum Pair {
@@ -407,7 +424,8 @@ impl Listeners {
         self,
         shutdown: impl Future<Output = std::io::Result<()>>,
     ) -> std::io::Result<()> {
-        let (drain, active) = tokio::sync::watch::channel(PollCleanup::default());
+        let checks = self.endpoint.calendar_checks();
+        let (drain, active) = tokio::sync::watch::channel(());
         let result = tokio::select! {
             biased;
             result = shutdown => result,
@@ -415,22 +433,20 @@ impl Listeners {
         };
         drain.closed().await;
         result?;
-        if drain.borrow().failed() {
-            return Err(std::io::Error::other(
-                "A background calendar check could not finish safely.",
-            ));
+        if checks.iter().flatten().any(|store| store.failed()) {
+            return Err(std::io::Error::other(CalendarStorageError));
         }
         Ok(())
     }
 
     async fn accept_connections(
         self,
-        active: tokio::sync::watch::Receiver<PollCleanup>,
+        active: tokio::sync::watch::Receiver<()>,
     ) -> std::io::Result<()> {
         let state = Arc::new(Serving {
             observer: diagnostics::Observer::start(&self.endpoint.config),
             endpoint: Arc::new(self.endpoint),
-            active,
+            _active: active,
             _leases: match &self.pair {
                 Pair::Loopback { .. } => None,
                 Pair::Private { mcp, issuer } => Some([mcp.lease(), issuer.lease()]),

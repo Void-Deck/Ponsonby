@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     caldav::{CALENDAR_NAME, CalDavAccount, DiscoveryPolicy},
     calendar_claim::{
-        CalendarClaim,
+        CalendarChecks, CalendarClaim,
         attempts::Record,
         setup::{
             AttemptState, ExistingAuthority, ExistingPolicy, Files, SetupLock, SetupOperation,
@@ -182,6 +182,10 @@ impl Profile {
 }
 
 impl Setup {
+    pub(super) fn calendar_checks(&self) -> Option<CalendarChecks> {
+        self.files.as_ref().map(|store| store.checks.clone())
+    }
+
     pub(in crate::http) fn open(enrollment: Enrollment, config: &super::Settings) -> Option<Self> {
         Self::open_with_stock(enrollment, config, None)
     }

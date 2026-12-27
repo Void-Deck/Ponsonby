@@ -5,7 +5,7 @@
 
 mod calendar_read;
 mod initialize;
-pub(crate) use calendar_read::CalendarReadMarker;
+pub(crate) use calendar_read::{CalendarReadMarker, StartReadError};
 
 use std::{
     ffi::CStr,

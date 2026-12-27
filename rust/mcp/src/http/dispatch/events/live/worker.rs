@@ -16,7 +16,6 @@ use super::{
 };
 use crate::{
     appointment_reminder::{DueAppointment, ReminderWindow},
-    calendar_claim::PollCleanup,
     http::Serving,
     imap::{InboxCursor, InboxObservation},
     mail_read::MessageKey,
@@ -86,7 +85,6 @@ async fn monitor(state: &Arc<Serving>, running: &watch::Sender<()>) {
                     id: &id,
                     sub: &sub,
                     running: &active,
-                    cleanup: serving.active.borrow().clone(),
                 };
                 if job.run().is_none() && !active.is_closed() {
                     job.defer();
@@ -134,7 +132,6 @@ struct Job<'a> {
     id: &'a str,
     sub: &'a Subscription,
     running: &'a watch::Sender<()>,
-    cleanup: PollCleanup,
 }
 
 impl Job<'_> {
@@ -278,9 +275,7 @@ impl Job<'_> {
     fn reminders(&self, search: &StoredSearch<'_>, minutes: u16) -> Option<Vec<DueAppointment>> {
         let window =
             ReminderWindow::new(now_ms()?.try_into().ok()?, ReminderLeadTime::new(minutes)?)?;
-        self.calendar_read(
-            search.due_appointments(window, self.cleanup.clone(), || self.current(search)),
-        )
+        self.calendar_read(search.due_appointments(window, || self.current(search)))
     }
 
     fn revalidate_pending_reminder(
