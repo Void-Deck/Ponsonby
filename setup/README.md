@@ -245,12 +245,14 @@ project name or Traefik settings. Choose **Continue to browser setup** when read
    verified tunnel. Keep port 8766 private and off Traefik.
 3. Open [the setup page](http://127.0.0.1:8766/). Enter the one-time code
    from the first terminal. [Complete enrollment](../deploy/first_install/README.md#complete-enrollment)
-   within 15 minutes. The installer terminal updates the time left once a
-   minute without repeating the code. Enter credentials and choose which permissions
+   within 15 minutes. While waiting for your input, the terminal updates
+   the time left once a minute without repeating the code. Enter credentials
+   and choose which permissions
    mailbox holders can grant in the browser.
 4. After you submit the page, setup checks the image and Mailcow connections,
    starts the services and checks both public addresses. Close the tunnel
-   with Ctrl+C. [Connect your assistant](../deploy/first_install/README.md#connect-and-check)
+   with Ctrl+C. Wait for both public checks to pass in the installer
+   terminal. [Connect your assistant](../deploy/first_install/README.md#connect-and-check)
    using the address the installer prints. The public checks do not sign
    in to a mailbox or test your assistant. Each mailbox needs its own consent.
    [Subscribe to alerts](../deploy/notifications.md) separately for each mailbox.

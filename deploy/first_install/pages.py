@@ -121,9 +121,10 @@ def success(host):
     if host.event_network:
         notifications = ("<p>To receive notifications, approve them on <strong>Allow access</strong>. "
                          "Then ask your assistant to subscribe for each mailbox.</p>")
-    return page("Ready to connect", f"""
-<p>All {count} services are healthy. Add this MCP server in your assistant
-with OAuth and the client ID and secret you saved.</p>
+    return page("Ponsonby is installed", f"""
+<p>All {count} services are healthy. Return to the installer terminal.
+<strong>Wait until both public addresses are verified before connecting.</strong></p>
+<p>After verification, use OAuth with the client ID and secret you saved.</p>
 <dl><dt>MCP server URL</dt><dd><code>https://{escape(host.mcp)}/mcp</code></dd></dl>
 <p>Sign in through Mailcow and review <strong>Allow access</strong>.
 Use a dedicated Mailcow app password for IMAP. Include CalDAV if you need calendars or tasks.

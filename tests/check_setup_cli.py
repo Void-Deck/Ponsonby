@@ -929,6 +929,34 @@ class SetupCLI(unittest.TestCase):
             process.wait(timeout=5)
             self.assert_setup_not_started()
 
+    def test_guided_dns_drift_requires_fresh_review_before_browser_setup(self):
+        with self.start_interactive("--plain") as (terminal, process):
+            self.enter_plain_setup_settings(terminal)
+            proceed = "Continue to browser setup"
+            review = plain_setup_prompt(terminal, "Review setup", option=proceed)
+            planned_lookups = len(self.dns_lookups())
+
+            self.set_dns_answers(**{self.config["mcp"]: ["10.7.1.8"]})
+            choose_setup_option(terminal, review, proceed)
+            attention = plain_setup_prompt(terminal, "Settings need attention", option="Check again")
+            self.assert_safe_dns_error(attention, "mcp", "10.7.1.8")
+            self.assertRegex(attention, r"(?im)^[ \t]*\d+[.)]\s+Edit\b")
+            self.assertIsNone(SETUP_CODE.search(attention), "DNS drift exposed a browser setup code")
+            observed = self.dns_lookups()[planned_lookups:]
+            self.assertIn(self.config["mcp"], {item["host"] for item in observed})
+            self.assert_dns_checked_before_setup(observed)
+            self.assert_setup_not_started()
+
+            self.set_dns_answers()
+            choose_setup_option(terminal, attention, "Check again")
+            revised = plain_setup_prompt(terminal, "Review setup", option=proceed)
+            for field in ("mcp", "issuer", "proxyNetwork", "mailNetwork"):
+                self.assertIn(self.config[field], revised)
+            self.assert_setup_not_started()
+            os.write(terminal, b"\x03")
+            process.wait(timeout=5)
+            self.assert_setup_not_started()
+
     def test_guided_browser_wait_reports_time_left_without_repeating_code(self):
         with self.start_interactive("--plain") as (terminal, process):
             self.enter_plain_setup_settings(terminal)

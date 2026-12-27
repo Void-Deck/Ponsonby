@@ -133,6 +133,10 @@ or [test a single event](../event-trial.md). Omit the flag for the four-service 
 
 ## Connect and check
 
+A healthy stack can still have a public routing error. Return to the installer
+terminal. With `ponsonby-setup`, wait for both public checks to pass. If you
+ran `Scripts/install` from source, verify the public routes yourself.
+
 Add the MCP URL, such as `https://mcp.example.org/mcp`, in your assistant.
 Choose OAuth and enter the assistant client ID and secret you saved.
 Sign in through Mailcow and review **Allow access** for the account shown.

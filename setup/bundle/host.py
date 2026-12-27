@@ -70,7 +70,14 @@ def execute(command, args):
     data = args["--settings"] if command == "interactive" else read_settings(args["--config"])
     config = settings(data)
     host, plan, reviewed_engine, reviewed_networks = build_plan(config, (ROOT / "image").read_text().strip())
-    check_public_names(host)
+    try:
+        check_public_names(host)
+    except SetupError as problem:
+        if command != "interactive":
+            raise
+        # Only this pre-listener failure can return to the guided review.
+        print(problem, file=sys.stderr)
+        return 3
     if command == "plan":
         print(json.dumps(plan))
         return 0

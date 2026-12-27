@@ -49,6 +49,8 @@ var pythonRequired = errors.New("Install Python 3.11 or newer on the Docker host
 //go:embed bundle
 var resources embed.FS
 
+var errPublicDNS = errors.New("Check DNS for the public names, then review setup again.")
+
 var reportedFailure = errors.New("setup reported a failure")
 
 func hostCommand(script string, args []string, config *Config) (*exec.Cmd, error) {
@@ -117,6 +119,10 @@ func runHost(args []string, config *Config, result any) error {
 	case err = <-done:
 	}
 	if err != nil {
+		// The bundled host reserves 3 for a DNS failure before the wizard opens.
+		if args[0] == "interactive" && cmd.ProcessState.ExitCode() == 3 {
+			return errPublicDNS
+		}
 		if result == nil && cmd.ProcessState.ExitCode() == 1 {
 			return reportedFailure
 		}
