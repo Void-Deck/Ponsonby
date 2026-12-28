@@ -576,8 +576,17 @@ def exercise(stage, work):
                 listed = reader.call_json(bob, "list_tasks", {"listRef": list_ref})
                 rows = listed.get("tasks")
                 require(listed.get("status") == "listed" and isinstance(rows, list) and len(rows) == 1
-                        and rows[0].get("title") == baseline_title,
-                        "the provider's categorized task revision was not read")
+                        and isinstance(rows[0], dict) and rows[0].get("title") == baseline_title
+                        and isinstance(rows[0].get("reference"), str) and rows[0]["reference"],
+                        "the provider's categorized task revision was not listed")
+                lookup = reader.call_json(bob, "get_task", {"listRef": list_ref, "reference": rows[0]["reference"]})
+                categorized = lookup.get("task")
+                require(lookup.get("status") == "found" and isinstance(categorized, dict)
+                        and categorized.get("title") == baseline_title,
+                        "the categorized task could not be opened by its listed reference")
+                categories = categorized.get("categories")
+                require(isinstance(categories, list) and task_category in categories,
+                        "the approved task lookup did not return the provider's category")
                 baseline_event = appointment("fixture-alice-baseline@example.invalid", "baseline-appt",
                                              "Fictional alice baseline")
                 peers.members[paths["alice-baseline"]] = baseline_event
