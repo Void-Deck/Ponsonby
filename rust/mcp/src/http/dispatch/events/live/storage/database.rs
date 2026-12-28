@@ -90,7 +90,7 @@ impl Store<'_> {
         if before != *entries {
             self.write_rows(&tx, entries, &before, inventory)?;
         }
-        file.verify_notification_write(&tx).ok()?;
+        file.verify_connection(&tx).ok()?;
         tx.commit().ok()?;
         file.verify_connection(&db).ok()
     }

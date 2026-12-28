@@ -280,7 +280,6 @@ enum RollbackJournal {
     SignInWrite,
     TaskClaimWrite,
     DraftSelectionWrite,
-    NotificationWrite,
 }
 
 impl Database {
@@ -327,10 +326,9 @@ impl Database {
                             entry.dev() == info.dev()
                         }
                         (Self::DraftSelection, _) => entry.len() == 0 && entry.dev() == info.dev(),
-                        (Self::Notifications, RollbackJournal::NotificationWrite) => {
-                            entry.dev() == info.dev()
-                        }
-                        (Self::DraftLedger, _) => entry.dev() == info.dev(),
+                        // An interrupted writer can leave a private journal even
+                        // when SQLite can read the last commit without recovery.
+                        (Self::Notifications | Self::DraftLedger, _) => entry.dev() == info.dev(),
                         _ => false,
                     };
                     if !allowed {

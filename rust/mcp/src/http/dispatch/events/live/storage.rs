@@ -178,7 +178,7 @@ impl<'a> Store<'a> {
     }
 
     fn read(&self, recover: bool) -> Option<Subscriptions> {
-        match self.directory.notification_file(LIMIT, recover).ok()? {
+        match self.directory.notification_file(LIMIT).ok()? {
             NotificationFile::Missing => Some(Subscriptions::new()),
             NotificationFile::Snapshot(data) => self.snapshot(data),
             NotificationFile::Database(file) => self.read_database(file, recover),
@@ -191,7 +191,7 @@ impl<'a> Store<'a> {
         {
             return None;
         }
-        match self.directory.notification_file(LIMIT, true).ok()? {
+        match self.directory.notification_file(LIMIT).ok()? {
             NotificationFile::Database(file) => self.update_database(file, entries),
             NotificationFile::Missing => self.install(entries),
             NotificationFile::Snapshot(data) => {

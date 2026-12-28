@@ -18,30 +18,29 @@ impl PrivateDirectory {
     pub(crate) fn notification_file(
         &self,
         snapshot_limit: usize,
-        recover: bool,
     ) -> Result<NotificationFile, Unavailable> {
         let name = STORE.name();
         let exists = self.exists(name)?;
         if exists {
-            let journal = if recover {
-                RollbackJournal::NotificationWrite
-            } else {
-                RollbackJournal::Idle
-            };
-            let identity = STORE.inspect(self, journal)?;
+            // 0.2 allowed read-only snapshots. Opening a database or
+            // replacing a snapshot still requires the writable private mode.
+            let path = self.canonical.join(name);
+            let identity = private_config(&fs::symlink_metadata(&path)?, self.uid)?;
             let mut file = OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(self.canonical.join(name))?;
+                .open(path)?;
             let info = file.metadata()?;
-            if private_file(&info, self.uid)? != identity || info.len() > MAX_DATABASE_BYTES {
+            if private_config(&info, self.uid)? != identity || info.len() > MAX_DATABASE_BYTES {
                 return Err(Unavailable);
             }
             let mut header = [0; 20];
             file.read_exact(&mut header)?;
             if header.starts_with(b"SQLite format 3\0") {
                 // Only the 4096-byte, rollback-journal format written here.
-                if header[16..] != [16, 0, 1, 1] {
+                if header[16..] != [16, 0, 1, 1]
+                    || STORE.inspect(self, RollbackJournal::Idle)? != identity
+                {
                     return Err(Unavailable);
                 }
                 return Ok(NotificationFile::Database(DatabaseFile {
@@ -74,18 +73,11 @@ impl PrivateDirectory {
 }
 
 impl DatabaseFile {
-    pub(crate) fn verify_notification_write(&self, db: &Connection) -> Result<(), Unavailable> {
-        self.verify_open_file(db, MAIN_DB, RollbackJournal::NotificationWrite)
-    }
-
     pub(crate) fn notification_writer(&self) -> Result<Connection, Unavailable> {
         if !matches!(self.database, Database::Notifications) {
             return Err(Unavailable);
         }
-        let db = self.open_connection_with_journal(
-            OpenFlags::SQLITE_OPEN_READ_WRITE,
-            RollbackJournal::NotificationWrite,
-        )?;
+        let db = self.open_connection(OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         db.busy_timeout(LOCK_WAIT)?;
         db.execute_batch(
             "PRAGMA trusted_schema=OFF; PRAGMA synchronous=EXTRA;

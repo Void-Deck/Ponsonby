@@ -15,6 +15,7 @@ use std::{
     io::Write,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
+    process::{self, Command},
 };
 
 const KEY: [u8; 32] = [0x46; 32];
@@ -22,6 +23,8 @@ const CONTEXT: &str = "notification-storage-fixture";
 const SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 const AUTHORITY: &str = "notifications.v1";
 const FIXTURE_SECRET: &str = "fixture-secret-migration-retains-state";
+const ABRUPT_WRITER_MARKER: &str = "PONSONBY_TEST_ABRUPT_SQLITE_WRITER";
+const ABRUPT_WRITER_EXIT: i32 = 31;
 
 struct Fixture {
     directory: PathBuf,
@@ -241,6 +244,51 @@ fn first_successful_save_migrates_legacy_state_and_removals_stay_removed() {
 }
 
 #[test]
+fn status_reads_owner_read_only_legacy_state_but_migration_requires_write_mode() {
+    let fixture = Fixture::new();
+    let state = seeded_state();
+    let legacy = legacy_file(&state);
+    let authority = fixture.path();
+    write_private(&authority, &legacy);
+    fs::set_permissions(&authority, fs::Permissions::from_mode(0o400)).unwrap();
+
+    let store = fixture.store();
+    assert_state(&store, &state);
+    assert_eq!(fs::read(&authority).unwrap(), legacy);
+    assert_eq!(fs::metadata(&authority).unwrap().mode() & 0o777, 0o400);
+
+    assert!(store.save(&as_subscriptions(state.clone())).is_none());
+    assert_eq!(fs::read(&authority).unwrap(), legacy);
+    assert_eq!(fs::metadata(&authority).unwrap().mode() & 0o777, 0o400);
+
+    fs::set_permissions(&authority, fs::Permissions::from_mode(0o600)).unwrap();
+    fixture.save(&state);
+    assert!(fs::read(&authority).unwrap().starts_with(SQLITE_HEADER));
+    assert_eq!(fs::metadata(&authority).unwrap().mode() & 0o777, 0o600);
+    assert_state(&fixture.store(), &state);
+}
+
+#[test]
+fn rejects_owner_read_only_sqlite_without_replacing_it() {
+    let fixture = Fixture::new();
+    let state = seeded_state();
+    fixture.save(&state);
+    let authority = fixture.path();
+    let committed = fs::read(&authority).unwrap();
+    fs::set_permissions(&authority, fs::Permissions::from_mode(0o400)).unwrap();
+
+    assert_unavailable(
+        Store::at(&fixture.directory, fixture.uid, &KEY, CONTEXT),
+        &Subscriptions::new(),
+    );
+    assert_eq!(fs::read(&authority).unwrap(), committed);
+    assert_eq!(fs::metadata(&authority).unwrap().mode() & 0o777, 0o400);
+
+    fs::set_permissions(&authority, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_state(&fixture.store(), &state);
+}
+
+#[test]
 fn blocked_migration_preserves_legacy_state_and_can_retry() {
     let fixture = Fixture::new();
     let state = seeded_state();
@@ -283,6 +331,77 @@ fn abandoned_transaction_preserves_committed_delivery_and_cursor() {
     drop(writer);
 
     assert_eq!(records(&fixture.path()), committed);
+    assert_state(&fixture.store(), &state);
+}
+
+fn abandon_notification_write() -> ! {
+    let directory = std::env::current_dir().unwrap();
+    assert!(
+        directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("ponsonby-notifications-"))
+    );
+    let writer =
+        Connection::open_with_flags(directory.join(AUTHORITY), OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .unwrap();
+    let journal_mode: String = writer
+        .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(journal_mode, "delete");
+    // Keep dirty pages in memory so the abandoned rollback journal is non-hot.
+    writer
+        .execute_batch("PRAGMA cache_spill=OFF; BEGIN IMMEDIATE")
+        .unwrap();
+    let changed = writer
+        .execute(
+            "UPDATE subscription SET record = zeroblob(length(record))",
+            [],
+        )
+        .unwrap();
+    assert!(changed > 0);
+    assert!(!writer.is_autocommit());
+    process::exit(ABRUPT_WRITER_EXIT);
+}
+
+#[test]
+fn resumes_committed_state_after_abrupt_sqlite_exit() {
+    if std::env::var(ABRUPT_WRITER_MARKER).as_deref() == Ok("1") {
+        abandon_notification_write();
+    }
+
+    let fixture = Fixture::new();
+    let mut state = seeded_state();
+    fixture.save(&state);
+    let database = fs::read(fixture.path()).unwrap();
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let name = format!("{module}::resumes_committed_state_after_abrupt_sqlite_exit");
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &name])
+        .env(ABRUPT_WRITER_MARKER, "1")
+        .current_dir(&fixture.directory)
+        .output()
+        .unwrap();
+    assert_eq!(child.status.code(), Some(ABRUPT_WRITER_EXIT));
+
+    let journal = fixture.directory.join("notifications.v1-journal");
+    let metadata = fs::symlink_metadata(&journal).unwrap();
+    assert!(metadata.is_file());
+    assert_eq!(metadata.uid(), fixture.uid);
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    let journal_bytes = fs::read(&journal).unwrap();
+    assert!(journal_bytes.len() > 8);
+    assert_eq!(&journal_bytes[..8], &[0; 8]);
+
+    let store = fixture.store();
+    assert_state(&store, &state);
+    assert_eq!(fs::read(&journal).unwrap(), journal_bytes);
+    assert_eq!(fs::read(fixture.path()).unwrap(), database);
+
+    let recovered = store.read(true).unwrap();
+    assert_eq!(serde_json::to_value(recovered).unwrap(), state);
+    state[subscription_id(1)]["next_check"] = json!(1_800_000_080_000_u64);
+    fixture.save(&state);
     assert_state(&fixture.store(), &state);
 }
 
