@@ -3,7 +3,7 @@
 Use this guide to set up a **new** Ponsonby Docker project on Linux AMD64.
 The operator sets the permissions mailbox holders can offer their apps.
 Each holder chooses access for a single mailbox on **Allow access**.
-For the [expanded permissions](permissions.md), use the 0.2.0 image
+For the [expanded permissions](permissions.md), use the 0.2.1 image
 with its matching source checkout or build this checkout locally.
 Sending mail stays disabled.
 

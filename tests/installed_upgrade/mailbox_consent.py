@@ -11,6 +11,7 @@ import importlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import sqlite3
@@ -23,7 +24,10 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 SOURCE = Path(__file__).resolve().parent
 sys.path.insert(0, str(SOURCE))
 
-from mailbox_folders import ALICE_PROJECT, BOB_PROJECT, DRAFT, FOLDER_KEY, MAIL_POLICY, DraftDenialPeers, FolderPeers
+from local_privacy import marker_bytes, scan_tree
+from mailbox_folders import (
+    ALICE_PROJECT, BOB_PROJECT, DRAFT, DRAFT_PATH, DRAFTS_EPOCH, FOLDER_KEY, MAIL_POLICY, DraftDenialPeers, FolderPeers,
+)
 from mailbox_peers import ALICE, BOB, HOLDER_REPLACEMENT, REPLACEMENT, MailboxPeers
 from protocol import (
     Consent, HOLDER, ISSUER, MAILCOW, REDIRECT, RESOURCE, SCOPE, UPSTREAM_ID, Reader,
@@ -42,6 +46,8 @@ BODY = {"body": "on"}
 FIELD_SEARCH = {"mail-INBOX": "search"}
 FULL_SEARCH = {"mail-INBOX": "full"}
 READ_STATE = {"inboxReadState": "on"}
+CURRENT_VERSION = "0.2.1"
+PREVIOUS_DRAFT_HISTORY_VERSION = "0.2.0"
 
 
 class MailConsent(Consent):
@@ -254,16 +260,16 @@ class ConsentReader(Reader):
         listing = self.call_envelope(session, "list_messages", {"folder": FOLDER_KEY, "limit": 1})
         result = listing.get("result", {})
         if not isinstance(listing.get("error"), dict) and result.get("isError") is not True:
-            require(self.tool_json(result).get("messages") == [], "missing draft history released private rows")
+            require(self.tool_json(result).get("messages") == [], "unverifiable draft history released private rows")
 
         opening = self.call_envelope(session, "get_message", {"reference": reference})
         require(isinstance(opening.get("error"), dict) or opening.get("result") ==
                 {"isError": True, "content": [{"type": "text", "text": "Message unavailable."}]},
-                "missing draft history allowed an existing private message reference")
+                "unverifiable draft history allowed an existing private message reference")
         for reply in (listing, opening):
             wire = json.dumps(reply)
             require(ALICE_PROJECT.subject not in wire and ALICE_PROJECT.body not in wire,
-                    "missing draft history exposed private folder content")
+                    "unverifiable draft history exposed private folder content")
 
     @staticmethod
     def tool_json(result):
@@ -531,9 +537,65 @@ def exercise_ceiling(stage, work):
     print("PASS unsupported permission choices fail before provider access", flush=True)
 
 
+def require_server_version(reader, session, version):
+    result = reader.rpc(session.access, "initialize", {
+        "protocolVersion": "2025-11-25", "capabilities": {},
+        "clientInfo": {"name": "fictional-mailbox-consent", "version": "1"},
+    })
+    server = result.get("serverInfo")
+    require(isinstance(server, dict) and server.get("version") == version,
+            f"MCP initialize did not report server version {version}")
+
+
+def draft_history(runtime):
+    return runtime.install.data / "sessions" / "account-outboxes"
+
+
+def draft_destinations(runtime):
+    return set(draft_history(runtime).glob("*/*/folder.json"))
+
+
+def draft_destination_bytes(path):
+    mode = path.lstat().st_mode
+    require(stat.S_ISREG(mode) and stat.S_IMODE(mode) == 0o600, "draft destination is not a private regular file")
+    stored = path.read_bytes()
+    require(stored, "draft destination is empty")
+    return stored
+
+
+def require_private_draft_destinations(runtime, peers, accounts):
+    # Operator configuration outside this tree intentionally contains the allowed folder path.
+    markers = marker_bytes([DRAFT_PATH, *(peers.folder_identity(account, DRAFT_PATH)[1] for account in accounts)])
+    require(scan_tree(draft_history(runtime), markers, "draft history", "stored destination inspection",
+                      running=False) >= len(accounts), "draft history lacked the approved destinations")
+    readable_epoch = rb'"uid_validity"\s*:\s*"?' + str(DRAFTS_EPOCH).encode("ascii") + rb'"?\s*[,}]'
+    require(all(not re.search(readable_epoch, draft_destination_bytes(path)) for path in draft_destinations(runtime)),
+            "draft destination stored its provider UID validity in plaintext")
+
+
+def file_identity(path):
+    metadata = path.lstat()
+    require(stat.S_ISREG(metadata.st_mode), "draft history or session file is not a regular file")
+    return metadata.st_dev, metadata.st_ino
+
+
+def require_draft_history_refusal(runtime, stage, reader, session, draft_reference, private_reference, path, changed):
+    original = draft_destination_bytes(path)
+    require(changed != original, "draft history refusal case did not change the fixture record")
+    identity = file_identity(path)
+    path.write_bytes(changed)
+    with runtime.listening(stage):
+        reader.list_message(session.access, ALICE)
+        reader.unavailable_draft(session, draft_reference)
+        reader.private_history_unavailable(session, private_reference)
+    require(draft_destination_bytes(path) == changed and file_identity(path) == identity,
+            "refusing an invalid destination replaced its evidence")
+    path.write_bytes(original)
+
+
 @contextmanager
 def missing_draft_history(runtime):
-    history = runtime.install.data / "sessions" / "account-outboxes"
+    history = draft_history(runtime)
     require(stat.S_ISDIR(history.lstat().st_mode) and any(history.iterdir()),
             "approved draft did not create an authenticated draft-history tree")
     saved = runtime.work / "saved-account-outboxes"
@@ -583,6 +645,7 @@ def exercise_folders(stage, work):
             reader.refuse(stale_alice, {**LISTING, **extras}, "pre-discovery review replay", stale=True)
             alice = reader.finish_prepared(ALICE, prepared_alice, {**LISTING, **extras})
             reader.check_tools(alice.access, LIST_AND_BODY | {"get_draft", "save_draft"})
+            require_server_version(reader, alice, CURRENT_VERSION)
 
             _, prepared_bob = reader.prepare(BOB, password=BOB.password)
             require(prepared_bob.controls.offers("account-folder-0", "read") and
@@ -605,6 +668,9 @@ def exercise_folders(stage, work):
                     all(address == ALICE.address for _, address in events) and set(peers.drafts) == {ALICE.address},
                     "draft save did not append exactly one message in the intended mailbox")
             reader.unavailable_draft(bob_list, draft_reference)
+            alice_destinations = draft_destinations(runtime)
+            require(len(alice_destinations) == 1, "first approval did not create one draft destination")
+            alice_destination, = alice_destinations
 
             _, bob_folder_review = reader.prepare(BOB)
             bob = reader.finish_prepared(BOB, bob_folder_review,
@@ -617,6 +683,16 @@ def exercise_folders(stage, work):
             reader.denied_body(alice.access, bob_reference)
             reader.denied_call(bob, "save_draft", draft_save, unavailable_status=True)
             reader.unavailable_draft(bob, draft_reference)
+
+        destinations = draft_destinations(runtime)
+        require(len(destinations) == 2 and alice_destination in destinations,
+                "two approved mailboxes did not retain distinct draft destinations")
+        bob_destination, = destinations - alice_destinations
+        require(alice_destination.parent.parent != bob_destination.parent.parent,
+                "two approved mailboxes shared an account history directory")
+        alice_record = draft_destination_bytes(alice_destination)
+        bob_record = draft_destination_bytes(bob_destination)
+        require_private_draft_destinations(runtime, peers, (ALICE, BOB))
 
         with runtime.listening(stage):
             alice_again = reader.refresh(alice)
@@ -632,6 +708,12 @@ def exercise_folders(stage, work):
                     "draft reopening touched another mailbox or performed another write")
             reader.check_tools(reader.refresh(bob_list).access, LIST)
 
+        midpoint = len(alice_record) // 2
+        altered = alice_record[:midpoint] + bytes([alice_record[midpoint] ^ 1]) + alice_record[midpoint + 1:]
+        for changed in (altered, bob_record):
+            require_draft_history_refusal(runtime, stage, reader, alice_again, draft_reference, alice_reference,
+                                          alice_destination, changed)
+
         # Only the authenticated local draft history is absent. The saved session, provider and
         # operator policy remain available and the same bearer must still list Alice's INBOX.
         with missing_draft_history(runtime), runtime.listening(stage):
@@ -643,7 +725,7 @@ def exercise_folders(stage, work):
             reader.private_body(alice_again, ALICE_PROJECT, alice_reference)
             restored = reader.call_json(alice_again, "get_draft", {"reference": draft_reference})
             require(restored == reopened, "restored draft history did not recover the original draft receipt")
-    print("PASS isolated private folders, drafts, and refusal when authenticated draft history is missing", flush=True)
+    print("PASS private draft destinations survive restart and refuse altered, foreign, and missing history", flush=True)
 
 
 def exercise_draft_denial(stage, work):
@@ -708,6 +790,73 @@ def exercise_draft_denial(stage, work):
             reader.denied_call(refreshed, "save_draft",
                                {"requestId": "fictional-withdrawn-draft", "draft": DRAFT}, unavailable_status=True)
     print("PASS Deny during draft consent preserved the old credential and private-folder rights", flush=True)
+
+
+def exercise_draft_history_upgrade(previous, candidate, work):
+    runtime, reader = install_runtime(work, previous, private_mail=True, peer_type=FolderPeers)
+    peers = reader.peers
+    save = {"requestId": "fictional-retained-upgrade-draft", "draft": DRAFT}
+    with peers.serve(runtime.relay):
+        with runtime.listening(previous):
+            _, prepared = reader.prepare(ALICE, password=ALICE.password)
+            alice = reader.finish_prepared(ALICE, prepared, {
+                **LISTING, "account-folder-0": "read", "account-drafts": "0-both",
+            })
+            require_server_version(reader, alice, PREVIOUS_DRAFT_HISTORY_VERSION)
+            bob = reader.connect_mailbox(BOB, LISTING, password=BOB.password)
+            private_reference = reader.private_reference(alice, ALICE_PROJECT)
+            saved = reader.call_json(alice, "save_draft", save)
+            draft_reference, revision = saved.get("reference"), saved.get("revision")
+            require(saved.get("status") == "saved" and isinstance(draft_reference, str) and draft_reference and
+                    isinstance(revision, str) and revision, "previous reader omitted the draft write receipt")
+            lookup = {"reference": draft_reference}
+            expected = reader.call_json(alice, "get_draft", lookup)
+            require(expected.get("status") == "found" and expected.get("draft") == DRAFT and
+                    expected.get("revision") == revision,
+                    "previous reader could not reopen its saved draft")
+
+        destinations = draft_destinations(runtime)
+        require(len(destinations) == 1, "v0.2.0 did not create one destination for the approved mailbox")
+        destination, = destinations
+        legacy = draft_destination_bytes(destination)
+        epoch, provider_id = peers.folder_identity(ALICE, DRAFT_PATH)
+        require(json.loads(legacy) == {"path": DRAFT_PATH, "uid_validity": epoch, "provider_id": provider_id},
+                "v0.2.0 destination did not carry the expected legacy metadata")
+        ledgers = (destination.with_name("outbox-ledger.sqlite"), runtime.install.data / "sessions" / "sign-in.sqlite")
+        ledger_identities = tuple(file_identity(ledger) for ledger in ledgers)
+
+        with runtime.listening(candidate):
+            reader.list_message(bob.access, BOB)
+            reader.unavailable_draft(bob, draft_reference)
+            require(draft_destination_bytes(destination) == legacy,
+                    "v0.2.0 destination changed before its authorized use")
+            require(reader.call_json(alice, "get_draft", lookup) == expected,
+                    "v0.2.1 did not preserve the existing draft reference and revision")
+            require_server_version(reader, alice, CURRENT_VERSION)
+            reader.private_body(alice, ALICE_PROJECT, private_reference)
+
+        require(draft_destinations(runtime) == destinations and draft_destination_bytes(destination) != legacy,
+                "authorized use did not replace the legacy destination at its existing path")
+        require_private_draft_destinations(runtime, peers, (ALICE,))
+        require(tuple(file_identity(ledger) for ledger in ledgers) == ledger_identities,
+                "migration replaced an existing ledger")
+
+        with runtime.listening(candidate):
+            renewed = reader.refresh(alice)
+            reader.list_message(bob.access, BOB)
+            reader.unavailable_draft(bob, draft_reference)
+            require(reader.call_json(renewed, "get_draft", lookup) == expected,
+                    "restarted v0.2.1 did not retain the migrated draft")
+            peers.alias_projects_to_drafts = True
+            reader.private_history_unavailable(renewed, private_reference)
+            peers.alias_projects_to_drafts = False
+            reader.private_body(renewed, ALICE_PROJECT, private_reference)
+
+        require(tuple(file_identity(ledger) for ledger in ledgers) == ledger_identities,
+                "restart replaced an existing ledger")
+        require(draft_destinations(runtime) == destinations, "restart changed the migrated destination path")
+        require_private_draft_destinations(runtime, peers, (ALICE,))
+    print("PASS v0.2.0 draft destination migration preserved the session, draft, exclusion, and ledgers", flush=True)
 
 
 def installed_approval_sizes(runtime):
@@ -1019,9 +1168,10 @@ def binary_path(value):
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", required=True, help="absolute candidate native ponsonby-stage")
-    parser.add_argument("--previous", help="absolute rc.3-compatible native ponsonby-stage for upgrade coverage")
+    parser.add_argument("--previous", help="absolute previous native ponsonby-stage for the chosen upgrade case")
     parser.add_argument("--case", action="append",
-                        choices=("fresh", "limits", "folders", "draft-denial", "upgrade", "upgrade-calendar"),
+                        choices=("fresh", "limits", "folders", "draft-denial", "upgrade", "upgrade-calendar",
+                                 "draft-history-upgrade"),
                         help="run only the named case; repeat to select several")
     parser.add_argument("--scratch-root", type=Path, default=Path("/tmp"), help="short path for private Unix sockets")
     options = parser.parse_args()
@@ -1030,7 +1180,7 @@ def main():
     stage = binary_path(options.candidate)
     previous = binary_path(options.previous) if options.previous else None
     require(stage != previous, "upgrade requires two distinct executable files")
-    upgrade_cases = {"upgrade", "upgrade-calendar"}
+    upgrade_cases = {"upgrade", "upgrade-calendar", "draft-history-upgrade"}
     require(previous is not None or not upgrade_cases.intersection(options.case or ()),
             "upgrade cases require --previous")
     sys.path.insert(0, str(SOURCE.parent))
@@ -1041,6 +1191,8 @@ def main():
         if previous is not None:
             cases += (("upgrade", exercise_upgrade, (previous, stage)),
                       ("upgrade-calendar", exercise_calendar_upgrade, (previous, stage)))
+            if "draft-history-upgrade" in (options.case or ()):
+                cases += (("draft-history-upgrade", exercise_draft_history_upgrade, (previous, stage)),)
         for name, scenario, stages in cases:
             if options.case and name not in options.case:
                 continue
