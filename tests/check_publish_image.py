@@ -35,10 +35,11 @@ HOSTILE_STDERR = (
     TOKEN.encode() + b"\x1b[31m\x00\n::error::/fictional/private/registry-auth.json\n"
 )
 
-AUTH_CLEANUP_FAILURE_LAUNCHER = r"""
+AUTH_CLEANUP_LAUNCHER = r"""
 import os
 from pathlib import Path
 import runpy
+import signal
 import sys
 import tempfile
 from unittest.mock import patch
@@ -46,16 +47,28 @@ from unittest.mock import patch
 trace = Path(os.environ["PUBLISHER_TEST_TRACE"])
 auth_path_record = trace.with_name("registry-authfile")
 real_cleanup = tempfile.TemporaryDirectory.cleanup
+fault = os.environ["PUBLISHER_TEST_AUTH_CLEANUP_FAULT"]
+sent_term = False
 
 
 def cleanup(directory):
+    global sent_term
+    if not auth_path_record.is_file():
+        return real_cleanup(directory)
+    authfile = Path(auth_path_record.read_text(encoding="utf-8"))
+    auth_directory = Path(directory.name)
+    if auth_directory.resolve() != authfile.parent.resolve():
+        return real_cleanup(directory)
+    if fault == "sigterm" and not sent_term:
+        sent_term = True
+        os.kill(os.getpid(), signal.SIGTERM)
     real_cleanup(directory)
-    if auth_path_record.is_file():
-        authfile = Path(auth_path_record.read_text(encoding="utf-8"))
-        if Path(directory.name).resolve() == authfile.parent.resolve():
-            with trace.open("a", encoding="utf-8") as operations:
-                print("auth-directory-cleanup-failed", file=operations)
-            raise OSError("fixture-private-cleanup /fictional/private/registry-auth.json\n::error::untrusted-cleanup")
+    if auth_directory.exists():
+        raise AssertionError("auth directory still exists after real cleanup")
+    with trace.open("a", encoding="utf-8") as operations:
+        print("auth-directory-removed", file=operations)
+    if fault == "error":
+        raise OSError("fixture-private-cleanup /fictional/private/registry-auth.json\n::error::untrusted-cleanup")
 
 
 sys.argv = sys.argv[1:]
@@ -220,7 +233,7 @@ def skopeo_double(args, scenario, target):
         if sys.stdin.buffer.read() not in {TOKEN.encode(), (TOKEN + "\n").encode()}:
             record("unexpected")
             return tool_failure("Registry login stdin did not contain the fixture token")
-        if os.environ.get("PUBLISHER_TEST_FAIL_AUTH_CLEANUP") == "1":
+        if os.environ.get("PUBLISHER_TEST_AUTH_CLEANUP_FAULT"):
             authfile = registry_authfile(args)
             if not authfile:
                 record("unexpected")
@@ -330,7 +343,7 @@ class PublishImageContract(unittest.TestCase):
         reconcile=False,
         timeout=15,
         close_stdout=False,
-        fail_auth_cleanup=False,
+        auth_cleanup_fault=None,
         **overrides,
     ):
         with tempfile.TemporaryDirectory(prefix="ponsonby-publish-test-") as temporary:
@@ -395,14 +408,14 @@ class PublishImageContract(unittest.TestCase):
                 "PUBLISHER_TEST_STAGE": str(stage),
                 "PUBLISHER_TEST_TARGET": DEVELOPMENT_REF if development else TAG,
                 "PUBLISHER_TEST_TRACE": str(trace),
-                "PUBLISHER_TEST_FAIL_AUTH_CLEANUP": "1" if fail_auth_cleanup else "0",
+                "PUBLISHER_TEST_AUTH_CLEANUP_FAULT": auth_cleanup_fault or "",
                 **overrides,
             }
             command = [sys.executable, "-I", "-B"]
             if close_stdout:
                 command.append("-u")
-            if fail_auth_cleanup:
-                command.extend(("-c", AUTH_CLEANUP_FAILURE_LAUNCHER))
+            if auth_cleanup_fault:
+                command.extend(("-c", AUTH_CLEANUP_LAUNCHER))
             command.extend(("Scripts/publish-image", str(stage)))
             if close_stdout:
                 read_fd, write_fd = os.pipe()
@@ -706,19 +719,39 @@ class PublishImageContract(unittest.TestCase):
         self.assertIn("inspect-digest", readback_operations)
 
     def test_cleanup_failure_after_verified_upload_does_not_mark_delivery_unresolved(self):
-        result, operations = self.run_publisher("new", fail_auth_cleanup=True)
+        result, operations = self.run_publisher("new", auth_cleanup_fault="error")
         self.assert_operation_failure(result, "cleanup", "private-directory", cause="local-io")
         self.assertNotIn(b"outcome=unresolved", result.stderr)
         self.assertEqual(operations.count("copy"), 1)
-        readback_operations = operations[operations.index("copy") + 1 : operations.index("auth-directory-cleanup-failed")]
+        readback_operations = operations[operations.index("copy") + 1 : operations.index("auth-directory-removed")]
         self.assertIn("inspect-tag", readback_operations)
         self.assertIn("inspect-digest", readback_operations)
 
     def test_auth_cleanup_failure_keeps_the_primary_unresolved_upload_error(self):
-        result, operations = self.run_publisher("partial-copy", fail_auth_cleanup=True)
+        result, operations = self.run_publisher("partial-copy", auth_cleanup_fault="error")
         self.assert_operation_failure(result, "write", "image-upload", status="exit=75", unresolved=True)
         self.assertEqual(operations.count("copy"), 1)
-        self.assertLess(operations.index("copy"), operations.index("auth-directory-cleanup-failed"))
+        self.assertLess(operations.index("copy"), operations.index("auth-directory-removed"))
+
+    def test_term_before_auth_cleanup_preserves_the_primary_upload_failure(self):
+        result, operations = self.run_publisher("partial-copy", auth_cleanup_fault="sigterm")
+        self.assert_operation_failure(result, "write", "image-upload", status="exit=75", unresolved=True)
+        self.assertGreater(result.returncode, 0)
+        self.assertEqual(operations.count("copy"), 1)
+        self.assertLess(operations.index("copy"), operations.index("auth-directory-removed"))
+
+    def test_term_before_auth_cleanup_preserves_cancellation_after_verified_upload(self):
+        result, operations = self.run_publisher("new", auth_cleanup_fault="sigterm")
+        termination = int(signal.SIGTERM)
+        self.assertEqual(result.returncode, -termination)
+        self.assert_operation_failure(
+            result, "cleanup", "private-directory", status=f"signal={termination}", cause="cancelled"
+        )
+        self.assertNotIn(b"outcome=unresolved", result.stderr)
+        self.assertEqual(operations.count("copy"), 1)
+        readback_operations = operations[operations.index("copy") + 1 : operations.index("auth-directory-removed")]
+        self.assertIn("inspect-tag", readback_operations)
+        self.assertIn("inspect-digest", readback_operations)
 
     def assert_development_image_output(self, result):
         self.assertEqual(result.returncode, 0, result.stderr)

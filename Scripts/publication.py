@@ -74,17 +74,17 @@ class Publication:
 
     def __init__(self):
         self.write_pending = False
-        self.launching = False
+        self.defer_cancel = False
         self.stopping = False
         self.cancel_signal = None
         self.begin("preflight", "inputs")
 
     def cancel(self, signum, frame):
-        # Keep the first failure in charge of terminating and reaping the child.
+        # A late signal must not interrupt teardown or replace the primary failure.
         if self.cancel_signal or self.stopping:
             return
         self.cancel_signal = signum
-        if not self.launching:
+        if not self.defer_cancel:
             self.check_cancelled()
 
     def check_cancelled(self):
@@ -108,6 +108,7 @@ class Publication:
         self.check(os.write(sys.stdout.fileno(), data) == len(data), "local-io")
 
     def fail(self, cause):
+        self.stopping = True
         outcome = " outcome=unresolved" if self.write_pending else ""
         raise SystemExit(f"Publication failed {self.step}{self.observation} cause={cause}{outcome}")
 
@@ -118,7 +119,7 @@ class Publication:
     def run(self, phase, operation, command, *, timeout, limit, data=None, env=None,
             asset=None, absent=None):
         self.begin(phase, operation, asset)
-        self.launching = True
+        self.defer_cancel = True
         try:
             child = subprocess.Popen(
                 command, env=env, start_new_session=True,
@@ -126,7 +127,7 @@ class Publication:
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
         except OSError as error:
-            self.launching = False
+            self.defer_cancel = False
             self.check_cancelled()
             self.observation = " launch=failed"
             if isinstance(error, FileNotFoundError):
@@ -140,7 +141,7 @@ class Publication:
             with child:
                 try:
                     # Popen now has a cleanup owner, even if cancelled during launch.
-                    self.launching = False
+                    self.defer_cancel = False
                     self.check_cancelled()
                     stdout, stderr = capture(child, data, limit, timeout)
                 except BaseException:
@@ -171,20 +172,28 @@ class Publication:
 
     @contextmanager
     def workspace(self, prefix):
-        # Don't let a secondary cleanup error replace a failed command.
+        # Defer cancellation until the private directory has a cleanup owner.
+        self.defer_cancel = True
         directory = tempfile.TemporaryDirectory(prefix=prefix)
         try:
+            self.defer_cancel = False
+            self.check_cancelled()
             yield Path(directory.name)
         except BaseException:
+            self.stopping = True
             with suppress(OSError):
                 directory.cleanup()
             raise
         else:
+            self.defer_cancel = True
+            self.begin("cleanup", "private-directory")
             try:
                 directory.cleanup()
             except OSError:
-                self.begin("cleanup", "private-directory")
+                self.check_cancelled()
                 self.fail("local-io")
+            self.defer_cancel = False
+            self.check_cancelled()
 
 
 def run_publisher(publish, directory):
