@@ -180,3 +180,21 @@ class DraftDenialPeers(FolderPeers):
             self.confirmation_pending.set()
             require(self.resume_confirmation.wait(6), "Deny did not finish while metadata confirmation was paused")
         return reply
+
+
+class DraftHistoryUpgradePeers(FolderPeers):
+    """Hold a draft selection reply while another client sends the same read."""
+
+    def __init__(self, context):
+        super().__init__(context)
+        self.hold_next_draft_read = False
+        self.draft_read_pending = Event()
+        self.resume_draft_read = Event()
+
+    def select_folder(self, account, verb, mailbox, tag, previous):
+        reply = super().select_folder(account, verb, mailbox, tag, previous)
+        if self.hold_next_draft_read and account.address == ALICE.address and mailbox == DRAFT_PATH:
+            self.hold_next_draft_read = False
+            self.draft_read_pending.set()
+            require(self.resume_draft_read.wait(6), "first draft lookup was not released after the overlapping read")
+        return reply

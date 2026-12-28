@@ -9,10 +9,10 @@ mail, task and calendar permissions without connecting an account.
 
 ## Set up a server
 
-**[Install Ponsonby 0.2.0 over SSH](setup/README.md)** on a Linux AMD64 host
+**[Install Ponsonby 0.2.1 over SSH](setup/README.md)** on a Linux AMD64 host
 with Docker Compose, Traefik and a private network to Mailcow.
 
-1. Find `v0.2.0` in [GitHub Releases](https://github.com/Void-Deck/Ponsonby/releases).
+1. Find `v0.2.1` in [GitHub Releases](https://github.com/Void-Deck/Ponsonby/releases).
    Wait until both `ponsonby-setup` and `SHA256SUMS` appear under **Assets**.
 2. Follow the [download and checksum instructions](setup/README.md#download-a-release-over-ssh)
    on the server. Run `./ponsonby-setup` to configure Docker Compose.
@@ -72,7 +72,7 @@ Linux AMD64 image separately, run this command once the release files are
 available. No GitHub sign-in is required.
 
 ```sh
-docker pull --platform linux/amd64 ghcr.io/void-deck/ponsonby-server:v0.2.0
+docker pull --platform linux/amd64 ghcr.io/void-deck/ponsonby-server:v0.2.1
 ```
 
 For [development builds and rollback](rust/packaging/README.md#development-images),
@@ -102,7 +102,9 @@ Mailcow keeps the messages, draft versions, tasks and appointments.
 Ponsonby keeps local records so it can check permissions, find the right
 item after a restart and resume a delivery. These include mailbox and
 folder identifiers, consent choices, revision fingerprints and delivery
-progress. Protect the data volumes and their backups like the server.
+progress. Version 0.2.1 encrypts [saved draft destinations for each
+account](setup/README.md#keep-access-to-existing-drafts) on first use.
+Protect the data volumes and their backups like the server.
 
 See [what the installed privacy checks cover](tests/installed_upgrade/README.md#inspect-private-data-on-a-disposable-installation)
 and [how to protect an upgrade backup](setup/README.md#recover-a-stopped-installation).

@@ -168,6 +168,23 @@ inbox field search for the original holder. Use the same tool catalog in both
 builds so the test can isolate expiry from a new review requirement.
 These local clients cannot establish which scopes a hosted app requests.
 
+## Check draft destinations across an upgrade
+
+Use the native installed v0.2.0 and v0.2.1 `ponsonby-stage` executables.
+Pass their absolute paths and run with a short scratch path as a non-root user.
+
+```sh
+python3 -I -B tests/installed_upgrade/mailbox_consent.py --case draft-history-upgrade \
+  --previous "$previous_stage" --candidate "$stage" --scratch-root /tmp
+```
+
+The rehearsal creates a draft on v0.2.0 with fictional mailbox data.
+It starts v0.2.1 on the same installation and sends a second authorized
+draft read while the first is pending at the provider. Both reads return the
+same draft revision. Migration appends no draft and preserves both ledgers.
+The draft and its revision survive restart. A separate mailbox stays
+excluded, and a private folder that aliases the drafts folder stays unreadable.
+
 ## Check renewal across an upgrade
 
 Use two builds with the same tool catalog for this historical renewal check.
