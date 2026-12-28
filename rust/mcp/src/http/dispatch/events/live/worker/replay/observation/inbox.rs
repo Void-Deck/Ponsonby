@@ -128,7 +128,7 @@ fn replay(first: &'static Mailbox, second: &'static Mailbox) -> Vec<(u64, String
     let second_grant = access(second.binding);
     let store = PrivateStoreDirectory::new();
     let mut subscriptions = BTreeMap::new();
-    let mut first_callback = None;
+    let mut initial_callbacks = None;
     let mut trace = Vec::new();
     let mut schedule = Scheduler::new(7);
     schedule.schedule(0, Step::Register(first, first_expiry));
@@ -232,7 +232,7 @@ fn replay(first: &'static Mailbox, second: &'static Mailbox) -> Vec<(u64, String
                     .open()
                     .save(&subscriptions)
                     .expect("persist only the received acknowledgment");
-                first_callback = Some(missed);
+                initial_callbacks = Some((missed, accepted));
             }
             Step::Restart => {
                 subscriptions = store.open().load().expect("restore both inboxes");
@@ -241,6 +241,11 @@ fn replay(first: &'static Mailbox, second: &'static Mailbox) -> Vec<(u64, String
                 assert_inbox(&subscriptions[second.key], second, 41, second_expiry);
                 assert_first_pending(&subscriptions[first.key], first, 1);
                 assert!(subscriptions[second.key].waiting.is_empty());
+                let due = due_subscriptions(&subscriptions, &BTreeSet::new(), 2, now_ms);
+                assert!(
+                    due.iter().all(|(key, _)| key != first.key),
+                    "the unacknowledged inbox is not due before the retry boundary"
+                );
 
                 let waiting = subscriptions.get_mut(first.key).unwrap();
                 let pending = waiting.waiting[0].clone();
@@ -248,12 +253,26 @@ fn replay(first: &'static Mailbox, second: &'static Mailbox) -> Vec<(u64, String
                 assert_first_pending(waiting, first, 1);
             }
             Step::Retry => {
+                let due = due_subscriptions(&subscriptions, &BTreeSet::new(), 2, now_ms);
+                assert!(
+                    due.iter().any(|(key, _)| key == first.key),
+                    "the unacknowledged inbox becomes due at the retry boundary"
+                );
+                let (missed, accepted) = initial_callbacks
+                    .take()
+                    .expect("retain both original callbacks");
+
+                // An ordinary poll may be due without making the acknowledged callback retryable.
+                let acknowledged = subscriptions.get_mut(second.key).unwrap();
+                assert!(acknowledged.waiting.is_empty());
+                assert!(
+                    acknowledged
+                        .reserve_attempt(&accepted.pending, now_ms)
+                        .is_none()
+                );
                 let waiting = subscriptions.get_mut(first.key).unwrap();
                 let retry = Callback::reserve(waiting, now_ms);
                 assert_first_pending(waiting, first, 2);
-                let missed = first_callback
-                    .take()
-                    .expect("retain the late first receipt");
                 assert!(missed.acknowledge(waiting, now_ms).is_none());
                 assert_first_pending(waiting, first, 2);
                 retry

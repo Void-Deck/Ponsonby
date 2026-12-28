@@ -65,11 +65,11 @@ the same event ID. It supplies the result of an unsubscribe as an input.
 The trace compares logical times and observable outcomes across runs.
 Random storage keys and ciphertext can differ.
 
-A separate two-inbox replay leaves both callbacks pending, reopens the
-store and checks that only the unacknowledged delivery retries. It runs
-each registration order twice and compares the decisions. It checks
-late and cross-mailbox receipts, then expires one registration while the
-other continues to receive arrivals.
+A separate two-inbox replay reserves both deliveries and acknowledges
+one before reopening the store. It checks which callback is due just
+before and at the retry deadline. It checks late and cross-mailbox
+receipts, then expires one registration while the other continues to
+receive arrivals. Both registration orders run twice from fresh state.
 
 ```sh
 cargo test --frozen --release --lib replay_keeps_two_inboxes_independent_across_restart_retry_and_expiry
