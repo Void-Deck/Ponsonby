@@ -28,19 +28,17 @@ You will need access to register a sign-in client in Mailcow.
 
 ## Download a release over SSH
 
-Choose a [release](https://github.com/Void-Deck/Ponsonby/releases) that lists
-both `ponsonby-setup` and `SHA256SUMS`. The installer uses that version’s
-verified Docker image. You do not need a GitHub login or Go. Releases through
-`v0.1.0-rc.3` have no installer. If neither file is available yet, use
-[a development build](#download-the-development-build) or
-[build from source](#build-from-source).
+Find `v0.2.0` in [GitHub Releases](https://github.com/Void-Deck/Ponsonby/releases).
+Wait until **Assets** lists both `ponsonby-setup` and `SHA256SUMS`. The
+installer uses the verified Docker image for that release. You do not need
+a GitHub login or Go. Releases through `v0.1.0-rc.3` have no installer.
 
-On your Linux AMD64 host, replace `vX.Y.Z` below with the exact release
-tag. The commands download both files into a private directory, verify the
-checksum and leave the installer ready to run. Stop if any command fails.
+Run these commands on your Linux AMD64 host. To install another release,
+change `VERSION` to its exact tag first. The commands download both files
+into a private directory and verify the checksum. Stop if any command fails.
 
 ```sh
-VERSION='vX.Y.Z'
+VERSION='v0.2.0'
 URL="https://github.com/Void-Deck/Ponsonby/releases/download/$VERSION"
 mkdir -m 700 ponsonby-download &&
   cd ponsonby-download &&
@@ -350,7 +348,7 @@ data out of chat. Use a trusted account. The agent needs Docker access.
 ## Build from source
 
 Use the Go version in [go.mod](go.mod), Python 3.11+ and a trusted
-checkout matching the [verified development image](../rust/packaging/README.md#development-images).
+checkout matching the [verified image](../rust/packaging/README.md#verify-the-image-digest).
 From the repository root, set `PIN` to the complete package address including
 `@sha256:` and its digest. Use a new output path.
 

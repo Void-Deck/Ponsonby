@@ -24,9 +24,9 @@ socket on that mount. Running a trial changes no monitoring permissions.
 A separate control socket is private to the delivery container. Both
 directories use memory-backed storage. No trial is active at startup.
 
-Use Linux AMD64 with Docker Compose, no UID remapping and a verified
-[development image](../rust/packaging/README.md#development-images) that
-includes the service. Identify a dedicated, empty local Docker bridge with
+Use Linux AMD64 with Docker Compose, no UID remapping and the same
+[verified image](../rust/packaging/README.md#verify-the-image-digest) as the
+reader. Identify a dedicated, empty local Docker bridge with
 public DNS and outbound HTTPS. Verify host routing and firewall policy
 exclude the host, Docker API, ingress, Mailcow and other private services.
 A bridge name alone cannot establish this. Stop if isolation is uncertain.

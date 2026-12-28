@@ -9,22 +9,29 @@ mail, task and calendar permissions without connecting an account.
 
 ## Set up a server
 
-This is a **source preview** of 0.2. The server reports the package version
-to MCP clients. Use the source commit and image digest to identify an exact build.
+**[Install Ponsonby 0.2.0 over SSH](setup/README.md)** on a Linux AMD64 host
+with Docker Compose, Traefik and a private network to Mailcow.
 
-- **New installation** — [Install over SSH](setup/README.md) with the guided
-  installer, or [set up from source](deploy/first_install/README.md).
-  Choose a release with both installer files or use a development build.
-  Both use Linux AMD64, Docker Compose, Traefik and a private network to Mailcow.
-  An [installation agent](setup/README.md#instructions-for-an-installation-agent)
-  can prepare the host while you keep credentials in your browser.
+1. Find `v0.2.0` in [GitHub Releases](https://github.com/Void-Deck/Ponsonby/releases).
+   Wait until both `ponsonby-setup` and `SHA256SUMS` appear under **Assets**.
+2. Follow the [download and checksum instructions](setup/README.md#download-a-release-over-ssh)
+   on the server. Run `./ponsonby-setup` to configure Docker Compose.
+3. [Finish setup in your own browser](setup/README.md#finish-in-your-own-browser).
+   The server needs no browser. You can also [delegate the host setup to an agent](setup/README.md#instructions-for-an-installation-agent)
+   and enter credentials yourself.
+
+### Other ways to get started
+
 - **Existing installation** — [Upgrade a wizard installation](setup/README.md#upgrade-a-wizard-installation)
   over SSH or [review a plan with an agent](setup/README.md#upgrade-with-an-agent).
-  For older or customized deployments, review [the manual upgrade and rollback steps](rust/packaging/README.md#development-images)
+  For older or customized deployments, review [the manual upgrade and rollback steps](rust/packaging/README.md#upgrade-a-direct-rc3-installation)
   before changing the image. An [rc.1 installation](rust/packaging/README.md#enable-more-mailboxes-on-an-rc1-installation)
   needs a one-time activation to accept other mailboxes.
+- **Build from source** — [Set up a server from a checkout](deploy/first_install/README.md).
 - **Try it locally** — [Run the tests](#build-and-test) with fictional data
   and local servers. Keep real mailbox credentials out of the tests.
+
+## Connect a mailbox
 
 One installation serves several Mailcow accounts. Sign in with Mailcow and
 enter a dedicated app password on Ponsonby’s HTTPS page. On **Allow access**,
@@ -60,21 +67,17 @@ and tests. You do not need a mail server, Docker or a model API key.
 
 ## Docker image
 
-To test the latest mailbox permissions, choose a successful **Publish
-Docker image** run for the intended `main` commit. Use the digest in its
-summary. [Development builds and rollback](rust/packaging/README.md#development-images)
-explain how to verify the download. Use that run’s setup download or check out
-the same commit for the source installer and guides. Development builds do not create releases.
-
-For the earlier Linux AMD64 preview, pull rc.3 without signing in to GitHub.
+The installer uses the image digest verified for its release. To pull the
+Linux AMD64 image separately, run this command once the release files are
+available. No GitHub sign-in is required.
 
 ```sh
-docker pull --platform linux/amd64 ghcr.io/void-deck/ponsonby-server:v0.1.0-rc.3
+docker pull --platform linux/amd64 ghcr.io/void-deck/ponsonby-server:v0.2.0
 ```
 
-[rc.3](https://github.com/Void-Deck/Ponsonby/releases/tag/v0.1.0-rc.3)
-supports new multi-mailbox installations and the rc.1 migration. It predates
-expanded per-mailbox permissions and notifications.
+For [development builds and rollback](rust/packaging/README.md#development-images),
+match the commit, image digest and installer from the same successful
+**Publish Docker image** run. Development builds do not create releases.
 
 On Linux x86-64, follow the [image build guide](rust/packaging/README.md)
 to build and test the application container locally. The image checks run
@@ -82,10 +85,11 @@ without mailbox credentials. They do not set up a live installation.
 
 ## Receive notifications
 
-On development builds, a connected assistant can subscribe to
+With the optional delivery service enabled, a compatible assistant can subscribe to
 [new mail, task changes, appointment changes and reminders](deploy/notifications.md).
-Each mailbox holder chooses what to allow. The optional delivery service
-also supports a [one-time fictional test](deploy/event-trial.md).
+Each mailbox holder chooses which alerts to allow. Ask the assistant to
+subscribe on each connection and check its registrations after reconnecting.
+You can also run a [one-time fictional test](deploy/event-trial.md).
 
 ## What stays private
 
@@ -101,7 +105,8 @@ See the [contribution guide](CONTRIBUTING.md) and
 
 | Component | Source root and guide |
 | --- | --- |
-| First-time setup | [`deploy/first_install/`](deploy/first_install/README.md) |
+| Guided installation and upgrades | [`setup/`](setup/README.md) |
+| First-time setup from source | [`deploy/first_install/`](deploy/first_install/README.md) |
 | Ponsonby Rust workspace | [`rust/`](rust/README.md) |
 | Project site | [`site/`](site/README.md) |
 

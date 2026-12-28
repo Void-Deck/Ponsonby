@@ -1,6 +1,7 @@
 # Receive mail, task and appointment notifications
 
-Use a development build with the optional [event delivery service](event-trial.md#enable-the-delivery-service-once).
+Enable the optional [event delivery service](event-trial.md#enable-the-delivery-service-once)
+when installing Ponsonby 0.2.0.
 Upgrade the reader and delivery service together. Four-service installations
 continue to work without notifications. No new port, scheduled host job or
 Mailcow setting is required. After the service starts, monitoring still needs

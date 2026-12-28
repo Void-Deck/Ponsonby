@@ -129,12 +129,12 @@ footer .brand{font-size:24px;color:var(--ink)}
   <div class="frame">
     <section class="hero" aria-labelledby="headline">
       <div>
-        <p class="status">Mailcow MCP · Source preview</p>
+        <p class="status">Mailcow MCP · v0.2.0</p>
         <h1 id="headline">Your inbox,<br><em>meet your AI.</em></h1>
         <p class="lede">Connect your AI assistant to your own Mailcow server. Search mail, draft replies and plan your week in SOGo. You choose what your assistant can see and change.</p>
         <div class="actions">
-          <a class="primary" href="#demo">Explore examples <span aria-hidden="true">↓</span></a>
-          <a href="https://github.com/Void-Deck/Ponsonby">View source <span aria-hidden="true">↗</span></a>
+          <a class="primary" href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/README.md">Install over SSH <span aria-hidden="true">↗</span></a>
+          <a href="#demo">Explore examples <span aria-hidden="true">↓</span></a>
         </div>
       </div>
       <svg class="post" viewBox="0 0 590 500" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Illustrated postage stamp of a flying swallow carrying a letter over a coastal lighthouse">
@@ -270,9 +270,13 @@ footer .brand{font-size:24px;color:var(--ink)}
       </div>
       <div>
         <details>
-          <summary>Can I install Ponsonby today?</summary>
-          <p>Start with the <a href="https://github.com/Void-Deck/Ponsonby/blob/main/deploy/first_install/README.md">first-time setup guide</a>. You’ll need a Linux AMD64 host with Docker Compose, Traefik and a private network to Mailcow.</p>
-          <p>For tasks, appointments and per-mailbox permissions, use a verified development image and its matching checkout or build from source. The earlier <a href="https://github.com/Void-Deck/Ponsonby/releases/tag/v0.1.0-rc.3">rc.3 image</a> offers fewer choices.</p>
+          <summary>How do I install Ponsonby?</summary>
+          <p>You’ll need a Linux AMD64 host with Docker Compose, Traefik and a private network to Mailcow. You can run the installer over SSH and finish setup in a browser on your own computer.</p>
+          <p>Find v0.2.0 in <a href="https://github.com/Void-Deck/Ponsonby/releases">GitHub Releases</a>. Wait until both files appear under Assets. Follow the <a href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/README.md">installation guide</a> to verify <code>ponsonby-setup</code> against <code>SHA256SUMS</code> before you run it. You can also <a href="https://github.com/Void-Deck/Ponsonby/blob/main/deploy/first_install/README.md">build from source</a>.</p>
+        </details>
+        <details>
+          <summary>How do I upgrade an existing server?</summary>
+          <p>If you used the setup wizard, run the new installer on the same host and choose <a href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/README.md#upgrade-a-wizard-installation">Upgrade existing installation</a>. For an older or customized Compose installation, follow the <a href="https://github.com/Void-Deck/Ponsonby/blob/main/rust/packaging/README.md#upgrade-a-direct-rc3-installation">manual upgrade and rollback guide</a>.</p>
         </details>
         <details>
           <summary>Can I get alerts while my chat is idle?</summary>
@@ -302,6 +306,7 @@ footer .brand{font-size:24px;color:var(--ink)}
 <div class="frame">
   <footer>
     <a class="brand" href="#top">Ponsonby</a>
+    <a href="https://github.com/Void-Deck/Ponsonby">View source <span aria-hidden="true">↗</span></a>
     <span>A Void Deck project · <a href="https://github.com/Void-Deck/Ponsonby/blob/main/LICENSE">AGPL-3.0-only</a></span>
     <a href="#top">Back to top <span aria-hidden="true">↑</span></a>
   </footer>
