@@ -3,10 +3,13 @@
 //! Offline operations on a stopped installation. Keep the accepted commands
 //! separate from the mutable operator profile, even when storage is writable.
 
-use std::{ffi::OsString, path::PathBuf};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 
 use ponsonby_mcp::{
-    grant_snapshot::InboxSnapshot,
+    grant_snapshot::{InboxSnapshot, verify_installation_key},
     http::{
         InstalledRoute, enable_multi_mailbox, initialize_account_calendar_storage,
         inspect_installed,
@@ -75,6 +78,14 @@ impl Check {
 pub(crate) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), &'static str> {
     let root = PathBuf::from(args.next().ok_or(REFUSED)?);
     let args: Vec<_> = args.take(3).collect();
+    if let [command, key_file] = args.as_slice()
+        && command == "verify-installation-key"
+    {
+        let uid = owner_uid().map_err(|_| REFUSED)?;
+        verify_installation_key(&root, uid, Path::new(key_file)).map_err(|_| REFUSED)?;
+        return write_reply(br#"{"status":"installation-key-verified"}"#.to_vec())
+            .map_err(|_| REFUSED);
+    }
     let words = args
         .iter()
         .map(|arg| arg.to_str())

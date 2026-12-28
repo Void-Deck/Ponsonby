@@ -8,7 +8,9 @@ pub(crate) use enrollment::installed;
 mod mutation;
 mod provision;
 mod records;
-pub use enrollment::{InstallationIdentity, StoreBindings, verify_installed};
+pub use enrollment::{
+    InstallationIdentity, StoreBindings, verify_installation_key, verify_installed,
+};
 pub use provision::EnrolledStores;
 
 pub use mutation::{GrantMutationError, GrantPreview, GrantSetting};

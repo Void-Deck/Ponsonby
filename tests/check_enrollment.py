@@ -31,6 +31,8 @@ STATE_DIRECTORIES = ("grants", "anchor", "config", "key", "reader", "sessions")
 LOCAL_IMAGE = "sha256:" + "a" * 64
 LIST_FIELDS = ["from", "subject", "receivedAt", "read"]
 VERIFIED = b'{"status":"providers-verified"}\n'
+INSTALLATION_KEY_VERIFIED = b'{"status":"installation-key-verified"}\n'
+INSTALLED_OWNER_REFUSED = b"Installed owner command refused.\n"
 
 
 def relocate_paths(text, locations):
@@ -269,6 +271,107 @@ class EnrollmentTests(unittest.TestCase):
             Registration.generate(self.host, self.mailcow).install(self.stack)
         self.assertTrue(original == self.stack.snapshot(), "refused enrollment changed the installed files")
         self.assertEqual(self.stack.doctor_local(), expected_permissions)
+
+    def install_with_mounted_grant_key(self):
+        Registration.generate(self.host, self.mailcow).install(self.stack)
+        managed = self.stack.data / "key" / "grant.key"
+        mount = self.root / "data-key"
+        mount.mkdir(mode=0o700)
+        candidate = mount / "grant.key"
+        candidate.touch(mode=0o600, exist_ok=False)
+        candidate.write_bytes(managed.read_bytes())
+        return managed, candidate
+
+    def installation_key_verification_snapshot(self):
+        entries = {}
+        for path in (self.root, *self.root.rglob("*")):
+            metadata = path.lstat()
+            contents = path.read_bytes() if stat.S_ISREG(metadata.st_mode) else None
+            entries[path.relative_to(self.root)] = (
+                metadata.st_dev, metadata.st_ino, metadata.st_mode, metadata.st_nlink,
+                metadata.st_uid, metadata.st_gid, metadata.st_size, metadata.st_mtime_ns,
+                metadata.st_ctime_ns, contents,
+            )
+        return entries
+
+    def assert_installation_key_command(self, *arguments, accepted):
+        before = self.installation_key_verification_snapshot()
+        completed = self.stack.command("owner-installed", self.stack.data, "verify-installation-key",
+                                       *arguments)
+        after = self.installation_key_verification_snapshot()
+        self.assertTrue(before == after, "key verification changed the installation or its inputs")
+        if accepted:
+            self.assertEqual(completed.returncode, 0)
+            self.assertTrue(completed.stdout == INSTALLATION_KEY_VERIFIED, "unexpected success receipt")
+        else:
+            self.assertNotEqual(completed.returncode, 0)
+            self.assertTrue(completed.stdout == b"", "refusal produced unexpected stdout")
+            self.assertTrue(completed.stderr == INSTALLED_OWNER_REFUSED, "unexpected refusal diagnostic")
+
+    def test_verifies_owner_only_mounted_copy_without_contacting_providers(self):
+        _, candidate = self.install_with_mounted_grant_key()
+        context = tls_context(self.root / "valid-tls", self.stack.ca_file, self.host.mailcow,
+                              create_authority=True)
+
+        for mode in (0o400, 0o600):
+            with self.subTest(mode=oct(mode)):
+                candidate.chmod(mode)
+                with relay_peers(self.stack.relay, https=context, imaps=context) as peers:
+                    self.assert_installation_key_command(candidate, accepted=True)
+                self.assertEqual([peer.result() for peer in peers], ["no connection", "no connection"])
+
+    def test_verifies_mounted_copy_without_managed_key_file(self):
+        managed, candidate = self.install_with_mounted_grant_key()
+        managed.unlink()
+
+        self.assert_installation_key_command(candidate, accepted=True)
+
+    def test_rejects_wrong_mounted_key_even_when_managed_key_is_valid(self):
+        _, candidate = self.install_with_mounted_grant_key()
+        correct = candidate.read_bytes()
+        candidate.write_bytes(bytes((correct[0] ^ 1,)) + correct[1:])
+
+        self.assert_installation_key_command(candidate, accepted=False)
+
+    def test_refuses_invalid_key_file_contents_and_permissions(self):
+        _, candidate = self.install_with_mounted_grant_key()
+        correct = candidate.read_bytes()
+        for contents, mode in ((correct[:-1], 0o600), (correct + b"\n", 0o600),
+                               (correct, 0o640), (correct, 0o700)):
+            with self.subTest(size=len(contents), mode=oct(mode)):
+                candidate.write_bytes(contents)
+                candidate.chmod(mode)
+                self.assert_installation_key_command(candidate, accepted=False)
+
+    def test_refuses_unsafe_key_paths_and_invalid_arity(self):
+        _, candidate = self.install_with_mounted_grant_key()
+        inside = self.stack.data / "mounted-copy"
+        inside.touch(mode=0o600, exist_ok=False)
+        inside.write_bytes(candidate.read_bytes())
+        file_link = self.root / "key-link"
+        file_link.symlink_to(candidate)
+        mount_link = self.root / "mount-link"
+        mount_link.symlink_to(candidate.parent, target_is_directory=True)
+        hard_link_source = self.root / "hard-link-source"
+        hard_link_source.touch(mode=0o600, exist_ok=False)
+        hard_link_source.write_bytes(candidate.read_bytes())
+        hard_link = self.root / "hard-link"
+        hard_link.hardlink_to(hard_link_source)
+
+        for case, arguments in (
+            ("missing file", (candidate.with_name("absent"),)),
+            ("directory", (candidate.parent,)),
+            ("file symlink", (file_link,)),
+            ("directory symlink", (mount_link / candidate.name,)),
+            ("hard link", (hard_link,)),
+            ("relative path", (candidate.relative_to(self.root),)),
+            ("parent traversal", (f"{candidate.parent}/../{candidate.parent.name}/{candidate.name}",)),
+            ("inside installation root", (inside,)),
+            ("missing argument", ()),
+            ("extra argument", (candidate, "extra")),
+        ):
+            with self.subTest(case=case):
+                self.assert_installation_key_command(*arguments, accepted=False)
 
     def test_enrollment_stores_only_server_settings_and_independent_permission_ceilings(self):
         for listing, body in ((False, False), (True, False), (False, True), (True, True)):

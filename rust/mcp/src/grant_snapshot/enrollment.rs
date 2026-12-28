@@ -4,7 +4,7 @@
 //! identities from the same registration, in the original field order.
 
 pub(crate) mod installed;
-pub use installed::verify_installed;
+pub use installed::{verify_installation_key, verify_installed};
 
 use ring::{
     aead::AES_256_GCM,
