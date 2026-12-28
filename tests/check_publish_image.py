@@ -4,9 +4,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -28,6 +30,51 @@ DEVELOPMENT_TAG = f"dev-{SOURCE}"
 DEVELOPMENT_REF = f"{PACKAGE}:{DEVELOPMENT_TAG}"
 ACTOR = "fixture-actor"
 TOKEN = "fixture-token-publisher-614961"
+HOSTILE_STDOUT = b"fixture-private-stdout\xff\n::notice::untrusted-output\n"
+HOSTILE_STDERR = (
+    TOKEN.encode() + b"\x1b[31m\x00\n::error::/fictional/private/registry-auth.json\n"
+)
+
+AUTH_CLEANUP_LAUNCHER = r"""
+import os
+from pathlib import Path
+import runpy
+import signal
+import sys
+import tempfile
+from unittest.mock import patch
+
+trace = Path(os.environ["PUBLISHER_TEST_TRACE"])
+auth_path_record = trace.with_name("registry-authfile")
+real_cleanup = tempfile.TemporaryDirectory.cleanup
+fault = os.environ["PUBLISHER_TEST_AUTH_CLEANUP_FAULT"]
+sent_term = False
+
+
+def cleanup(directory):
+    global sent_term
+    if not auth_path_record.is_file():
+        return real_cleanup(directory)
+    authfile = Path(auth_path_record.read_text(encoding="utf-8"))
+    auth_directory = Path(directory.name)
+    if auth_directory.resolve() != authfile.parent.resolve():
+        return real_cleanup(directory)
+    if fault == "sigterm" and not sent_term:
+        sent_term = True
+        os.kill(os.getpid(), signal.SIGTERM)
+    real_cleanup(directory)
+    if auth_directory.exists():
+        raise AssertionError("auth directory still exists after real cleanup")
+    with trace.open("a", encoding="utf-8") as operations:
+        print("auth-directory-removed", file=operations)
+    if fault == "error":
+        raise OSError("fixture-private-cleanup /fictional/private/registry-auth.json\n::error::untrusted-cleanup")
+
+
+sys.argv = sys.argv[1:]
+with patch.object(tempfile.TemporaryDirectory, "cleanup", cleanup):
+    runpy.run_path(sys.argv[0], run_name="__main__")
+"""
 
 MANIFEST = (
     json.dumps(
@@ -59,14 +106,43 @@ def tool_failure(message, status=1):
     return status
 
 
+def hostile_tool_failure(status):
+    sys.stdout.buffer.write(HOSTILE_STDOUT)
+    sys.stderr.buffer.write(HOSTILE_STDERR)
+    return status
+
+
 def git_double(args, scenario, development):
     if not args or args[0] != "ls-remote" or ORIGIN not in args:
         record("unexpected")
         return tool_failure("Unexpected Git command")
     requested = {arg for arg in args if arg.startswith("refs/")}
+    prior_operations = Path(os.environ["PUBLISHER_TEST_TRACE"]).read_text().splitlines()
+    if scenario in {"git-signal", "git-timeout", "git-malformed", "git-oversized"} or (
+        scenario == "git-recheck-error" and "inspect-tag" in prior_operations
+    ):
+        record("git-main" if development else "git")
+        if scenario == "git-oversized":
+            valid_ref = f"{SOURCE}\t{MAIN_REF}\n".encode()
+            sys.stdout.buffer.write(valid_ref + b" " * (64 * 1024) + HOSTILE_STDOUT)
+            return 0
+        if scenario == "git-signal":
+            hostile_tool_failure(0)
+            sys.stdout.flush()
+            sys.stderr.flush()
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            os.kill(os.getpid(), signal.SIGTERM)
+        if scenario == "git-timeout":
+            hostile_tool_failure(0)
+            sys.stdout.flush()
+            sys.stderr.flush()
+            time.sleep(40)
+            return 71
+        if scenario == "git-malformed":
+            return hostile_tool_failure(0)
+        return hostile_tool_failure(67)
     source_on_main = OTHER_SOURCE if scenario == "stale-main" else SOURCE
     if development:
-        prior_operations = Path(os.environ["PUBLISHER_TEST_TRACE"]).read_text().splitlines()
         if scenario == "main-moved-before-copy" and "inspect-tag" in prior_operations:
             source_on_main = OTHER_SOURCE
         if not requested or MAIN_REF in requested:
@@ -102,13 +178,37 @@ def github_double(args, scenario):
     release_withdrawn = scenario == "withdrawn-release" and "github-release" in prior_operations
     if scenario == "missing-release" or release_withdrawn:
         return tool_failure("gh: Not Found (HTTP 404)")
+    if scenario == "release-read-error":
+        return hostile_tool_failure(69)
+    if scenario == "release-malformed":
+        sys.stdout.buffer.write(b'{"tag_name":')
+        sys.stderr.buffer.write(HOSTILE_STDERR)
+        return 0
     release = {
         "tag_name": "v1.2.4" if scenario == "wrong-release-tag" else VERSION,
         "draft": scenario == "draft-release",
         "published_at": None if scenario == "unpublished-release" else "2026-11-21T12:00:00Z",
     }
+    if scenario == "release-oversized":
+        sys.stdout.buffer.write(json.dumps(release).encode("ascii") + b" " * (8 * 1024 * 1024) + HOSTILE_STDOUT)
+        return 0
     print(json.dumps(release))
     return 0
+
+
+def missing_manifest_log(reference):
+    package, tag = reference.removeprefix("docker://").rsplit(":", 1)
+    message = f'Error parsing image name "{reference}": reading manifest {tag} in {package}: manifest unknown'
+    return f'time="2026-10-12T04:00:00Z" level=fatal msg={json.dumps(message)}'
+
+
+def registry_authfile(args):
+    for index, arg in enumerate(args):
+        if arg == "--authfile" and index + 1 < len(args):
+            return args[index + 1]
+        if arg.startswith("--authfile="):
+            return arg.removeprefix("--authfile=")
+    return ""
 
 
 def skopeo_double(args, scenario, target):
@@ -133,6 +233,13 @@ def skopeo_double(args, scenario, target):
         if sys.stdin.buffer.read() not in {TOKEN.encode(), (TOKEN + "\n").encode()}:
             record("unexpected")
             return tool_failure("Registry login stdin did not contain the fixture token")
+        if os.environ.get("PUBLISHER_TEST_AUTH_CLEANUP_FAULT"):
+            authfile = registry_authfile(args)
+            if not authfile:
+                record("unexpected")
+                return tool_failure("Missing authfile path for cleanup fixture")
+            trace = Path(os.environ["PUBLISHER_TEST_TRACE"])
+            trace.with_name("registry-authfile").write_text(authfile, encoding="utf-8")
         if scenario == "login-denied":
             return tool_failure("unauthorized: authentication required")
         if scenario == "login-error-containing-credential":
@@ -140,6 +247,8 @@ def skopeo_double(args, scenario, target):
         return 0
 
     prior_operations = Path(os.environ["PUBLISHER_TEST_TRACE"]).read_text().splitlines()
+    registry_state = Path(os.environ["PUBLISHER_TEST_TRACE"]).with_name("registry-state")
+    reconcile = os.environ.get("PUBLISHER_TEST_RECONCILE") == "1"
     if command == "inspect" and "--raw" in args:
         registry_refs = [arg for arg in args if arg.startswith("docker://")]
         if registry_refs == [target]:
@@ -147,20 +256,47 @@ def skopeo_double(args, scenario, target):
             if "copy" not in prior_operations:
                 if scenario == "inspect-denied":
                     return tool_failure("request denied: access forbidden")
+                if scenario == "tag-error":
+                    return hostile_tool_failure(72)
+                if scenario == "tag-missing-log":
+                    return tool_failure(missing_manifest_log(target))
+                if scenario == "tag-missing-after-denial":
+                    return tool_failure(f"access denied\n{missing_manifest_log(target)}")
+                if scenario == "tag-missing-after-workflow-command":
+                    return tool_failure(f"::error::untrusted-output\n{missing_manifest_log(target)}")
+                if scenario == "tag-missing-wrong-reference":
+                    return tool_failure(missing_manifest_log(target + "0"))
+                if scenario == "tag-malformed":
+                    return hostile_tool_failure(0)
+                if scenario == "tag-oversized":
+                    sys.stdout.buffer.write(MANIFEST + b" " * (4 * 1024 * 1024) + HOSTILE_STDOUT)
+                    return 0
                 if scenario == "conflict":
                     sys.stdout.buffer.write(MANIFEST + b" ")
                     return 0
+                if reconcile and registry_state.is_file():
+                    sys.stdout.buffer.write(registry_state.read_bytes())
+                    return 0
                 if scenario != "existing":
-                    tag = target.rsplit(":", 1)[1]
-                    return tool_failure(f"reading manifest {tag}: manifest unknown: manifest unknown")
+                    absence = f"reading manifest {target.rsplit(':', 1)[1]}: manifest unknown: manifest unknown"
+                    if scenario == "tag-oversized-stderr":
+                        sys.stderr.buffer.write(HOSTILE_STDERR + b"x" * (64 * 1024) + b"\n")
+                    return tool_failure(absence)
             elif scenario == "partial-copy":
                 return tool_failure("connection reset by peer")
+            elif scenario == "tag-readback-error":
+                return hostile_tool_failure(73)
             sys.stdout.buffer.write(MANIFEST + (b" " if scenario == "wrong-tag-bytes" else b""))
             return 0
         if registry_refs == [DIGEST_REF]:
             record("inspect-digest")
             if scenario == "partial-copy":
+                if reconcile and registry_state.is_file():
+                    sys.stdout.buffer.write(registry_state.read_bytes())
+                    return 0
                 return tool_failure("connection reset by peer")
+            if scenario == "digest-readback-error":
+                return hostile_tool_failure(74)
             sys.stdout.buffer.write(MANIFEST + (b" " if scenario == "wrong-digest-bytes" else b""))
             return 0
 
@@ -169,7 +305,8 @@ def skopeo_double(args, scenario, target):
         transports = [arg for arg in args if arg.startswith(("dir:", "docker://"))]
         if transports == [f'dir:{os.environ["PUBLISHER_TEST_STAGE"]}', target] and "--preserve-digests" in args:
             if scenario == "partial-copy":
-                return tool_failure("connection lost after the registry may have accepted the manifest")
+                registry_state.write_bytes(MANIFEST)
+                return hostile_tool_failure(75)
             return 0
 
     record("unexpected")
@@ -203,6 +340,10 @@ class PublishImageContract(unittest.TestCase):
         tested_config=CONFIG,
         event_action="completed",
         run_overrides=None,
+        reconcile=False,
+        timeout=15,
+        close_stdout=False,
+        auth_cleanup_fault=None,
         **overrides,
     ):
         with tempfile.TemporaryDirectory(prefix="ponsonby-publish-test-") as temporary:
@@ -248,6 +389,8 @@ class PublishImageContract(unittest.TestCase):
                     encoding="utf-8",
                 )
                 double.chmod(0o700)
+            if scenario == "skopeo-launch-failure":
+                (tools / "skopeo").write_text(f"#!{tools / 'missing-interpreter'}\n", encoding="utf-8")
 
             env = {
                 "PATH": str(tools),
@@ -265,20 +408,78 @@ class PublishImageContract(unittest.TestCase):
                 "PUBLISHER_TEST_STAGE": str(stage),
                 "PUBLISHER_TEST_TARGET": DEVELOPMENT_REF if development else TAG,
                 "PUBLISHER_TEST_TRACE": str(trace),
+                "PUBLISHER_TEST_AUTH_CLEANUP_FAULT": auth_cleanup_fault or "",
                 **overrides,
             }
-            result = subprocess.run(
-                [sys.executable, "-I", "-B", "Scripts/publish-image", str(stage)],
-                env=env,
-                capture_output=True,
-                check=False,
-                timeout=15,
-            )
+            command = [sys.executable, "-I", "-B"]
+            if close_stdout:
+                command.append("-u")
+            if auth_cleanup_fault:
+                command.extend(("-c", AUTH_CLEANUP_LAUNCHER))
+            command.extend(("Scripts/publish-image", str(stage)))
+            if close_stdout:
+                read_fd, write_fd = os.pipe()
+                os.close(read_fd)
+                try:
+                    result = subprocess.run(
+                        command, env=env, stdout=write_fd, stderr=subprocess.PIPE, check=False, timeout=timeout
+                    )
+                finally:
+                    os.close(write_fd)
+            else:
+                result = subprocess.run(command, env=env, capture_output=True, check=False, timeout=timeout)
             operations = trace.read_text(encoding="utf-8").splitlines()
-        self.assertNotIn(TOKEN.encode(), result.stdout + result.stderr, "Credential in publisher output")
+            if reconcile:
+                trace.write_text("", encoding="utf-8")
+                followup = subprocess.run(
+                    command,
+                    env={**env, "PUBLISHER_TEST_RECONCILE": "1"},
+                    capture_output=True,
+                    check=False,
+                    timeout=timeout,
+                )
+                followup_operations = trace.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(followup.returncode, 0, "Explicit reconciliation did not succeed")
+                self.assertEqual(followup.stderr, b"")
+                self.assertIn(MANIFEST_DIGEST.encode(), followup.stdout)
+                self.assertTrue(TOKEN.encode() not in followup.stdout, "Credential in reconciliation output")
+                self.assertNotIn("copy", followup_operations)
+                self.assertIn("inspect-tag", followup_operations)
+                self.assertNotIn("unexpected", followup_operations)
+                self.assertNotIn("credential-exposure", followup_operations)
+        self.assertNotIn(TOKEN.encode(), (result.stdout or b"") + result.stderr, "Credential in publisher output")
         self.assertNotIn("credential-exposure", operations)
         self.assertNotIn("unexpected", operations)
         return result, operations
+
+    def assert_operation_failure(
+        self, result, phase, operation, *, status=None, cause=None, specific_cause=False, unresolved=False
+    ):
+        self.assertNotEqual(result.returncode, 0)
+        self.assertLessEqual(len(result.stderr), 512, "Failure diagnostic exceeds its byte limit")
+        self.assertEqual(len(result.stderr.splitlines()), 1, "Expected one failure diagnostic")
+        diagnostic = result.stderr.removesuffix(b"\n")
+        self.assertTrue(all(32 <= byte <= 126 for byte in diagnostic), "Failure diagnostic contains control bytes")
+        temporary_root = os.fsencode(Path(result.args[-1]).parent)
+        for marker in (
+            TOKEN.encode(), b"fixture-private-stdout", b"::notice::", b"::error::",
+            b"/fictional/private/", temporary_root, b"Traceback", b"manifest unknown",
+        ):
+            self.assertTrue(
+                marker not in result.stderr + (result.stdout or b""), "Unsafe bytes escaped into publisher output"
+            )
+        fields = diagnostic.decode("ascii").split()
+        self.assertIn(f"phase={phase}", fields)
+        self.assertIn(f"operation={operation}", fields)
+        if status is not None:
+            self.assertIn(status, fields)
+        self.assertRegex(diagnostic, rb"(?:^| )cause=[a-z][a-z0-9-]*(?: |$)")
+        if cause is not None:
+            self.assertIn(f"cause={cause}", fields)
+        if specific_cause:
+            self.assertNotIn("cause=unknown", fields)
+        if unresolved:
+            self.assertIn("outcome=unresolved", fields)
 
     def assert_published(self, result, operations):
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -355,7 +556,7 @@ class PublishImageContract(unittest.TestCase):
 
     def test_refuses_upload_if_release_is_withdrawn_after_tag_preflight(self):
         result, operations = self.run_publisher("withdrawn-release")
-        self.assertNotEqual(result.returncode, 0)
+        self.assert_operation_failure(result, "before-write", "release-api", status="exit=1")
         self.assertEqual(
             [operation for operation in operations if operation != "git"],
             ["github-release", "login", "inspect-tag", "github-release"],
@@ -371,6 +572,60 @@ class PublishImageContract(unittest.TestCase):
     def test_rejects_unmatched_tested_config_before_login(self):
         self.assert_refused_before_registry_login(*self.run_publisher("new", tested_config=OTHER_CONFIG))
 
+    def test_git_signal_is_reported_without_forwarding_child_output(self):
+        result, operations = self.run_publisher("git-signal", development=True)
+        self.assert_operation_failure(
+            result, "preflight", "git-refs", status=f"signal={int(signal.SIGTERM)}"
+        )
+        self.assertEqual(operations, ["git-main"])
+
+    def test_git_deadline_stops_preflight_and_suppresses_child_output(self):
+        result, operations = self.run_publisher("git-timeout", development=True, timeout=45)
+        self.assert_operation_failure(result, "preflight", "git-refs", status="timeout=30s")
+        self.assertEqual(operations, ["git-main"])
+
+    def test_malformed_git_evidence_from_successful_command_is_refused(self):
+        result, operations = self.run_publisher("git-malformed", development=True)
+        self.assert_operation_failure(
+            result, "preflight", "git-refs", status="exit=0", specific_cause=True
+        )
+        self.assertEqual(operations, ["git-main"])
+
+    def test_oversized_git_evidence_is_refused(self):
+        result, operations = self.run_publisher("git-oversized", development=True)
+        self.assert_operation_failure(result, "preflight", "git-refs", cause="output-limit")
+        self.assertEqual(operations, ["git-main"])
+
+    def test_release_api_failure_reports_exit_and_hides_child_output(self):
+        result, operations = self.run_publisher("release-read-error")
+        self.assert_operation_failure(result, "preflight", "release-api", status="exit=69")
+        self.assertIn("github-release", operations)
+        self.assertNotIn("login", operations)
+        self.assertNotIn("copy", operations)
+
+    def test_malformed_release_evidence_from_successful_command_is_refused(self):
+        result, operations = self.run_publisher("release-malformed")
+        self.assert_operation_failure(
+            result, "preflight", "release-api", status="exit=0", specific_cause=True
+        )
+        self.assertIn("github-release", operations)
+        self.assertNotIn("login", operations)
+        self.assertNotIn("copy", operations)
+
+    def test_oversized_release_evidence_is_refused(self):
+        result, operations = self.run_publisher("release-oversized")
+        self.assert_operation_failure(result, "preflight", "release-api", cause="output-limit")
+        self.assertIn("github-release", operations)
+        self.assertNotIn("login", operations)
+        self.assertNotIn("copy", operations)
+
+    def test_missing_registry_tool_interpreter_reports_launch_failure(self):
+        result, operations = self.run_publisher("skopeo-launch-failure")
+        self.assert_operation_failure(result, "preflight", "registry-login", status="launch=failed")
+        self.assertIn("github-release", operations)
+        self.assertNotIn("login", operations)
+        self.assertNotIn("copy", operations)
+
     def test_refuses_denied_or_conflicting_registry_state(self):
         for scenario, operation in (
             ("login-denied", "login"),
@@ -383,21 +638,120 @@ class PublishImageContract(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn("copy", operations)
 
-    def test_does_not_retry_ambiguous_copy(self):
-        result, operations = self.run_publisher("partial-copy")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(operations.count("copy"), 1)
+    def test_tag_lookup_failure_reports_exit_without_guessing_absence(self):
+        result, operations = self.run_publisher("tag-error")
+        self.assert_operation_failure(result, "preflight", "tag-lookup", status="exit=72")
+        self.assertIn("inspect-tag", operations)
+        self.assertNotIn("copy", operations)
 
-    def test_rejects_mismatched_manifest_bytes_from_either_readback(self):
-        for scenario, readback in (
-            ("wrong-tag-bytes", "inspect-tag"),
-            ("wrong-digest-bytes", "inspect-digest"),
+    def test_skopeo_missing_manifest_for_exact_target_allows_publication(self):
+        result, operations = self.run_publisher("tag-missing-log")
+        self.assert_published(result, operations)
+        self.assertEqual(result.stderr, b"")
+        self.assertNotIn(b"manifest unknown", result.stdout)
+
+    def test_contradictory_missing_manifest_evidence_refuses_publication(self):
+        for scenario in (
+            "tag-missing-after-denial",
+            "tag-missing-after-workflow-command",
+            "tag-missing-wrong-reference",
         ):
             with self.subTest(scenario=scenario):
                 result, operations = self.run_publisher(scenario)
-                self.assertNotEqual(result.returncode, 0)
+                self.assert_operation_failure(result, "preflight", "tag-lookup", status="exit=1")
+                self.assertIn("inspect-tag", operations)
+                self.assertNotIn("copy", operations)
+
+    def test_malformed_tag_response_from_successful_lookup_is_refused(self):
+        result, operations = self.run_publisher("tag-malformed", development=True)
+        self.assert_operation_failure(
+            result, "preflight", "tag-lookup", status="exit=0", specific_cause=True
+        )
+        self.assertIn("inspect-tag", operations)
+        self.assertNotIn("copy", operations)
+
+    def test_oversized_registry_output_cannot_admit_copy(self):
+        for scenario in ("tag-oversized", "tag-oversized-stderr"):
+            with self.subTest(scenario=scenario):
+                result, operations = self.run_publisher(scenario, development=True)
+                self.assert_operation_failure(result, "preflight", "tag-lookup", cause="output-limit")
+                self.assertIn("inspect-tag", operations)
+                self.assertNotIn("copy", operations)
+
+    def test_does_not_retry_ambiguous_copy(self):
+        result, operations = self.run_publisher("partial-copy", reconcile=True)
+        self.assert_operation_failure(
+            result, "write", "image-upload", status="exit=75", unresolved=True
+        )
+        self.assertEqual(operations.count("copy"), 1)
+
+    def test_rejects_mismatched_manifest_bytes_from_either_readback(self):
+        for scenario, readback, operation in (
+            ("wrong-tag-bytes", "inspect-tag", "tag-readback"),
+            ("wrong-digest-bytes", "inspect-digest", "digest-readback"),
+        ):
+            with self.subTest(scenario=scenario):
+                result, operations = self.run_publisher(scenario)
+                self.assert_operation_failure(
+                    result, "verification", operation, status="exit=0", specific_cause=True, unresolved=True
+                )
                 self.assertEqual(operations.count("copy"), 1)
                 self.assertIn(readback, operations[operations.index("copy") + 1 :])
+
+    def test_failed_post_copy_readback_reports_unresolved_delivery(self):
+        for development, scenario, readback, operation, status in (
+            (True, "tag-readback-error", "inspect-tag", "tag-readback", "exit=73"),
+            (False, "digest-readback-error", "inspect-digest", "digest-readback", "exit=74"),
+        ):
+            with self.subTest(scenario=scenario):
+                result, operations = self.run_publisher(scenario, development=development)
+                self.assert_operation_failure(result, "verification", operation, status=status, unresolved=True)
+                self.assertEqual(operations.count("copy"), 1)
+                self.assertIn(readback, operations[operations.index("copy") + 1 :])
+
+    def test_report_failure_after_verified_upload_does_not_mark_delivery_unresolved(self):
+        result, operations = self.run_publisher("new", close_stdout=True)
+        self.assert_operation_failure(result, "summary", "report", cause="local-io")
+        self.assertNotIn(b"outcome=unresolved", result.stderr)
+        self.assertEqual(operations.count("copy"), 1)
+        readback_operations = operations[operations.index("copy") + 1 :]
+        self.assertIn("inspect-tag", readback_operations)
+        self.assertIn("inspect-digest", readback_operations)
+
+    def test_cleanup_failure_after_verified_upload_does_not_mark_delivery_unresolved(self):
+        result, operations = self.run_publisher("new", auth_cleanup_fault="error")
+        self.assert_operation_failure(result, "cleanup", "private-directory", cause="local-io")
+        self.assertNotIn(b"outcome=unresolved", result.stderr)
+        self.assertEqual(operations.count("copy"), 1)
+        readback_operations = operations[operations.index("copy") + 1 : operations.index("auth-directory-removed")]
+        self.assertIn("inspect-tag", readback_operations)
+        self.assertIn("inspect-digest", readback_operations)
+
+    def test_auth_cleanup_failure_keeps_the_primary_unresolved_upload_error(self):
+        result, operations = self.run_publisher("partial-copy", auth_cleanup_fault="error")
+        self.assert_operation_failure(result, "write", "image-upload", status="exit=75", unresolved=True)
+        self.assertEqual(operations.count("copy"), 1)
+        self.assertLess(operations.index("copy"), operations.index("auth-directory-removed"))
+
+    def test_term_before_auth_cleanup_preserves_the_primary_upload_failure(self):
+        result, operations = self.run_publisher("partial-copy", auth_cleanup_fault="sigterm")
+        self.assert_operation_failure(result, "write", "image-upload", status="exit=75", unresolved=True)
+        self.assertGreater(result.returncode, 0)
+        self.assertEqual(operations.count("copy"), 1)
+        self.assertLess(operations.index("copy"), operations.index("auth-directory-removed"))
+
+    def test_term_before_auth_cleanup_preserves_cancellation_after_verified_upload(self):
+        result, operations = self.run_publisher("new", auth_cleanup_fault="sigterm")
+        termination = int(signal.SIGTERM)
+        self.assertEqual(result.returncode, -termination)
+        self.assert_operation_failure(
+            result, "cleanup", "private-directory", status=f"signal={termination}", cause="cancelled"
+        )
+        self.assertNotIn(b"outcome=unresolved", result.stderr)
+        self.assertEqual(operations.count("copy"), 1)
+        readback_operations = operations[operations.index("copy") + 1 : operations.index("auth-directory-removed")]
+        self.assertIn("inspect-tag", readback_operations)
+        self.assertIn("inspect-digest", readback_operations)
 
     def assert_development_image_output(self, result):
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -480,6 +834,12 @@ class PublishImageContract(unittest.TestCase):
         self.assertIn("git-main", operations[operations.index("inspect-tag") + 1 :])
         self.assertNotIn("copy", operations)
 
+    def test_refuses_development_copy_if_the_final_git_read_fails(self):
+        result, operations = self.run_publisher("git-recheck-error", development=True)
+        self.assert_operation_failure(result, "before-write", "git-refs", status="exit=67")
+        self.assertIn("git-main", operations[operations.index("inspect-tag") + 1 :])
+        self.assertNotIn("copy", operations)
+
     def test_refuses_development_publication_if_staged_config_was_not_tested(self):
         self.assert_refused_before_registry_login(
             *self.run_publisher("new", development=True, tested_config=OTHER_CONFIG)
@@ -495,13 +855,15 @@ class PublishImageContract(unittest.TestCase):
 
     def test_development_login_error_does_not_disclose_credential_or_attempt_copy(self):
         result, operations = self.run_publisher("login-error-containing-credential", development=True)
-        self.assertNotEqual(result.returncode, 0)
+        self.assert_operation_failure(result, "preflight", "registry-login", status="exit=1")
         self.assertIn("login", operations)
         self.assertNotIn("copy", operations)
 
     def test_does_not_retry_ambiguous_development_copy(self):
-        result, operations = self.run_publisher("partial-copy", development=True)
-        self.assertNotEqual(result.returncode, 0)
+        result, operations = self.run_publisher("partial-copy", development=True, reconcile=True)
+        self.assert_operation_failure(
+            result, "write", "image-upload", status="exit=75", unresolved=True
+        )
         self.assertEqual(operations.count("copy"), 1)
 
     def test_refuses_mismatched_development_readbacks(self):

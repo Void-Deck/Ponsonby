@@ -7,29 +7,30 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
-import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from publication import PACKAGE, check_publication, publication_tag, require
+from publication import (
+    MANIFEST_LIMIT, PACKAGE, check_publication, publication_tag, require, run_publisher,
+)
 
 
-def registry(step, *args, password=None, missing_ok=False):
-    # Keep registry diagnostics and credentials out of the workflow log.
-    result = subprocess.run(
-        ["skopeo", *args], input=password, capture_output=True, timeout=600,
-    )
-    if result.returncode == 0:
-        return result.stdout
-    if missing_ok and not result.stdout and re.search(
-        rb': manifest unknown(?:: manifest unknown)?"?\s*$', result.stderr
-    ):
-        return None
-    raise SystemExit(f"GHCR {step} failed. Check registry state before trying again.")
+def missing_manifest(stderr, tag):
+    # Only a complete missing-manifest result for this tag permits a write.
+    try:
+        message = stderr.decode("ascii").removesuffix("\n")
+    except UnicodeDecodeError:
+        return False
+    wrapper = re.fullmatch(r'(?:time="[^"\r\n]+" )?level=fatal msg="([^\r\n]+)"', message)
+    if wrapper:
+        message = wrapper[1].removeprefix(f'Error parsing image name \\"docker://{PACKAGE}:{tag}\\": ')
+    return re.fullmatch(
+        rf"reading manifest {re.escape(tag)}(?: in {re.escape(PACKAGE)})?"
+        r": manifest unknown(?:: manifest unknown)?", message,
+    ) is not None
 
 
-def publish(stage):
+def publish(stage, report):
     source = os.environ["GITHUB_SHA"]
     tag_name = publication_tag(source)
     token = os.environ.pop("GH_TOKEN")
@@ -44,29 +45,33 @@ def publish(stage):
     tag_ref = f"docker://{PACKAGE}:{tag_name}"
     by_digest = f"docker://{PACKAGE}@{digest}"
 
-    check_publication(source, tag_name, token)
-    with tempfile.TemporaryDirectory(prefix="ponsonby-registry-") as workspace:
-        authfile = str(Path(workspace) / "auth.json")
-        registry("login", "login", "--authfile", authfile, "--username",
-                 os.environ["GITHUB_ACTOR"], "--password-stdin", "ghcr.io",
-                 password=token.encode())
-        inspect = ["inspect", "--raw", "--authfile", authfile]
-        current = registry("tag lookup", *inspect, tag_ref, missing_ok=True)
+    check_publication(source, tag_name, token, report, "preflight")
+    report.begin("preflight", "registry-workspace")
+    with report.workspace("ponsonby-registry-") as workspace:
+        authfile = str(workspace / "auth.json")
+        report.run("preflight", "registry-login",
+                   ["skopeo", "login", "--authfile", authfile, "--username",
+                    os.environ["GITHUB_ACTOR"], "--password-stdin", "ghcr.io"],
+                   data=token.encode(), timeout=600, limit=64 * 1024)
+        inspect = ["skopeo", "inspect", "--raw", "--authfile", authfile]
+        current = report.run("preflight", "tag-lookup", [*inspect, tag_ref],
+                             timeout=600, limit=MANIFEST_LIMIT,
+                             absent=lambda error: missing_manifest(error, tag_name))
         if current is None:
-            check_publication(source, tag_name, token)
-            registry("upload", "copy", "--preserve-digests", "--dest-authfile",
-                     authfile, f"dir:{stage}", tag_ref)
-            current = registry("tag readback", *inspect, tag_ref)
-        require(current == raw, "The image tag does not match the tested manifest.")
-        require(registry("digest readback", *inspect, by_digest) == raw,
-                "The digest does not match the tested manifest.")
-    print(f"Verified {PACKAGE}:{tag_name} at {source}")
-    print(f"{PACKAGE}@{digest}")
+            check_publication(source, tag_name, token, report, "before-write")
+            report.run("write", "image-upload",
+                       ["skopeo", "copy", "--preserve-digests", "--dest-authfile",
+                        authfile, f"dir:{stage}", tag_ref], timeout=600, limit=1024**2)
+            current = report.run("verification", "tag-readback", [*inspect, tag_ref],
+                                 timeout=600, limit=MANIFEST_LIMIT)
+        report.check(current == raw, "content-mismatch")
+        remote = report.run("verification", "digest-readback", [*inspect, by_digest],
+                            timeout=600, limit=MANIFEST_LIMIT)
+        report.check(remote == raw, "content-mismatch")
+        report.verified()
+    report.summary(f"Verified {PACKAGE}:{tag_name} at {source}", f"{PACKAGE}@{digest}")
 
 
 if __name__ == "__main__":
     require(len(sys.argv) == 2, "Usage: python3 -I -B Scripts/publish-image STAGE_DIR")
-    try:
-        publish(Path(sys.argv[1]))
-    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
-        sys.exit("Image verification failed. Check the source, manifest and registry state.")
+    run_publisher(publish, Path(sys.argv[1]))
