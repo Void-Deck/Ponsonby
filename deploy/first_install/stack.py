@@ -2,7 +2,7 @@
 """Provision the system Docker resources for one fresh installation."""
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
@@ -25,6 +25,7 @@ _VOLUME_LABEL = "com.docker.compose.volume"
 _RUN_LABEL = "io.void-deck.ponsonby.first-install"
 _HELPER_LABEL = "io.void-deck.ponsonby.first-install-helper"
 _STATE = "/var/lib/ponsonby"
+EXTERNAL_INSTALLATION_KEY = "/run/secrets/ponsonby-installation-key"
 _RELAY = "/run/ponsonby-mail-link"
 _STATE_VOLUMES = ("config", "key", "reader", "grants", "anchor", "sessions")
 _VOLUMES = {
@@ -48,6 +49,8 @@ _DOCKER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _ID = re.compile(r"[a-f0-9]{64}")
 _HOST_SETTINGS_ERROR = "Invalid first-install host settings."
+_EXTERNAL_KEY_ERROR = ("Could not use the external installation key. Check its private file, path, "
+                       "ownership and permissions.")
 
 
 class SetupError(Exception):
@@ -77,6 +80,7 @@ class Host:
     image: str
     calendar_storage: bool = False
     event_network: str = ""
+    installation_key_file: Path | None = field(default=None, repr=False)
 
     def validate(self, *, system_only: bool = False) -> None:
         if not isinstance(self.image, str) or not _IMAGE_ID.fullmatch(self.image.removeprefix(_PUBLIC_PACKAGE)):
@@ -87,6 +91,12 @@ class Host:
         if (not isinstance(directory, Path) or directory.anchor != "/" or not directory.name
                 or ".." in directory.parts or not str(directory).isprintable()):
             raise SetupError("Use an absolute path to a new folder without parent references.")
+        key_file = self.installation_key_file
+        if key_file is not None:
+            absolute_file = isinstance(key_file, Path) and key_file.anchor == "/" and key_file.name
+            if (not absolute_file or ".." in key_file.parts or not str(key_file).isprintable()
+                    or any(char in str(key_file) for char in (",", "$", '"'))):
+                raise SetupError(_EXTERNAL_KEY_ERROR)
         if not isinstance(self.project, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", self.project):
             raise SetupError("Start the project name with a lowercase letter or digit. Use up to 63 lowercase letters, digits, underscores or hyphens.")
         hostnames = (self.mcp, self.issuer) if system_only else (self.mcp, self.issuer, self.mailcow)
@@ -174,6 +184,10 @@ class Stack:
         self._calendar_volumes = ("task-state", "task-anchor") if host.calendar_storage else ()
         self._state_volumes = _STATE_VOLUMES + self._calendar_volumes
         self._volumes = {**_VOLUMES, **dict.fromkeys(self._calendar_volumes, ("62070:62070", "0700"))}
+        self._external_key_identity = None
+        if host.installation_key_file is not None:
+            self._state_volumes = tuple(role for role in self._state_volumes if role != "key")
+            del self._volumes["key"]
         self._run = secrets.token_hex(16)
         self._compose_bytes = b""
         self._image_id = ""
@@ -181,6 +195,25 @@ class Stack:
         self._gateway_services: tuple[str, ...] = ()
         self._prepared = False
         self._activation_requested = False
+
+    def _observe_external_key(self) -> tuple[int, int, int, int] | None:
+        source = self.host.installation_key_file
+        if source is None:
+            return None
+        try:
+            if source.resolve(strict=True) != source or source.is_relative_to(self.host.directory.resolve()):
+                raise SetupError(_EXTERNAL_KEY_ERROR)
+            info = source.lstat()
+        except (OSError, RuntimeError):
+            raise SetupError(_EXTERNAL_KEY_ERROR) from None
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 62070 or info.st_nlink != 1
+                or info.st_size != 32 or stat.S_IMODE(info.st_mode) not in (0o400, 0o600)):
+            raise SetupError(_EXTERNAL_KEY_ERROR)
+        return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+    def _confirm_external_key(self) -> None:
+        if self._observe_external_key() != self._external_key_identity:
+            raise SetupError(_EXTERNAL_KEY_ERROR)
 
     def _volume(self, role: str) -> str:
         return f"{self.host.project}_{role}"
@@ -255,6 +288,21 @@ class Stack:
                         "type": "volume", "source": role, "target": f"{_STATE}/{role}",
                         "read_only": service == "owner", "volume": {"nocopy": True},
                     })
+            if host.installation_key_file is not None:
+                del model["volumes"]["key"]
+                for service in ("ponsonby", "owner"):
+                    mounts = services[service]["volumes"]
+                    key_mounts = [index for index, mount in enumerate(mounts) if mount["source"] == "key"]
+                    if len(key_mounts) != 1:
+                        raise SetupError(error)
+                    index = key_mounts[0]
+                    if mounts[index].get("target") != f"{_STATE}/key" or mounts[index].get("read_only") is not True:
+                        raise SetupError(error)
+                    mounts[index] = {
+                        "type": "bind", "source": str(host.installation_key_file),
+                        "target": EXTERNAL_INSTALLATION_KEY, "read_only": True,
+                        "bind": {"create_host_path": False},
+                    }
             del model["networks"]["mcp-clients"]
             mcp = services["mcp"]
             mcp["networks"]["traefik"] = mcp["networks"].pop("mcp-clients")
@@ -540,6 +588,7 @@ class Stack:
 
     def prepare(self) -> None:
         self.host.validate()
+        self._external_key_identity = self._observe_external_key()
         try:
             with _trusted_parent(self.host.directory) as parent:
                 try:
@@ -555,6 +604,7 @@ class Stack:
                 # project before writing anything into the installation.
                 self._check_empty_project()
                 self.check_networks()
+                self._confirm_external_key()
                 self._write_configuration(parent)
         except FileExistsError:
             raise SetupError("The installation directory already exists.") from None
@@ -582,12 +632,20 @@ class Stack:
         tmpfs = "rw,nosuid,nodev,noexec,uid=62070,gid=62070,mode=0700"
         arguments = ["-i", "--user", "62070:62070", "--tmpfs", f"/work:{tmpfs}", "--workdir", "/work",
                      "--mount", _mount(self._volume("mail-link-sockets"), _RELAY, read_only=True)]
+        source = self.host.installation_key_file
+        if source is not None:
+            mount = f"type=bind,source={source},target={EXTERNAL_INSTALLATION_KEY},readonly"
+            arguments.extend(("--mount", mount))
         if temporary:
             arguments.extend(("--tmpfs", f"{_STATE}:{tmpfs}"))
         else:
             for role in self._state_volumes:
                 arguments.extend(("--mount", _mount(self._volume(role), f"{_STATE}/{role}")))
-        return self._helper(tuple(arguments), script, payload=payload, error="The private enrollment container reported a failure.")
+        self._confirm_external_key()
+        result = self._helper(tuple(arguments), script, payload=payload,
+                              error="The private enrollment container reported a failure.")
+        self._confirm_external_key()
+        return result
 
     def start(self) -> None:
         if not self._prepared or self._activation_requested:
@@ -596,6 +654,7 @@ class Stack:
         if self._owned_project().keys() != {"mail-link"}:
             raise SetupError("The Docker project changed before activation.")
         self.check_networks()
+        self._confirm_external_key()
         # Only the reader can create the fresh ingress sockets. Until it starts,
         # both proxies close requests and cannot pass health checks. Start the
         # networked services without dependencies and verify their actual
@@ -615,6 +674,7 @@ class Stack:
         # Never let a second compose up implicitly create a missing gateway.
         self._activation_requested = True
         try:
+            self._confirm_external_key()
             self._installed_compose("up", "--detach", "--no-deps", "--no-recreate", "--wait",
                                     "--wait-timeout", "90", "ponsonby", timeout=110,
                                     error="The installed reader did not become healthy.")

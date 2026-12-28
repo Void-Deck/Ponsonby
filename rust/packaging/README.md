@@ -49,7 +49,7 @@ The older private launcher expects a digest from the private package. A local im
 For a stopped direct Compose installation, the `verify-installation-key`
 owner command checks whether a separately stored copy of the existing key
 can authenticate the installation's grant and sign-in stores. The check
-verifies compatibility only. It leaves startup, storage and backups as they
+verifies compatibility and leaves startup, storage and backups as they
 were. Use a verified owner image that includes the command.
 
 Keep the copy outside the installation and its backups. The file must
@@ -93,6 +93,123 @@ only the supplied file. Remove the temporary overlay from the Compose
 command when restarting with the original configuration. Keep the
 managed key and its backup for recovery. Host and Docker administrators
 can still access keys that a running container can read.
+
+## Adopt an external key for an existing installation
+
+Use the same data volumes, project name and domain names throughout.
+Use an image that includes both storage-switch commands. Stop all project
+services cleanly, including event delivery if installed, and keep them
+stopped until the offline checks pass. Save the previous Compose files,
+image pin and a verified stopped backup. Keep previous backups containing
+a managed key in private recovery storage separate from project backups.
+
+Make a distinct, privately held copy of the exact current key. On a standard
+direct Compose installation you can use the following offline transfer.
+Set `KEY_VOLUME` to the verified name of the original key volume and
+`PIN` to the verified image reference used for the switch. Confirm the
+volume already exists before running the copy. Use a dedicated destination
+outside all project and backup directories. Leave the original volume in place.
+
+```sh
+set -eu
+key_dir=/srv/ponsonby-secrets
+docker volume inspect "$KEY_VOLUME" >/dev/null
+sudo mkdir -m 0700 "$key_dir"
+sudo chown 62070:62070 "$key_dir"
+docker run --rm --pull never --network none --read-only --cap-drop ALL \
+  --security-opt no-new-privileges:true --log-driver none --user 62070:62070 \
+  --mount "type=volume,source=$KEY_VOLUME,target=/source,readonly,volume-nocopy" \
+  --mount "type=bind,source=$key_dir,target=/destination" \
+  --entrypoint /bin/sh "$PIN" -ec '
+    set -C
+    umask 077
+    test "$(wc -c </source/grant.key)" -eq 32
+    test ! -e /destination/grant.key
+    test ! -L /destination/grant.key
+    cat /source/grant.key >/destination/grant.key
+    chmod 0400 /destination/grant.key'
+sudo chown root:root "$key_dir"
+sudo chmod 0711 "$key_dir"
+export PONSONBY_KEY_CHECK_FILE="$key_dir/grant.key"
+```
+
+Stop on any error. The copy command writes directly to the destination
+and leaves a partial destination private if interrupted. Check and verify
+the result before proceeding. Never send either file to an agent.
+
+1. Run the [offline verification](#check-a-separately-stored-installation-key)
+   with `key-check.compose.yaml`. Require
+   `{"status":"installation-key-verified"}` and exit zero.
+2. Add a temporary `key-switch.compose.yaml` overlay. It gives only the
+   offline owner container write access to the existing config volume.
+   If your project uses a different volume alias, use that alias in
+   place of `config`.
+
+   ```yaml
+   services:
+     owner:
+       volumes:
+         - type: volume
+           source: config
+           target: /var/lib/ponsonby/config
+           read_only: false
+           volume:
+             nocopy: true
+   ```
+
+   ```sh
+   docker compose -f compose.yaml -f key-check.compose.yaml -f key-switch.compose.yaml \
+     run --rm --no-deps owner adopt-installation-key
+   ```
+
+   Require `{"status":"installation-key-adopted"}` and exit zero. This
+   changes only which source the enrollment uses. Mailbox permissions,
+   sessions, pending grant changes, drafts and alert registrations stay in
+   place. If the command is interrupted, keep the installation stopped
+   and verify access with the external mount before continuing.
+3. In the active Compose files, replace the `/var/lib/ponsonby/key`
+   volume mount in **both** `ponsonby` and `owner` with the read-only bind
+   at `/run/secrets/ponsonby-installation-key` from step 1. Set its source
+   to the private absolute path and retain `create_host_path: false`.
+   Remove the unused `key` volume declaration from the active Compose
+   files without removing the Docker volume. Keep the normal config
+   mount read-only and stop using the temporary overlays. Run
+   `docker compose run --rm --no-deps owner verify-upgrade` with the
+   saved active configuration. Require exit zero and the usual verified
+   receipt before running `docker compose up -d --wait`. Check both
+   existing mailbox connections and any configured event delivery.
+
+### Recover an external key installation
+
+Back up the stopped project's Compose settings and durable volumes
+without the external key or any retired managed key volume. Keep the
+key and its verified recovery copy separately. Use the manual upgrade
+and recovery procedures for this layout. Guided upgrades accept only
+unchanged wizard projects and refuse custom key mounts.
+
+When the key is missing, unreadable, malformed or does not authenticate
+the existing stores, the reader refuses to start. Put the exact original
+bytes back at the configured source. Keep the project offline until
+`owner verify-upgrade` succeeds. Recreate the reader container after
+restoring or replacing the host file. A running file bind can hold the
+original inode after a host-side rename. Keep the source path protected
+against writes and symlinks. Host and Docker administrators can still
+read the mounted file and a privileged host can access process memory.
+
+To roll back an adoption, keep the services stopped and restore the
+original Compose mounts with the original managed key volume. Keep the
+new image temporarily. Use the config overlay without the key-check overlay.
+
+```sh
+docker compose -f compose.yaml -f key-switch.compose.yaml \
+  run --rm --no-deps owner use-managed-installation-key
+```
+
+Require `{"status":"installation-key-managed"}` and exit zero. The command
+authenticates the retained key before changing the source. Drop the
+overlay and run the ordinary offline owner checks before restarting.
+A fresh installation with an external key has no managed key to roll
+back to. Use the separate recovery copy for it.
 
 ## Enable more mailboxes on an rc.1 installation
 

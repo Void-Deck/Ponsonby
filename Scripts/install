@@ -27,6 +27,8 @@ def options():
     parser.add_argument("--image", required=True, help="full local image ID or immutable public server package digest")
     parser.add_argument("--entrypoint", default="websecure", help="Traefik HTTPS entry point")
     parser.add_argument("--resolver", default="", help="optional Traefik certificate resolver")
+    parser.add_argument("--installation-key-file", type=Path,
+                        help="absolute host path to an existing 32-byte installation key to mount read-only")
     parser.add_argument("--ssh", help="SSH destination for the browser port forward")
     settings = vars(parser.parse_args())
     ssh = settings.pop("ssh") or ""

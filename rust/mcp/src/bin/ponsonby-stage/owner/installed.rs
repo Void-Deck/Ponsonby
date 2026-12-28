@@ -9,7 +9,10 @@ use std::{
 };
 
 use ponsonby_mcp::{
-    grant_snapshot::{InboxSnapshot, verify_installation_key},
+    grant_snapshot::{
+        InboxSnapshot, InstallationKeyStorage, set_installation_key_storage,
+        verify_installation_key,
+    },
     http::{
         InstalledRoute, enable_multi_mailbox, initialize_account_calendar_storage,
         inspect_installed,
@@ -92,6 +95,21 @@ pub(crate) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), &'stat
         .collect::<Option<Vec<_>>>()
         .ok_or(REFUSED)?;
     let uid = owner_uid().map_err(|_| REFUSED)?;
+    let storage_switch = match words.as_slice() {
+        ["adopt-installation-key"] => Some((
+            InstallationKeyStorage::External,
+            br#"{"status":"installation-key-adopted"}"#.as_slice(),
+        )),
+        ["use-managed-installation-key"] => Some((
+            InstallationKeyStorage::Managed,
+            br#"{"status":"installation-key-managed"}"#.as_slice(),
+        )),
+        _ => None,
+    };
+    if let Some((storage, receipt)) = storage_switch {
+        set_installation_key_storage(&root, uid, storage).map_err(|_| REFUSED)?;
+        return write_reply(receipt.to_vec()).map_err(|_| REFUSED);
+    }
     if words == ["enable-multi-mailbox"] {
         enable_multi_mailbox(&root, uid).ok_or(REFUSED)?;
         return write_reply(br#"{"status":"multi-mailbox-enabled"}"#.to_vec()).map_err(|_| REFUSED);

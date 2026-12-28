@@ -37,7 +37,7 @@ impl From<rusqlite::Error> for Unavailable {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Identity {
     device: u64,
     inode: u64,
@@ -89,7 +89,12 @@ fn read_private_config(
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     let check = |info: Metadata| {
-        if info.len() != initial.len() || private_config(&info, uid)? != expected {
+        let unchanged = info.len() == initial.len()
+            && info.mtime() == initial.mtime()
+            && info.mtime_nsec() == initial.mtime_nsec()
+            && info.ctime() == initial.ctime()
+            && info.ctime_nsec() == initial.ctime_nsec();
+        if !unchanged || private_config(&info, uid)? != expected {
             return Err(Unavailable);
         }
         Ok(())
@@ -103,6 +108,23 @@ fn read_private_config(
     check(file.metadata()?)?;
     check(fs::symlink_metadata(path)?)?;
     Ok(Some((expected, bytes)))
+}
+
+pub(crate) fn read_external_config(
+    path: &Path,
+    uid: u32,
+    limit: usize,
+) -> Result<(Identity, Vec<u8>), Unavailable> {
+    let check_path = || {
+        if !path.is_absolute() || path.canonicalize()?.as_os_str() != path.as_os_str() {
+            return Err(Unavailable);
+        }
+        Ok(())
+    };
+    check_path()?;
+    let file = read_private_config(path, uid, limit)?.ok_or(Unavailable)?;
+    check_path()?;
+    Ok(file)
 }
 
 #[derive(PartialEq, Eq)]
@@ -185,24 +207,18 @@ impl PrivateDirectory {
     }
 
     /// A second mount of the managed file is not a separate recovery copy.
-    pub(crate) fn read_external_copy(
+    pub(crate) fn require_distinct_file(
         &self,
         name: &str,
-        path: &Path,
-        limit: usize,
-    ) -> Result<Vec<u8>, Unavailable> {
+        candidate: &Identity,
+    ) -> Result<(), Unavailable> {
         self.verify()?;
-        if path.canonicalize()?.as_os_str() != path.as_os_str() {
-            return Err(Unavailable);
-        }
-        let (candidate, bytes) = read_private_config(path, self.uid, limit)?.ok_or(Unavailable)?;
         match fs::symlink_metadata(self.canonical.join(name)) {
-            Ok(managed) if Identity::from(&managed) != candidate => (),
+            Ok(managed) if Identity::from(&managed) != *candidate => (),
             Err(error) if error.kind() == ErrorKind::NotFound => (),
             _ => return Err(Unavailable),
         }
-        self.verify()?;
-        Ok(bytes)
+        self.verify()
     }
 
     pub(crate) fn read_record<const N: usize>(&self, name: &str) -> Result<[u8; N], Unavailable> {

@@ -3,7 +3,15 @@
 //! Check a stopped installation at its original mount points.
 //! Configuration can attest the layout, but must never select files to open.
 
-use std::{ffi::OsStr, path::Path, str};
+mod key;
+
+use key::KeySource;
+pub use key::{
+    EXTERNAL_INSTALLATION_KEY_FILE, ExternalInstallationKey, InstallationKeyStorage,
+    set_installation_key_storage,
+};
+
+use std::{ffi::OsStr, fs, io::ErrorKind, path::Path, str};
 
 use ring::digest::{Digest, SHA256, digest};
 use rustls::pki_types::{SubjectPublicKeyInfoDer, pem::PemObject};
@@ -14,7 +22,7 @@ use crate::{
     authorization::{Issuer, SigningKey},
     grant_snapshot::{EnrolledStores, GrantUnavailable},
     mailcow_https::Origin,
-    private_storage::PrivateDirectory,
+    private_storage::{Identity, PrivateDirectory},
 };
 
 #[derive(Deserialize)]
@@ -101,6 +109,13 @@ impl SignIn {
 }
 
 impl Profile {
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let mut input = serde_json::Deserializer::from_slice(bytes);
+        let profile = crate::named_fields(&mut input).ok()?;
+        input.end().ok()?;
+        Some(profile)
+    }
+
     fn identity(self, root: &Path, files: &Files) -> Option<InstallationIdentity> {
         let auth = self.oauth;
         auth.check_origins()?;
@@ -108,7 +123,6 @@ impl Profile {
         for (actual, expected) in [
             (self.state_dir, "grants"),
             (self.anchor_dir, "anchor"),
-            (self.key_file, "key/grant.key"),
             (auth.state_dir, "sessions"),
             (auth.public_key_file, "reader/issuer.pem"),
             (auth.private_key_file, "reader/issuer-private.pem"),
@@ -182,32 +196,11 @@ impl Profile {
 pub(crate) struct Files {
     config: Vec<u8>,
     pub(crate) grant_key: [u8; 32],
+    external_identity: Option<Identity>,
     pub(crate) public_key: Vec<u8>,
     pub(crate) private_key: Vec<u8>,
     client_secrets: [Vec<u8>; 2],
     imap_password: Option<Vec<u8>>,
-}
-
-#[derive(Clone, Copy)]
-enum KeySource<'a> {
-    Managed(&'a PrivateDirectory),
-    Supplied {
-        file: &'a Path,
-        managed: &'a PrivateDirectory,
-    },
-}
-
-impl KeySource<'_> {
-    fn read(self) -> Option<[u8; 32]> {
-        const KEY_BYTES: usize = 32;
-        let bytes = match self {
-            Self::Managed(directory) => directory.read_bounded("grant.key", KEY_BYTES).ok()??,
-            Self::Supplied { file, managed } => managed
-                .read_external_copy("grant.key", file, KEY_BYTES)
-                .ok()?,
-        };
-        bytes.try_into().ok()
-    }
 }
 
 fn secret(bytes: &[u8]) -> Option<&str> {
@@ -222,15 +215,21 @@ fn secret(bytes: &[u8]) -> Option<&str> {
 // Hold physical directory identities and byte fingerprints across requests.
 // Rechecking static files must not reopen the ledger under a session lock.
 pub(crate) struct Current {
-    directories: [PrivateDirectory; 3],
+    directories: [PrivateDirectory; 2],
+    key: KeySource<'static>,
+    external_identity: Option<Identity>,
     fingerprints: ([Digest; 6], Option<Digest>),
 }
 
 impl Current {
     pub(crate) fn pin(root: &Path, uid: u32, files: &Files) -> Option<Self> {
         let open = |name| PrivateDirectory::open(&root.join(name), uid).ok();
+        let mode = configured_key(root, &files.config)?;
+        let key = open_key(root, uid, KeySelection::Configured, mode).ok()?;
         let current = Self {
-            directories: [open("config")?, open("reader")?, open("key")?],
+            directories: [open("config")?, open("reader")?],
+            key,
+            external_identity: files.external_identity,
             fingerprints: files.fingerprints(),
         };
         current.verify()?;
@@ -238,8 +237,11 @@ impl Current {
     }
 
     pub(crate) fn verify(&self) -> Option<()> {
-        let [config, reader, key] = &self.directories;
-        let files = Files::read(config, reader, KeySource::Managed(key))?;
+        let [config, reader] = &self.directories;
+        let files = Files::read(config, reader, &self.key)?;
+        if files.external_identity != self.external_identity {
+            return None;
+        }
         let (static_files, imap_password) = files.fingerprints();
         let (expected_files, expected_password) = &self.fingerprints;
         let static_match = expected_files
@@ -283,26 +285,20 @@ impl Files {
     fn read(
         config: &PrivateDirectory,
         reader: &PrivateDirectory,
-        key: KeySource<'_>,
+        key: &KeySource<'_>,
     ) -> Option<Self> {
         const LIMIT: usize = 128 * 1024;
-        for pending in [
-            ".ponsonby-setup-intent.json",
-            ".ponsonby-setup-pending.json",
-            ".ponsonby-setup-generic-pending.json",
-        ] {
-            if config.read_bounded(pending, LIMIT).ok()?.is_some() {
-                return None;
-            }
-        }
+        let config = read_config(config)?;
+        let (grant_key, external_identity) = key.read().ok()?;
         let read = |name| reader.read_bounded(name, LIMIT).ok().flatten();
         let client_secrets = [read("client-secret")?, read("mailcow-client-secret")?];
         for bytes in &client_secrets {
             secret(bytes)?;
         }
         Some(Self {
-            config: config.read_bounded("config.json", LIMIT).ok()??,
-            grant_key: key.read()?,
+            config,
+            grant_key,
+            external_identity,
             public_key: read("issuer.pem")?,
             private_key: read("issuer-private.pem")?,
             client_secrets,
@@ -311,10 +307,68 @@ impl Files {
     }
 
     fn identity(&self, root: &Path) -> Option<InstallationIdentity> {
-        let mut input = serde_json::Deserializer::from_slice(&self.config);
-        let profile: Profile = crate::named_fields(&mut input).ok()?;
-        input.end().ok()?;
+        let profile = Profile::parse(&self.config)?;
+        InstallationKeyStorage::from_profile(root, &profile.key_file)?;
         profile.identity(root, self)
+    }
+}
+
+fn read_config(directory: &PrivateDirectory) -> Option<Vec<u8>> {
+    const LIMIT: usize = 128 * 1024;
+    for pending in [
+        ".ponsonby-setup-intent.json",
+        ".ponsonby-setup-pending.json",
+        ".ponsonby-setup-generic-pending.json",
+    ] {
+        if directory.read_bounded(pending, LIMIT).ok()?.is_some() {
+            return None;
+        }
+    }
+    directory.read_bounded("config.json", LIMIT).ok()?
+}
+
+fn configured_key(root: &Path, config: &[u8]) -> Option<InstallationKeyStorage> {
+    InstallationKeyStorage::from_profile(root, &Profile::parse(config)?.key_file)
+}
+
+#[derive(Clone, Copy)]
+enum KeySelection<'a> {
+    Configured,
+    Managed,
+    External(&'a Path),
+}
+
+fn open_key<'a>(
+    root: &Path,
+    uid: u32,
+    selection: KeySelection<'a>,
+    configured: InstallationKeyStorage,
+) -> Result<KeySource<'a>, GrantUnavailable> {
+    let key_dir = root.join("key");
+    let managed = || Ok(KeySource::Managed(PrivateDirectory::open(&key_dir, uid)?));
+    let external = |file: &'a Path| {
+        if !file.is_absolute() || file.starts_with(root) {
+            return Err(GrantUnavailable);
+        }
+        let managed = match fs::symlink_metadata(&key_dir) {
+            Ok(_) => Some(PrivateDirectory::open(&key_dir, uid)?),
+            Err(error)
+                if error.kind() == ErrorKind::NotFound
+                    && configured == InstallationKeyStorage::External =>
+            {
+                None
+            }
+            Err(_) => return Err(GrantUnavailable),
+        };
+        Ok(KeySource::External { file, managed, uid })
+    };
+    match selection {
+        KeySelection::Configured => match configured {
+            InstallationKeyStorage::Managed => managed(),
+            InstallationKeyStorage::External => external(Path::new(EXTERNAL_INSTALLATION_KEY_FILE)),
+        },
+        KeySelection::Managed => managed(),
+        KeySelection::External(file) => external(file),
     }
 }
 
@@ -330,24 +384,17 @@ pub fn verify_installation_key(
     uid: u32,
     key_file: &Path,
 ) -> Result<(), GrantUnavailable> {
-    if !key_file.is_absolute() || key_file.starts_with(root) {
-        return Err(GrantUnavailable);
-    }
-    load_with_key(root, uid, Some(key_file)).map(|_| ())
+    load_with_key(root, uid, KeySelection::External(key_file)).map(|_| ())
 }
 
 pub(crate) fn load(
     root: &Path,
     uid: u32,
 ) -> Result<(InstallationIdentity, Files), GrantUnavailable> {
-    load_with_key(root, uid, None)
+    load_with_key(root, uid, KeySelection::Configured)
 }
 
-fn load_with_key(
-    root: &Path,
-    uid: u32,
-    supplied_key: Option<&Path>,
-) -> Result<(InstallationIdentity, Files), GrantUnavailable> {
+fn validate_root(root: &Path, uid: u32) -> Result<(), GrantUnavailable> {
     if uid == 0
         || !root.is_absolute()
         || root
@@ -358,23 +405,37 @@ fn load_with_key(
     {
         return Err(GrantUnavailable);
     }
-    let directories = ["config", "reader", "key", "grants", "anchor", "sessions"]
+    Ok(())
+}
+
+fn load_with_key(
+    root: &Path,
+    uid: u32,
+    selection: KeySelection<'_>,
+) -> Result<(InstallationIdentity, Files), GrantUnavailable> {
+    validate_root(root, uid)?;
+    let directories = ["config", "reader", "grants", "anchor", "sessions"]
         .map(|name| PrivateDirectory::open(&root.join(name), uid))
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
+    let [config, reader, _, _, _] = directories.as_slice() else {
+        return Err(GrantUnavailable);
+    };
+    let initial = read_config(config).ok_or(GrantUnavailable)?;
+    let configured = configured_key(root, &initial).ok_or(GrantUnavailable)?;
+    let key = open_key(root, uid, selection, configured)?;
     for (index, directory) in directories.iter().enumerate() {
         for other in &directories[..index] {
             directory.require_separate(other)?;
         }
+        if let Some(managed) = key.managed_directory() {
+            directory.require_separate(managed)?;
+        }
     }
-    let [config, reader, key, _, _, _] = directories.as_slice() else {
+    let files = Files::read(config, reader, &key).ok_or(GrantUnavailable)?;
+    if files.config != initial {
         return Err(GrantUnavailable);
-    };
-    let key = match supplied_key {
-        Some(file) => KeySource::Supplied { file, managed: key },
-        None => KeySource::Managed(key),
-    };
-    let files = Files::read(config, reader, key).ok_or(GrantUnavailable)?;
+    }
     let enrollment = files.identity(root).ok_or(GrantUnavailable)?;
     let bindings = enrollment.bindings().ok_or(GrantUnavailable)?;
     let mail_key = bindings
@@ -392,7 +453,7 @@ fn load_with_key(
         mail_key: &mail_key,
     }
     .verify()?;
-    if files != Files::read(config, reader, key).ok_or(GrantUnavailable)? {
+    if files != Files::read(config, reader, &key).ok_or(GrantUnavailable)? {
         return Err(GrantUnavailable);
     }
     for directory in directories {

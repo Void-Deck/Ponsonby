@@ -7,7 +7,8 @@ use std::{
 
 use ponsonby_mcp::{
     grant_snapshot::{
-        EnrolledStores, GrantMutationError, GrantPreview, GrantSetting, GrantStore, InboxSnapshot,
+        EXTERNAL_INSTALLATION_KEY_FILE, EnrolledStores, ExternalInstallationKey,
+        GrantMutationError, GrantPreview, GrantSetting, GrantStore, InboxSnapshot,
         InstallationIdentity, StoreBindings,
     },
     inbox_grants::{InboxGrants, ListField, SearchField},
@@ -34,15 +35,41 @@ struct WriterSettings {
     uid: u32,
     grant_dir: PathBuf,
     anchor_dir: PathBuf,
-    grant_key: [u8; 32],
+    grant_key: Option<[u8; 32]>,
+    grant_key_file: Option<PathBuf>,
     session_dir: PathBuf,
     #[serde(deserialize_with = "ponsonby_mcp::named_fields")]
     enrollment: InstallationIdentity,
 }
 
+enum EnrollmentKey {
+    Managed([u8; 32]),
+    External(ExternalInstallationKey),
+}
+
+impl EnrollmentKey {
+    fn bytes(&self) -> &[u8; 32] {
+        match self {
+            Self::Managed(key) => key,
+            Self::External(key) => key.bytes(),
+        }
+    }
+
+    fn verify(&self, uid: u32) -> Result<(), GrantMutationError> {
+        match self {
+            Self::Managed(_) => Ok(()),
+            Self::External(key) => match ExternalInstallationKey::read(uid) {
+                Ok(current) if current == *key => Ok(()),
+                _ => Err(GrantMutationError::Stale),
+            },
+        }
+    }
+}
+
 struct EnrolledOwner<'a> {
     settings: WriterSettings,
     source: &'a Path,
+    key: EnrollmentKey,
     original: &'a [u8],
     bindings: StoreBindings,
 }
@@ -52,7 +79,7 @@ impl EnrolledOwner<'_> {
         if settings::read(self.source, self.settings.uid).as_deref() != Some(self.original) {
             return Err(GrantMutationError::Stale);
         }
-        Ok(())
+        self.key.verify(self.settings.uid)
     }
 
     fn approve(&self, store: &GrantStore, expands: bool) -> Result<(), GrantMutationError> {
@@ -107,14 +134,25 @@ impl Command {
         if settings.uid != uid {
             return Err(REFUSED_SETTINGS);
         }
+        let key = match (settings.grant_key, settings.grant_key_file.as_deref()) {
+            (Some(key), None) => EnrollmentKey::Managed(key),
+            (None, Some(file)) if file.as_os_str() == EXTERNAL_INSTALLATION_KEY_FILE => {
+                EnrollmentKey::External(
+                    ExternalInstallationKey::read(uid).map_err(|_| REFUSED_SETTINGS)?,
+                )
+            }
+            _ => return Err(REFUSED_SETTINGS),
+        };
         let bindings = settings.enrollment.bindings().ok_or(REFUSED_SETTINGS)?;
         let owner = EnrolledOwner {
             settings,
             source: path,
+            key,
             original: bytes,
             bindings,
         };
         let s = &owner.settings;
+        let key = owner.key.bytes();
         if matches!(self, Self::Initialize | Self::VerifyUpgrade) {
             let initialize = matches!(self, Self::Initialize);
             if s.enrollment.mailbox().contains('*')
@@ -125,14 +163,14 @@ impl Command {
             owner.verify_settings().map_err(|error| error.message())?;
             let mail_key = owner
                 .bindings
-                .mail_key(&s.grant_key)
+                .mail_key(key)
                 .map_err(|error| error.message())?;
             let stores = EnrolledStores {
                 state: &s.grant_dir,
                 anchor: &s.anchor_dir,
                 sessions: &s.session_dir,
                 uid,
-                grant_key: &s.grant_key,
+                grant_key: key,
                 grant_binding: owner.bindings.grant(),
                 session_binding: owner.bindings.session(),
                 mailbox: s.enrollment.mailbox(),
@@ -155,7 +193,7 @@ impl Command {
                 &s.grant_dir,
                 &s.anchor_dir,
                 uid,
-                &s.grant_key,
+                key,
                 owner.bindings.grant(),
                 grant_json,
             )
@@ -166,7 +204,7 @@ impl Command {
             &s.grant_dir,
             &s.anchor_dir,
             uid,
-            &s.grant_key,
+            key,
             owner.bindings.grant(),
         )
         .map_err(|_| UNAVAILABLE_GRANT)?;
@@ -252,7 +290,7 @@ impl Command {
                 let sessions = owner.sessions(&store).map_err(|_| UNAVAILABLE_SIGN_IN)?;
                 let mail_key = owner
                     .bindings
-                    .mail_key(&s.grant_key)
+                    .mail_key(key)
                     .map_err(|_| UNAVAILABLE_SIGN_IN)?;
                 store
                     .with_current(|_| {

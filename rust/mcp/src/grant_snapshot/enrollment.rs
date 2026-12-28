@@ -4,7 +4,10 @@
 //! identities from the same registration, in the original field order.
 
 pub(crate) mod installed;
-pub use installed::{verify_installation_key, verify_installed};
+pub use installed::{
+    EXTERNAL_INSTALLATION_KEY_FILE, ExternalInstallationKey, InstallationKeyStorage,
+    set_installation_key_storage, verify_installation_key, verify_installed,
+};
 
 use ring::{
     aead::AES_256_GCM,

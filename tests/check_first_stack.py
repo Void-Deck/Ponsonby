@@ -1,6 +1,7 @@
 """Exercise the fresh-only installer contract with an optional local Linux AMD64 image."""
 
 from argparse import ArgumentParser
+from base64 import b64encode
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import FrozenInstanceError, replace
 from http.client import HTTPConnection
@@ -24,11 +25,16 @@ from uuid import uuid4
 SOURCE = Path(__file__).resolve().parent
 sys.path.insert(0, str(SOURCE))
 sys.path.insert(0, str(SOURCE.parent / "deploy"))
+sys.path.insert(0, str(SOURCE / "installed_upgrade"))
 
+from check_enrollment import tls_context
 from check_setup_browser import Page, REGISTRATION_FIELDS
 from first_install.enrollment import CheckFailed, CheckStage, MailcowRegistration, Registration
 from first_install.stack import Host, SetupError, Stack
 from first_install.wizard import open_wizard
+from mailbox_consent import ConsentReader
+from mailbox_peers import ALICE, BOB, MailboxPeers
+from protocol import TOOLS, UPSTREAM_ID, UPSTREAM_SECRET
 
 
 PREVIOUS_RELEASE_IMAGE = (
@@ -53,6 +59,8 @@ VOLUMES = {
     "mail-link-sockets": "62073:62070:2750",
 }
 TASK_VOLUMES = {"task-state": "62070:62070:700", "task-anchor": "62070:62070:700"}
+DATA_PATH = "/var/lib/ponsonby"
+INSTALLATION_KEY_PATH = "/run/secrets/ponsonby-installation-key"
 EVENT_VOLUME = "event-socket"
 EVENT_PATH = "/run/ponsonby-events"
 EVENT_CONTROL = "/run/ponsonby-control"
@@ -146,6 +154,18 @@ class HostTests(unittest.TestCase):
             capture_output=True, timeout=15, check=True,
         )
         self.assertIn(b"--event-network", help_result.stdout)
+
+    def test_installation_key_file_is_optional_and_requires_an_absolute_path(self):
+        self.assertIsNone(self.host.installation_key_file)
+        with self.assertRaises(SetupError):
+            replace(self.host, installation_key_file=Path("private/installation.key")).validate()
+
+        help_result = subprocess.run(
+            (sys.executable, "-I", "-B", str(SOURCE.parent / "Scripts" / "install"), "--help"),
+            capture_output=True, timeout=15, check=True,
+        )
+        self.assertTrue(b"--installation-key-file" in help_result.stdout,
+                        "source installer does not advertise the external key option")
 
 
 def docker(*arguments, directory=None, environment=None, timeout=180):
@@ -690,6 +710,305 @@ fi
         self.assertEqual({name: item["Id"] for name, item in after_stop.items()},
                          {name: item["Id"] for name, item in running.items()})
         self.assert_direct_event_overlay(after_stop)
+
+    def fixture_ownership_command(self, *command):
+        prefix = ("sudo", "-n") if os.geteuid() != 0 else ()
+        completed = subprocess.run((*prefix, *command), capture_output=True, timeout=15, check=False)
+        self.assertEqual(completed.returncode, 0, "could not set disposable Docker fixture permissions")
+
+    def write_external_key(self, path, material, mode=0o400):
+        path.unlink(missing_ok=True)
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+            stream.write(material)
+        path.chmod(mode)
+        self.fixture_ownership_command("chown", "62070:62070", "--", path)
+
+    @staticmethod
+    def external_key_mount(path):
+        return {"type": "bind", "source": str(path), "target": INSTALLATION_KEY_PATH,
+                "read_only": True, "bind": {"create_host_path": False}}
+
+    def stopped_volume_projection(self, roles, *command):
+        mounts = []
+        for role in roles:
+            mounts.extend(("--mount", f"type=volume,src={self.volume_names[role]},"
+                                      f"dst=/state/{role},readonly,volume-nocopy"))
+        return docker("run", "--rm", "--pull=never", "--network", "none", "--read-only",
+                      "--cap-drop=ALL", "--security-opt=no-new-privileges", "--log-driver=none",
+                      "--user", "62070:62070", "--label", f"{PROJECT_LABEL}={self.host.project}",
+                      *mounts, "--entrypoint", command[0], self.host.image, *command[1:])
+
+    def installation_key_path(self):
+        contents = self.stopped_volume_projection(("config",), "/bin/cat", "/state/config/config.json")
+        return json.loads(contents)["keyFile"]
+
+    def stopped_state_archive(self, roles):
+        return self.stopped_volume_projection(roles, "/bin/tar", "--sort=name", "--format=gnu",
+                                              "-C", "/state", "-cf", "-", *roles)
+
+    def assert_private_key_bytes(self, material, *outputs):
+        for encoding in (material, material.hex().encode("ascii"), b64encode(material)):
+            self.assertTrue(all(encoding not in output for output in outputs),
+                            "installation key material appeared outside the mounted file")
+
+    def compose_with_key_settings(self, files, *arguments):
+        options = [option for path in files for option in ("--file", path)]
+        return subprocess.run(("docker", "compose", *options, *arguments), cwd=self.host.directory,
+                              capture_output=True, timeout=90, check=False)
+
+    def write_key_settings(self, filename, configuration):
+        path = self.host.directory / filename
+        path.write_text(json.dumps(configuration), encoding="ascii")
+        return str(path)
+
+    def assert_external_key_on_reader(self, path):
+        connection = self.running_services()["ponsonby"]
+        mounts = [mount for mount in connection["Mounts"]
+                  if mount["Destination"] == INSTALLATION_KEY_PATH]
+        self.assertEqual(len(mounts), 1, "reader needs one external key mount")
+        mount, = mounts
+        self.assertEqual((mount["Type"], Path(mount["Source"]), mount["RW"]), ("bind", path, False))
+        self.assertFalse(any(item["Destination"] == f"{DATA_PATH}/key" for item in connection["Mounts"]))
+
+    def test_fresh_external_key_is_mounted_read_only_and_kept_out_of_managed_state(self):
+        path = self.host.directory.parent / "external-installation.key"
+        material = secrets.token_bytes(32)
+        self.host = replace(self.host, installation_key_file=path)
+        with self.assertRaises(SetupError):
+            Stack(self.host).prepare()
+        self.assertFalse(self.host.directory.exists(), "a missing external key created a project directory")
+        self.assertEqual(self.project_containers(), [])
+        self.assertFalse(set(self.volume_names.values()) & self.docker_volume_names())
+
+        self.write_external_key(path, material, mode=0o600)
+        stack = Stack(self.host)
+        stack.prepare()
+        compose = json.loads(self.compose("--profile", "*", "config", "--format", "json"))
+        self.assertNotIn("key", compose["volumes"])
+        for name, service in compose["services"].items():
+            with self.subTest(service=name):
+                mounts = [mount for mount in service.get("volumes", []) if mount["type"] == "bind"]
+                expected = [(str(path), INSTALLATION_KEY_PATH, True)] if name in {"owner", "ponsonby"} else []
+                self.assertEqual([(mount["source"], mount["target"], mount.get("read_only")) for mount in mounts],
+                                 expected)
+
+        script = PRIVATE_CONTAINER + f"""
+key={INSTALLATION_KEY_PATH}
+awk -v path="$key" '$5 == path && $6 ~ /(^|,)ro(,|$)/ {{found=1}} END {{exit !found}}' /proc/self/mountinfo
+[ "$(stat -c '%u:%h:%a:%s' "$key")" = "62070:1:600:32" ]
+printf '%s\\n' external-key-mounted
+"""
+        self.assertTrue(stack.run_private(script, b"", temporary=True) == b"external-key-mounted\n",
+                        "isolated enrollment did not verify the read-only external mount")
+        mailcow = MailcowRegistration(client_id=UPSTREAM_ID, client_secret=UPSTREAM_SECRET,
+                                      listing=True, body=True)
+        Registration.generate(self.host, mailcow).install(stack)
+        self.assertEqual(self.installation_key_path(), INSTALLATION_KEY_PATH)
+        stack.start()
+        self.assert_external_key_on_reader(path)
+        self.assertEqual(self.running_services()["ponsonby"]["State"]["Health"]["Status"], "healthy")
+        doctor = self.compose("run", "--rm", "--no-deps", "owner", "doctor-local")
+        self.assertEqual(json.loads(doctor), {"listEnabled": True, "plainTextBody": True})
+        container = self.running_services()["ponsonby"]
+        runtime_config = json.dumps(container["Config"], ensure_ascii=True).encode("ascii")
+        logs = b""
+        if container["HostConfig"]["LogConfig"]["Type"] != "none":
+            logs = docker("container", "logs", container["Id"])
+        self.compose("stop")
+        mail_overlay, reader = self.fictional_mailboxes()
+        self.start_fictional_mail_reader(("compose.yaml",), mail_overlay, reader)
+        sessions, references = self.authorize_fictional_mailboxes(reader)
+        self.assert_fictional_mailboxes(reader, sessions, references)
+        self.compose("stop")
+        self.start_fictional_mail_reader(("compose.yaml",), mail_overlay, reader)
+        self.assert_external_key_on_reader(path)
+        self.assert_fictional_mailboxes(reader, sessions, references)
+        self.compose("stop")
+        roles = tuple(role for role in VOLUMES if role != "key")
+        self.assert_volume_permissions({role: VOLUMES[role] for role in roles})
+        archive = self.stopped_state_archive(("config", "reader", "grants", "anchor", "sessions"))
+        project_files = [file.read_bytes() for file in self.host.directory.rglob("*") if file.is_file()]
+        self.assert_private_key_bytes(material, archive, doctor, runtime_config, logs, *project_files)
+        self.assertEqual((path.stat().st_size, stat.S_IMODE(path.stat().st_mode)), (32, 0o600))
+
+    def fictional_mailboxes(self):
+        root = self.host.directory.parent
+        authority = root / "mail-fixture-ca.pem"
+        context = tls_context(root / "mail-fixture-tls", authority, self.host.mailcow, create_authority=True)
+        authority.chmod(0o644)
+        relay, ingress, sign_in = (root / name for name in ("relay", "ingress", "sign-in"))
+        for directory in (relay, ingress, sign_in):
+            directory.mkdir(mode=0o700)
+        restore_owner = f"{os.getuid()}:{os.getgid()}"
+        # Restore the three bind directories after container cleanup, before the temporary root is removed.
+        self.network_cleanup.callback(self.fixture_ownership_command, "chown", restore_owner, "--",
+                                      relay, ingress, sign_in)
+        host_group = os.getegid()
+        self.fixture_ownership_command("chown", f"62070:{host_group}", "--", ingress, sign_in)
+        self.fixture_ownership_command("chmod", "2750", "--", ingress, sign_in)
+        peers = self.enterContext(MailboxPeers(context).serve(relay))
+        relay_sockets = tuple(relay.iterdir())
+        self.fixture_ownership_command("chown", "62073:62070", "--", *relay_sockets, relay)
+        self.fixture_ownership_command("chmod", "0660", "--", *relay_sockets)
+        self.fixture_ownership_command("chmod", "2750", "--", relay)
+
+        relay_path = "/run/ponsonby-mail-link"
+        mcp_path = "/run/ponsonby-ingress"
+        oauth_path = "/run/ponsonby-sign-in"
+        ca_path = "/etc/ssl/certs/ca-certificates.crt"
+        mounts = [
+            {"type": "bind", "source": str(source), "target": target, "read_only": read_only,
+             "bind": {"create_host_path": False}}
+            for source, target, read_only in ((authority, ca_path, True), (relay, relay_path, True),
+                                              (ingress, mcp_path, False), (sign_in, oauth_path, False))
+        ]
+        overlay = self.write_key_settings("fictional-mail.compose.yaml", {"services": {"ponsonby": {"volumes": mounts}}})
+        config = json.loads(self.stopped_volume_projection(("config",), "/bin/cat", "/state/config/config.json"))
+        client_secret = self.stopped_volume_projection(("reader",), "/bin/cat", "/state/reader/client-secret")
+        reader = ConsentReader(ingress / "mcp.sock", sign_in / "oauth.sock", config["oauth"]["clientId"],
+                               client_secret.decode("ascii").strip(), peers)
+        return overlay, reader
+
+    def start_fictional_mail_reader(self, files, overlay, reader):
+        self.fixture_ownership_command("rm", "-f", "--", reader.mcp, reader.issuer)
+        started = self.compose_with_key_settings((*files, overlay), "up", "-d", "--no-deps", "--force-recreate",
+                                                 "--wait", "--wait-timeout", "20", "ponsonby")
+        self.assertEqual(started.returncode, 0, "reader with fictional peers did not become healthy")
+        for socket in (reader.mcp, reader.issuer):
+            permissions = socket.lstat()
+            self.assertTrue(stat.S_ISSOCK(permissions.st_mode))
+            self.assertEqual((permissions.st_gid, stat.S_IMODE(permissions.st_mode)), (os.getegid(), 0o660))
+
+    def authorize_fictional_mailboxes(self, reader):
+        choices = {"listing": "on", "body": "on"}
+        sessions = tuple(reader.connect_mailbox(mailbox, choices, password=mailbox.password)
+                         for mailbox in (ALICE, BOB))
+        self.assertTrue(sessions[0].access != sessions[1].access, "two mailboxes received one access credential")
+        references = tuple(reader.list_message(session.access, mailbox)
+                           for session, mailbox in zip(sessions, (ALICE, BOB), strict=True))
+        return sessions, references
+
+    def assert_fictional_mailboxes(self, reader, sessions, references):
+        for mailbox, session, reference, other_reference in zip(
+            (ALICE, BOB), sessions, references, reversed(references), strict=True,
+        ):
+            reader.check_tools(session.access, TOOLS)
+            reader.list_message(session.access, mailbox)
+            reader.message_body(session.access, reference, mailbox)
+            reader.denied_body(session.access, other_reference)
+
+    def test_adopts_a_distinct_key_file_rejects_bad_sources_and_reverts_to_managed(self):
+        stack = Stack(self.host)
+        stack.prepare()
+        mailcow = MailcowRegistration(client_id=UPSTREAM_ID, client_secret=UPSTREAM_SECRET,
+                                      listing=True, body=True)
+        Registration.generate(self.host, mailcow).install(stack)
+        managed = "compose.yaml"
+        mail_overlay, reader = self.fictional_mailboxes()
+        self.start_fictional_mail_reader((managed,), mail_overlay, reader)
+        original_doctor = self.compose("run", "--rm", "--no-deps", "owner", "doctor-local")
+        sessions, references = self.authorize_fictional_mailboxes(reader)
+        self.assert_fictional_mailboxes(reader, sessions, references)
+        self.compose("stop")
+        self.assertEqual(self.running_services(), {})
+
+        material = self.stopped_volume_projection(("key",), "/bin/cat", "/state/key/grant.key")
+        self.assertEqual(len(material), 32)
+        path = self.host.directory.parent / "external-installation.key"
+        wrong_key = bytes((material[0] ^ 1,)) + material[1:]
+        config_write = self.write_key_settings("switch-key.compose.yaml", {"services": {"owner": {"volumes": [
+            {"type": "volume", "source": "config", "target": f"{DATA_PATH}/config", "read_only": False,
+             "volume": {"nocopy": True}},
+        ]}}})
+        candidate = self.write_key_settings("key-candidate.compose.yaml", {"services": {"owner": {
+            "volumes": [self.external_key_mount(path)],
+        }}})
+        owner = ("run", "--rm", "--no-deps", "owner")
+        adoption = (managed, config_write, candidate)
+        roles = ("reader", "grants", "anchor", "sessions", "key")
+        original = self.stopped_state_archive((*roles, "config"))
+        protected = self.stopped_state_archive(roles)
+
+        self.write_external_key(path, wrong_key)
+        refused = self.compose_with_key_settings(adoption, *owner, "adopt-installation-key")
+        self.assertNotEqual(refused.returncode, 0, "adoption accepted a key for a different installation")
+        self.assert_private_key_bytes(wrong_key, refused.stdout, refused.stderr)
+        self.assertTrue(original == self.stopped_state_archive((*roles, "config")),
+                        "rejected adoption changed the stopped installation")
+
+        self.write_external_key(path, material)
+        adopted = self.compose_with_key_settings(adoption, *owner, "adopt-installation-key")
+        self.assertEqual(adopted.returncode, 0, "adoption refused a distinct copy of the correct key")
+        self.assert_private_key_bytes(material, adopted.stdout, adopted.stderr)
+        self.assertTrue(adopted.stdout == b'{"status":"installation-key-adopted"}\n',
+                        "adoption returned an unexpected receipt")
+        self.assertEqual(self.installation_key_path(), INSTALLATION_KEY_PATH)
+        self.assertTrue(protected == self.stopped_state_archive(roles),
+                        "adoption changed durable state outside the configuration volume")
+
+        external = json.loads(self.compose("--profile", "*", "config", "--format", "json"))
+        for name in ("owner", "ponsonby"):
+            service = external["services"][name]
+            service["volumes"] = [mount for mount in service["volumes"] if mount["target"] != f"{DATA_PATH}/key"]
+            service["volumes"].append(self.external_key_mount(path))
+        del external["volumes"]["key"]
+        external_file = self.write_key_settings("external-key.compose.yaml", external)
+
+        # The managed key stays mounted here to distinguish refusal from an accidental fallback.
+        adopted_state = self.stopped_state_archive((*roles, "config"))
+        for case, contents, mode in (
+            ("missing", None, 0o400), ("unreadable", material, 0o000),
+            ("malformed", material[:-1], 0o400), ("incorrect", wrong_key, 0o400),
+        ):
+            with self.subTest(source=case):
+                path.unlink(missing_ok=True)
+                if contents is not None:
+                    self.write_external_key(path, contents, mode)
+                refused = self.compose_with_key_settings((managed, candidate), *owner, "verify-upgrade")
+                self.assertNotEqual(refused.returncode, 0, "owner accepted an unavailable or incorrect source")
+                self.assert_private_key_bytes(material, refused.stdout, refused.stderr)
+                if contents is not None:
+                    self.assert_private_key_bytes(contents, refused.stdout, refused.stderr)
+                refused = self.compose_with_key_settings((external_file,), "up", "-d", "--no-deps",
+                                                         "--force-recreate", "--wait", "--wait-timeout", "10",
+                                                         "ponsonby")
+                self.assertNotEqual(refused.returncode, 0, "reader started with an unavailable or incorrect source")
+                running = self.running_services().get("ponsonby")
+                if running is not None:
+                    self.assertNotEqual(running["State"]["Health"]["Status"], "healthy")
+                self.assert_private_key_bytes(material, refused.stdout, refused.stderr)
+                self.assertTrue(adopted_state == self.stopped_state_archive((*roles, "config")),
+                                "refusal changed durable state or generated a replacement key")
+                if case == "missing":
+                    self.assertFalse(path.exists(), "a missing secret path was recreated")
+
+        self.write_external_key(path, material)
+        verified = self.compose_with_key_settings((external_file,), *owner, "verify-upgrade")
+        self.assertEqual(verified.returncode, 0, "owner did not recover when the correct key was restored")
+        self.assert_private_key_bytes(material, verified.stdout, verified.stderr)
+        self.start_fictional_mail_reader((external_file,), mail_overlay, reader)
+        self.assert_external_key_on_reader(path)
+        self.assert_fictional_mailboxes(reader, sessions, references)
+        sessions = tuple(reader.refresh(session) for session in sessions)
+        self.assert_fictional_mailboxes(reader, sessions, references)
+        doctor = self.compose_with_key_settings((external_file,), *owner, "doctor-local")
+        self.assertEqual(doctor.returncode, 0)
+        self.assert_private_key_bytes(material, doctor.stdout, doctor.stderr)
+        self.assertEqual(json.loads(doctor.stdout), json.loads(original_doctor))
+        self.compose("stop")
+
+        managed_again = self.compose_with_key_settings((managed, config_write), *owner,
+                                                         "use-managed-installation-key")
+        self.assertEqual(managed_again.returncode, 0, "the original managed key could not be restored")
+        self.assert_private_key_bytes(material, managed_again.stdout, managed_again.stderr)
+        self.assertTrue(managed_again.stdout == b'{"status":"installation-key-managed"}\n',
+                        "rollback returned an unexpected receipt")
+        self.assertEqual(self.installation_key_path(), f"{DATA_PATH}/key/grant.key")
+        self.assertTrue(material == self.stopped_volume_projection(("key",), "/bin/cat", "/state/key/grant.key"),
+                        "the managed key changed during adoption or rollback")
+        self.start_fictional_mail_reader((managed,), mail_overlay, reader)
+        self.assertEqual(json.loads(self.compose(*owner, "doctor-local")), json.loads(original_doctor))
+        self.assert_fictional_mailboxes(reader, sessions, references)
 
     def test_offline_key_verification_refuses_a_second_mount_of_the_managed_key(self):
         stack = Stack(self.host)

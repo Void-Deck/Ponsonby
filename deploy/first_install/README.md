@@ -83,6 +83,41 @@ and the `websecure` Traefik entry point. Use `--imaps`, `--https`,
 `--entrypoint` or `--resolver` to match your network. Use `--help` for
 all system options. No mailbox settings go on the command line.
 
+### Supply the installation key
+
+By default, setup generates the installation key and stores it in a
+dedicated Docker volume. To keep the key separately, add
+`--installation-key-file /absolute/path/to/grant.key` to `Scripts/install`.
+Use the same reviewed checkout and image for this option.
+
+Provide exactly 32 random bytes from your trusted host or secret manager.
+Keep an independent private copy for recovery. Put the file outside the
+installation directory and its backup trees. Use a regular file with one
+link, owner UID 62070 and mode `0400` or `0600`. The operator must be able
+to inspect its metadata, and the Docker daemon must be able to mount it.
+Keep the path and its parent directories free of symlinks. For example,
+on a standard Linux Docker host you can create an unused file as follows.
+
+```sh
+key_dir=/srv/ponsonby-secrets
+sudo sh -ec '
+  set -C
+  umask 077
+  mkdir -m 0700 "$1"
+  openssl rand 32 > "$1/grant.key"
+  chmod 0400 "$1/grant.key"
+  chown 62070:62070 "$1/grant.key"
+  chmod 0711 "$1"
+' sh "$key_dir"
+```
+
+The argument carries only a path. Setup and Compose mount the file
+read-only for enrollment, the reader and the offline owner commands.
+The generated project stores the mount location. It has no managed key
+volume. Keep the original bytes available before restarting the reader.
+See [external key recovery](../../rust/packaging/README.md#recover-an-external-key-installation)
+for backup and restart instructions.
+
 ### Add event delivery during setup
 
 Use the same verified image for the reader and event delivery. Pass
@@ -203,8 +238,9 @@ reader has no Docker network. A separate relay forwards the two Mailcow
 connections. Setup verifies the relay’s network before enrollment. It starts
 the public proxies with empty socket volumes to check their network connections
 before starting the reader. Until then, the proxies cannot serve requests.
-Leave Docker networks unchanged during setup. Secret files live in private Docker volumes. Protect those
-volumes, the host, swap and backups as you protect the mailbox.
+Leave Docker networks unchanged during setup. Protect the private
+Docker volumes, any external key file, the host, swap and backups as
+you protect the mailbox.
 
 Ponsonby checks the registration in temporary storage before it contacts
 Mailcow. If initialization fails, check the exact OAuth callback, client
