@@ -9,7 +9,9 @@ mod mutation;
 mod provision;
 mod records;
 pub use enrollment::{
-    InstallationIdentity, StoreBindings, verify_installation_key, verify_installed,
+    EXTERNAL_INSTALLATION_KEY_FILE, ExternalInstallationKey, InstallationIdentity,
+    InstallationKeyStorage, StoreBindings, set_installation_key_storage, verify_installation_key,
+    verify_installed,
 };
 pub use provision::EnrolledStores;
 

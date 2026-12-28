@@ -12,7 +12,7 @@ import tarfile
 from urllib.parse import unquote, urlsplit
 
 from .limits import FIELDS, SEARCH, Limits
-from .stack import Host, SetupError, Stack
+from .stack import EXTERNAL_INSTALLATION_KEY, Host, SetupError, Stack
 
 ROOT = "/var/lib/ponsonby"
 CALLBACK = "https://chatgpt.com/connector_platform_oauth_redirect"
@@ -115,7 +115,15 @@ class Registration:
         private = _openssl("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072")
         public = _openssl("pkey", "-pubout", data=private)
         der = _openssl("pkey", "-pubout", "-outform", "DER", data=private)
-        key = secrets.token_bytes(32)
+        if host.installation_key_file is None:
+            key = secrets.token_bytes(32)
+            key_path = f"{ROOT}/key/grant.key"
+            owner_key = {"grantKey": list(key)}
+            key_payload = {"grant.key": key}
+        else:
+            key_path = EXTERNAL_INSTALLATION_KEY
+            owner_key = {"grantKeyFile": key_path}
+            key_payload = {}
         ids = {name: secrets.token_hex(16) for name in ("ownerId", "connectionId", "mailboxId")}
         oauth = {
             "issuer": f"https://{host.issuer}", "resource": f"https://{host.mcp}/mcp",
@@ -126,7 +134,7 @@ class Registration:
         imap = {"host": "127.0.0.1", "port": 1993, "servername": host.mailcow}
         config = {
             "schema": 2, **ids, "stateDir": f"{ROOT}/grants", "anchorDir": f"{ROOT}/anchor",
-            "keyFile": f"{ROOT}/key/grant.key",
+            "keyFile": key_path,
             "imap": imap,
             "oauth": {
                 **oauth, "mode": "mailcow", "stateDir": f"{ROOT}/sessions",
@@ -140,7 +148,7 @@ class Registration:
         # Only the disposable owner process gets this write-capable profile.
         owner = {
             "uid": 62070, "grantDir": config["stateDir"], "anchorDir": config["anchorDir"],
-            "sessionDir": config["oauth"]["stateDir"], "grantKey": list(key),
+            "sessionDir": config["oauth"]["stateDir"], **owner_key,
             "enrollment": {
                 "schema": 2, **ids, **oauth,
                 "imapHost": imap["host"], "imapPort": imap["port"], "imapServerName": host.mailcow,
@@ -167,7 +175,7 @@ class Registration:
         payload = _archive({
             **options,
             "config.json": json.dumps(config).encode(), "owner.json": json.dumps(owner).encode(),
-            "grant.key": key, "issuer.pem": public, "issuer-private.pem": private,
+            **key_payload, "issuer.pem": public, "issuer-private.pem": private,
             "client-secret": client.secret.encode(), "mailcow-client-secret": mailcow.client_secret.encode(),
             "access.json": json.dumps(selection).encode(),
         })
@@ -208,15 +216,21 @@ _BOOTSTRAP = r"""
 set -C
 umask 077
 cd /var/lib/ponsonby
-for dir in config key reader grants anchor sessions; do
-    test -d "$dir" && test ! -L "$dir" || exit 1
-    for entry in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+empty_directory() {
+    test -d "$1" && test ! -L "$1" || exit 1
+    for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
         if test -e "$entry" || test -L "$entry"; then exit 1; fi
     done
+}
+for dir in config reader grants anchor sessions; do
+    empty_directory "$dir"
 done
 tar -xmf - -C /work
+if test -f /work/grant.key; then
+    empty_directory key
+    cat /work/grant.key > key/grant.key
+fi
 cat /work/config.json > config/config.json
-cat /work/grant.key > key/grant.key
 for file in issuer.pem issuer-private.pem client-secret mailcow-client-secret; do
     cat "/work/$file" > "reader/$file"
 done
