@@ -60,17 +60,20 @@ def _absolute_file(value: str, error: str) -> Path:
     return path
 
 
-def _read_identity(value: str) -> RecoveryIdentity:
-    age, keygen = shutil.which("age"), shutil.which("age-keygen")
+def _read_identity(value: str, *, owner: int | None = None,
+                   tools: tuple[str, str] | None = None) -> RecoveryIdentity:
+    if owner is None:
+        owner = os.geteuid()
+    age, keygen = tools if tools is not None else (shutil.which("age"), shutil.which("age-keygen"))
     if not age or not keygen:
         raise SetupError("Install age and age-keygen to use an encrypted upgrade backup.")
     path = _absolute_file(value, _IDENTITY_ERROR)
     try:
-        with _trusted_parent(path) as parent:
+        with _trusted_parent(path, owner=owner) as parent:
             fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
             with os.fdopen(fd, "rb") as source:
                 info = os.fstat(fd)
-                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner
                         or stat.S_IMODE(info.st_mode) not in (0o400, 0o600) or info.st_nlink != 1):
                     raise SetupError(_IDENTITY_ERROR)
                 key_file = source.read(_IDENTITY_LIMIT + 1)
@@ -240,7 +243,8 @@ def _age_process(command, **options):
                 process.kill()
 
 
-def _decrypt(source, key: RecoveryIdentity, expected_compose: bytes | None = None):
+def _decrypt(source, key: RecoveryIdentity, expected_compose: bytes | None = None, *,
+             check_compose=None, visit=None):
     source_fd = source.fileno()
     command = [key.age, "--decrypt", "--identity", "-", f"/dev/fd/{source_fd}"]
     try:
@@ -251,15 +255,21 @@ def _decrypt(source, key: RecoveryIdentity, expected_compose: bytes | None = Non
                 compose = _read_compose_member(stream)
                 if expected_compose is not None and compose != expected_compose:
                     raise SetupError(_VERIFY_ERROR)
+                if check_compose is not None:
+                    check_compose(compose)
                 volumes = _VolumeReadback(stream)
                 with tarfile.open(fileobj=volumes, mode="r|", tarinfo=_VolumeMember) as archive:
-                    _verify_archive_members(archive, _durable_roles(compose), path_budget=16 * 1024 * 1024)
+                    _verify_archive_members(archive, _durable_roles(compose), path_budget=16 * 1024 * 1024, visit=visit)
                     end = archive.offset
                 volumes.verify_end(end)
                 if process.wait(timeout=pipe.remaining()) != 0:
                     raise SetupError(_VERIFY_ERROR)
                 return volumes.digest.hexdigest()
-    except (SetupError, OSError, EOFError, ValueError, TypeError, KeyError, RecursionError,
+    except SetupError:
+        if visit is not None:
+            raise
+        raise SetupError(_VERIFY_ERROR) from None
+    except (OSError, EOFError, ValueError, TypeError, KeyError, RecursionError,
             subprocess.SubprocessError, tarfile.TarError):
         raise SetupError(_VERIFY_ERROR) from None
 

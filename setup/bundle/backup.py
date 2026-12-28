@@ -11,7 +11,7 @@ import subprocess
 import tarfile
 from tempfile import TemporaryDirectory
 import time
-from typing import BinaryIO
+from typing import BinaryIO, Callable
 
 from first_install.stack import (
     Stack, SetupError, _DIRECTORY_FLAGS, _HELPER_LABEL, _ID, _PLATFORM,
@@ -105,7 +105,8 @@ def _volume_archive(stack: Stack, output: BinaryIO | None = None) -> str:
 
 
 def _verify_archive_members(archive: tarfile.TarFile, roles: tuple[str, ...], *,
-                            path_budget: int | None = None) -> None:
+                            path_budget: int | None = None,
+                            visit: Callable[[tarfile.TarFile, tarfile.TarInfo], None] | None = None) -> None:
     roots, directories, seen = set(), set(), set()
     for member in iter(archive.next, None):
         archive.members.clear()
@@ -127,6 +128,8 @@ def _verify_archive_members(archive: tarfile.TarFile, roles: tuple[str, ...], *,
         if member.isdir():
             directories.add(member.name)
         seen.add(member.name)
+        if visit is not None:
+            visit(archive, member)
     if roots != set(roles):
         raise SetupError(_ARCHIVE_ERROR)
 
@@ -147,7 +150,9 @@ def _verify_archive(stream: BinaryIO, roles: tuple[str, ...]) -> None:
         raise SetupError(_ARCHIVE_ERROR)
 
 
-def _private_file(directory: int, name: str, *, create: bool = False) -> BinaryIO:
+def _private_file(directory: int, name: str, *, create: bool = False, owner: int | None = None) -> BinaryIO:
+    if owner is None:
+        owner = os.geteuid()
     flags = os.O_NOFOLLOW | os.O_NONBLOCK
     flags |= os.O_WRONLY | os.O_CREAT | os.O_EXCL if create else os.O_RDONLY
     fd = os.open(name, flags, 0o600, dir_fd=directory)
@@ -155,7 +160,7 @@ def _private_file(directory: int, name: str, *, create: bool = False) -> BinaryI
         if create:
             os.fchmod(fd, 0o600)
         info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner
                 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
             raise SetupError(_BACKUP_ERROR)
         return os.fdopen(fd, "wb" if create else "rb")

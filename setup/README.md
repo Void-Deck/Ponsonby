@@ -218,8 +218,8 @@ the original installation. Keep the archive file private with mode `0600`.
 
 Use an archive from your trusted backup storage. `verified` and exit zero
 confirm decryption and the expected archive structure. Review the safeguards
-below before using the contents for offline recovery. Setup does not apply the
-archive to an installation.
+below before using the contents for offline recovery. To use the archive on the original server, follow
+[Restore a verified encrypted backup](#restore-a-verified-encrypted-backup).
 
 ### During the upgrade
 
@@ -261,6 +261,101 @@ still name the allowed folders. Earlier backups and files left by a
 previous interrupted setup can contain older records. Keep the volumes
 and backups private.
 
+### Restore a verified encrypted backup
+
+Use a trusted archive from the original wizard installation. Use its
+independently recorded checksum or obtain it directly from trusted backup
+storage. Anyone with the public age recipient can encrypt an archive for
+that identity. Decryption alone does not establish who made the backup.
+
+Use the original Linux AMD64 server with rootful Docker and the original
+local named volumes. Docker user namespace remapping is unsupported.
+Keep both the current and archived images locally available. Use system
+installations of Python 3.11 or newer at `/usr/bin/python3`, Docker,
+OpenSSL, age and age-keygen. Install both age tools as root in
+`/usr/bin`, `/bin` or `/usr/local/bin`. Keep the programs and their parent
+directories owned by root and protected against writes by other users.
+If restore stops at `tools`, check the installed files and every directory
+in their resolved paths. Run the verified installer with `sudo` from the
+account that owns the installation, backup and recovery identity.
+
+Isolate public access and stop notifications first. From the original
+installation directory, run `docker compose down` without `--volumes`.
+Confirm no containers reference the project's volumes. Keep administrator
+access exclusive throughout recovery. Prevent any service or automation
+from recreating containers or touching the volumes until recovery and
+access review are complete.
+
+Before restoring, save a separate protected recovery copy of the **current**
+stopped state. Review approvals, revocations, credential changes, active
+sessions and pending deliveries since the backup. Decide what must be revoked
+or reconciled before anyone can reconnect. If you cannot determine what
+changed, keep the installation isolated and stop. The restore can reinstate
+old permissions, sessions or delivery state.
+
+```sh
+sudo ./ponsonby-setup restore plan --directory "$INSTALL" \
+  --backup-file "$BACKUP" --recovery-identity "$RECOVERY_IDENTITY"
+```
+
+The command reads the complete archive and original volumes. It prints one
+JSON object with `status` set to `ready` if it can proceed. Compare
+`backupDigest` with the trusted checksum, and review `directory`, `project`,
+`currentImage`, `image`, the per-volume changed-file counts in `changes`,
+and `warnings`. Use the plan's `approval` only after the operator approves
+this exact rollback. Keep the archive, recovery identity and plan private.
+
+```sh
+sudo ./ponsonby-setup restore apply --directory "$INSTALL" \
+  --backup-file "$BACKUP" --recovery-identity "$RECOVERY_IDENTITY" \
+  --approve "$APPROVAL"
+```
+
+Apply verifies the archive and current state again before writing. It
+overwrites the changed existing files in place and saves the original
+Compose configuration last. It streams decrypted contents without saving
+a plaintext tar. The archive and original durable data must each fit
+within 4 GiB. Allow space in `/tmp` for a private copy of the ciphertext.
+
+If a restore check fails, the error includes a `stage` and a short
+`reason`. Share only these codes when asking for help. Keep the setup
+output and any paths private.
+
+The command requires matching volume paths, types, owners and modes.
+The installation key and local enrollment configuration must be unchanged.
+Use the [manual recovery guide below](#recover-a-stopped-installation) for missing
+or additional files. The command refuses links and never writes a draft
+ledger or its SQLite sidecars. The archive contains no ledger inode
+receipt. Confirm these are the original ledger files before applying.
+A byte match cannot establish their identity.
+
+Success requires `restored` and exit zero. The project stays offline.
+Verify enrollment and grants before restarting. Reconcile pending alerts
+and check account permissions with each mailbox holder. After a deliberate
+restart, confirm access to a previously saved draft with its owner.
+
+If apply is interrupted, keep the project offline. Keep both the
+`.ponsonby-restore-preparing-…` file and the `.ponsonby-restoring`
+file if present. The volume contents can be incomplete. If you
+can confirm the installation stayed offline and untouched after the
+interruption, run the same apply command with the same archive and approval
+to finish. Setup checks the recorded progress and the original files
+before resuming an incomplete write. Both complete states must fit the
+4 GiB data limit. Allow room for both states during recovery, since some
+files can grow before others shrink. If setup refuses to proceed or another
+process had access, retain the archive, volumes and marker and handle
+recovery offline.
+
+If the connection drops after setup removes the progress file, you might
+miss the final receipt. Keep services down. If the installation contains
+only `compose.yaml`, run `restore plan` again with the same trusted archive
+and recovery identity. Verify the original project, directory and
+`backupDigest`. Both image fields must match the archive's expected image,
+and every count in `changes` must be zero. This check confirms the current
+state, even if you cannot confirm the previous command's exit status.
+Continue with the access and delivery review above. If any check fails,
+keep the installation offline and investigate before approving another plan.
+
 ### Recover a stopped installation
 
 Keep the previous image and verified backup. The backup contains private keys
@@ -293,8 +388,9 @@ the backup contents. They cannot recover lost file identities.
 If a check or a file write fails before setup replaces the Compose file,
 setup tries to restart the original containers only if the stopped project
 still matches. After replacement, setup tries to stop public access and
-event delivery on failure. Verify both are isolated. Setup never restores
-a snapshot over potentially newer approvals.
+event delivery on failure. Verify both are isolated. An upgrade never
+restores an older snapshot automatically. Only an explicitly approved
+offline restore can reinstate earlier access.
 
 If a step fails or SSH disconnects, confirm the upgrade has exited. In the
 installation folder, compare `docker compose ps --all` with
@@ -478,6 +574,12 @@ both archives independently. It also verifies that
 changed service settings block the plan and that the original containers
 restart when a target refuses the existing enrollment. It does not pull a
 new release or restore production data.
+
+After the event-enabled upgrade, the rehearsal takes down the services
+and restores the encrypted backup to the original volumes. It compares
+the saved files and two fictional draft ledger identities. It also tries
+a damaged archive, a stale approval and a volume with writes blocked.
+The project must stay offline throughout the restore.
 
 The browser submits the form once. A click can finish before the next
 page loads, so the rehearsal waits for the confirmation within the same

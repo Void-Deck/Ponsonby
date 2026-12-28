@@ -60,6 +60,9 @@ def execute(command, args):
     if command in ("upgrade-plan", "upgrade-interactive", "upgrade-apply", "upgrade-verify-backup"):
         from upgrade import run_upgrade
         return run_upgrade(command, args, (ROOT / "image").read_text().strip(), route)
+    if command in ("restore-plan", "restore-apply"):
+        from restore import run_restore
+        return run_restore(command, args)
     if command == "inspect" and not args:
         print(json.dumps(inspect_host()))
         return 0

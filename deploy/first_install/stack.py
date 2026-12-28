@@ -154,7 +154,9 @@ def _json_object(raw: bytes, error: str) -> dict:
 
 
 @contextmanager
-def _trusted_parent(directory: Path):
+def _trusted_parent(directory: Path, *, owner: int | None = None):
+    if owner is None:
+        owner = os.geteuid()
     parent = os.open("/", _DIRECTORY_FLAGS)
     try:
         for component in directory.parent.parts[1:]:
@@ -162,7 +164,7 @@ def _trusted_parent(directory: Path):
             os.close(parent)
             parent = entry
             info = os.fstat(parent)
-            trusted_owner = info.st_uid in (0, os.geteuid())
+            trusted_owner = info.st_uid in (0, owner)
             trusted_mode = not info.st_mode & 0o022 or bool(info.st_mode & stat.S_ISVTX)
             if not trusted_owner or not trusted_mode:
                 raise SetupError("The installation directory needs a trusted existing parent.")

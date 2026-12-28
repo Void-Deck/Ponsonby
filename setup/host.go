@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -54,6 +55,15 @@ var errPublicDNS = errors.New("Check DNS for the public names, then review setup
 var reportedFailure = errors.New("setup reported a failure")
 
 func hostCommand(script string, args []string, config *Config) (*exec.Cmd, error) {
+	if strings.HasPrefix(args[0], "restore-") {
+		// Recovery runs as root. Use system tools and pass only the sudo identity.
+		cmd := exec.Command("/usr/bin/python3", append([]string{"-I", "-B", script}, args...)...)
+		cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C"}
+		if uid, ok := os.LookupEnv("SUDO_UID"); ok {
+			cmd.Env = append(cmd.Env, "SUDO_UID="+uid)
+		}
+		return cmd, nil
+	}
 	python, err := exec.LookPath("python3")
 	if err != nil {
 		return nil, pythonRequired

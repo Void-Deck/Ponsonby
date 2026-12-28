@@ -32,7 +32,44 @@ jobs:
         run: |
           export GOBIN="$RUNNER_TEMP/age-tools"
           go install filippo.io/age/cmd/age@v1.4.0 filippo.io/age/cmd/age-keygen@v1.4.0
-          sudo install -m 0755 "$GOBIN/age" "$GOBIN/age-keygen" /usr/local/bin/
+          fail() { printf 'Backup tool setup failed: %s\n' "$1" >&2; exit 1; }
+          for directory in /usr /usr/bin; do
+            [[ -d "$directory" && ! -L "$directory" ]] || fail "invalid $directory"
+            read -r owner mode < <(stat -c '%u %a' -- "$directory" 2>/dev/null) ||
+              fail "cannot check $directory"
+            [[ "$owner" == 0 ]] && (( (8#$mode & 022) == 0 )) || fail "untrusted $directory"
+          done
+
+          trusted_tool() {
+            [[ -f "$1" && ! -L "$1" && "$(stat -c '%u:%g:%a' -- "$1" 2>/dev/null)" == 0:0:755 ]]
+          }
+          for tool in age age-keygen; do
+            destination="/usr/bin/$tool"
+            if [[ -e "$destination" || -L "$destination" ]]; then
+              trusted_tool "$destination" && cmp -s -- "$GOBIN/$tool" "$destination" ||
+                fail "existing $tool does not match the trusted build"
+            fi
+          done
+
+          staging="$(sudo mktemp -d /usr/bin/.ponsonby-age.XXXXXXXX 2>/dev/null)" ||
+            fail "cannot create a staging directory"
+          trap 'sudo rm -f -- "$staging/age" "$staging/age-keygen" 2>/dev/null &&
+                sudo rmdir -- "$staging" 2>/dev/null || fail "cannot clean the staging directory"' EXIT
+          for tool in age age-keygen; do
+            destination="/usr/bin/$tool"
+            if [[ ! -e "$destination" && ! -L "$destination" ]]; then
+              sudo install -o root -g root -m 0755 -- "$GOBIN/$tool" "$staging/$tool" 2>/dev/null &&
+                sudo ln -T -- "$staging/$tool" "$destination" 2>/dev/null ||
+                fail "cannot install $tool without replacement"
+            fi
+            trusted_tool "$destination" && cmp -s -- "$GOBIN/$tool" "$destination" ||
+              fail "installed $tool failed verification"
+            active="$(command -v "$tool")" || fail "cannot resolve $tool"
+            ssh_active="$(PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin command -v "$tool")" ||
+              fail "cannot resolve $tool on the SSH fixture PATH"
+            cmp -s -- "$GOBIN/$tool" "$active" && cmp -s -- "$GOBIN/$tool" "$ssh_active" ||
+              fail "active $tool differs from the trusted build"
+          done
       - name: Exercise a packaged installer against simulated Docker hosts
         run: |
           export IMAGE="ghcr.io/void-deck/ponsonby-server@sha256:$(printf '%064d' 1)"
