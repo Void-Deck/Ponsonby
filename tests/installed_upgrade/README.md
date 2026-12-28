@@ -488,3 +488,39 @@ and check that the retry keeps its original identity and payload.
 ```sh
 python3 -I -B tests/installed_upgrade/appointment_change_upgrade.py --previous "$previous_stage" --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 ```
+
+## Inspect private data on a disposable installation
+
+The reconnect, task progress and calendar change journeys inspect the
+reader's local files after verified provider activity. Reconnect confirms
+that the IMAP peer received the draft subject and body and served a message
+body to its approved reader. The task journey checks each confirmed progress
+revision. The calendar journey opens a provider task with permission to
+read tasks and categories. It verifies the returned category before
+subscribing. A separate task retains its title-only change check. The
+calendar journey also verifies returned appointment titles and locations.
+The journeys check OAuth credentials and the webhook secret when they
+arm a callback.
+
+The scanner examines filenames and bounded binary files in installed
+data, captured reader output and the reader's temporary directory. That
+scope includes SQLite sidecars and retained files under those directories.
+It looks for raw bytes, UTF-8 text, and both little-endian and big-endian
+UTF-16 text. It also checks standard and URL-safe Base64 of the raw bytes
+with trailing padding removed from the search patterns. The calendar
+journey includes the decoded webhook key as a raw byte marker.
+
+Scans run while the reader is active and after clean shutdown, including
+after restart in the reconnect and calendar change journeys. Provider
+fixtures and their inputs stay outside the scan. The check covers files
+present at the scan points. Memory, deleted files, external backups and
+logs outside the disposable reader's directories are outside its scope.
+
+The reconnect journey runs the scanner controls before starting the reader.
+The backup control puts a synthetic copy in a nested installed data
+directory. Installer-produced backups require separate verification.
+To run only the controls, use Python 3.12.
+
+```sh
+python3 -I -B tests/installed_upgrade/test_local_privacy.py
+```

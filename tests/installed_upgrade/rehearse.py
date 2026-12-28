@@ -140,7 +140,7 @@ class Execution:
             require(self.container_id(name) is None, "rehearsal container cleanup could not confirm absence")
 
     @contextmanager
-    def listening(self, image):
+    def listening(self, image, *, environment=None, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL):
         for path in (self.mcp_socket, self.oauth_socket):
             if path.exists():
                 require(stat.S_ISSOCK(path.lstat().st_mode), "unexpected prior listener path")
@@ -148,7 +148,7 @@ class Execution:
         if self.native:
             process = subprocess.Popen((image, "serve-installed", self.install.stage_root,
                                         str(self.ca), str(self.mcp_socket), str(self.oauth_socket), str(self.relay)),
-                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                       env=environment, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr)
             try:
                 self.wait_ready(lambda: process.poll() is None)
                 yield
@@ -161,6 +161,8 @@ class Execution:
                     process.wait(timeout=5)
             return
 
+        require(environment is None and stdout == stderr == subprocess.DEVNULL,
+                "reader environment and output overrides require a native fixture")
         name = f"ponsonby-rehearsal-{uuid4().hex}"
         options = self.docker_options(name, ("sessions",))
         mounts = self.mount(self.mcp, INGRESS, read_only=False)

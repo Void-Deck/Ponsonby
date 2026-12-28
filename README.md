@@ -98,6 +98,15 @@ A connected client and its model provider can receive the content returned by a
 tool. A subject, a sender or a calendar location can identify someone even if
 you withhold message bodies. Review permissions before connecting a client.
 
+Mailcow keeps the messages, draft versions, tasks and appointments.
+Ponsonby keeps local records so it can check permissions, find the right
+item after a restart and resume a delivery. These include mailbox and
+folder identifiers, consent choices, revision fingerprints and delivery
+progress. Protect the data volumes and their backups like the server.
+
+See [what the installed privacy checks cover](tests/installed_upgrade/README.md#inspect-private-data-on-a-disposable-installation)
+and [how to protect an upgrade backup](setup/README.md#recover-a-stopped-installation).
+
 See the [contribution guide](CONTRIBUTING.md) and
 [private reporting instructions](SECURITY.md).
 

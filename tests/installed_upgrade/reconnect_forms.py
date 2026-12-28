@@ -5,6 +5,8 @@
 from argparse import ArgumentParser
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from email import policy
+from email.parser import BytesParser
 from html.parser import HTMLParser
 import os
 from pathlib import Path
@@ -17,10 +19,12 @@ from urllib.parse import urljoin
 SOURCE = Path(__file__).resolve().parent
 sys.path[:0] = [str(SOURCE), str(SOURCE.parent)]
 
+from local_privacy import LocalPrivacy
 import mailbox_consent as mail
 from mailbox_peers import MailboxPeers
 import protocol
 import renewable_access as renewal
+from test_local_privacy import require_scanner_controls
 
 
 INBOX_SEARCH = 'mail-INBOX'
@@ -440,6 +444,10 @@ def save_draft(reader, session):
     require([event for event in events if event[0] == 'imap-append-draft']
             == [('imap-append-draft', mail.ALICE.address)],
             'the draft was not appended exactly once for the approving mailbox')
+    message = BytesParser(policy=policy.default).parsebytes(reader.peers.drafts[mail.ALICE.address])
+    require(message['Subject'] == mail.DRAFT['subject']
+            and message.get_content().rstrip('\r\n') == mail.DRAFT['body'],
+            'the provider did not receive both fictional draft fields')
 
 
 def expect_bob_access(reader, session):
@@ -467,7 +475,7 @@ def seed_connections(reader):
     return bob_session
 
 
-def after_restart(reader, bob_original):
+def after_restart(reader, bob_original, privacy):
     with phase('accept rendered Alice choices unchanged'):
         review = open_interactive_review(reader, mail.ALICE)
         expect_inbox(review, search='search', bodies=False)
@@ -482,6 +490,9 @@ def after_restart(reader, bob_original):
         reader.denied_body(alice_unchanged.access, alice_reference)
         reader.private_reference(alice_unchanged, mail.ALICE_PROJECT)
         save_draft(reader, alice_unchanged)
+        markers = (mail.DRAFT['subject'], mail.DRAFT['body'], mail.BOB.subject, mail.BOB.body,
+                   mail.ALICE.password, mail.BOB.password, *alice_unchanged, *bob_original)
+        privacy.require_absent(markers, 'the active draft and message journey', running=True)
 
     with phase('change only the Alice search choice and renew both grants'):
         prepared = discover(reader, open_interactive_review(reader, mail.ALICE))
@@ -549,6 +560,7 @@ def after_restart(reader, bob_original):
         expect_renewal_choice(open_interactive_review(reader, mail.ALICE), selected=False)
         refresh_interactive(reader, reapproved)
         expect_renewal_choice(open_interactive_review(reader, mail.ALICE), selected=False)
+    return markers
 
 
 def reconnect_across_multi_mailbox_activation(stage, work):
@@ -657,6 +669,8 @@ def main():
     parser.add_argument('--scratch-root', default=Path('/tmp'), type=Path)
     options = parser.parse_args()
     try:
+        with phase('verify the local privacy scanner'):
+            require_scanner_controls()
         with phase('start disposable installed-service fixture'):
             stage = mail.binary_path(options.candidate)
             scratch = options.scratch_root
@@ -668,11 +682,13 @@ def main():
                     Path(directory), stage, search=True, read_state=True,
                     private_mail=True, peer_type=mail.FolderPeers,
                 )
+                privacy = LocalPrivacy(runtime)
                 with reader.peers.serve(runtime.relay):
-                    with runtime.listening(stage), phase('establish two distinct mailbox grants'):
+                    with privacy.listening(stage), phase('establish two distinct mailbox grants'):
                         bob_session = seed_connections(reader)
-                    with runtime.listening(stage):
-                        after_restart(reader, bob_session)
+                    with privacy.listening(stage):
+                        markers = after_restart(reader, bob_session, privacy)
+                    privacy.require_absent(markers, 'shutdown after mailbox reconnect')
         with phase('reconnect before and after multi-mailbox activation'):
             with TemporaryDirectory(prefix='pcs-', dir=scratch) as directory:
                 reconnect_across_multi_mailbox_activation(stage, Path(directory))
