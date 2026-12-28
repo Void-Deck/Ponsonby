@@ -334,7 +334,7 @@ fn abandoned_transaction_preserves_committed_delivery_and_cursor() {
     assert_state(&fixture.store(), &state);
 }
 
-fn abandon_notification_write() -> ! {
+fn abandon_notification_write(cache_settings: &str) -> ! {
     let directory = std::env::current_dir().unwrap();
     assert!(
         directory
@@ -349,10 +349,8 @@ fn abandon_notification_write() -> ! {
         .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
         .unwrap();
     assert_eq!(journal_mode, "delete");
-    // Keep dirty pages in memory so the abandoned rollback journal is non-hot.
-    writer
-        .execute_batch("PRAGMA cache_spill=OFF; BEGIN IMMEDIATE")
-        .unwrap();
+    writer.execute_batch(cache_settings).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
     let changed = writer
         .execute(
             "UPDATE subscription SET record = zeroblob(length(record))",
@@ -364,18 +362,9 @@ fn abandon_notification_write() -> ! {
     process::exit(ABRUPT_WRITER_EXIT);
 }
 
-#[test]
-fn resumes_committed_state_after_abrupt_sqlite_exit() {
-    if std::env::var(ABRUPT_WRITER_MARKER).as_deref() == Ok("1") {
-        abandon_notification_write();
-    }
-
-    let fixture = Fixture::new();
-    let mut state = seeded_state();
-    fixture.save(&state);
-    let database = fs::read(fixture.path()).unwrap();
+fn run_abrupt_notification_writer(fixture: &Fixture, test: &str) {
     let (_, module) = module_path!().split_once("::").unwrap();
-    let name = format!("{module}::resumes_committed_state_after_abrupt_sqlite_exit");
+    let name = format!("{module}::{test}");
     let child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", &name])
         .env(ABRUPT_WRITER_MARKER, "1")
@@ -383,6 +372,20 @@ fn resumes_committed_state_after_abrupt_sqlite_exit() {
         .output()
         .unwrap();
     assert_eq!(child.status.code(), Some(ABRUPT_WRITER_EXIT));
+}
+
+#[test]
+fn resumes_committed_state_after_abrupt_sqlite_exit() {
+    if std::env::var(ABRUPT_WRITER_MARKER).as_deref() == Ok("1") {
+        // Keep dirty pages in memory so the abandoned rollback journal is non-hot.
+        abandon_notification_write("PRAGMA cache_spill=OFF");
+    }
+
+    let fixture = Fixture::new();
+    let mut state = seeded_state();
+    fixture.save(&state);
+    let database = fs::read(fixture.path()).unwrap();
+    run_abrupt_notification_writer(&fixture, "resumes_committed_state_after_abrupt_sqlite_exit");
 
     let journal = fixture.directory.join("notifications.v1-journal");
     let metadata = fs::symlink_metadata(&journal).unwrap();
@@ -403,6 +406,74 @@ fn resumes_committed_state_after_abrupt_sqlite_exit() {
     state[subscription_id(1)]["next_check"] = json!(1_800_000_080_000_u64);
     fixture.save(&state);
     assert_state(&fixture.store(), &state);
+}
+
+#[test]
+fn status_leaves_hot_journal_for_operational_recovery() {
+    if std::env::var(ABRUPT_WRITER_MARKER).as_deref() == Ok("1") {
+        abandon_notification_write(
+            "PRAGMA cache_size=1; PRAGMA cache_spill=1; PRAGMA synchronous=FULL",
+        );
+    }
+
+    let fixture = Fixture::new();
+    let mut state = seeded_state();
+    // The large record forces cache spill even at SQLite's largest page size.
+    state[subscription_id(1)]["secret"] = json!("s".repeat(1024 * 1024));
+    fixture.save(&state);
+    let authority = fixture.path();
+    let committed_database = fs::read(&authority).unwrap();
+
+    run_abrupt_notification_writer(
+        &fixture,
+        "status_leaves_hot_journal_for_operational_recovery",
+    );
+
+    let journal = fixture.directory.join("notifications.v1-journal");
+    let abandoned_database = fs::read(&authority).unwrap();
+    let abandoned_journal = fs::read(&journal).unwrap();
+    assert!(
+        abandoned_database != committed_database,
+        "the abandoned writer must have spilled dirty pages to the database"
+    );
+    {
+        let reader =
+            Connection::open_with_flags(&authority, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let read = reader.query_row("SELECT count(*) FROM subscription", [], |row| {
+            row.get::<_, i64>(0)
+        });
+        assert!(
+            matches!(read, Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.extended_code.get() == rusqlite::ffi::SQLITE_READONLY_ROLLBACK),
+            "SQLite must require rollback before reading"
+        );
+    }
+
+    let store = fixture.store();
+    if let Some(status) = store.read(false) {
+        assert!(
+            serde_json::to_value(status).unwrap() == state,
+            "status must return only the complete committed state"
+        );
+    }
+    assert!(
+        fs::read(&authority).unwrap() == abandoned_database,
+        "status must leave the database bytes unchanged"
+    );
+    assert!(
+        fs::read(&journal).unwrap() == abandoned_journal,
+        "status must leave the journal bytes unchanged"
+    );
+
+    let recovered = store.read(true).expect("recover the hot journal");
+    assert!(
+        serde_json::to_value(recovered).unwrap() == state,
+        "operational load must recover the complete committed state"
+    );
+    state[subscription_id(1)]["secret"] = json!(FIXTURE_SECRET);
+    state[subscription_id(1)]["waiting"][0]["attempts"] = json!(4);
+    fixture.save(&state);
+    assert_state(&store, &state);
 }
 
 #[test]

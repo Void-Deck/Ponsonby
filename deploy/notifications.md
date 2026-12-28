@@ -253,6 +253,8 @@ Before switching images, stop the services and back up the complete
 installation, including the sessions volume and keys. Keep one reader
 version running at a time. The first notification save converts
 `notifications.v1` in place to SQLite. Each subscription remains encrypted.
+A reader of the file can see opaque subscription IDs, row counts, sizes and
+which encrypted rows change between copies. Protect backups accordingly.
 No setup command is needed. Checking status alone leaves the format unchanged.
 Keep any SQLite journal with its database. If the reader cannot validate
 the store, stop and check the stopped backup. Deleting the file loses the
