@@ -25,7 +25,7 @@ type upgradePreview struct {
 
 func defaultInstallDirectory() string {
 	home, err := os.UserHomeDir()
-	if err != nil || !validUpgradeDirectory(home) {
+	if err != nil || !validUpgradePath(home) {
 		return ""
 	}
 	return filepath.Join(home, "ponsonby")
@@ -39,8 +39,8 @@ func hasComposeFile(directory string) bool {
 	return err == nil
 }
 
-func validUpgradeDirectory(directory string) bool {
-	return filepath.IsAbs(directory) && utf8.ValidString(directory) && safeTerminalText(directory) == directory
+func validUpgradePath(path string) bool {
+	return filepath.IsAbs(path) && utf8.ValidString(path) && safeTerminalText(path) == path
 }
 
 func validUpgradeApproval(approval string) bool {
@@ -71,7 +71,7 @@ func runUpgrade(args []string, machine bool) error {
 			}
 			plain = true
 		case "--directory":
-			if command == "verify-backup" || directory != "" || len(args) == 0 || !validUpgradeDirectory(args[0]) {
+			if command == "verify-backup" || directory != "" || len(args) == 0 || !validUpgradePath(args[0]) {
 				return errors.New("Use --directory once with an absolute path. See --help.")
 			}
 			directory, args = args[0], args[1:]
@@ -85,7 +85,7 @@ func runUpgrade(args []string, machine bool) error {
 			if option == "--recovery-identity" {
 				value = &recoveryIdentity
 			}
-			if !machine || *value != "" || len(args) == 0 || !validUpgradeDirectory(args[0]) {
+			if !machine || *value != "" || len(args) == 0 || !validUpgradePath(args[0]) {
 				return errors.New("Use each encrypted backup option once with an absolute path. See --help.")
 			}
 			*value, args = args[0], args[1:]
@@ -133,9 +133,9 @@ func guidedUpgrade(directory string, prompt setupPrompt) error {
 		prompt.line("This installation already uses the image in this installer.")
 		return nil
 	case "ready":
-		if preview.Project == "" || !validUpgradeDirectory(preview.Directory) ||
+		if preview.Project == "" || !validUpgradePath(preview.Directory) ||
 			preview.CurrentImage == "" || preview.Image == "" || len(preview.Services) == 0 ||
-			!validUpgradeDirectory(preview.BackupParent) || !validUpgradeApproval(preview.Approval) {
+			!validUpgradePath(preview.BackupParent) || !validUpgradeApproval(preview.Approval) {
 			return errors.New("Setup could not read the upgrade plan.")
 		}
 	default:

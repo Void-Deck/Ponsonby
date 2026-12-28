@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Review and perform one operator-approved, image-only upgrade."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 import json
 import os
@@ -12,7 +12,8 @@ import tempfile
 from backup import save_backup
 from discovery import prerequisites
 from encrypted_backup import (
-    _BACKUP_OPTIONS, review_encrypted_backup, save_encrypted_backup, verify_encrypted_backup,
+    _BACKUP_OPTIONS, review_encrypted_backup, save_encrypted_backup, stage_encrypted_backup,
+    verify_encrypted_backup,
 )
 from first_install.handoff import report_status
 from first_install.stack import SetupError, _trusted_parent
@@ -106,33 +107,35 @@ def perform(fd, installed, target, observed, notify, route, encrypted=None):
         if installed.observe() != observed:
             raise SetupError("The running project changed. Review a fresh upgrade plan.")
         unchanged()
-    if encrypted is None:
-        with preflight("backupDirectory"):
-            backup = Path(tempfile.mkdtemp(prefix="ponsonby-backup-", dir=directory.parent))
-        backup_kind = "backup folder"
-        stopping = f"Stopping services. The private backup folder is {backup}"
-    else:
-        with preflight("encryptedBackup"):
-            encrypted.check_destination()
-        backup = encrypted.path
-        backup_kind = "encrypted backup file"
-        stopping = f"Stopping services. The encrypted backup file is {backup}"
-    notify("stopping", stopping, backup=str(backup))
-    # Finish or recover even if the SSH session disconnects during downtime.
-    # A caught signal resets on exec, so Docker retains normal signal handling.
-    for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
-        signal.signal(sig, lambda *_: None)
-    stage = "stop"
+    stage = None
     try:
-        installed.stop_reviewed(observed)
-        installed.check_stopped(observed)
-        stage = "backup"
-        if encrypted is None:
-            save_backup(installed, backup)
-            with _trusted_parent(backup) as parent:
-                os.fsync(parent)
-        else:
-            save_encrypted_backup(installed, encrypted)
+        with ExitStack() as resources:
+            if encrypted is None:
+                with preflight("backupDirectory"):
+                    backup = Path(tempfile.mkdtemp(prefix="ponsonby-backup-", dir=directory.parent))
+                backup_kind = "backup folder"
+                stopping = f"Stopping services. The private backup folder is {backup}"
+            else:
+                with preflight("encryptedBackup"):
+                    archive = resources.enter_context(stage_encrypted_backup(encrypted))
+                backup = encrypted.path
+                backup_kind = "encrypted backup file"
+                stopping = f"Stopping services. The encrypted backup file is {backup}"
+            notify("stopping", stopping, backup=str(backup))
+            # Finish or recover even if the SSH session disconnects during downtime.
+            # A caught signal resets on exec, so Docker retains normal signal handling.
+            for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+                signal.signal(sig, lambda *_: None)
+            stage = "stop"
+            installed.stop_reviewed(observed)
+            installed.check_stopped(observed)
+            stage = "backup"
+            if encrypted is None:
+                save_backup(installed, backup)
+                with _trusted_parent(backup) as parent:
+                    os.fsync(parent)
+            else:
+                save_encrypted_backup(installed, archive)
         notify("backedUp", f"Verified the stopped backup in {backup}", backup=str(backup))
         stage = "originalEnrollment"
         baseline = installed.owner_checks()
@@ -147,6 +150,8 @@ def perform(fd, installed, target, observed, notify, route, encrypted=None):
         except OSError:
             raise SetupError("Could not save the new Compose file. Check disk space and permissions.") from None
     except (SetupError, OSError, ValueError, KeyError, TypeError) as failure:
+        if stage is None:
+            raise
         # Neither the requested image nor the backup has had writable access.
         # Restart only the original containers if their identity still matches.
         reason = str(failure) if isinstance(failure, SetupError) else "Could not verify the stopped installation."
@@ -235,7 +240,7 @@ def run_upgrade(command, options, image, route):
         target = installed.candidate(image)
         observed = installed.observe()
         with preflight("encryptedBackup"):
-            encrypted = review_encrypted_backup(options, directory) if with_encryption else None
+            encrypted = review_encrypted_backup(options, directory, fd) if with_encryption else None
         plan = review(installed, target, observed, encrypted)
         if plan_only:
             print(json.dumps(plan))

@@ -550,6 +550,48 @@ def new_encrypted_recovery(login, root, name):
     return EncryptedRecovery(backup_directory / "original.age", identity, recipient)
 
 
+def refuse_read_only_backup_destination(login, binary, directory, project, before, recovery, approval):
+    destination = recovery.backup.parent
+    mount_namespace = run(login.command("readlink", "/proc/self/ns/mnt"), "read the SSH mount namespace").strip()
+    require(mount_namespace != os.fsencode(os.readlink("/proc/self/ns/mnt")),
+            "run the mount fixture in the separate SSH namespace")
+    propagation = run(login.command("findmnt", "--noheadings", "--output", "PROPAGATION", "--target", destination),
+                      "check recovery mount propagation").strip()
+    require(propagation == b"private", "keep the read-only mount private to the SSH fixture")
+    run(login.command("sudo", "-n", "mount", "--bind", "--", destination, destination),
+        "bind the recovery directory inside the SSH mount namespace")
+    try:
+        run(login.command("sudo", "-n", "mount", "-o", "remount,bind,ro", "--", destination),
+            "make the approved private recovery directory read-only")
+        write_probe = '''
+import errno
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+try:
+    path.touch(exist_ok=False)
+except OSError as error:
+    sys.exit(0 if error.errno == errno.EROFS else 1)
+path.unlink()
+sys.exit(1)
+'''
+        run(login.command("python3", "-I", "-B", "-c", write_probe, destination / "write-probe"),
+            "observe EROFS when the SSH operator tries to create a new file")
+        records = upgrade_command(
+            login, binary, directory, "apply", "--approve", approval, *recovery.options(),
+            expected="error", stage="refuse the read-only recovery destination",
+            private_identities=(recovery.identity,),
+        )
+        require(not any(record.get("status") in ("stopping", "backedUp", "installed", "verified") for record in records),
+                "refuse a read-only recovery destination before stopping services or reporting a backup")
+        require(project_snapshot(login, directory, project) == before and not list(destination.iterdir()),
+                "preserve the original running services and empty recovery directory after preflight refusal")
+    finally:
+        run(login.command("sudo", "-n", "umount", "--", destination),
+            "remove the private read-only mount from the recovery directory")
+
+
 def prepare_encrypted_upgrade(login, fixture, binary, directory, project, services, before, recovery):
     backup, identity = recovery.backup, recovery.identity
     backup_directory = backup.parent
@@ -562,6 +604,7 @@ def prepare_encrypted_upgrade(login, fixture, binary, directory, project, servic
             "bind the archive destination, format, and public recipient to the plan")
     require(not list(backup_directory.iterdir()), "leave the archive destination empty during planning")
     require(project_snapshot(login, directory, project) == before, "plan the encrypted upgrade without downtime")
+    refuse_read_only_backup_destination(login, binary, directory, project, before, recovery, plan["approval"])
 
     shared = binary.parent / "shared-recovery-directory"
     shared.mkdir()
@@ -592,6 +635,23 @@ def prepare_encrypted_upgrade(login, fixture, binary, directory, project, servic
     )
     require(not any(record.get("status") in ("stopping", "backedUp", "installed", "verified") for record in records),
             "refuse a changed recovery identity before stopping the installation")
+
+    alternate_recovery = EncryptedRecovery(backup.with_name("alternate.age"), identity, recovery.recipient)
+    alternate_plan = reviewed_plan(
+        login, binary, directory, project, fixture.image, fixture.upgrade_image, services,
+        *alternate_recovery.options(), stage="review another unused recovery destination for the same key",
+        private_identities=(identity,),
+    )
+    require(alternate_plan.get("encryptedBackup") == alternate_recovery.plan_fields()
+            and alternate_plan["approval"] != plan["approval"],
+            "bind approval to the exact destination even when the recipient stays the same")
+    records = upgrade_command(
+        login, binary, directory, "apply", "--approve", plan["approval"], *alternate_recovery.options(),
+        expected="error", stage="refuse the reviewed approval at another valid destination",
+        private_identities=(identity,),
+    )
+    require(not any(record.get("status") in ("stopping", "backedUp", "installed", "verified") for record in records),
+            "refuse a changed destination before stopping the installation")
     require(project_snapshot(login, directory, project) == before
             and not list(backup_directory.iterdir()) and not list(shared.iterdir()),
             "leave the installation and destinations unchanged after rejecting invalid archive options")

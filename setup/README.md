@@ -135,10 +135,11 @@ or a lost SSH connection, inspect the service state before taking further action
 If a running service differs from the wizard, an error can identify the
 `service` and the failed `check`. It omits the service's settings.
 Between `preparing` and `stopping`, a failed check includes `preflight` with
-one of `image`, `existingRoute`, `installation` or `backupDirectory`.
-Check the new image, the current public addresses, the running installation
-or the space and permissions beside it, respectively. The upgrade has not
-stopped services at this point.
+one of `image`, `existingRoute`, `installation`, `backupDirectory` or
+`encryptedBackup`. Check the image, public addresses, running installation,
+or space and permissions beside it. For `encryptedBackup`, check the
+recovery identity, age tools and destination. The upgrade has not stopped
+services at this point.
 
 After downtime begins, an error includes the failed `stage`, the private
 `backup` path and a `recovery` result. A path alone does not prove the backup
@@ -177,8 +178,10 @@ when planning and applying the upgrade.
 Before applying, show the operator `encryptedBackup.destination` and
 `encryptedBackup.recipient` along with the rest of the plan. The recipient is
 the public age key. The approval hash covers the destination and recipient.
-The installer checks them before stopping services. The file must still be
-unused. If the encrypted backup preflight fails, check the destination,
+The installer checks them before stopping services. It creates a private
+staging file and checks that the file system supports writing, syncing
+and linking it. The destination must still be unused. Keep enough free
+space for the whole archive. If the encrypted backup preflight fails, check the destination,
 the age programs and the separate identity before reviewing a fresh plan.
 
 Setup writes an age-encrypted tar without making a readable archive on disk.

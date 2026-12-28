@@ -16,6 +16,7 @@ import stat
 import subprocess
 import tarfile
 import time
+from typing import BinaryIO
 
 from backup import (
     _ARCHIVE_TIMEOUT, _TAR_RECORD_SIZE, _archive_padding, _private_file,
@@ -50,12 +51,6 @@ class EncryptedBackup:
 
     def review(self):
         return dict(format=_FORMAT, destination=str(self.path), recipient=self.key.recipient)
-
-    def check_destination(self):
-        with _destination_parent(self.path) as parent:
-            if _file_identity(os.fstat(parent)) != self.parent_identity:
-                raise SetupError(_DESTINATION_ERROR)
-            _require_unused(parent, self.path.name)
 
 
 def _absolute_file(value: str, error: str) -> Path:
@@ -117,11 +112,13 @@ def _require_unused(parent, name):
     raise SetupError("The encrypted backup file already exists. Choose a new file.")
 
 
-def review_encrypted_backup(options, directory: Path) -> EncryptedBackup:
+def review_encrypted_backup(options, directory: Path, installation_fd: int) -> EncryptedBackup:
     path = _absolute_file(options["--backup-file"], _DESTINATION_ERROR)
     if path.is_relative_to(directory):
         raise SetupError(_DESTINATION_ERROR)
     with _destination_parent(path) as parent:
+        if os.path.samestat(os.fstat(parent), os.fstat(installation_fd)):
+            raise SetupError(_DESTINATION_ERROR)
         _require_unused(parent, path.name)
         return EncryptedBackup(path, _read_identity(options["--recovery-identity"]),
                                _file_identity(os.fstat(parent)))
@@ -294,35 +291,60 @@ def _encrypt(stack, key, output):
     return copied
 
 
-def save_encrypted_backup(stack, backup: EncryptedBackup):
-    try:
-        with _destination_parent(backup.path) as parent:
-            if _file_identity(os.fstat(parent)) != backup.parent_identity:
-                raise SetupError(_DESTINATION_ERROR)
-            _require_unused(parent, backup.path.name)
-            pending = ".ponsonby-backup-" + secrets.token_hex(16)
-            fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                         0o600, dir_fd=parent)
+@dataclass(frozen=True)
+class StagedArchive:
+    backup: EncryptedBackup
+    parent: int
+    name: str
+    output: BinaryIO
+
+
+@contextmanager
+def stage_encrypted_backup(backup: EncryptedBackup):
+    """Prove the filesystem permits private writes and new links before downtime."""
+    with _destination_parent(backup.path) as parent:
+        if _file_identity(os.fstat(parent)) != backup.parent_identity:
+            raise SetupError(_DESTINATION_ERROR)
+        _require_unused(parent, backup.path.name)
+        name = ".ponsonby-backup-" + secrets.token_hex(16)
+        with _private_file(parent, name, create=True) as output:
+            original = os.fstat(output.fileno())
             try:
-                with os.fdopen(fd, "wb") as output:
-                    os.fchmod(fd, 0o600)
-                    copied = _encrypt(stack, backup.key, output)
-                    staged = os.fstat(fd)
-                with _private_file(parent, pending) as source:
-                    if not _same_file(staged, os.fstat(source.fileno())):
-                        raise SetupError(_SAVE_ERROR)
-                    stored = _decrypt(source, backup.key, stack._compose_bytes)
-                if stored != copied or stored != _volume_archive(stack):
-                    raise SetupError(_SAVE_ERROR)
-                with _destination_parent(backup.path) as current_parent:
-                    current = os.stat(pending, dir_fd=parent, follow_symlinks=False)
-                    if (_file_identity(os.fstat(current_parent)) != backup.parent_identity
-                            or not _same_file(staged, current)):
-                        raise SetupError(_DESTINATION_ERROR)
-                    os.link(pending, backup.path.name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+                output.write(bytes(1))
+                output.flush()
+                os.fsync(output.fileno())
+                output.seek(0)
+                output.truncate()
+                probe = name + "-probe"
+                os.link(name, probe, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+                os.unlink(probe, dir_fd=parent)
+                os.fsync(parent)
+                yield StagedArchive(backup, parent, name, output)
             finally:
-                os.unlink(pending, dir_fd=parent)
-            os.fsync(parent)
+                current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                if not os.path.samestat(original, current):
+                    raise SetupError(_DESTINATION_ERROR)
+                os.unlink(name, dir_fd=parent)
+                os.fsync(parent)
+
+
+def save_encrypted_backup(stack, archive: StagedArchive):
+    backup, parent = archive.backup, archive.parent
+    try:
+        copied = _encrypt(stack, backup.key, archive.output)
+        staged = os.fstat(archive.output.fileno())
+        with _private_file(parent, archive.name) as source:
+            if not _same_file(staged, os.fstat(source.fileno())):
+                raise SetupError(_SAVE_ERROR)
+            stored = _decrypt(source, backup.key, stack._compose_bytes)
+        if stored != copied or stored != _volume_archive(stack):
+            raise SetupError(_SAVE_ERROR)
+        with _destination_parent(backup.path) as current_parent:
+            current = os.stat(archive.name, dir_fd=parent, follow_symlinks=False)
+            if (_file_identity(os.fstat(current_parent)) != backup.parent_identity
+                    or not _same_file(staged, current)):
+                raise SetupError(_DESTINATION_ERROR)
+            os.link(archive.name, backup.path.name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
     except (SetupError, OSError, ValueError, subprocess.SubprocessError):
         raise SetupError(_SAVE_ERROR) from None
 

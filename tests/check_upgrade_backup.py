@@ -2,16 +2,21 @@
 """Verify age recovery archives through the packaged setup CLI on a simulated host."""
 
 import argparse
+from contextlib import ExitStack
+from importlib import import_module
 import io
 import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tarfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_setup_cli as fixture
@@ -124,6 +129,121 @@ class UpgradeBackupCLI(unittest.TestCase):
                          (snapshot.st_ino, snapshot.st_mode, snapshot.st_mtime_ns))
         self.assertTrue(self.backup.read_bytes() == contents, "Verification modified the source backup")
         self.assertEqual(set(self.host.root.rglob("*")), entries, "Verification left extra files")
+
+    def upgrade_modules(self):
+        checkout = Path(__file__).resolve().parents[1]
+        module_paths = [str(checkout / "setup" / "bundle"), str(checkout / "deploy")]
+        with patch.object(sys, "path", module_paths + sys.path):
+            return (
+                import_module("encrypted_backup"),
+                import_module("upgrade"),
+                import_module("first_install.stack").SetupError,
+            )
+
+    def reviewed_destination(self, encrypted, directory, directory_fd):
+        return encrypted.review_encrypted_backup(
+            {"--backup-file": str(self.backup), "--recovery-identity": str(self.identity)},
+            directory,
+            directory_fd,
+        )
+
+    def test_refuses_distinct_destination_path_with_installation_directory_identity(self):
+        encrypted, _, setup_error = self.upgrade_modules()
+        directory = self.host.installation
+        directory.mkdir(mode=0o700)
+        before = set(self.host.root.rglob("*"))
+        with ExitStack() as cleanup:
+            installation_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            cleanup.callback(os.close, installation_fd)
+            destination_fd = os.open(self.backup.parent, os.O_RDONLY | os.O_DIRECTORY)
+            cleanup.callback(os.close, destination_fd)
+            self.reviewed_destination(encrypted, directory, installation_fd)
+            # A bind alias keeps the installation inode even when the reviewed paths differ.
+            with self.assertRaises(setup_error):
+                self.reviewed_destination(encrypted, directory, destination_fd)
+        self.assertEqual(set(self.host.root.rglob("*")), before)
+
+    def test_backup_failure_after_clean_stop_preserves_original_installation(self):
+        encrypted, upgrade, setup_error = self.upgrade_modules()
+        directory = self.host.installation
+        directory.mkdir(mode=0o700)
+        compose = directory / "compose.yaml"
+        original = b"name: recovery-fixture\nservices: {mcp: {image: original}}\n"
+        compose.write_bytes(original)
+        compose.chmod(0o600)
+        before = set(self.host.root.rglob("*"))
+        compose_inode = compose.stat().st_ino
+        host = {
+            "directory": directory, "project": "recovery-fixture",
+            "mcp": "mcp.example.invalid", "issuer": "login.example.invalid",
+        }
+        observed = {
+            "engine": "fixture-engine", "networks": {}, "volumes": {},
+            "containers": {"mcp": "c" * 64},
+        }
+        running = True
+
+        def stop(reviewed):
+            nonlocal running
+            self.assertEqual(reviewed, observed)
+            self.assertTrue(running)
+            running = False
+
+        def verify_shutdown(reviewed):
+            self.assertEqual(reviewed, observed)
+            self.assertFalse(running)
+
+        def restart(reviewed):
+            nonlocal running
+            self.assertEqual(reviewed, observed)
+            self.assertFalse(running)
+            running = True
+
+        current = SimpleNamespace(
+            host=SimpleNamespace(**host, image="fixture@sha256:" + "a" * 64),
+            _compose_bytes=original, observe=Mock(return_value=observed),
+            owner_checks=Mock(return_value={"owner": "fixture"}), check_image=Mock(),
+            stop_reviewed=Mock(side_effect=stop), check_stopped=Mock(side_effect=verify_shutdown),
+            restart_reviewed=Mock(side_effect=restart),
+        )
+        target = SimpleNamespace(
+            host=SimpleNamespace(**host, image="fixture@sha256:" + "b" * 64),
+            _compose_bytes=b"name: recovery-fixture\nservices: {mcp: {image: target}}\n",
+            _prepare_image=Mock(), _installed_compose=Mock(), check_image=Mock(), _stop_connections=Mock(),
+        )
+
+        def fail_backup(stack, staged):
+            self.assertIs(stack, current)
+            self.assertIsNotNone(staged)
+            current.check_stopped.assert_called_with(observed)
+            self.assertFalse(running)
+            raise setup_error("fixture backup write failure")
+
+        route = Mock(return_value=True)
+        notify = Mock()
+        for kind in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+            self.addCleanup(signal.signal, kind, signal.getsignal(kind))
+        with ExitStack() as cleanup:
+            directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            cleanup.callback(os.close, directory_fd)
+            recovery = self.reviewed_destination(encrypted, directory, directory_fd)
+            save = cleanup.enter_context(patch.object(upgrade, "save_encrypted_backup", side_effect=fail_backup))
+            with self.assertRaises(upgrade.UpgradeFailure) as failure:
+                upgrade.perform(directory_fd, current, target, observed, notify, route, encrypted=recovery)
+
+        self.assertEqual(failure.exception.outcome["stage"], "backup")
+        self.assertEqual(failure.exception.outcome["recovery"], "originalVerified")
+        save.assert_called_once()
+        current.stop_reviewed.assert_called_once_with(observed)
+        current.restart_reviewed.assert_called_once_with(observed)
+        self.assertTrue(running)
+        route.assert_called_with(current.host)
+        self.assertIn("stopping", [report.args[0] for report in notify.call_args_list])
+        self.assertNotIn("backedUp", [report.args[0] for report in notify.call_args_list])
+        target._installed_compose.assert_not_called()
+        self.assertEqual(compose.read_bytes(), original)
+        self.assertEqual(compose.stat().st_ino, compose_inode)
+        self.assertEqual(set(self.host.root.rglob("*")), before)
 
     def test_verifies_real_age_archive_without_docker_or_installation(self):
         for tasks in (False, True):
