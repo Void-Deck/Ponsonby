@@ -472,8 +472,9 @@ agent commands with explicit addresses for a remote mail server.
 The upgrade rehearsal uses distinct local image IDs, checks the private backup
 and inspects the original storage after switching. It exercises both the
 four-service setup and the optional notification service. The first uses
-the ordinary backup folder. The second uses an encrypted backup and checks
-it by decrypting the saved file independently. The job also verifies that
+an ordinary backup folder and then a guided encrypted upgrade. The second
+uses the agent commands to create an encrypted backup. The job decrypts
+both archives independently. It also verifies that
 changed service settings block the plan and that the original containers
 restart when a target refuses the existing enrollment. It does not pull a
 new release or restore production data.

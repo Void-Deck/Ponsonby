@@ -144,7 +144,7 @@ func readUpgradePreview(directory string, backup *encryptedBackupPaths) (upgrade
 	return preview, nil
 }
 
-const currentUpgradeImage = "This installation already uses the image in this installer."
+const currentImageNotice = "This installation already uses the image in this installer."
 
 func guidedUpgrade(directory string, prompt setupPrompt) error {
 	prompt.line("Checking the installation and the upgrade image…")
@@ -153,7 +153,7 @@ func guidedUpgrade(directory string, prompt setupPrompt) error {
 		return err
 	}
 	if preview.Status == "current" {
-		prompt.line(currentUpgradeImage)
+		prompt.line(currentImageNotice)
 		return nil
 	}
 
@@ -185,7 +185,7 @@ func guidedUpgrade(directory string, prompt setupPrompt) error {
 			return err
 		}
 		if preview.Status == "current" {
-			prompt.line(currentUpgradeImage)
+			prompt.line(currentImageNotice)
 			return nil
 		}
 	case "unencrypted":

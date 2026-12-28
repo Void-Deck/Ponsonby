@@ -13,7 +13,7 @@ import subprocess
 import tarfile
 from time import monotonic, sleep
 
-from ssh_session import OUTPUT_LIMIT, RehearsalError, recorded_command, require, run, running, terminal
+from ssh_session import OUTPUT_LIMIT, TERMINAL_CSI, RehearsalError, recorded_command, require, run, running, terminal
 
 
 APPROVAL = re.compile(r"[0-9a-f]{64}")
@@ -682,6 +682,37 @@ def prepare_encrypted_upgrade(login, fixture, binary, directory, project, servic
     return plan["approval"]
 
 
+def rendered_value_pattern(value):
+    # Match the exact value when a terminal formatter wraps it onto indented lines.
+    line_wrap = r"(?:[ \t]*\n[ \t]*)?"
+    return line_wrap.join(map(re.escape, str(value)))
+
+
+def require_hidden_values(display, values, stage):
+    visible = TERMINAL_CSI.sub("", display)
+    require(not any(re.search(rendered_value_pattern(value), visible) for value in values), stage)
+
+
+def require_reviewed_value(display, value, description):
+    visible = TERMINAL_CSI.sub("", display)
+    value_pattern = rendered_value_pattern(value)
+    token = r"[\w./:@+-]"
+    require(re.search(rf"(?<!{token}){value_pattern}(?!{token})", visible) is not None,
+            f"review the exact {description}")
+
+
+def require_encrypted_review(display, recovery, directory, current, target):
+    for value, description in (
+        (directory, "installation directory"),
+        (current, "installed image"),
+        (target, "target image"),
+        (recovery.backup, "encrypted archive destination"),
+        (recovery.recipient, "public age recipient"),
+    ):
+        require_reviewed_value(display, value, description)
+    require("Backup parent" not in display, "review only the selected encrypted backup")
+
+
 def enter_encrypted_backup(session, recovery):
     session.expect(BACKUP_CHOICE, "offer the numbered upgrade backup choices")
     session.answer("2")
@@ -690,20 +721,61 @@ def enter_encrypted_backup(session, recovery):
     session.answer(str(recovery.backup))
     before_identity = session.expect(r"(?s).*?Recovery identity file.*?[>:]\s*$",
                                      "prompt for the absolute recovery identity path")
-    require(str(recovery.backup) not in before_identity[0], "hide the archive input until review")
+    require_hidden_values(before_identity[0], (recovery.backup.name, recovery.backup.parent.name),
+                          "hide the archive input until review")
     session.answer(str(recovery.identity))
 
 
 def review_encrypted_backup(session, recovery, directory, current, target):
     review = session.expect(r"(?s)(.*?)\bReview upgrade\b(.*?)" + APPLY_CHOICE,
                             "review the encrypted backup and confirm the exact installation upgrade")
-    require(str(recovery.backup) not in review[1], "hide the archive input until review")
-    review_text = review[2]
-    require(all(value in review_text for value in (str(directory), current, target)),
-            "review the exact directory and current and target images")
-    require(str(recovery.backup) in review_text and recovery.recipient in review_text,
-            "review the exact encrypted destination and public age recipient")
-    require("Backup parent" not in review_text, "review only the selected encrypted backup")
+    require_hidden_values(review[1], (recovery.backup.name, recovery.backup.parent.name),
+                          "hide the archive input until review")
+    require_hidden_values(review[0], recovery.private_output(), "keep the recovery identity out of the review")
+    require_encrypted_review(review[2], recovery, directory, current, target)
+
+
+def decline_encrypted_backup_in_charm(login, binary, directory, project, before, recovery, current, target):
+    root_entries = set(binary.parent.iterdir())
+    with terminal(login, binary, "upgrade", "--directory", directory, plain=False,
+                  forbidden_output=recovery.private_output()) as session:
+        session.screen(
+            "Choose a backup for this upgrade", "Cancel", "Encrypted age archive", "Unencrypted backup folder",
+            stage="show the three Charm backup choices",
+        )
+        session.send_keys(b"\x1b[B")
+        session.screen(stage="settle the Charm backup selection")
+        session.answer("")
+        session.screen("Encrypted backup file", stage="open the Charm encrypted archive field")
+
+        session.send_keys(os.fsencode(recovery.backup))
+        archive_edit = session.screen(stage="observe the encrypted archive field while editing")
+        session.answer("")
+        identity_prompt = session.screen("Recovery identity file", stage="open the Charm recovery identity field")
+        session.send_keys(os.fsencode(recovery.identity))
+        identity_edit = session.screen(stage="observe the recovery identity field while editing")
+        session.answer("")
+
+        rendered = session.screen(
+            "Review upgrade", "Apply this upgrade?", "Upgrade now",
+            stage="show the reviewed encrypted backup and confirmation in Charm",
+        )
+        before_review, _, review = rendered.partition("Review upgrade")
+        inputs = archive_edit + identity_prompt + identity_edit + before_review
+        require_hidden_values(inputs, (recovery.backup.name, recovery.backup.parent.name),
+                              "hide the encrypted archive path while editing in Charm")
+        require_hidden_values(inputs + review, recovery.private_output(),
+                              "hide the recovery identity path and contents in Charm")
+        require_encrypted_review(review, recovery, directory, current, target)
+        require(re.search(r"\bNo\b", review.partition("Apply this upgrade?")[2]) is not None,
+                "offer No at the Charm upgrade confirmation")
+        session.answer("")
+        session.finish(successful=False)
+
+    require(project_snapshot(login, directory, project) == before
+            and set(binary.parent.iterdir()) == root_entries
+            and not list(recovery.backup.parent.iterdir()),
+            "leave the installation and archive destination unchanged after the Charm No default")
 
 
 def exercise_guided_refusals(login, binary, directory, project, before, current, target):
@@ -745,6 +817,7 @@ def exercise_guided_refusals(login, binary, directory, project, before, current,
             and not list(recovery.backup.parent.iterdir()),
             "refuse an unsafe recovery identity before confirmation without creating a fallback backup")
     recovery.identity.chmod(0o600)
+    decline_encrypted_backup_in_charm(login, binary, directory, project, before, recovery, current, target)
 
     with terminal(login, binary, "upgrade", "--directory", directory,
                   forbidden_output=private_output) as session:
@@ -854,9 +927,10 @@ def exercise_upgrade(login, fixture, binary, directory, project, services, *, ch
             session.answer("3")
             review = session.expect(r"(?s)\bReview upgrade\b(.*?)" + APPLY_CHOICE,
                                     "show the default No choice at the unencrypted SSH upgrade preview")
-            require("Backup parent" in review[1] and str(directory.parent) in review[1]
+            require("Backup parent" in review[1]
                     and re.search(r"\b(?:sensitive|private|secrets?|credentials)\b", review[1], re.I),
                     "disclose the unencrypted backup parent and the sensitive-data warning")
+            require_reviewed_value(review[1], directory.parent, "unencrypted backup parent")
             session.answer("")
             session.finish(successful=False)
         require(project_snapshot(login, directory, project) == before,

@@ -20,6 +20,7 @@ SSH_ALIAS = "ponsonby-rehearsal"
 FORWARD = "127.0.0.1:8766:127.0.0.1:8766"
 SETUP_URL = "http://127.0.0.1:8766/"
 OUTPUT_LIMIT = 256 * 1024
+TERMINAL_CSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
 class RehearsalError(Exception):
@@ -273,6 +274,21 @@ class Terminal:
             self.pending += part
         raise RehearsalError(stage)
 
+    def screen(self, *labels, stage, timeout=25):
+        deadline = monotonic() + timeout
+        while monotonic() < deadline:
+            visible = TERMINAL_CSI.sub("", self.pending)
+            if all(label in visible for label in labels):
+                # Let the current redraw settle before sending another keystroke.
+                remaining = max(0, deadline - monotonic())
+                if not select.select([self.fd], [], [], min(remaining, 0.08))[0]:
+                    self.pending = ""
+                    return visible
+            part = self.read(deadline, stage)
+            require(part and len(self.pending) + len(part) <= OUTPUT_LIMIT, stage)
+            self.pending += part
+        raise RehearsalError(stage)
+
     def handoff(self, code_shape):
         deadline = monotonic() + 25
         stage = "show the private SSH forward and one-time code"
@@ -287,8 +303,11 @@ class Terminal:
             self.pending += part
         raise RehearsalError(stage)
 
+    def send_keys(self, keys):
+        os.write(self.fd, keys)
+
     def answer(self, text):
-        os.write(self.fd, text.encode() + b"\r")
+        self.send_keys(text.encode() + b"\r")
 
     def finish(self, *, successful=True, timeout=15):
         stage = "guided installer exits with the expected status"
