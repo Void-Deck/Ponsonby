@@ -100,10 +100,17 @@ class Execution:
                 "--cap-drop=ALL", "--security-opt=no-new-privileges", "--log-driver=none",
                 "--user", f"{os.getuid()}:{os.getgid()}", "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,mode=1777"]
         args.extend(self.mount(self.install.inputs, "/fixture", read_only=True))
-        args.extend(self.mount(self.install.data, WORK_DATA, read_only=True))
+        args.extend(self.data_mounts(writable))
+        return args + ["--entrypoint", STAGE]
+
+    def data_mounts(self, writable):
+        args = self.mount(self.install.data, WORK_DATA, read_only=True)
         for entry in writable:
             args.extend(self.mount(self.install.data / entry, f"{WORK_DATA}/{entry}", read_only=False))
-        return args + ["--entrypoint", STAGE]
+        return args
+
+    def docker_reader_options(self):
+        return []
 
     @staticmethod
     def mount(source, target, *, read_only):
@@ -169,14 +176,15 @@ class Execution:
         mounts += self.mount(self.oauth, SIGN_IN, read_only=False)
         mounts += self.mount(self.relay, RELAY, read_only=True)
         try:
-            result_stdout(docker("run", "--detach", *mounts, *options, image, "serve-installed",
+            result_stdout(docker("run", "--detach", *mounts, *options, *self.docker_reader_options(),
+                                 image, "serve-installed",
                                  WORK_DATA, REHEARSAL_CA, INGRESS + "/mcp.sock", SIGN_IN + "/oauth.sock", RELAY),
                           "start installed reader")
             row = self.container_status(name)
             require(row and row["Image"] == image and row["HostConfig"]["NetworkMode"] == "none" and
                     not row["HostConfig"]["PortBindings"], "installed reader image or isolation differs")
             self.wait_ready(lambda: (self.container_status(name) or {}).get("State", {}).get("Running", False))
-            yield
+            yield row
             result_stdout(docker("container", "stop", "--timeout", "10", row["Id"]), "stop installed reader")
             state = self.container_status(name)["State"]
             require(not state["Running"] and state["ExitCode"] == 0, "installed reader did not stop cleanly")

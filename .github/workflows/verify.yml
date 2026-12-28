@@ -91,10 +91,21 @@ jobs:
         run: python3 -I -B tests/check_setup_browser.py
       - name: Build the server from the checked-out source and install it on isolated networks
         run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           docker build --platform linux/amd64 --target installed \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --tag ponsonby:first-install -f rust/packaging/reader.Dockerfile .
           image_id="$(docker image inspect --format '{{.Id}}' ponsonby:first-install)"
           python3 -I -B tests/check_first_stack.py --docker --image "$image_id"
+      - name: Upgrade a running external-key installation and check managed rollback
+        run: |
+          previous=ghcr.io/void-deck/ponsonby-server@sha256:a4c082a6a765b573ef8f862efe04ff29269e6a68f2cd68a98ce441696d611f2f
+          external=ghcr.io/void-deck/ponsonby-server@sha256:8b41a1d591f0181f2f1dd88d3bab42366431773f9d73302a4162ac29ebf513a8
+          docker pull --platform linux/amd64 "$previous"
+          docker pull --platform linux/amd64 "$external"
+          candidate="$(docker image inspect --format '{{.Id}}' ponsonby:first-install)"
+          python3 -I -B tests/installed_upgrade/installation_key_upgrade.py \
+            --candidate "$candidate" --candidate-revision "$GITHUB_SHA"
       - name: Upgrade an existing rc.1 enrollment and check offline rollback
         run: |
           previous=ghcr.io/void-deck/ponsonby-server@sha256:86c0bdd2af11a3755fb1672fb881948e34bb328a21124f23250e92e41b1cd949
