@@ -247,16 +247,29 @@ Keep the task state, anchor and sessions together. Do not clear a
 pending marker by hand. Stop the reader and investigate the calendar
 identity before restoring a verified, consistent offline backup.
 
+### Upgrading notification storage from 0.2
+
+Before switching images, stop the services and back up the complete
+installation, including the sessions volume and keys. Keep one reader
+version running at a time. The first notification save converts
+`notifications.v1` in place to SQLite. Each subscription remains encrypted.
+No setup command is needed. Checking status alone leaves the format unchanged.
+Keep any SQLite journal with its database. If the reader cannot validate
+the store, stop and check the stopped backup. Deleting the file loses the
+subscriptions and pending deliveries.
+
+An older reader cannot open the converted database. To roll back, isolate
+delivery and restore the matching stopped backup with its keys. Review
+changes to access and any deliveries since the backup before resuming.
+Restoring an entire older database can replay a notification. Check
+`get_notification_status` for each mailbox in the subscribed conversation.
+
+### Renewal and retries
+
 Subscriptions last at most 30 days per registration. Clients must renew by
-`refreshBefore`. The reader stores an encrypted record in the private sessions
-volume. Keep it with the rest of that volume in offline backups. Treat a restore
-as a potential replay of both grants and pending deliveries. Stop delivery
-before a rollback. Restore the matching pre-upgrade sessions backup if
-the previous reader cannot interpret the new subscriptions or their status
-evidence. Recheck
-permissions before resuming. A signing key change can add the original
-registration marker to an existing subscription. Restore the matching backup
-when returning to a reader that predates that marker.
+`refreshBefore`. An update to a signing key can add a registration marker.
+Always restore the matching stopped backup when returning to a reader
+that predates that marker.
 
 The receiver should deduplicate by event ID. A lost acknowledgment can cause
 a retry of the same event. A permanent HTTP refusal or exhaustion of 12

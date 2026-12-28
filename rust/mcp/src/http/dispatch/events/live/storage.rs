@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Small, bounded, authenticated snapshots in the existing private sessions
-//! volume. Cursor and outbox are one durable transition, even on power loss.
+//! Authenticate the complete subscription set. Each encrypted SQLite row
+//! holds one cursor and its deliveries, including pending acknowledgments.
+
+mod database;
+#[cfg(test)]
+mod storage_tests;
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
@@ -15,17 +19,18 @@ use serde::{Deserialize, Serialize};
 
 use super::{Endpoint, Filter, now_ms};
 use crate::{
-    imap::InboxCursor, private_storage::PrivateDirectory,
+    imap::InboxCursor,
+    private_storage::{NotificationFile, PrivateDirectory},
     stored_session::notifications::ChangeFingerprint,
 };
 
-const FILE: &str = "notifications.v1";
 const LIMIT: usize = 8 * 1024 * 1024;
+const SEAL_BYTES: usize = 12 + 16; // AES-GCM nonce and tag
 
 pub(super) type Subscriptions = BTreeMap<String, Subscription>;
 pub(super) type Projection = BTreeMap<String, ChangeFingerprint>;
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Subscription {
     pub binding: String,
@@ -86,7 +91,7 @@ impl Subscription {
     }
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Progress(NonZeroU32, NonZeroU32, NonZeroU32);
 
 impl From<InboxCursor> for Progress {
@@ -109,7 +114,7 @@ impl From<Progress> for InboxCursor {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub(super) struct Pending {
     pub id: String,
     pub reference: String,
@@ -125,7 +130,8 @@ pub(super) struct Pending {
 
 pub(super) struct Store<'a> {
     directory: PrivateDirectory,
-    cipher: LessSafeKey,
+    snapshot_key: LessSafeKey,
+    row_key: LessSafeKey,
     context: &'a str,
 }
 
@@ -147,52 +153,80 @@ impl<'a> Store<'a> {
         context: &'a str,
     ) -> Option<Self> {
         let directory = PrivateDirectory::open(path, uid).ok()?;
-        let keys = Salt::new(HKDF_SHA256, b"ponsonby/notifications/v1").extract(key);
-        let info = [context.as_bytes()];
-        let key = keys.expand(&info, &AES_256_GCM).ok()?;
+        let derive = |salt: &[u8]| {
+            let keys = Salt::new(HKDF_SHA256, salt).extract(key);
+            let info = [context.as_bytes()];
+            let key = keys.expand(&info, &AES_256_GCM).ok()?;
+            Some(LessSafeKey::new(UnboundKey::from(key)))
+        };
         Some(Self {
             directory,
             context,
-            cipher: LessSafeKey::new(UnboundKey::from(key)),
+            snapshot_key: derive(b"ponsonby/notifications/v1")?,
+            row_key: derive(b"ponsonby/notification-rows/v1")?,
         })
     }
 
+    fn snapshot(&self, mut data: Vec<u8>) -> Option<Subscriptions> {
+        let plain = open(&self.snapshot_key, self.context.as_bytes(), &mut data)?;
+        let entries: Subscriptions = serde_json::from_slice(plain).ok()?;
+        (entries.len() <= super::MAX_SUBSCRIPTIONS).then_some(entries)
+    }
+
     pub(super) fn load(&self) -> Option<Subscriptions> {
-        let Some(mut data) = self.directory.read_bounded(FILE, LIMIT).ok()? else {
-            return Some(Subscriptions::new());
-        };
-        let (nonce, body) = data.split_at_mut_checked(12)?;
-        let plain = self
-            .cipher
-            .open_in_place(
-                Nonce::try_assume_unique_for_key(nonce).ok()?,
-                Aad::from(self.context.as_bytes()),
-                body,
-            )
-            .ok()?;
-        serde_json::from_slice(plain).ok()
+        self.read(false)
+    }
+
+    fn read(&self, recover: bool) -> Option<Subscriptions> {
+        match self.directory.notification_file(LIMIT, recover).ok()? {
+            NotificationFile::Missing => Some(Subscriptions::new()),
+            NotificationFile::Snapshot(data) => self.snapshot(data),
+            NotificationFile::Database(file) => self.read_database(file, recover),
+        }
     }
 
     pub(super) fn save(&self, entries: &Subscriptions) -> Option<()> {
+        if entries.len() > super::MAX_SUBSCRIPTIONS
+            || serde_json::to_vec(entries).ok()?.len() > LIMIT - SEAL_BYTES
+        {
+            return None;
+        }
+        match self.directory.notification_file(LIMIT, true).ok()? {
+            NotificationFile::Database(file) => self.update_database(file, entries),
+            NotificationFile::Missing => self.install(entries),
+            NotificationFile::Snapshot(data) => {
+                // Authenticate the old state even when the last item is removed.
+                self.snapshot(data)?;
+                self.install(entries)
+            }
+        }
+    }
+
+    fn seal(&self, id: &str, mut plain: Vec<u8>) -> Option<Vec<u8>> {
         let mut nonce = [0u8; 12];
         SystemRandom::new().fill(&mut nonce).ok()?;
-        let mut payload = serde_json::to_vec(entries).ok()?;
-        self.cipher
+        self.row_key
             .seal_in_place_append_tag(
                 Nonce::assume_unique_for_key(nonce),
-                Aad::from(self.context.as_bytes()),
-                &mut payload,
+                Aad::from(id.as_bytes()),
+                &mut plain,
             )
             .ok()?;
         let mut data = nonce.to_vec();
-        data.append(&mut payload);
-        if data.len() > LIMIT {
-            return None;
-        }
-        self.directory
-            .publish_record(FILE, ".notifications-pending", &data)
-            .ok()
+        data.append(&mut plain);
+        Some(data)
     }
+}
+
+fn open<'a>(key: &LessSafeKey, scope: &[u8], data: &'a mut [u8]) -> Option<&'a [u8]> {
+    let (nonce, body) = data.split_at_mut_checked(12)?;
+    key.open_in_place(
+        Nonce::try_assume_unique_for_key(nonce).ok()?,
+        Aad::from(scope),
+        body,
+    )
+    .ok()
+    .map(|plain| &*plain)
 }
 
 impl Endpoint {
@@ -227,7 +261,7 @@ impl Endpoint {
         let _guard = self.trial.live.records.lock().ok()?;
         let store = Store::open(self)?;
         let _lock = store.directory.lock_records().ok()?;
-        let mut entries = store.load()?;
+        let mut entries = store.read(true)?;
         let now = now_ms()?;
         let count = entries.len();
         entries.retain(|_, entry| entry.expires > now);
