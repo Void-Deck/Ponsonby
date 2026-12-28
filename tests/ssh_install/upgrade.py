@@ -683,9 +683,10 @@ def prepare_encrypted_upgrade(login, fixture, binary, directory, project, servic
 
 
 def rendered_value_pattern(value):
-    # Match the exact value when a terminal formatter wraps it onto indented lines.
-    line_wrap = r"(?:[ \t]*\n[ \t]*)?"
-    return line_wrap.join(map(re.escape, str(value)))
+    # Preserve spaces on the same line and allow a wrap at a space or inside a word.
+    line_wrap = r"[ \t]*\n[ \t]*"
+    characters = (rf"(?: |{line_wrap})" if char == " " else re.escape(char) for char in str(value))
+    return rf"(?:{line_wrap})?".join(characters)
 
 
 def require_hidden_values(display, values, stage):
@@ -693,7 +694,7 @@ def require_hidden_values(display, values, stage):
     require(not any(re.search(rendered_value_pattern(value), visible) for value in values), stage)
 
 
-def require_reviewed_value(display, value, description):
+def require_visible_value(display, value, description):
     visible = TERMINAL_CSI.sub("", display)
     value_pattern = rendered_value_pattern(value)
     token = r"[\w./:@+-]"
@@ -701,15 +702,35 @@ def require_reviewed_value(display, value, description):
             f"review the exact {description}")
 
 
+def encrypted_review_rows(display):
+    visible = TERMINAL_CSI.sub("", display)
+    labels = (
+        "Compose project", "Install directory", "Services", "Current image", "Upgrade image",
+        "Encrypted backup file", "Public age recipient",
+    )
+    row_labels = "|".join(map(re.escape, labels))
+    row_start = rf"(?P<label>{row_labels})(?:[ \t]*:[ \t]*|[ \t]+)"
+    warning = rendered_value_pattern("Setup will write and verify an age-encrypted archive")
+    boundaries = list(re.finditer(rf"(?m)^[ \t]*(?:{row_start}|{warning}\b)", visible))
+    require(tuple(boundary["label"] for boundary in boundaries) == (*labels, None),
+            "show one of each encrypted review row followed by the archive verification notice")
+    return {
+        row["label"]: visible[row.end():next_row.start()].strip(" \t\n")
+        for row, next_row in zip(boundaries[:-1], boundaries[1:], strict=True)
+    }
+
+
 def require_encrypted_review(display, recovery, directory, current, target):
-    for value, description in (
-        (directory, "installation directory"),
-        (current, "installed image"),
-        (target, "target image"),
-        (recovery.backup, "encrypted archive destination"),
-        (recovery.recipient, "public age recipient"),
+    rows = encrypted_review_rows(display)
+    for label, value, description in (
+        ("Install directory", directory, "installation directory"),
+        ("Current image", current, "installed image"),
+        ("Upgrade image", target, "target image"),
+        ("Encrypted backup file", recovery.backup, "encrypted archive destination"),
+        ("Public age recipient", recovery.recipient, "public age recipient"),
     ):
-        require_reviewed_value(display, value, description)
+        require(re.fullmatch(rendered_value_pattern(value), rows[label]) is not None,
+                f"review the exact {description}")
     require("Backup parent" not in display, "review only the selected encrypted backup")
 
 
@@ -930,7 +951,7 @@ def exercise_upgrade(login, fixture, binary, directory, project, services, *, ch
             require("Backup parent" in review[1]
                     and re.search(r"\b(?:sensitive|private|secrets?|credentials)\b", review[1], re.I),
                     "disclose the unencrypted backup parent and the sensitive-data warning")
-            require_reviewed_value(review[1], directory.parent, "unencrypted backup parent")
+            require_visible_value(review[1], directory.parent, "unencrypted backup parent")
             session.answer("")
             session.finish(successful=False)
         require(project_snapshot(login, directory, project) == before,
