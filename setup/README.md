@@ -175,9 +175,13 @@ If the tool catalog changed, [reconnect each mailbox and check its alerts](../de
 ### Recover a stopped installation
 
 Keep the previous image and verified backup together. The backup contains
-private keys and mailbox access. Protect it like the server. To check the
-stored files, run the following inside the backup directory. Both files must
-match the complete checksum list written by setup.
+private keys and mailbox access. Treat the entire backup directory as
+sensitive. The checksums detect damage. They do not encrypt the files.
+Restrict access to the backup and use encrypted storage for any copies.
+Keep the means to decrypt those copies separately.
+
+To check the stored files, run the following inside the backup directory.
+Both files must match the complete checksum list written by setup.
 
 ```sh
 actual="$(sha256sum compose.yaml state.tar)" &&

@@ -3,6 +3,7 @@
 """Check installed task and appointment change feeds with disposable OAuth and CalDAV peers."""
 
 from argparse import ArgumentParser
+from base64 import b64decode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
@@ -31,6 +32,7 @@ from live_change_peers import (
     revise, unmanaged_task,
 )
 import live_events as live
+from local_privacy import LocalPrivacy
 import live_reminders as reminders
 from live_reminders import acknowledge_release, request_release
 import mailbox_consent as mail
@@ -477,17 +479,18 @@ def verify_retired_backlog(connection):
 
 
 @contextmanager
-def calendar_reader(runtime, stage, peers, final_report_account=None, *, check_backlog=False):
+def calendar_reader(runtime, stage, peers, final_report_account=None, *, check_backlog=False, privacy=None):
     report = None if final_report_account is None else HeldAppointmentReport(final_report_account.address)
     stop = Event()
     number = peers.reader_lifetime.number + 1
     peers.reader_lifetime = ReaderLifetime(number, "starting")
     stopped_cleanly = False
+    listening = runtime.listening if privacy is None else privacy.listening
     with ExitStack() as backlog, ExitStack() as relay:
         queued = None
         relay.enter_context(peers.serve(runtime.relay, stop=stop))
         try:
-            with runtime.listening(stage):
+            with listening(stage):
                 peers.reader_lifetime = ReaderLifetime(number, "running")
                 try:
                     yield
@@ -551,16 +554,30 @@ def exercise(stage, work):
                                  "storeId": storage["storeId"]})
     peers = reader.peers
     directory = work / "notify"
+    privacy = LocalPrivacy(runtime)
     with live.notify_peer(directory) as listener, ThreadPoolExecutor(1) as worker:
         listener.settimeout(POLL_DEADLINE)
         with patch.dict(os.environ, {trial.TRIAL_ENV: str(directory)}):
-            with calendar_reader(runtime, stage, peers, ALICE, check_backlog=True):
+            with calendar_reader(runtime, stage, peers, ALICE, check_backlog=True, privacy=privacy):
                 with patch.object(mail, "SCOPE", INTERACTIVE), patch.object(protocol, "SCOPE", INTERACTIVE):
                     client, alice, bob = approve_connections(reader, listener)
                 list_ref = calendar.native_task_list_ref(reader, bob)
                 paths = calendar_paths(peers)
-                baseline_task = save_task(reader, bob, list_ref, "Fictional task baseline",
+                original_title = "Fictional task baseline"
+                baseline_task = save_task(reader, bob, list_ref, original_title,
                                           "73744926-674b-4d2e-8552-49d2718cff01")
+                baseline_title = "Fictional categorized task baseline"
+                task_category = "Fictional category for the indigo sextant"
+                peers.members[baseline_task] = revise(
+                    peers.members[baseline_task], "categorized-baseline",
+                    before=f"SUMMARY:{original_title}\r\n",
+                    after=f"SUMMARY:{baseline_title}\r\nCATEGORIES:{task_category}\r\n",
+                )
+                listed = reader.call_json(bob, "list_tasks", {"listRef": list_ref})
+                rows = listed.get("tasks")
+                require(listed.get("status") == "listed" and isinstance(rows, list) and len(rows) == 1
+                        and rows[0].get("title") == baseline_title,
+                        "the provider's categorized task revision was not read")
                 baseline_event = appointment("fixture-alice-baseline@example.invalid", "baseline-appt",
                                              "Fictional alice baseline")
                 peers.members[paths["alice-baseline"]] = baseline_event
@@ -599,7 +616,8 @@ def exercise(stage, work):
                     ALICE.address, BOB.address, ALICE.password, BOB.password, PRIVATE_LOCATION, PRIVATE_NOTE,
                     PRIVATE_UID, trial.SECRET, base.uid, peers.members[task_path].uid, baseline_event.uid, event.uid,
                     bob_event.uid, event_title, bob_title, task_title, *paths.values(), task_path, baseline_task,
-                    "Fictional hidden annex", "fixture-appt-first", "hidden-change", "etag-only-change",
+                    baseline_title, task_category, "Fictional hidden annex", "fixture-appt-first", "hidden-change",
+                    "etag-only-change",
                 )
                 task = receive_change(listener, task_request, task_receipt, "added", private)
                 open_change(reader, bob, task, task_title, list_ref=list_ref)
@@ -657,9 +675,15 @@ def exercise(stage, work):
                 new_start = datetime(2091, 7, 2, 15, tzinfo=UTC)
                 open_change(reader, alice, reschedule, event_title, start_at=new_start)
                 print("PASS visible revisions, stale title withholding and exact reschedule retry", flush=True)
+                markers = (baseline_title, task_category, task_title, task_revised_title,
+                           event_title, bob_title, PRIVATE_LOCATION,
+                           trial.SECRET, b64decode(trial.SECRET.removeprefix("whsec_")),
+                           ALICE.password, BOB.password, *alice, *bob)
+                privacy.require_absent(markers, "active task and appointment delivery", running=True)
 
+            privacy.require_absent(markers, "calendar reader shutdown before restart")
             print("CHECK restart-overlap: quiet baseline after acknowledged changes", flush=True)
-            with calendar_reader(runtime, stage, peers, BOB):
+            with calendar_reader(runtime, stage, peers, BOB, privacy=privacy):
                 wait_for_fresh_reads(peers, listener, inventories, "restart after acknowledged changes")
                 print("CHECK restart-overlap: revised appointment delivery and reopen", flush=True)
                 new_title = "Fictional revised remote appointment"
@@ -693,7 +717,7 @@ def exercise(stage, work):
 
                 print("CHECK restart-overlap: pending subscription cancellation and surviving feed", flush=True)
                 peers.members[baseline_task] = revise(peers.members[baseline_task], "cancel-task",
-                                                      before="Fictional task baseline", after="Fictional canceled task")
+                                                      before=baseline_title, after="Fictional canceled task")
                 with next_change(listener, task_request, task_receipt, "revised",
                                  (*private, "Fictional canceled task")) as (connection, _):
                     live.unsubscribe(client, bob, task_request)
@@ -737,7 +761,10 @@ def exercise(stage, work):
                     live.revoke_while_waiting(client, alice, connection)
                 live.expect_no_delivery(listener, live.POLL_WINDOW, "withdrawn appointment and canceled task change")
                 peers.checked_events(0)
+                markers = (*markers, new_title, all_day_title, visible_location)
+                privacy.require_absent(markers, "active calendar reader after restart", running=True)
                 print("PASS pending cancellation, OAuth withdrawal and independent surviving appointment feed", flush=True)
+            privacy.require_absent(markers, "calendar reader shutdown after restart")
 
 
 class PrivateMailCalendarPeers(ChangePeers, FolderPeers):

@@ -488,3 +488,32 @@ and check that the retry keeps its original identity and payload.
 ```sh
 python3 -I -B tests/installed_upgrade/appointment_change_upgrade.py --previous "$previous_stage" --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 ```
+
+## Inspect private data on a disposable installation
+
+The reconnect, task progress and calendar change journeys inspect the
+reader's local files after verified provider activity. Reconnect confirms
+that the IMAP peer received the draft subject and body and served a message
+body to its approved reader. The task journey checks each confirmed progress
+revision. The calendar journey reads a provider task revision containing a
+category before subscribing. A separate task retains its title-only change
+check. The calendar journey also checks returned appointment titles and
+locations. The journeys check the OAuth credentials
+and, where a callback is armed, the webhook secret used in the fixture.
+
+The checks read bounded binary files in installed data and the reader's
+captured output and temporary directory. These boundaries include SQLite
+sidecars, local backup copies and retained temporary files if present. The
+scanner tests for the selected values as text and in common encodings. It
+runs while the reader is active and after clean shutdown, including after
+restart in the reconnect and calendar change journeys. The fixtures' own
+provider data and inputs stay outside the scan. The check covers files
+present at the scan points. It does not inspect memory, deleted files,
+external backups or logs outside the disposable reader's directories.
+
+The reconnect journey runs the scanner controls before starting the reader.
+To run only the controls, use Python 3.12.
+
+```sh
+python3 -I -B tests/installed_upgrade/test_local_privacy.py
+```

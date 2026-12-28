@@ -23,6 +23,7 @@ from account_calendar_peers import CALDAV, DAV, row
 import event_trial as trial
 from live_change_peers import ChangePeers
 import live_events as live
+from local_privacy import LocalPrivacy
 import mailbox_consent as mail
 from mailbox_peers import BOB
 import protocol
@@ -31,7 +32,7 @@ from renewable_access import INTERACTIVE
 
 UPDATE = "update_task"
 MULTI_SENTENCE = "Checked the fixture. Packed the samples."
-SHORT_NOTE = "Packed."
+SHORT_NOTE = "Packed the indigo compass."
 READ_GATE_SECONDS = 5
 
 
@@ -183,7 +184,7 @@ def require_invalid_input(reader, session, list_ref, identity):
             "the installed MCP server did not reject blank progress as invalid arguments")
 
 
-def exercise(reader, session, list_ref, path, title, opened, previous_notice, receive_revision):
+def exercise(reader, session, list_ref, path, title, opened, previous_notice, receive_revision, privacy):
     peers = reader.peers
     require_progress_schema(reader, session)
     original = calendar.item_revision(opened.get("task"), title)
@@ -226,6 +227,7 @@ def exercise(reader, session, list_ref, path, title, opened, previous_notice, re
                 "the progress notification did not identify a new revision of the same task")
         require(read_progress(reader, session, list_ref, notice["reference"], title, progress) == confirmed,
                 "the notification did not reopen the confirmed progress revision")
+        privacy.require_absent((title, progress), "a confirmed task progress revision", running=True)
         stale, original = original, confirmed
         previous_notice = notice
 
@@ -319,9 +321,10 @@ def run_progress_check(stage, work):
     runtime, reader = calendar.install_tasks(stage, work, ProgressPeers, task_writes=True)
     peers = reader.peers
     directory = work / "notify"
+    privacy = LocalPrivacy(runtime)
     request = changes.parameters(changes.TASK, "managed-task-progress")
     with (peers.serve(runtime.relay), live.notify_peer(directory) as listener, ThreadPoolExecutor(1) as worker,
-          patch.dict(os.environ, {trial.TRIAL_ENV: str(directory)}), runtime.listening(stage)):
+          patch.dict(os.environ, {trial.TRIAL_ENV: str(directory)}), privacy.listening(stage)):
         listener.settimeout(changes.POLL_DEADLINE)
         with patch.object(mail, "SCOPE", INTERACTIVE), patch.object(protocol, "SCOPE", INTERACTIVE):
             review = changes.prepare(reader, BOB, first=True)
@@ -350,7 +353,7 @@ def run_progress_check(stage, work):
         def receive_revision(progress):
             return changes.receive_change(listener, request, receipt, "revised", (*private, progress))
 
-        exercise(reader, session, list_ref, path, title, opened, added, receive_revision)
+        exercise(reader, session, list_ref, path, title, opened, added, receive_revision, privacy)
         with patch.object(mail, "SCOPE", INTERACTIVE), patch.object(protocol, "SCOPE", INTERACTIVE):
             review = changes.prepare(reader, BOB)
             choice = review.controls.choice_for("Ponsonby")
@@ -358,9 +361,12 @@ def run_progress_check(stage, work):
         require(isinstance(writer.refresh, str) and writer.refresh and writer.refresh != session.refresh,
                 "the withdrawal control did not obtain an independent renewable connection")
         exercise_withdrawn_update(reader, session, list_ref, added["reference"], path, title, writer)
+        markers = (title, MULTI_SENTENCE, SHORT_NOTE, BOB.password, trial.SECRET, *session, *writer)
+        privacy.require_absent(markers, "active task progress delivery", running=True)
         live.unsubscribe(client, session, request)
         exercise_lost_save(reader, session, list_ref)
         peers.checked_events(0)
+    privacy.require_absent(markers, "task progress reader shutdown")
 
 
 def main():
