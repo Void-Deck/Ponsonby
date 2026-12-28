@@ -41,10 +41,15 @@ class Journal:
     def active(self):
         return self.writes[-1] if self.writes else None
 
-    def check_resume(self, scope, archive, before, after, entries, archived):
+    def check_resume(self, scope, archive, before, after, entries, archived, *, compose_staged):
         receipt = self.receipt
         if (receipt["archive"] != archive or receipt["scope"] != scope or receipt["after"] != after
                 or before not in (receipt["before"], receipt["after"])):
+            raise SetupError(RECOVERY)
+        # Compose is staged only after every volume write has been verified.
+        # A same-image restore may start and finish with identical Compose bytes.
+        switched = before != receipt["before"]
+        if compose_staged and (switched or receipt["before"] == after):
             raise SetupError(RECOVERY)
         originals = receipt["baseline"]
         seen = set()
@@ -68,6 +73,10 @@ class Journal:
                 raise SetupError(RECOVERY)
         if seen != originals.keys() or tuple(changes[:len(self.writes)]) != self.writes:
             raise SetupError(RECOVERY)
+        if switched or compose_staged:
+            if (self.tail or tuple(changes) != self.writes or
+                    any(entry.digest != archived[name] for name, entry in entries.items())):
+                raise SetupError(RECOVERY)
         # A partial final line never authorizes a write. Accept only a prefix
         # of the next expected operation, with all previous files complete.
         if self.tail and (len(changes) <= len(self.writes)

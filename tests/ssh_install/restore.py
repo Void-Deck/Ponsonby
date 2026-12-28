@@ -454,7 +454,9 @@ def exercise_restore(login, fixture, binary, directory, project):
     require(revised_approval != approval, "bind a restore approval to the reviewed durable state")
 
     before, _, paths = rehearsal.snapshot()
-    compose_before = (directory / "compose.yaml").read_bytes()
+    installed_compose = directory / "compose.yaml"
+    compose_before = installed_compose.read_bytes()
+    require(compose_before != compose, "use distinct upgraded and archived Compose bytes")
     require(all(before[path][3] != archive_files[path][3] for path in (EARLY_PATH, *blocked_paths)),
             "verify all three fixture files need content writes")
     rehearsal.volume_probe("interrupt-preparation", revised_approval)
@@ -467,7 +469,7 @@ def exercise_restore(login, fixture, binary, directory, project):
     rehearsal.restore("apply", "refuse successful restore while session writes are blocked",
                       approval=revised_approval, readonly_sessions=True)
     interrupted, containers, _ = rehearsal.snapshot()
-    require(not containers and (directory / "compose.yaml").read_bytes() == compose_before
+    require(not containers and installed_compose.read_bytes() == compose_before
             and all(interrupted[path][:6] == before[path][:6] for path in ledger_paths),
             "preserve offline isolation, the upgraded Compose file and both ledger identities on write failure")
     require(interrupted[EARLY_PATH][:4] == archive_files[EARLY_PATH]
@@ -480,6 +482,20 @@ def exercise_restore(login, fixture, binary, directory, project):
     different_approval = ("0" if revised_approval[0] != "0" else "1") + revised_approval[1:]
     rehearsal.refuse("apply", "refuse an unrelated approval after a blocked restore",
                      approval=different_approval)
+    with installed_compose.open("r+b") as contents:
+        original_stat = os.fstat(contents.fileno())
+        try:
+            contents.write(compose)
+            contents.truncate()
+            contents.flush()
+            rehearsal.refuse("apply", "reject archived Compose bytes before the data phase finishes",
+                             approval=revised_approval)
+        finally:
+            contents.seek(0)
+            contents.write(compose_before)
+            contents.truncate()
+            contents.flush()
+            os.utime(contents.fileno(), ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
     rehearsal.volume_probe("tear-progress")
     torn, _, _ = rehearsal.snapshot()
     require(durable_contents(torn) == durable_contents(interrupted),
@@ -495,7 +511,7 @@ def exercise_restore(login, fixture, binary, directory, project):
             and receipt.get("backupDigest") == backup_digest, "identify the applied archive and original image")
     require(not containers, "restore without creating or starting the installation services")
     require_no_service_start(login, project, started, finished)
-    require((directory / "compose.yaml").read_bytes() == compose
+    require(installed_compose.read_bytes() == compose
             and set(directory.iterdir()) == {directory / "compose.yaml"},
             "restore the original Compose bytes and leave only the installation's ordinary file")
     require(durable_contents(after) == archive_files,

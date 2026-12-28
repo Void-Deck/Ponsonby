@@ -448,6 +448,9 @@ def _restore_compose(fd, content, owner, group):
         # This fixed stage is used only while a validated private restore marker exists.
         if not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, owner) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600:
             raise SetupError(journal.RECOVERY)
+        with _private_file(fd, _COMPOSE_STAGE, owner=info.st_uid) as partial:
+            if not content.startswith(partial.read(len(content) + 1)):
+                raise SetupError(journal.RECOVERY)
         os.unlink(_COMPOSE_STAGE, dir_fd=fd)
     with _private_file(fd, _COMPOSE_STAGE, create=True, owner=0) as output:
         os.fchown(output.fileno(), owner, group)
@@ -529,7 +532,8 @@ def _restore(command, options):
                            baseline={journal.path_digest(name): entry.digest for name, entry in entries.items()
                                      if not entry.directory})
         else:
-            pending.check_resume(scope, backup_digest, before, after, entries, archived)
+            pending.check_resume(scope, backup_digest, before, after, entries, archived,
+                                 compose_staged=_COMPOSE_STAGE in os.listdir(fd))
         _check_roots(paths, roots)
         if (_read_compose(directory, fd, owner, preparation) != (current, compose_identity)
                 or _inspect_stopped_storage(project) != storage

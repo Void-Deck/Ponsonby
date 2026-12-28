@@ -327,6 +327,16 @@ files can grow before others shrink. If setup refuses to proceed or another
 process had access, retain the archive, volumes and marker and handle
 recovery offline.
 
+If the connection drops after setup removes the progress file, you might
+miss the final receipt. Keep services down. If the installation contains
+only `compose.yaml`, run `restore plan` again with the same trusted archive
+and recovery identity. Verify the original project, directory and
+`backupDigest`. Both image fields must match the archive's expected image,
+and every count in `changes` must be zero. This check confirms the current
+state, even if you cannot confirm the previous command's exit status.
+Continue with the access and delivery review above. If any check fails,
+keep the installation offline and investigate before approving another plan.
+
 ### Recover a stopped installation
 
 Keep the previous image and verified backup. The backup contains private keys
