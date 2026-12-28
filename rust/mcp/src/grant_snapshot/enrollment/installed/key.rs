@@ -133,7 +133,12 @@ pub fn set_installation_key_storage(
         if files != current || read_config(&config).as_ref() != Some(&files.config) {
             return Err(GrantUnavailable);
         }
-        config.publish_record("config.json", ".key-storage-pending", &updated)?;
+        config.replace_config(
+            "config.json",
+            ".key-storage-pending",
+            &files.config,
+            &updated,
+        )?;
     }
     let (_, committed) = load(root, uid)?;
     if committed.grant_key != files.grant_key

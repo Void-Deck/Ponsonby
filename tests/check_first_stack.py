@@ -759,6 +759,20 @@ fi
         contents = self.stopped_volume_projection(("config",), "/bin/cat", "/state/config/config.json")
         return json.loads(contents)["keyFile"]
 
+    def installation_config_entries(self):
+        entries = self.stopped_volume_projection(("config",), "/usr/bin/find", "/state/config",
+                                                 "-mindepth", "1", "-maxdepth", "1", "-printf", "%f\\0")
+        return frozenset(entries.rstrip(b"\0").split(b"\0"))
+
+    def assert_installation_key_configuration(self, key_file, mode, original_entries):
+        self.assertEqual(self.installation_key_path(), key_file)
+        actual_mode = self.stopped_volume_projection(("config",), "/usr/bin/stat", "-c", "%a",
+                                                      "/state/config/config.json")
+        self.assertTrue(actual_mode.strip() == mode.encode("ascii").lstrip(b"0"),
+                        "the active configuration file lost its original mode")
+        self.assertTrue(self.installation_config_entries() == original_entries,
+                        "the offline switch left unexpected entries in the configuration volume")
+
     def stopped_state_archive(self, roles):
         return self.stopped_volume_projection(roles, "/bin/tar", "--sort=name", "--format=gnu",
                                               "-C", "/state", "-cf", "-", *roles)
@@ -777,6 +791,18 @@ fi
         path = self.host.directory / filename
         path.write_text(json.dumps(configuration), encoding="ascii")
         return str(path)
+
+    def set_stopped_config_mode(self, files, mode):
+        completed = self.compose_with_key_settings(files, "run", "--rm", "--no-deps",
+                                                   "--entrypoint", "/bin/chmod", "owner", mode,
+                                                   f"{DATA_PATH}/config/config.json")
+        self.assertEqual(completed.returncode, 0, "could not set the disposable installed config mode")
+
+    def switch_installation_key(self, files, command, receipt, material):
+        completed = self.compose_with_key_settings(files, "run", "--rm", "--no-deps", "owner", command)
+        self.assertEqual(completed.returncode, 0, f"{command} refused the original installation key")
+        self.assert_private_key_bytes(material, completed.stdout, completed.stderr)
+        self.assertTrue(completed.stdout == receipt, f"{command} returned an unexpected receipt")
 
     def reader_startup_state(self):
         try:
@@ -1004,7 +1030,24 @@ printf '%s\\n' external-key-mounted
             "volumes": [self.external_key_mount(path)],
         }}})
         owner = ("run", "--rm", "--no-deps", "owner")
-        adoption = (managed, config_write, candidate)
+        managed_switch = (managed, config_write)
+        adoption = (*managed_switch, candidate)
+        managed_key_file = f"{DATA_PATH}/key/grant.key"
+        adopted_receipt = b'{"status":"installation-key-adopted"}\n'
+        managed_receipt = b'{"status":"installation-key-managed"}\n'
+        original_entries = self.installation_config_entries()
+        self.assertTrue(b"config.json" in original_entries, "the active configuration file is missing")
+
+        self.write_external_key(path, material)
+        self.set_stopped_config_mode(managed_switch, "0600")
+        self.assert_installation_key_configuration(managed_key_file, "0600", original_entries)
+        self.switch_installation_key(adoption, "adopt-installation-key", adopted_receipt, material)
+        self.assert_installation_key_configuration(INSTALLATION_KEY_PATH, "0600", original_entries)
+        self.switch_installation_key(managed_switch, "use-managed-installation-key", managed_receipt, material)
+        self.assert_installation_key_configuration(managed_key_file, "0600", original_entries)
+
+        self.set_stopped_config_mode(managed_switch, "0400")
+        self.assert_installation_key_configuration(managed_key_file, "0400", original_entries)
         roles = ("reader", "grants", "anchor", "sessions", "key")
         original = self.stopped_state_archive((*roles, "config"))
         protected = self.stopped_state_archive(roles)
@@ -1017,12 +1060,8 @@ printf '%s\\n' external-key-mounted
                         "rejected adoption changed the stopped installation")
 
         self.write_external_key(path, material)
-        adopted = self.compose_with_key_settings(adoption, *owner, "adopt-installation-key")
-        self.assertEqual(adopted.returncode, 0, "adoption refused a distinct copy of the correct key")
-        self.assert_private_key_bytes(material, adopted.stdout, adopted.stderr)
-        self.assertTrue(adopted.stdout == b'{"status":"installation-key-adopted"}\n',
-                        "adoption returned an unexpected receipt")
-        self.assertEqual(self.installation_key_path(), INSTALLATION_KEY_PATH)
+        self.switch_installation_key(adoption, "adopt-installation-key", adopted_receipt, material)
+        self.assert_installation_key_configuration(INSTALLATION_KEY_PATH, "0400", original_entries)
         self.assertTrue(protected == self.stopped_state_archive(roles),
                         "adoption changed durable state outside the configuration volume")
 
@@ -1080,13 +1119,8 @@ printf '%s\\n' external-key-mounted
         self.assertEqual(json.loads(doctor.stdout), json.loads(original_doctor))
         self.compose("stop")
 
-        managed_again = self.compose_with_key_settings((managed, config_write), *owner,
-                                                         "use-managed-installation-key")
-        self.assertEqual(managed_again.returncode, 0, "the original managed key could not be restored")
-        self.assert_private_key_bytes(material, managed_again.stdout, managed_again.stderr)
-        self.assertTrue(managed_again.stdout == b'{"status":"installation-key-managed"}\n',
-                        "rollback returned an unexpected receipt")
-        self.assertEqual(self.installation_key_path(), f"{DATA_PATH}/key/grant.key")
+        self.switch_installation_key(managed_switch, "use-managed-installation-key", managed_receipt, material)
+        self.assert_installation_key_configuration(managed_key_file, "0400", original_entries)
         self.assertTrue(material == self.stopped_volume_projection(("key",), "/bin/cat", "/state/key/grant.key"),
                         "the managed key changed during adoption or rollback")
         self.start_fictional_mail_reader((managed,), mail_overlay, reader)

@@ -11,9 +11,9 @@ pub(crate) use notifications::NotificationFile;
 
 use std::{
     ffi::CStr,
-    fs::{self, Metadata, OpenOptions},
+    fs::{self, Metadata, OpenOptions, Permissions},
     io::{ErrorKind, Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -70,17 +70,24 @@ fn private_config(info: &Metadata, uid: u32) -> Result<Identity, Unavailable> {
     Ok(info.into())
 }
 
+struct PrivateConfig {
+    identity: Identity,
+    mode: u32,
+    bytes: Vec<u8>,
+}
+
 fn read_private_config(
     path: &Path,
     uid: u32,
     limit: usize,
-) -> Result<Option<(Identity, Vec<u8>)>, Unavailable> {
+) -> Result<Option<PrivateConfig>, Unavailable> {
     let initial = match fs::symlink_metadata(path) {
         Ok(info) => info,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(Unavailable),
     };
     let expected = private_config(&initial, uid)?;
+    let mode = initial.mode() & 0o7777;
     if initial.len() > limit as u64 {
         return Err(Unavailable);
     }
@@ -89,7 +96,8 @@ fn read_private_config(
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     let check = |info: Metadata| {
-        let unchanged = info.len() == initial.len()
+        let unchanged = info.mode() & 0o7777 == mode
+            && info.len() == initial.len()
             && info.mtime() == initial.mtime()
             && info.mtime_nsec() == initial.mtime_nsec()
             && info.ctime() == initial.ctime()
@@ -107,7 +115,11 @@ fn read_private_config(
     }
     check(file.metadata()?)?;
     check(fs::symlink_metadata(path)?)?;
-    Ok(Some((expected, bytes)))
+    Ok(Some(PrivateConfig {
+        identity: expected,
+        mode,
+        bytes,
+    }))
 }
 
 pub(crate) fn read_external_config(
@@ -124,7 +136,12 @@ pub(crate) fn read_external_config(
     check_path()?;
     let file = read_private_config(path, uid, limit)?.ok_or(Unavailable)?;
     check_path()?;
-    Ok(file)
+    Ok((file.identity, file.bytes))
+}
+
+enum Publication<'a> {
+    Record,
+    ReplaceConfig(&'a [u8]),
 }
 
 #[derive(PartialEq, Eq)]
@@ -199,11 +216,11 @@ impl PrivateDirectory {
     ) -> Result<Option<Vec<u8>>, Unavailable> {
         self.verify()?;
         let path = self.canonical.join(name);
-        let Some((_, bytes)) = read_private_config(&path, self.uid, limit)? else {
+        let Some(config) = read_private_config(&path, self.uid, limit)? else {
             return Ok(None);
         };
         self.verify()?;
-        Ok(Some(bytes))
+        Ok(Some(config.bytes))
     }
 
     /// A second mount of the managed file is not a separate recovery copy.
@@ -282,6 +299,28 @@ impl PrivateDirectory {
         temporary: &str,
         bytes: &[u8],
     ) -> Result<(), Unavailable> {
+        self.publish_file(name, temporary, bytes, Publication::Record)
+    }
+
+    /// Replace the caller's checked configuration, keeping its owner-only mode.
+    /// The caller holds the directory lock across configuration verification and publication.
+    pub(crate) fn replace_config(
+        &self,
+        name: &str,
+        temporary: &str,
+        previous: &[u8],
+        bytes: &[u8],
+    ) -> Result<(), Unavailable> {
+        self.publish_file(name, temporary, bytes, Publication::ReplaceConfig(previous))
+    }
+
+    fn publish_file(
+        &self,
+        name: &str,
+        temporary: &str,
+        bytes: &[u8],
+        publication: Publication<'_>,
+    ) -> Result<(), Unavailable> {
         self.verify()?;
         let directory = OpenOptions::new()
             .read(true)
@@ -290,10 +329,27 @@ impl PrivateDirectory {
         if Identity::from(&directory.metadata()?) != self.identity {
             return Err(Unavailable);
         }
+        let destination = self.canonical.join(name);
+        let check_config = |previous: &[u8]| {
+            let config =
+                read_private_config(&destination, self.uid, previous.len())?.ok_or(Unavailable)?;
+            if config.bytes != previous {
+                return Err(Unavailable);
+            }
+            Ok((config.identity, config.mode))
+        };
+        let existing_config = match publication {
+            Publication::Record => None,
+            Publication::ReplaceConfig(previous) => Some(check_config(previous)?),
+        };
+        let check_pending = |info: &Metadata| match publication {
+            Publication::Record => private_file(info, self.uid),
+            Publication::ReplaceConfig(_) => private_config(info, self.uid),
+        };
         let pending = self.canonical.join(temporary);
         match fs::symlink_metadata(&pending) {
             Ok(info) => {
-                private_file(&info, self.uid)?;
+                check_pending(&info)?;
                 fs::remove_file(&pending)?;
             }
             Err(error) if error.kind() == ErrorKind::NotFound => (),
@@ -304,20 +360,31 @@ impl PrivateDirectory {
             .create_new(true)
             .mode(0o600)
             .open(&pending)?;
-        let expected = private_file(&file.metadata()?, self.uid)?;
+        if let Some((_, mode)) = existing_config {
+            file.set_permissions(Permissions::from_mode(mode))?;
+        }
+        let expected = check_pending(&file.metadata()?)?;
         (&file).write_all(bytes)?;
         file.sync_all()?;
-        if private_file(&fs::symlink_metadata(&pending)?, self.uid)? != expected {
+        let ready = fs::symlink_metadata(&pending)?;
+        let expected_mode = existing_config.map_or(0o600, |(_, mode)| mode);
+        if check_pending(&ready)? != expected || ready.mode() & 0o7777 != expected_mode {
             return Err(Unavailable);
         }
         self.verify()?;
-        let destination = self.canonical.join(name);
-        match fs::symlink_metadata(&destination) {
-            Ok(info) => {
-                private_file(&info, self.uid)?;
+        match publication {
+            Publication::Record => match fs::symlink_metadata(&destination) {
+                Ok(info) => {
+                    private_file(&info, self.uid)?;
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => (),
+                Err(_) => return Err(Unavailable),
+            },
+            Publication::ReplaceConfig(previous) => {
+                if Some(check_config(previous)?) != existing_config {
+                    return Err(Unavailable);
+                }
             }
-            Err(error) if error.kind() == ErrorKind::NotFound => (),
-            Err(_) => return Err(Unavailable),
         }
         fs::rename(pending, destination)?;
         directory.sync_all()?;

@@ -165,8 +165,10 @@ the result before proceeding. Never send either file to an agent.
    Require `{"status":"installation-key-adopted"}` and exit zero. This
    changes only which source the enrollment uses. Mailbox permissions,
    sessions, pending grant changes, drafts and alert registrations stay in
-   place. If the command is interrupted, keep the installation stopped
-   and verify access with the external mount before continuing.
+   place. Both adoption and rollback preserve the existing `config.json`
+   permissions (`0400` or `0600`). If the command is interrupted, keep the
+   installation stopped and verify access with the external mount before
+   continuing.
 3. In the active Compose files, replace the `/var/lib/ponsonby/key`
    volume mount in **both** `ponsonby` and `owner` with the read-only bind
    at `/run/secrets/ponsonby-installation-key` from step 1. Set its source
