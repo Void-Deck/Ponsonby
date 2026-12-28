@@ -23,7 +23,9 @@ LEDGER = "outbox-ledger.sqlite"
 SAVED_STATE = "restore-fixture.txt"
 ORIGINAL_STATE = b"fictional offline restore state\n"
 CHANGED_STATE = b"fictional post-upgrade state\n"
+EARLY_PATH = "reader/client-secret"
 RESTORE_MARKER = "installation/.ponsonby-restoring"
+PREPARING_PREFIX = "installation/.ponsonby-restore-preparing-"
 READ_ONLY_READY = b"restore-fixture-read-only-mount"
 READ_ONLY_VOLUME = r'''
 mount --bind -- "$1" "$1"
@@ -48,7 +50,7 @@ import sqlite3
 import stat
 import sys
 
-command, installation, mounts, mailboxes, ledger, marker, original_state, changed_state = sys.argv[1:]
+command, installation, mounts, mailboxes, ledger, marker, original_state, changed_state, argument = sys.argv[1:]
 roots = {role: Path(path) for role, path in json.loads(mounts).items()}
 first, second = (
     roots["sessions"] / "account-outboxes" / mailbox / "draft-folder"
@@ -60,6 +62,7 @@ sidecar = (second / ledger).with_suffix(".sqlite-wal")
 newer = second / "restore-post-upgrade.txt"
 unexpected_link = second / "restore-link.txt"
 key = roots["key"] / "grant.key"
+reader_secret = roots["reader"] / "client-secret"
 owner = 62070
 
 def snapshot(paths):
@@ -70,7 +73,9 @@ def snapshot(paths):
             mode = info.st_mode
             name = str(Path(role) / path.relative_to(root))
             digest = None
-            if stat.S_ISREG(mode) and name != "installation/.ponsonby-restoring":
+            restore_record = (name == "installation/.ponsonby-restoring"
+                              or name.startswith("installation/.ponsonby-restore-preparing-"))
+            if stat.S_ISREG(mode) and not restore_record:
                 with path.open("rb") as contents:
                     digest = file_digest(contents, "sha256").hexdigest()
             elif stat.S_ISLNK(mode):
@@ -117,6 +122,7 @@ elif command == "snapshot":
 elif command == "post-upgrade":
     for path in markers:
         path.write_bytes(changed_state.encode())
+    toggle_bytes(reader_secret)
 elif command == "remove-marker":
     markers[1].unlink()
 elif command == "replace-marker":
@@ -147,6 +153,27 @@ elif command == "foreign-owner":
     os.chown(markers[0], 0, 0)
 elif command == "original-owner":
     os.chown(markers[0], owner, owner)
+elif command == "interrupt-preparation":
+    if len(argument) != 64 or any(digit not in "0123456789abcdef" for digit in argument):
+        raise ValueError("expected a reviewed approval")
+    preparing = Path(installation) / (".ponsonby-restore-preparing-" + argument)
+    with preparing.open("xb") as record:
+        os.fchmod(record.fileno(), 0o600)
+        os.fchown(record.fileno(), 0, 0)
+        os.fsync(record.fileno())
+elif command == "tear-progress":
+    progress = Path(installation) / ".ponsonby-restoring"
+    # Truncate the final append without inspecting or exporting the record.
+    descriptor = os.open(progress, os.O_WRONLY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(descriptor)
+        if not (stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
+                and info.st_uid == info.st_gid == 0 and info.st_nlink == 1 and info.st_size >= 65):
+            raise ValueError("expected a private restore progress record")
+        os.ftruncate(descriptor, info.st_size - 8)
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 else:
     raise ValueError("unknown volume probe command")
 """
@@ -177,11 +204,11 @@ def role_mounts(login, directory, project):
     return volumes, mounts
 
 
-def volume_probe(login, directory, mounts, operation):
+def volume_probe(login, directory, mounts, operation, argument=""):
     return run(login.command(
         "sudo", "-n", "python3", "-I", "-B", "-c", VOLUME_PROBE, operation,
         directory, json.dumps(mounts), json.dumps(MAILBOXES), LEDGER, SAVED_STATE,
-        ORIGINAL_STATE.decode(), CHANGED_STATE.decode(),
+        ORIGINAL_STATE.decode(), CHANGED_STATE.decode(), argument,
     ), f"inspect or modify the disposable restore fixture ({operation})")
 
 
@@ -249,8 +276,8 @@ class RestoreRehearsal:
             "--filter", f"label=com.docker.compose.project={self.project}",
         ), "verify which containers still belong to the disposable restore fixture")
 
-    def volume_probe(self, operation):
-        return volume_probe(self.login, self.directory, self.mounts, operation)
+    def volume_probe(self, operation, argument=""):
+        return volume_probe(self.login, self.directory, self.mounts, operation, argument)
 
     def snapshot(self):
         entries = json.loads(self.volume_probe("snapshot"))
@@ -313,7 +340,8 @@ class RestoreRehearsal:
         changes = plan.get("changes")
         require(isinstance(changes, dict) and changes.keys() <= self.volumes.keys()
                 and all(type(count) is int and count >= 0 for count in changes.values())
-                and changes.get("sessions", 0) >= 2 and isinstance(plan.get("warnings"), list),
+                and changes.get("reader", 0) >= 1 and changes.get("sessions", 0) >= 2
+                and isinstance(plan.get("warnings"), list),
                 f"{stage} (missing durable change counts or warnings)")
         require(self.snapshot() == before, f"{stage} (modified installation state)")
         return plan["approval"]
@@ -394,10 +422,14 @@ def exercise_restore(login, fixture, binary, directory, project):
     backup_stat = rehearsal.backup.stat()
     with rehearsal.backup.open("rb") as stream:
         backup_digest = file_digest(stream, "sha256").hexdigest()
-    ledger_paths = [
-        f"sessions/account-outboxes/{mailbox}/draft-folder/{LEDGER}" for mailbox in MAILBOXES
-    ]
+    mailbox_folders = [f"sessions/account-outboxes/{mailbox}/draft-folder" for mailbox in MAILBOXES]
+    ledger_paths = [f"{folder}/{LEDGER}" for folder in mailbox_folders]
+    blocked_paths = [f"{folder}/{SAVED_STATE}" for folder in mailbox_folders]
+    archive_order = tuple(archive_files)
     require(all(path in archive_files for path in ledger_paths), "back up distinct draft ledgers for both fixtures")
+    require(EARLY_PATH in archive_files and all(path in archive_files for path in blocked_paths)
+            and all(archive_order.index(EARLY_PATH) < archive_order.index(path) for path in blocked_paths),
+            "place the changed reader file before both blocked session files in the original archive")
     active = project_snapshot(login, directory, project)
     require(active.containers and all(container.state == "running" for container in active.containers.values()),
             "test refusal while the upgraded services are running")
@@ -408,6 +440,9 @@ def exercise_restore(login, fixture, binary, directory, project):
         timeout=90)
     require(not rehearsal.containers(), "start the offline restore checks without installation containers")
 
+    original, _, _ = rehearsal.snapshot()
+    require(original[EARLY_PATH][:4] == archive_files[EARLY_PATH],
+            "start with the archived contents of the disposable reader file")
     rehearsal.volume_probe("post-upgrade")
     rehearsal.refuse_attached_container()
     rehearsal.refuse_bad_archives(compose)
@@ -420,26 +455,38 @@ def exercise_restore(login, fixture, binary, directory, project):
 
     before, _, paths = rehearsal.snapshot()
     compose_before = (directory / "compose.yaml").read_bytes()
+    require(all(before[path][3] != archive_files[path][3] for path in (EARLY_PATH, *blocked_paths)),
+            "verify all three fixture files need content writes")
+    rehearsal.volume_probe("interrupt-preparation", revised_approval)
+    preparing = PREPARING_PREFIX + revised_approval
+    prepared, _, _ = rehearsal.snapshot()
+    require(prepared[preparing][:3] == [stat.S_IFREG | 0o600, 0, 0]
+            and durable_contents(prepared) == durable_contents(before),
+            "simulate a private interrupted preparation before any durable writes")
     started = time_ns()
-    rehearsal.restore("apply", "refuse successful restore while durable writes are blocked",
+    rehearsal.restore("apply", "refuse successful restore while session writes are blocked",
                       approval=revised_approval, readonly_sessions=True)
     interrupted, containers, _ = rehearsal.snapshot()
     require(not containers and (directory / "compose.yaml").read_bytes() == compose_before
             and all(interrupted[path][:6] == before[path][:6] for path in ledger_paths),
             "preserve offline isolation, the upgraded Compose file and both ledger identities on write failure")
-    durable_changes = durable_contents(interrupted) != durable_contents(before)
-    require(not durable_changes or RESTORE_MARKER in interrupted,
-            "keep the interrupted restore record if apply changed durable files")
-    if RESTORE_MARKER in interrupted:
-        require(stat.S_ISREG(interrupted[RESTORE_MARKER][0]), "retain a regular interrupted restore record")
-        rehearsal.refuse("plan", "reject a new plan while an interrupted apply awaits the original approval")
-        print("The blocked apply retained its resume record.", flush=True)
-    else:
-        print("The blocked apply stopped before any durable file changes were observed.", flush=True)
+    require(interrupted[EARLY_PATH][:4] == archive_files[EARLY_PATH]
+            and all(interrupted[path][:6] == before[path][:6] for path in blocked_paths),
+            "observe a restored reader file and both blocked session files still at their reviewed contents")
+    require(preparing not in interrupted and RESTORE_MARKER in interrupted
+            and interrupted[RESTORE_MARKER][:3] == [stat.S_IFREG | 0o600, 0, 0],
+            "recover the interrupted preparation and keep a private record of partial progress")
+    rehearsal.refuse("plan", "reject a new plan while an interrupted apply awaits the original approval")
     different_approval = ("0" if revised_approval[0] != "0" else "1") + revised_approval[1:]
     rehearsal.refuse("apply", "refuse an unrelated approval after a blocked restore",
                      approval=different_approval)
-    receipt = rehearsal.restore("apply", "restore the matching original snapshot",
+    rehearsal.volume_probe("tear-progress")
+    torn, _, _ = rehearsal.snapshot()
+    require(durable_contents(torn) == durable_contents(interrupted),
+            "simulate a torn append without changing the restored or blocked file contents")
+    rehearsal.refuse("apply", "refuse an unrelated approval after a torn progress append",
+                     approval=different_approval)
+    receipt = rehearsal.restore("apply", "resume with the original approval after a torn progress append",
                                 approval=revised_approval, expected="restored")
     finished = time_ns()
     with idle_installation(directory):
@@ -455,7 +502,8 @@ def exercise_restore(login, fixture, binary, directory, project):
             "restore exact durable paths, modes, owners and contents for both fixtures")
     require(all(after[path][:6] == before[path][:6] for path in ledger_paths),
             "retain each original draft ledger's bytes, device and inode")
-    require(RESTORE_MARKER not in after, "remove the interrupted restore record after successful apply")
+    require(RESTORE_MARKER not in after and preparing not in after,
+            "remove the preparation and interrupted restore records after successful apply")
     require(after_paths == paths, "leave no new recovery or plaintext staging files in the fixture")
     with rehearsal.backup.open("rb") as stream:
         retained_digest = file_digest(stream, "sha256").hexdigest()

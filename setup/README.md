@@ -315,12 +315,17 @@ Verify enrollment and grants before restarting. Reconcile pending alerts
 and check account permissions with each mailbox holder. After a deliberate
 restart, confirm access to a previously saved draft with its owner.
 
-If apply is interrupted, do not start services or delete the
-`.ponsonby-restoring` file. The volume contents can be incomplete. If you
+If apply is interrupted, keep the project offline. Keep both the
+`.ponsonby-restore-preparing-…` file and the `.ponsonby-restoring`
+file if present. The volume contents can be incomplete. If you
 can confirm the installation stayed offline and untouched after the
 interruption, run the same apply command with the same archive and approval
-to finish. If it refuses to proceed or another process had access, retain
-the archive, volumes and marker and handle recovery offline.
+to finish. Setup checks the recorded progress and the original files
+before resuming an incomplete write. Both complete states must fit the
+4 GiB data limit. Allow room for both states during recovery, since some
+files can grow before others shrink. If setup refuses to proceed or another
+process had access, retain the archive, volumes and marker and handle
+recovery offline.
 
 ### Recover a stopped installation
 
@@ -354,8 +359,9 @@ the backup contents. They cannot recover lost file identities.
 If a check or a file write fails before setup replaces the Compose file,
 setup tries to restart the original containers only if the stopped project
 still matches. After replacement, setup tries to stop public access and
-event delivery on failure. Verify both are isolated. Setup never restores
-a snapshot over potentially newer approvals.
+event delivery on failure. Verify both are isolated. An upgrade never
+restores an older snapshot automatically. Only an explicitly approved
+offline restore can reinstate earlier access.
 
 If a step fails or SSH disconnects, confirm the upgrade has exited. In the
 installation folder, compare `docker compose ps --all` with

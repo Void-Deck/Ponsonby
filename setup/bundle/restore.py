@@ -21,22 +21,19 @@ from first_install.handoff import report_status
 from first_install.stack import SetupError, _DIRECTORY_FLAGS, _STATE, _docker, _json_object, _trusted_parent
 from installed import wizard_project
 from plan import unique_settings
+import restore_journal as journal
 
 
 _CHANGED = "The stopped project or its files changed. Check the installation before continuing."
 _LAYOUT = "The backup and original durable volume layout must match. Keep the installation offline."
 _LEDGER = "A draft ledger or its SQLite sidecar differs from the backup. Keep the original files and stop."
 _KEY = "The archive and installation must have the same installation key."
-_RECOVERY = "An interrupted restore needs the same archive, project and approval. Leave the installation offline."
 _DISK = "Could not read or write the stopped installation. Check private storage and available space."
-_MARKER = ".ponsonby-restoring"
 _COMPOSE_STAGE = ".ponsonby-restore-compose"
 _CONFIG = "config/config.json"
 _BLOCK = 1024 * 1024
 _ARCHIVE_LIMIT = 4 * 1024 ** 3
 _TREE_BUDGET = 16 * 1024 * 1024
-_MARKER_LIMIT = 24 * 1024 * 1024
-_DIGEST = re.compile(r"[0-9a-f]{64}")
 _WARNINGS = [
     "Use a backup from trusted storage and confirm the original draft ledgers are in place.",
     "Keep a separate recovery copy of the current stopped state before applying.",
@@ -96,9 +93,11 @@ def _installation(value, owner):
             os.close(fd)
 
 
-def _read_compose(directory, fd, owner):
+def _read_compose(directory, fd, owner, preparation=None):
     names = set(os.listdir(fd))
-    allowed = {"compose.yaml", _MARKER, _COMPOSE_STAGE} if _MARKER in names else {"compose.yaml"}
+    allowed = {"compose.yaml", journal.MARKER, _COMPOSE_STAGE} if journal.MARKER in names else {"compose.yaml"}
+    if preparation and journal.MARKER not in names:
+        allowed.add(preparation)
     if not os.path.samestat(os.fstat(fd), directory.lstat()) or "compose.yaml" not in names or names - allowed:
         raise SetupError(_LAYOUT)
     with _private_file(fd, "compose.yaml", owner=owner) as source:
@@ -137,7 +136,15 @@ def _ciphertext(path, owner):
             yield copy, digest.hexdigest()
 
 
-def _volume_paths(project):
+@dataclass(frozen=True)
+class StoppedStorage:
+    engine_id: str
+    volume_creation_times: dict[str, str]
+    image_id: str
+    paths: dict[str, Path]
+
+
+def _inspect_stopped_storage(project):
     info = _json_object(_docker("info", "--format", "{{json .}}", error=_LAYOUT), _LAYOUT)
     security = info.get("SecurityOptions")
     if not isinstance(security, list) or any(
@@ -161,7 +168,7 @@ def _volume_paths(project):
         if raw != os.fsencode(expected) + b"\n":
             raise SetupError(_LAYOUT)
         paths[role] = expected
-    return (docker_engine_id(), volumes, project._image_id), paths
+    return StoppedStorage(docker_engine_id(), volumes, project._image_id, paths)
 
 
 def _mount_id(fd):
@@ -207,7 +214,7 @@ class Entry:
         return self.device, self.inode
 
     @property
-    def stable(self):
+    def layout_identity(self):
         return self.device, self.inode, self.directory, self.mode
 
 
@@ -225,10 +232,12 @@ def _entry(info, directory, digest):
     return entry
 
 
-def _inventory(roots):
+def _inventory(roots, *, resuming=False):
     entries = {}
     budget = _TREE_BUDGET
-    bytes_remaining = _ARCHIVE_LIMIT
+    # During recovery, a large file can grow before another one shrinks.
+    # A mix of both snapshots still fits within their combined limits.
+    bytes_remaining = _ARCHIVE_LIMIT * (2 if resuming else 1)
 
     def collect(directory, path, device, mount):
         nonlocal budget, bytes_remaining
@@ -254,7 +263,7 @@ def _inventory(roots):
                         os.close(nested)
                 elif stat.S_ISREG(info.st_mode):
                     bytes_remaining -= info.st_size
-                    if bytes_remaining < 0:
+                    if bytes_remaining < 0 or info.st_size > _ARCHIVE_LIMIT:
                         raise SetupError("Use original durable volumes with at most 4 GiB of data.")
                     with _open_volume_file(directory, name) as stream:
                         if _mount_id(stream.fileno()) != mount:
@@ -392,104 +401,6 @@ def _archive_entries(archive, key, entries, enrollment, check_compose):
     return archived
 
 
-def _path_digest(name):
-    return sha256(name.encode()).hexdigest()
-
-
-def _read_marker(fd):
-    try:
-        with _private_file(fd, _MARKER, owner=0) as marker:
-            info = os.fstat(marker.fileno())
-            if info.st_size > _MARKER_LIMIT:
-                raise SetupError(_RECOVERY)
-            header = marker.readline(_MARKER_LIMIT + 1)
-            if not header.endswith(b"\n"):
-                raise SetupError(_RECOVERY)
-            value = json.loads(header, object_pairs_hook=unique_settings)
-            active = None
-            while line := marker.readline(66):
-                if not re.fullmatch(rb"[0-9a-f]{64}\n", line):
-                    raise SetupError(_RECOVERY)
-                active = line[:-1].decode("ascii")
-            if not _same_file(info, os.stat(_MARKER, dir_fd=fd, follow_symlinks=False)):
-                raise SetupError(_RECOVERY)
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError, SetupError):
-        raise SetupError(_RECOVERY) from None
-    fields = {"approval", "scope", "archive", "before", "after", "baseline"}
-    if not isinstance(value, dict) or value.keys() != fields:
-        raise SetupError(_RECOVERY)
-    baseline = value["baseline"]
-    if not isinstance(baseline, dict) or not all(
-        _DIGEST.fullmatch(name) and isinstance(digest, str) and _DIGEST.fullmatch(digest)
-        for name, digest in baseline.items()
-    ) or not all(isinstance(value[name], str) and _DIGEST.fullmatch(value[name])
-                 for name in fields - {"baseline"}):
-        raise SetupError(_RECOVERY)
-    if active is not None and active not in baseline:
-        raise SetupError(_RECOVERY)
-    return value, active, info
-
-
-def _write_marker(fd, value):
-    data = json.dumps(value, separators=(",", ":")).encode("ascii") + b"\n"
-    if len(data) + 65 * len(value["baseline"]) > _MARKER_LIMIT:
-        raise SetupError(_RECOVERY)
-    with _private_file(fd, _MARKER, create=True, owner=0) as marker:
-        marker.write(data)
-        marker.flush()
-        os.fsync(marker.fileno())
-        info = os.fstat(marker.fileno())
-    os.fsync(fd)
-    return info
-
-
-@contextmanager
-def _progress(fd, reviewed):
-    handle = os.open(_MARKER, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-    with os.fdopen(handle, "ab", buffering=0) as progress:
-        if not _same_file(reviewed, os.fstat(handle)):
-            raise SetupError(_RECOVERY)
-        yield progress
-
-
-def _active_file(progress, name):
-    record = _path_digest(name).encode("ascii") + b"\n"
-    handle = progress.fileno()
-    if os.fstat(handle).st_size + len(record) > _MARKER_LIMIT or progress.write(record) != len(record):
-        raise SetupError(_RECOVERY)
-    os.fsync(handle)
-
-
-def _check_resume(receipt, active, scope, archive, before, after, entries, archived):
-    if (receipt["archive"] != archive or receipt["scope"] != scope or receipt["after"] != after
-            or before not in (receipt["before"], receipt["after"])):
-        raise SetupError(_RECOVERY)
-    originals = receipt["baseline"]
-    seen = set()
-    before_active = active is not None
-    for name, after_digest in archived.items():
-        entry = entries[name]
-        if entry.directory:
-            continue
-        path = _path_digest(name)
-        seen.add(path)
-        original = originals.get(path)
-        if original is None:
-            raise SetupError(_RECOVERY)
-        # Earlier writes finished before this active record was synced.
-        # Only this file can contain a partial write.
-        if path == active:
-            if original == after_digest:
-                raise SetupError(_RECOVERY)
-            before_active = False
-        elif entry.digest != (after_digest if before_active else original):
-            raise SetupError(_RECOVERY)
-    if before_active or seen != originals.keys():
-        raise SetupError(_RECOVERY)
-
-
 def _copy_file(source, target, expected, size):
     digest = sha256()
     remaining = size
@@ -510,9 +421,13 @@ def _restore_files(source, key, compose, roots, entries, archived, progress, act
         name = member.name
         entry = entries[name]
         if entry.digest == archived[name]:
+            if not entry.directory and active == journal.path_digest(name):
+                # The previous process may have stopped just before syncing.
+                with _destination(roots, name, entries) as output:
+                    os.fsync(output.fileno())
             return
-        if active != _path_digest(name):
-            _active_file(progress, name)
+        if active != journal.path_digest(name):
+            journal.begin_write(progress, name)
         with tar.extractfile(member) as stream, _destination(roots, name, entries) as output:
             before = _digest_contents(output, os.fstat(output.fileno()).st_size)
             if before != entry.digest:
@@ -532,7 +447,7 @@ def _restore_compose(fd, content, owner, group):
     else:
         # This fixed stage is used only while a validated private restore marker exists.
         if not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, owner) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600:
-            raise SetupError(_RECOVERY)
+            raise SetupError(journal.RECOVERY)
         os.unlink(_COMPOSE_STAGE, dir_fd=fd)
     with _private_file(fd, _COMPOSE_STAGE, create=True, owner=0) as output:
         os.fchown(output.fileno(), owner, group)
@@ -560,26 +475,28 @@ def _restore(command, options):
     with _installation(options["--directory"], owner) as (directory, fd), ExitStack() as resources:
         if backup.is_relative_to(directory) or identity.is_relative_to(directory):
             raise SetupError("Keep the backup and recovery identity outside the installation.")
-        pending = _read_marker(fd)
-        if pending is not None and (plan_only or options["--approve"] != pending[0]["approval"]):
-            raise SetupError(_RECOVERY)
-        current, compose_identity = _read_compose(directory, fd, owner)
+        pending = journal.read_journal(fd)
+        if pending is not None and (plan_only or options["--approve"] != pending.receipt["approval"]):
+            raise SetupError(journal.RECOVERY)
+        preparation = None if plan_only or pending else journal.preparation_name(options["--approve"])
+        current, compose_identity = _read_compose(directory, fd, owner, preparation)
         project = wizard_project(directory, current)
         tools = _recovery_program("age"), _recovery_program("age-keygen")
         key = _read_identity(str(identity), owner=owner, tools=tools)
         prerequisites()
         project.check_image()
-        docker, paths = _volume_paths(project)
+        storage = _inspect_stopped_storage(project)
+        paths = storage.paths
         roots = {}
         for role, path in paths.items():
             root = _open_root(path)
             resources.callback(os.close, root)
             roots[role] = root
-        entries = _inventory(roots)
+        entries = _inventory(roots, resuming=pending is not None)
         enrollment = _enrollment(roots, entries)
         source, backup_digest = resources.enter_context(_ciphertext(backup, owner))
-        scope = _fingerprint([_identity(os.fstat(fd)), [docker[0], docker[1]],
-                              {name: entry.stable for name, entry in entries.items()}, key.recipient])
+        scope = _fingerprint([_identity(os.fstat(fd)), [storage.engine_id, storage.volume_creation_times],
+                              {name: entry.layout_identity for name, entry in entries.items()}, key.recipient])
         archived_compose = None
         target = None
 
@@ -599,7 +516,7 @@ def _restore(command, options):
                 counts[name.split("/", 1)[0]] += 1
         plan = dict(directory=str(directory), project=project.host.project, backupDigest=backup_digest,
                     currentImage=project.host.image, image=target.host.image, changes=counts, warnings=_WARNINGS)
-        approval = _fingerprint([plan, scope, docker[2], target._image_id, before, after,
+        approval = _fingerprint([plan, scope, storage.image_id, target._image_id, before, after,
                                  compose_identity, {name: entry.digest for name, entry in entries.items()}])
         if plan_only:
             report_status("ready", approval=approval, **plan)
@@ -609,37 +526,36 @@ def _restore(command, options):
             if approval != approved:
                 raise SetupError("The backup or installation differs from the approved plan. Review a fresh restore plan.")
             receipt = dict(approval=approved, scope=scope, archive=backup_digest, before=before, after=after,
-                           baseline={_path_digest(name): entry.digest for name, entry in entries.items()
+                           baseline={journal.path_digest(name): entry.digest for name, entry in entries.items()
                                      if not entry.directory})
-            active = None
         else:
-            receipt, active, marker_info = pending
-            _check_resume(receipt, active, scope, backup_digest, before, after, entries, archived)
+            pending.check_resume(scope, backup_digest, before, after, entries, archived)
         _check_roots(paths, roots)
-        if (_read_compose(directory, fd, owner) != (current, compose_identity)
-                or _volume_paths(project) != (docker, paths) or _inventory(roots) != entries):
+        if (_read_compose(directory, fd, owner, preparation) != (current, compose_identity)
+                or _inspect_stopped_storage(project) != storage
+                or _inventory(roots, resuming=pending is not None) != entries):
             raise SetupError(_CHANGED)
         try:
             if pending is None:
-                marker_info = _write_marker(fd, receipt)
-            with _progress(fd, marker_info) as progress:
-                _restore_files(source, key, archived_compose, roots, entries, archived, progress, active)
+                pending = journal.start_journal(fd, receipt)
+            with pending.progress(fd) as progress:
+                _restore_files(source, key, archived_compose, roots, entries, archived, progress, pending.active)
             _check_roots(paths, roots)
             restored = _inventory(roots)
             if (restored.keys() != entries.keys() or any(
-                entry.stable != entries[name].stable or entry.digest != archived[name]
+                entry.layout_identity != entries[name].layout_identity or entry.digest != archived[name]
                 for name, entry in restored.items()
-            ) or _volume_paths(project) != (docker, paths)
+            ) or _inspect_stopped_storage(project) != storage
                     or _read_compose(directory, fd, owner) != (current, compose_identity)):
                 raise SetupError(_CHANGED)
             if current != archived_compose or _COMPOSE_STAGE in os.listdir(fd):
                 _restore_compose(fd, archived_compose, owner, compose_identity[1])
             if _read_compose(directory, fd, owner)[0] != archived_compose:
                 raise SetupError(_CHANGED)
-            os.unlink(_MARKER, dir_fd=fd)
+            os.unlink(journal.MARKER, dir_fd=fd)
             os.fsync(fd)
         except (SetupError, KeyboardInterrupt, OSError):
-            raise SetupError(_RECOVERY) from None
+            raise SetupError(journal.RECOVERY) from None
         report_status("restored", project=plan["project"], image=plan["image"], backupDigest=backup_digest)
 
 
