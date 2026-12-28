@@ -49,7 +49,7 @@ impl Settings<'_> {
         // The sealed account record is the commit point. Staged folders left
         // behind by an interrupted approval confer no rights or exclusions.
         for name in expected {
-            let folder = history.destination(self.uid, self.connection_id, name)?;
+            let folder = history.load_destination(self.uid, self.connection_id, name)?;
             exclusions.exclude_account_folder(&folder);
         }
         history.storage.verify().ok()?;
@@ -64,7 +64,7 @@ impl Settings<'_> {
         let history = self.account_history(mailbox, false)??;
         let enrollment = history.enrollment(&choice.folder, self.connection_id)?;
         let folder =
-            history.destination(self.uid, self.connection_id, &enrollment.enrollment_id)?;
+            history.load_destination(self.uid, self.connection_id, &enrollment.enrollment_id)?;
         (folder == choice.folder).then_some(enrollment)
     }
 
@@ -102,7 +102,7 @@ impl Settings<'_> {
             File::open(&history.path).ok()?.sync_all().ok()?;
             File::open(parent).ok()?.sync_all().ok()?;
         }
-        if history.destination(self.uid, self.connection_id, &enrollment.enrollment_id)?
+        if history.load_destination(self.uid, self.connection_id, &enrollment.enrollment_id)?
             != choice.folder
         {
             return None;

@@ -13,7 +13,7 @@ use std::{
     io::{ErrorKind, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_encode};
@@ -201,13 +201,29 @@ impl PrivateDirectory {
 
     /// Serialize all changes to a single private record across reader processes.
     pub(crate) fn lock_records(&self) -> Result<std::fs::File, Unavailable> {
+        self.lock_records_for(Duration::ZERO)
+    }
+
+    pub(crate) fn lock_records_for(&self, wait: Duration) -> Result<fs::File, Unavailable> {
         self.verify()?;
         let dir = std::fs::File::open(&self.canonical)?;
         if Identity::from(&dir.metadata()?) != self.identity {
             return Err(Unavailable);
         }
-        dir.try_lock().map_err(|_| Unavailable)?;
-        Ok(dir)
+        let start = Instant::now();
+        loop {
+            match dir.try_lock() {
+                Ok(()) => return Ok(dir),
+                Err(fs::TryLockError::WouldBlock) => {
+                    let remaining = wait.saturating_sub(start.elapsed());
+                    if remaining.is_zero() {
+                        return Err(Unavailable);
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(5)));
+                }
+                Err(_) => return Err(Unavailable),
+            }
+        }
     }
 
     pub(crate) fn publish_record(

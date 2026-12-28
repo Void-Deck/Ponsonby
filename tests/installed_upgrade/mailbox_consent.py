@@ -26,7 +26,8 @@ sys.path.insert(0, str(SOURCE))
 
 from local_privacy import marker_bytes, scan_tree
 from mailbox_folders import (
-    ALICE_PROJECT, BOB_PROJECT, DRAFT, DRAFT_PATH, DRAFTS_EPOCH, FOLDER_KEY, MAIL_POLICY, DraftDenialPeers, FolderPeers,
+    ALICE_PROJECT, BOB_PROJECT, DRAFT, DRAFT_PATH, DRAFTS_EPOCH, FOLDER_KEY, MAIL_POLICY,
+    DraftDenialPeers, DraftHistoryUpgradePeers, FolderPeers,
 )
 from mailbox_peers import ALICE, BOB, HOLDER_REPLACEMENT, REPLACEMENT, MailboxPeers
 from protocol import (
@@ -792,8 +793,37 @@ def exercise_draft_denial(stage, work):
     print("PASS Deny during draft consent preserved the old credential and private-folder rights", flush=True)
 
 
+def require_overlapping_draft_reads(reader, session, lookup, expected):
+    peers = reader.peers
+    start = len(peers.events)
+    peers.hold_next_draft_read = True
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        first = worker.submit(reader.call_envelope, session, "get_draft", lookup)
+
+        def release_first_after_send(_socket):
+            require(not first.done() and not peers.resume_draft_read.is_set(),
+                    "first draft read ended before the second request was sent")
+            peers.resume_draft_read.set()
+
+        try:
+            require(peers.draft_read_pending.wait(4), "first authorized draft lookup did not reach its mailbox")
+            second = reader.call_envelope(session, "get_draft", lookup, on_sent=release_first_after_send)
+        finally:
+            peers.resume_draft_read.set()
+        replies = (first.result(timeout=9), second)
+
+    for reply in replies:
+        result = reply.get("result")
+        require("error" not in reply and isinstance(result, dict) and result.get("isError") is not True and
+                reader.tool_json(result) == expected,
+                "overlapping draft read did not preserve the previous draft and revision")
+    events = peers.checked_events(start)
+    require(all(address == ALICE.address and verb != "imap-append-draft" for verb, address in events),
+            "overlapping draft reads appended a draft or used a different mailbox")
+
+
 def exercise_draft_history_upgrade(previous, candidate, work):
-    runtime, reader = install_runtime(work, previous, private_mail=True, peer_type=FolderPeers)
+    runtime, reader = install_runtime(work, previous, private_mail=True, peer_type=DraftHistoryUpgradePeers)
     peers = reader.peers
     save = {"requestId": "fictional-retained-upgrade-draft", "draft": DRAFT}
     with peers.serve(runtime.relay):
@@ -830,8 +860,7 @@ def exercise_draft_history_upgrade(previous, candidate, work):
             reader.unavailable_draft(bob, draft_reference)
             require(draft_destination_bytes(destination) == legacy,
                     "v0.2.0 destination changed before its authorized use")
-            require(reader.call_json(alice, "get_draft", lookup) == expected,
-                    "v0.2.1 did not preserve the existing draft reference and revision")
+            require_overlapping_draft_reads(reader, alice, lookup, expected)
             require_server_version(reader, alice, CURRENT_VERSION)
             reader.private_body(alice, ALICE_PROJECT, private_reference)
 
@@ -856,7 +885,9 @@ def exercise_draft_history_upgrade(previous, candidate, work):
                 "restart replaced an existing ledger")
         require(draft_destinations(runtime) == destinations, "restart changed the migrated destination path")
         require_private_draft_destinations(runtime, peers, (ALICE,))
-    print("PASS v0.2.0 draft destination migration preserved the session, draft, exclusion, and ledgers", flush=True)
+        require(peers.checked_events(0).count(("imap-append-draft", ALICE.address)) == 1,
+                "migration or restart appended another draft")
+    print("PASS v0.2.0 draft migration preserved the original draft through overlapping reads and restart", flush=True)
 
 
 def installed_approval_sizes(runtime):

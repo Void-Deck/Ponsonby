@@ -179,8 +179,9 @@ python3 -I -B tests/installed_upgrade/mailbox_consent.py --case draft-history-up
 ```
 
 The rehearsal creates a draft on v0.2.0 with fictional mailbox data.
-It starts v0.2.1 on the same installation and verifies that authorized use
-migrates the destination without replacing the draft or sign-in ledger.
+It starts v0.2.1 on the same installation and sends a second authorized
+draft read while the first is pending at the provider. Both reads return the
+same draft revision. Migration appends no draft and preserves both ledgers.
 The draft and its revision survive restart. A separate mailbox stays
 excluded, and a private folder that aliases the drafts folder stays unreadable.
 
