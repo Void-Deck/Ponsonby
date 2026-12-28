@@ -5,7 +5,7 @@
 from argparse import ArgumentParser
 from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum, auto
 from hashlib import sha256
 import json
@@ -53,6 +53,7 @@ class DraftAndInboxPeers(FolderPeers, events.ArrivalPeers):
     def __init__(self, context):
         super().__init__(context)
         self.inboxes[ALICE.address] = self.inboxes[HOLDER.address]
+        self.inboxes[BOB.address] = replace(self.inboxes[BOB.address], uids=(events.BASELINE_UID + 100,))
 
     def selected_command(self, account, selection, tag, verb, argument):
         if verb == "UID" and argument.startswith("SEARCH ") and "UID" in argument.split():
@@ -204,24 +205,37 @@ def assert_retained(client, connections, subscriptions, *, phase, delivery="ackn
         ), monitoring="ready", delivery=delivery)
 
 
-def deliver_arrivals(client, listener, connections, subscriptions, uid):
+def deliver_arrivals(client, listener, connections, subscriptions):
     peers = client.reader.peers
-    began = events.unix_ms()
-    pending = {parameters["delivery"]["url"]: (mailbox, parameters, receipt)
-               for mailbox, (parameters, receipt) in zip(connections, subscriptions, strict=True)}
-    for mailbox in connections:
-        peers.add(mailbox.account, uid)
+    private = tuple(receipt["id"] for _, receipt in subscriptions)
     notices = []
-    for _ in connections:
-        with events.notification_frame(listener) as (channel, frame):
-            require(isinstance(frame["url"], str) and frame["url"] in pending,
-                    "arrival reached an unexpected or already acknowledged callback")
-            mailbox, parameters, receipt = pending.pop(frame["url"])
-            events.require_notify_target(frame, parameters)
-            notices.append(events.validate_notice(frame, receipt, began))
+
+    def registration(mailbox, receipt):
+        return events.live_status(client, mailbox.session, mailbox.hint, receipt,
+                                  stage="one mailbox arrival", private=private)
+
+    for index, (mailbox, (parameters, receipt)) in enumerate(zip(connections, subscriptions, strict=True)):
+        other = connections[1 - index]
+        _, other_receipt = subscriptions[1 - index]
+        untouched = registration(other, other_receipt)
+        began = events.unix_ms()
+        with peers.changed:
+            checkpoint = peers.selection_checkpoint()
+            uid = peers.inboxes[mailbox.account.address].next_uid
+            peers.add(mailbox.account, uid)
+        with events.next_notify(listener, parameters) as (channel, frame):
+            notice = events.validate_notice(frame, receipt, began)
+            require(all(str(uid) not in notice[field] for field in ("event_id", "reference")),
+                    "arrival leaked its mailbox's synthetic UID")
+            notices.append(notice)
             events.authorize_delivery(channel)
             channel.sendall(b"+")
         peers.require_arrival_search(mailbox.account, uid)
+        status.await_observation(lambda: registration(mailbox, receipt), monitoring="ready", delivery="acknowledged")
+        peers.wait_for_selection(other.account, offline=False, after=checkpoint)
+        trial.no_callback(listener, "unchanged mailbox after a separate arrival")
+        require(registration(other, other_receipt) == untouched,
+                "one mailbox arrival changed the other mailbox's registration or delivery")
     require(all(notices[0][field] != notices[1][field] for field in ("event_id", "reference")),
             "different mailboxes received the same arrival identity or reference")
     require(not any(peers.seen.values()), "inbox monitoring changed a mailbox read flag")
@@ -299,7 +313,7 @@ def rehearse(runtime, previous, external_predecessor, candidate):
             client = trial.TrialClient(reader, *(mailbox.session for mailbox in connections))
             subscriptions = subscribe_mailboxes(client, worker, listener, connections)
             assert_retained(client, connections, subscriptions, phase="released reader", delivery="unverified")
-            deliver_arrivals(client, listener, connections, subscriptions, events.BASELINE_UID + 1)
+            deliver_arrivals(client, listener, connections, subscriptions)
             assert_retained(client, connections, subscriptions, phase="released delivery")
 
         require(runtime.installed(previous, "verify-upgrade") == VERIFIED, "released owner checks failed")
@@ -328,7 +342,7 @@ def rehearse(runtime, previous, external_predecessor, candidate):
         with runtime.listening(external_predecessor) as container:
             runtime.check_reader_key_mount(container)
             assert_retained(client, connections, subscriptions, phase="published predecessor with external key")
-            deliver_arrivals(client, listener, connections, subscriptions, events.BASELINE_UID + 2)
+            deliver_arrivals(client, listener, connections, subscriptions)
             assert_retained(client, connections, subscriptions, phase="delivery on the external-key predecessor")
 
         external_backup = runtime.work / "project-backup" / "external.tar"
@@ -343,7 +357,7 @@ def rehearse(runtime, previous, external_predecessor, candidate):
             require(restarted["Id"] != candidate_reader["Id"], "external-key restart reused the previous container")
             runtime.check_reader_key_mount(restarted)
             assert_retained(client, connections, subscriptions, phase="recreated external-key reader")
-            deliver_arrivals(client, listener, connections, subscriptions, events.BASELINE_UID + 3)
+            deliver_arrivals(client, listener, connections, subscriptions)
             assert_retained(client, connections, subscriptions, phase="delivery after external-key restart")
         print("PASS external-key cross-version upgrade and restart preserved sessions, drafts and delivery",
               flush=True)
