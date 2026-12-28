@@ -108,7 +108,15 @@ impl MailLink {
                 "task-anchor",
             ] {
                 let state = root.join(name);
-                if matches!(name, "task-state" | "task-anchor") && !state.try_exists().ok()? {
+                // The reader already authenticated its configured key.
+                // An external installation can omit the managed key directory.
+                let absent = match name {
+                    "key" => fs::symlink_metadata(&state)
+                        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
+                    "task-state" | "task-anchor" => !state.try_exists().ok()?,
+                    _ => false,
+                };
+                if absent {
                     continue;
                 }
                 if contains(&state, &path)? || contains(&path, &state)? {

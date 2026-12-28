@@ -181,6 +181,23 @@ def object_inspect(kind, identifier):
     return json.loads(docker(kind, "inspect", identifier))[0]
 
 
+def compose_startup_failure(stderr):
+    diagnostic = stderr[-8192:].lower()
+    categories = (
+        ("mount rejected", (b"invalid mount config", b"error mounting", b"mount source path")),
+        ("access denied", (b"permission denied", b"operation not permitted")),
+        ("dependency failed", (b"dependency failed", b"depends on undefined service")),
+        ("health check failed", (b"is unhealthy", b"health check failed")),
+        ("container exited", (b"container exited", b"exited (")),
+        ("wait deadline reached", (b"context deadline exceeded", b"timed out", b"timeout")),
+        ("compose configuration rejected", (b"validating ", b"invalid compose")),
+    )
+    for category, markers in categories:
+        if any(marker in diagnostic for marker in markers):
+            return category
+    return "compose failure cause unavailable"
+
+
 PRIVATE_CONTAINER = r"""
 set -eu
 test "$(id -u)" -ne 0
@@ -751,15 +768,62 @@ fi
             self.assertTrue(all(encoding not in output for output in outputs),
                             "installation key material appeared outside the mounted file")
 
-    def compose_with_key_settings(self, files, *arguments):
+    def compose_with_key_settings(self, files, *arguments, stdout=subprocess.PIPE, stderr=subprocess.PIPE):
         options = [option for path in files for option in ("--file", path)]
         return subprocess.run(("docker", "compose", *options, *arguments), cwd=self.host.directory,
-                              capture_output=True, timeout=90, check=False)
+                              stdout=stdout, stderr=stderr, timeout=90, check=False)
 
     def write_key_settings(self, filename, configuration):
         path = self.host.directory / filename
         path.write_text(json.dumps(configuration), encoding="ascii")
         return str(path)
+
+    def reader_startup_state(self):
+        try:
+            identifiers = docker(
+                "container", "ls", "--all", "--quiet", "--no-trunc",
+                "--filter", f"label={PROJECT_LABEL}={self.host.project}",
+                "--filter", f"label={SERVICE_LABEL}=ponsonby", timeout=5,
+            ).splitlines()
+            if not identifiers:
+                return "reader absent"
+            if len(identifiers) != 1 or not re.fullmatch(rb"[0-9a-f]{64}", identifiers[0]):
+                return "reader identity ambiguous"
+            inspection = docker("container", "inspect", identifiers[0].decode("ascii"), timeout=5)
+            record = json.loads(inspection)[0]
+            state = record["State"]
+            status = state.get("Status")
+            health = (state.get("Health") or {}).get("Status")
+        except (OSError, ValueError, RuntimeError, KeyError, IndexError, AttributeError, subprocess.TimeoutExpired):
+            return "reader state unavailable"
+        if status not in ("created", "running", "restarting", "removing", "paused", "exited", "dead"):
+            status = "unknown"
+        if health not in ("starting", "healthy", "unhealthy"):
+            health = "unavailable"
+        end = "no exit established"
+        if status in ("exited", "dead", "restarting"):
+            code = state.get("ExitCode")
+            if code == 0:
+                end = "zero exit"
+            elif isinstance(code, int) and code > 0:
+                end = "nonzero exit"
+        return f"reader {status}, health {health}, {end}"
+
+    def assert_compose_start(self, files, *arguments):
+        with tempfile.TemporaryFile() as diagnostics:
+            try:
+                completed = self.compose_with_key_settings(files, *arguments, stdout=subprocess.DEVNULL,
+                                                           stderr=diagnostics)
+            except subprocess.TimeoutExpired:
+                reason = f"compose startup deadline reached ({self.reader_startup_state()})"
+                raise self.failureException(reason) from None
+            except OSError:
+                raise self.failureException("compose startup client could not launch") from None
+            if completed.returncode != 0:
+                size = diagnostics.seek(0, os.SEEK_END)
+                diagnostics.seek(max(0, size - 8192))
+                cause = compose_startup_failure(diagnostics.read(8192))
+                self.fail(f"{cause} ({self.reader_startup_state()})")
 
     def assert_external_key_on_reader(self, path):
         connection = self.running_services()["ponsonby"]
@@ -804,7 +868,11 @@ printf '%s\\n' external-key-mounted
                                       listing=True, body=True)
         Registration.generate(self.host, mailcow).install(stack)
         self.assertEqual(self.installation_key_path(), INSTALLATION_KEY_PATH)
-        stack.start()
+        try:
+            stack.start()
+        except SetupError:
+            reason = f"fresh external-key stack startup failed ({self.reader_startup_state()})"
+            raise self.failureException(reason) from None
         self.assert_external_key_on_reader(path)
         self.assertEqual(self.running_services()["ponsonby"]["State"]["Health"]["Status"], "healthy")
         doctor = self.compose("run", "--rm", "--no-deps", "owner", "doctor-local")
@@ -836,6 +904,9 @@ printf '%s\\n' external-key-mounted
         authority = root / "mail-fixture-ca.pem"
         context = tls_context(root / "mail-fixture-tls", authority, self.host.mailcow, create_authority=True)
         authority.chmod(0o644)
+        self.fixture_ownership_command("chown", "0:0", "--", authority)
+        permissions = authority.lstat()
+        self.assertEqual((permissions.st_uid, stat.S_IMODE(permissions.st_mode)), (0, 0o644))
         relay, ingress, sign_in = (root / name for name in ("relay", "ingress", "sign-in"))
         for directory in (relay, ingress, sign_in):
             directory.mkdir(mode=0o700)
@@ -871,13 +942,22 @@ printf '%s\\n' external-key-mounted
 
     def start_fictional_mail_reader(self, files, overlay, reader):
         self.fixture_ownership_command("rm", "-f", "--", reader.mcp, reader.issuer)
-        started = self.compose_with_key_settings((*files, overlay), "up", "-d", "--no-deps", "--force-recreate",
-                                                 "--wait", "--wait-timeout", "20", "ponsonby")
-        self.assertEqual(started.returncode, 0, "reader with fictional peers did not become healthy")
-        for socket in (reader.mcp, reader.issuer):
-            permissions = socket.lstat()
-            self.assertTrue(stat.S_ISSOCK(permissions.st_mode))
-            self.assertEqual((permissions.st_gid, stat.S_IMODE(permissions.st_mode)), (os.getegid(), 0o660))
+        self.assert_compose_start((*files, overlay), "up", "-d", "--no-deps", "--force-recreate", "ponsonby")
+        deadline = monotonic() + 20
+        observed = []
+        while monotonic() < deadline:
+            observed.clear()
+            for socket in (reader.mcp, reader.issuer):
+                try:
+                    permissions = socket.lstat()
+                except FileNotFoundError:
+                    break
+                observed.append((permissions.st_gid, permissions.st_mode))
+            if observed == [(os.getegid(), stat.S_IFSOCK | 0o660)] * 2:
+                return
+            sleep(0.1)
+        cause = "fictional socket deadline reached" if len(observed) < 2 else "fictional socket permissions differ"
+        self.fail(f"{cause} ({self.reader_startup_state()})")
 
     def authorize_fictional_mailboxes(self, reader):
         choices = {"listing": "on", "body": "on"}
@@ -953,6 +1033,9 @@ printf '%s\\n' external-key-mounted
             service["volumes"].append(self.external_key_mount(path))
         del external["volumes"]["key"]
         external_file = self.write_key_settings("external-key.compose.yaml", external)
+        self.assert_compose_start((external_file,), "up", "-d", "--wait", "--wait-timeout", "30")
+        self.assert_external_key_on_reader(path)
+        self.compose("stop")
 
         # The managed key stays mounted here to distinguish refusal from an accidental fallback.
         adopted_state = self.stopped_state_archive((*roles, "config"))
