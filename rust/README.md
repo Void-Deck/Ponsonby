@@ -49,7 +49,7 @@ tests on GitHub also run these cases.
 cargo test --frozen --release --lib worker::replay
 ```
 
-To reproduce just the two-mailbox scenario, run
+To reproduce the four-feed scenario, run
 
 ```sh
 cargo test --frozen --release --lib replay_observes_four_feeds_and_recovers_the_same_callback_after_a_gap
@@ -64,6 +64,16 @@ the encrypted store after a missed receipt and checks that the retry keeps
 the same event ID. It supplies the result of an unsubscribe as an input.
 The trace compares logical times and observable outcomes across runs.
 Random storage keys and ciphertext can differ.
+
+A separate two-inbox replay leaves both callbacks pending, reopens the
+store and checks that only the unacknowledged delivery retries. It runs
+each registration order twice and compares the decisions. It checks
+late and cross-mailbox receipts, then expires one registration while the
+other continues to receive arrivals.
+
+```sh
+cargo test --frozen --release --lib replay_keeps_two_inboxes_independent_across_restart_retry_and_expiry
+```
 
 Other cases cover cursor resets, incomplete reads, appointment moves and
 cancellations across a daylight saving change, withdrawal and expiry.
