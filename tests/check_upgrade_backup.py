@@ -308,6 +308,37 @@ class UpgradeBackupCLI(unittest.TestCase):
             with self.subTest(label=label):
                 self.assert_verification(error=True, options=options)
 
+    def test_packaged_restore_refuses_malformed_arguments_without_opening_an_installation(self):
+        help_result = self.host.command("--help")
+        self.assertEqual(help_result.returncode, 0)
+        self.assertIn(b"restore", help_result.stdout, "Find restore in the packaged CLI help")
+        self.write_private(self.backup, self.encrypt(archive_bytes()))
+        directory = ("--directory", str(self.host.installation))
+        paths = self.verify_options()
+        before = set(self.host.root.rglob("*"))
+        original = self.backup.read_bytes()
+        identity = self.identity.read_bytes()
+        for label, args in (
+            ("missing directory", ("plan", *paths)),
+            ("missing identity", ("plan", *directory, *paths[:2])),
+            ("relative backup", ("plan", *directory, paths[0], "private/upgrade-backup.age", *paths[2:])),
+            ("duplicate directory", ("plan", *directory, *directory, *paths)),
+            ("missing approval", ("apply", *directory, *paths)),
+            ("malformed approval", ("apply", *directory, *paths, "--approve", "bad-approval-fixture")),
+        ):
+            with self.subTest(label=label):
+                result = self.host.command("restore", *args)
+                output = result.stdout + result.stderr
+                self.assertGreater(result.returncode, 0, "Expected the packaged CLI to refuse")
+                self.assertFalse(b"AGE-SECRET-KEY-" in output, "Recovery identity bytes appeared in CLI output")
+                self.assertFalse(os.fsencode(self.identity) in output, "Recovery identity path appeared in CLI output")
+                self.assertFalse(STATE in output, "Decrypted archive data appeared in CLI output")
+                self.assertFalse(self.host.installation.exists(), "Refusal created an installation")
+                self.assertFalse((self.host.root / "docker.calls").exists(), "Refusal contacted Docker")
+                self.assertEqual(before, set(self.host.root.rglob("*")), "Refusal left extra files")
+                self.assertTrue(self.backup.read_bytes() == original, "Refusal modified the backup")
+                self.assertTrue(self.identity.read_bytes() == identity, "Refusal modified the recovery identity")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

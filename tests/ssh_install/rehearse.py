@@ -18,6 +18,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from enrollment import enroll_chrome, enroll_http, wait_for_setup
+from restore import exercise_restore, seed_restore_fixture
 from ssh_session import (
     OUTPUT_LIMIT, SETUP_URL, SSH_ALIAS, RehearsalError, forward, idle_installation,
     operator, recorded_command, require, run, terminal,
@@ -337,6 +338,8 @@ def upgrade_installed(login, fixture, binary, installation, original_doctor, *, 
         exercise_offline_failure(login, fixture, failure_binary, directory, project, services)
         recovered_doctor = check_installation(login, directory, project, fixture.image, with_events=with_events)
         require(recovered_doctor == original_doctor, "retain the owner findings and grants after offline refusal")
+    if with_events:
+        seed_restore_fixture(login, directory, project)
     exercise_upgrade(login, fixture, binary, directory, project, services, check_refusals=not with_events)
     doctor = check_installation(login, directory, project, fixture.upgrade_image, with_events=with_events)
     require(doctor == original_doctor, "retain the owner doctor findings and installed grant settings")
@@ -374,6 +377,9 @@ def isolated():
                           failure_binary=failure_binary)
         print("Remote installation, encrypted backup and upgrade passed over SSH with event delivery enabled.",
               flush=True)
+        exercise_restore(login, fixture, upgrade_binary, remote[1], remote[0])
+        assert_closed_listener(login)
+        print("Offline restore kept both fictional mailbox draft ledgers and left all services down.", flush=True)
 
 
 def supervise_client():
