@@ -1,0 +1,316 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Verify age recovery archives through the packaged setup CLI on a simulated host."""
+
+import argparse
+from contextlib import ExitStack
+from importlib import import_module
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tarfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_setup_cli as fixture
+
+
+CORE_ROLES = ("config", "key", "reader", "grants", "anchor", "sessions")
+STATE = b"synthetic durable state\n"
+OWNER = 62070
+
+
+def archive_bytes(*, compose_mode=0o600, compose_mtime=0, compose_first=True, role_owner=OWNER, tasks=False):
+    roles = (*CORE_ROLES, "task-state", "task-anchor") if tasks else CORE_ROLES
+    compose = json.dumps({
+        "name": "recovery-fixture",
+        "services": {},
+        "volumes": {role: {"name": f"recovery-fixture_{role}"} for role in roles},
+    }).encode("ascii")
+    member = tarfile.TarInfo("compose.yaml")
+    member.mode = compose_mode
+    member.mtime = compose_mtime
+    member.size = len(compose)
+    compose_tar = member.tobuf(format=tarfile.GNU_FORMAT) + compose + bytes(-len(compose) % tarfile.BLOCKSIZE)
+
+    output = io.BytesIO()
+    with tarfile.open(mode="w", format=tarfile.GNU_FORMAT, fileobj=output) as archive:
+        for role in roles:
+            directory = tarfile.TarInfo(role)
+            directory.type = tarfile.DIRTYPE
+            directory.mode = 0o700
+            directory.uid = directory.gid = role_owner
+            archive.addfile(directory)
+
+            state = tarfile.TarInfo(f"{role}/fixture")
+            state.mode = 0o600
+            state.uid = state.gid = OWNER
+            state.size = len(STATE)
+            archive.addfile(state, io.BytesIO(STATE))
+    state_tar = output.getvalue()
+    if compose_first:
+        return compose_tar + state_tar
+    return state_tar[:tarfile.BLOCKSIZE] + compose_tar + state_tar[tarfile.BLOCKSIZE:]
+
+
+class UpgradeBackupCLI(unittest.TestCase):
+    def setUp(self):
+        self.host = fixture.SetupCLI()
+        self.addCleanup(self.host.doCleanups)
+        self.host.setUp()
+        tools = self.host.root / "bin"
+        for name in ("age", "age-keygen"):
+            executable = shutil.which(name)
+            if executable is None:
+                self.fail(f"Install {name} before running the recovery archive suite")
+            (tools / name).symlink_to(Path(executable).resolve(strict=True))
+        self.identity, self.recipient = self.new_identity("offline-recovery-key")
+        self.backup = self.host.private / "upgrade-backup.age"
+
+    def age(self, program, *args, input=b""):
+        completed = subprocess.run(
+            [program, *args], env=self.host.env, cwd=self.host.root,
+            input=input, capture_output=True, timeout=10,
+        )
+        self.assertEqual(completed.returncode, 0, f"Run the fixture {program} command")
+        return completed.stdout
+
+    def new_identity(self, name):
+        identity = self.host.private / name
+        self.age("age-keygen", "-pq=false", "-o", identity)
+        self.assertEqual(stat.S_IMODE(identity.stat().st_mode), 0o600)
+        recipient = self.age("age-keygen", "-y", identity).decode("ascii").strip()
+        self.assertRegex(recipient, r"^age1[0-9a-z]+$")
+        return identity, recipient
+
+    def encrypt(self, payload):
+        return self.age("age", "-r", self.recipient, input=payload)
+
+    def write_private(self, path, data):
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+            stream.write(data)
+
+    def verify_options(self, identity=None):
+        return ("--backup-file", str(self.backup), "--recovery-identity", str(identity or self.identity))
+
+    def invoke(self, args, *, error=False, identity_paths=()):
+        result = self.host.command("upgrade", *args)
+        output = result.stdout + result.stderr
+        paths = (self.identity, *identity_paths)
+        for path in paths:
+            self.assertFalse(os.fsencode(path) in output, "Recovery identity path appeared in CLI output")
+        self.assertFalse(b"AGE-SECRET-KEY-" in output, "Recovery identity bytes appeared in CLI output")
+        self.assertFalse(STATE in output, "Decrypted archive data appeared in CLI output")
+        response = self.host.machine_response(result, error=error)
+        self.assertFalse(self.host.installation.exists(), "Verification opened an installation")
+        self.assertFalse((self.host.root / "docker.calls").exists(), "Verification invoked Docker")
+        return response
+
+    def assert_verification(self, *, error=False, identity=None, options=None):
+        args = options if options is not None else self.verify_options(identity)
+        snapshot = self.backup.stat()
+        contents = self.backup.read_bytes()
+        entries = set(self.host.root.rglob("*"))
+        response = self.invoke(
+            ("verify-backup", *args), error=error, identity_paths=(identity,) if identity else (),
+        )
+        if not error:
+            self.assertEqual(response.get("status"), "verified")
+            self.assertEqual(response.get("backup"), str(self.backup))
+        after = self.backup.stat()
+        self.assertEqual((after.st_ino, after.st_mode, after.st_mtime_ns),
+                         (snapshot.st_ino, snapshot.st_mode, snapshot.st_mtime_ns))
+        self.assertTrue(self.backup.read_bytes() == contents, "Verification modified the source backup")
+        self.assertEqual(set(self.host.root.rglob("*")), entries, "Verification left extra files")
+
+    def upgrade_modules(self):
+        checkout = Path(__file__).resolve().parents[1]
+        module_paths = [str(checkout / "setup" / "bundle"), str(checkout / "deploy")]
+        with patch.object(sys, "path", module_paths + sys.path):
+            return (
+                import_module("encrypted_backup"),
+                import_module("upgrade"),
+                import_module("first_install.stack").SetupError,
+            )
+
+    def reviewed_destination(self, encrypted, directory, directory_fd):
+        return encrypted.review_encrypted_backup(
+            {"--backup-file": str(self.backup), "--recovery-identity": str(self.identity)},
+            directory,
+            directory_fd,
+        )
+
+    def test_refuses_distinct_destination_path_with_installation_directory_identity(self):
+        encrypted, _, setup_error = self.upgrade_modules()
+        directory = self.host.installation
+        directory.mkdir(mode=0o700)
+        before = set(self.host.root.rglob("*"))
+        with ExitStack() as cleanup:
+            installation_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            cleanup.callback(os.close, installation_fd)
+            destination_fd = os.open(self.backup.parent, os.O_RDONLY | os.O_DIRECTORY)
+            cleanup.callback(os.close, destination_fd)
+            self.reviewed_destination(encrypted, directory, installation_fd)
+            # A bind alias keeps the installation inode even when the reviewed paths differ.
+            with self.assertRaises(setup_error):
+                self.reviewed_destination(encrypted, directory, destination_fd)
+        self.assertEqual(set(self.host.root.rglob("*")), before)
+
+    def test_backup_failure_after_clean_stop_preserves_original_installation(self):
+        encrypted, upgrade, setup_error = self.upgrade_modules()
+        directory = self.host.installation
+        directory.mkdir(mode=0o700)
+        compose = directory / "compose.yaml"
+        original = b"name: recovery-fixture\nservices: {mcp: {image: original}}\n"
+        compose.write_bytes(original)
+        compose.chmod(0o600)
+        before = set(self.host.root.rglob("*"))
+        compose_inode = compose.stat().st_ino
+        host = {
+            "directory": directory, "project": "recovery-fixture",
+            "mcp": "mcp.example.invalid", "issuer": "login.example.invalid",
+        }
+        observed = {
+            "engine": "fixture-engine", "networks": {}, "volumes": {},
+            "containers": {"mcp": "c" * 64},
+        }
+        running = True
+
+        def stop(reviewed):
+            nonlocal running
+            self.assertEqual(reviewed, observed)
+            self.assertTrue(running)
+            running = False
+
+        def verify_shutdown(reviewed):
+            self.assertEqual(reviewed, observed)
+            self.assertFalse(running)
+
+        def restart(reviewed):
+            nonlocal running
+            self.assertEqual(reviewed, observed)
+            self.assertFalse(running)
+            running = True
+
+        current = SimpleNamespace(
+            host=SimpleNamespace(**host, image="fixture@sha256:" + "a" * 64),
+            _compose_bytes=original, observe=Mock(return_value=observed),
+            owner_checks=Mock(return_value={"owner": "fixture"}), check_image=Mock(),
+            stop_reviewed=Mock(side_effect=stop), check_stopped=Mock(side_effect=verify_shutdown),
+            restart_reviewed=Mock(side_effect=restart),
+        )
+        target = SimpleNamespace(
+            host=SimpleNamespace(**host, image="fixture@sha256:" + "b" * 64),
+            _compose_bytes=b"name: recovery-fixture\nservices: {mcp: {image: target}}\n",
+            _prepare_image=Mock(), _installed_compose=Mock(), check_image=Mock(), _stop_connections=Mock(),
+        )
+
+        def fail_backup(stack, staged):
+            self.assertIs(stack, current)
+            self.assertIsNotNone(staged)
+            current.check_stopped.assert_called_with(observed)
+            self.assertFalse(running)
+            raise setup_error("fixture backup write failure")
+
+        route = Mock(return_value=True)
+        notify = Mock()
+        for kind in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+            self.addCleanup(signal.signal, kind, signal.getsignal(kind))
+        with ExitStack() as cleanup:
+            directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            cleanup.callback(os.close, directory_fd)
+            recovery = self.reviewed_destination(encrypted, directory, directory_fd)
+            save = cleanup.enter_context(patch.object(upgrade, "save_encrypted_backup", side_effect=fail_backup))
+            with self.assertRaises(upgrade.UpgradeFailure) as failure:
+                upgrade.perform(directory_fd, current, target, observed, notify, route, encrypted=recovery)
+
+        self.assertEqual(failure.exception.outcome["stage"], "backup")
+        self.assertEqual(failure.exception.outcome["recovery"], "originalVerified")
+        save.assert_called_once()
+        current.stop_reviewed.assert_called_once_with(observed)
+        current.restart_reviewed.assert_called_once_with(observed)
+        self.assertTrue(running)
+        route.assert_called_with(current.host)
+        self.assertIn("stopping", [report.args[0] for report in notify.call_args_list])
+        self.assertNotIn("backedUp", [report.args[0] for report in notify.call_args_list])
+        target._installed_compose.assert_not_called()
+        self.assertEqual(compose.read_bytes(), original)
+        self.assertEqual(compose.stat().st_ino, compose_inode)
+        self.assertEqual(set(self.host.root.rglob("*")), before)
+
+    def test_verifies_real_age_archive_without_docker_or_installation(self):
+        for tasks in (False, True):
+            with self.subTest(tasks=tasks):
+                self.write_private(self.backup, self.encrypt(archive_bytes(tasks=tasks)))
+                self.assert_verification()
+                self.backup.unlink()
+
+    def test_refuses_truncated_or_corrupted_encrypted_bytes(self):
+        encrypted = self.encrypt(archive_bytes())
+        damaged = encrypted[:-1] + bytes([encrypted[-1] ^ 1])
+        for label, contents in (("truncated", encrypted[:-1]), ("damaged", damaged)):
+            with self.subTest(label=label):
+                self.write_private(self.backup, contents)
+                self.assert_verification(error=True)
+                self.backup.unlink()
+
+    def test_refuses_valid_ciphertext_with_invalid_archive_contents(self):
+        for label, contents in (
+            ("not a tar archive", STATE),
+            ("wrong permission on compose", archive_bytes(compose_mode=0o644)),
+            ("noncanonical compose mtime", archive_bytes(compose_mtime=1)),
+            ("compose is not first", archive_bytes(compose_first=False)),
+            ("incorrect durable root owner", archive_bytes(role_owner=0)),
+        ):
+            with self.subTest(label=label):
+                self.write_private(self.backup, self.encrypt(contents))
+                self.assert_verification(error=True)
+                self.backup.unlink()
+
+    def test_refuses_valid_archive_for_another_identity(self):
+        wrong, _ = self.new_identity("different-recovery-key")
+        self.write_private(self.backup, self.encrypt(archive_bytes()))
+        self.assert_verification(error=True, identity=wrong)
+        self.assert_verification()
+
+    def test_refuses_symlink_public_and_multiple_identity_files(self):
+        other, _ = self.new_identity("second-recovery-key")
+        linked = self.host.private / "linked-recovery-key"
+        linked.symlink_to(self.identity)
+        public = self.host.private / "shared-recovery-key"
+        self.write_private(public, self.identity.read_bytes())
+        public.chmod(0o644)
+        multiple = self.host.private / "multi-recovery-key"
+        self.write_private(multiple, self.identity.read_bytes() + other.read_bytes())
+        self.write_private(self.backup, self.encrypt(archive_bytes()))
+        for label, identity in (("symlink", linked), ("public", public), ("multiple", multiple)):
+            with self.subTest(label=label):
+                self.assert_verification(error=True, identity=identity)
+
+    def test_rejects_missing_duplicate_and_relative_options(self):
+        self.write_private(self.backup, self.encrypt(archive_bytes()))
+        backup, backup_path, key, key_path = self.verify_options()
+        for label, options in (
+            ("missing backup", (key, key_path)),
+            ("missing identity", (backup, backup_path)),
+            ("duplicate backup", (backup, backup_path, key, key_path, backup, backup_path)),
+            ("duplicate identity", (backup, backup_path, key, key_path, key, key_path)),
+            ("relative backup", (backup, "private/upgrade-backup.age", key, key_path)),
+            ("relative identity", (backup, backup_path, key, "private/offline-recovery-key")),
+        ):
+            with self.subTest(label=label):
+                self.assert_verification(error=True, options=options)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    fixture.BINARY = str(parser.parse_args().binary.resolve(strict=True))
+    unittest.main(argv=[sys.argv[0]], verbosity=2)

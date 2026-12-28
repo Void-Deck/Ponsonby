@@ -57,7 +57,7 @@ def options(args):
 
 
 def execute(command, args):
-    if command in ("upgrade-plan", "upgrade-interactive", "upgrade-apply"):
+    if command in ("upgrade-plan", "upgrade-interactive", "upgrade-apply", "upgrade-verify-backup"):
         from upgrade import run_upgrade
         return run_upgrade(command, args, (ROOT / "image").read_text().strip(), route)
     if command == "inspect" and not args:

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Review and perform one operator-approved, image-only upgrade."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 import json
 import os
@@ -11,6 +11,10 @@ import tempfile
 
 from backup import save_backup
 from discovery import prerequisites
+from encrypted_backup import (
+    _BACKUP_OPTIONS, review_encrypted_backup, save_encrypted_backup, stage_encrypted_backup,
+    verify_encrypted_backup,
+)
 from first_install.handoff import report_status
 from first_install.stack import SetupError, _trusted_parent
 from installed import lock_installation, read_compose, wizard_project
@@ -41,16 +45,21 @@ def preflight(check):
         raise error from None
 
 
-def review(installed, target, observed):
+def review(installed, target, observed, encrypted=None):
     host = installed.host
     plan = dict(status="ready", directory=str(host.directory), project=host.project,
                 backupParent=str(host.directory.parent), services=sorted(observed["containers"]),
                 currentImage=host.image, image=target.host.image, downtime=True,
                 warnings=["A new tool can require fresh approval and alert subscriptions for each mailbox."])
+    if encrypted is not None:
+        plan.update(backupParent=str(encrypted.path.parent), encryptedBackup=encrypted.review())
     if host.image == target.host.image:
         plan.update(status="current", downtime=False, warnings=[])
     else:
-        reviewed = json.dumps([plan, observed], sort_keys=True, separators=(",", ":"))
+        facts = [plan, observed]
+        if encrypted is not None:
+            facts.append(encrypted.parent_identity)
+        reviewed = json.dumps(facts, sort_keys=True, separators=(",", ":"))
         plan["approval"] = sha256(reviewed.encode()).hexdigest()
     return plan
 
@@ -78,7 +87,7 @@ def _interrupted(_signal, _frame):
     raise KeyboardInterrupt
 
 
-def perform(fd, installed, target, observed, notify, route):
+def perform(fd, installed, target, observed, notify, route, encrypted=None):
     directory = installed.host.directory
 
     def unchanged():
@@ -98,21 +107,35 @@ def perform(fd, installed, target, observed, notify, route):
         if installed.observe() != observed:
             raise SetupError("The running project changed. Review a fresh upgrade plan.")
         unchanged()
-    with preflight("backupDirectory"):
-        backup = Path(tempfile.mkdtemp(prefix="ponsonby-backup-", dir=directory.parent))
-    notify("stopping", f"Stopping services. The private backup folder is {backup}", backup=str(backup))
-    # Finish or recover even if the SSH session disconnects during downtime.
-    # A caught signal resets on exec, so Docker retains normal signal handling.
-    for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
-        signal.signal(sig, lambda *_: None)
-    stage = "stop"
+    stage = None
     try:
-        installed.stop_reviewed(observed)
-        installed.check_stopped(observed)
-        stage = "backup"
-        save_backup(installed, backup)
-        with _trusted_parent(backup) as parent:
-            os.fsync(parent)
+        with ExitStack() as resources:
+            if encrypted is None:
+                with preflight("backupDirectory"):
+                    backup = Path(tempfile.mkdtemp(prefix="ponsonby-backup-", dir=directory.parent))
+                backup_kind = "backup folder"
+                stopping = f"Stopping services. The private backup folder is {backup}"
+            else:
+                with preflight("encryptedBackup"):
+                    archive = resources.enter_context(stage_encrypted_backup(encrypted))
+                backup = encrypted.path
+                backup_kind = "encrypted backup file"
+                stopping = f"Stopping services. The encrypted backup file is {backup}"
+            notify("stopping", stopping, backup=str(backup))
+            # Finish or recover even if the SSH session disconnects during downtime.
+            # A caught signal resets on exec, so Docker retains normal signal handling.
+            for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+                signal.signal(sig, lambda *_: None)
+            stage = "stop"
+            installed.stop_reviewed(observed)
+            installed.check_stopped(observed)
+            stage = "backup"
+            if encrypted is None:
+                save_backup(installed, backup)
+                with _trusted_parent(backup) as parent:
+                    os.fsync(parent)
+            else:
+                save_encrypted_backup(installed, archive)
         notify("backedUp", f"Verified the stopped backup in {backup}", backup=str(backup))
         stage = "originalEnrollment"
         baseline = installed.owner_checks()
@@ -127,6 +150,8 @@ def perform(fd, installed, target, observed, notify, route):
         except OSError:
             raise SetupError("Could not save the new Compose file. Check disk space and permissions.") from None
     except (SetupError, OSError, ValueError, KeyError, TypeError) as failure:
+        if stage is None:
+            raise
         # Neither the requested image nor the backup has had writable access.
         # Restart only the original containers if their identity still matches.
         reason = str(failure) if isinstance(failure, SetupError) else "Could not verify the stopped installation."
@@ -138,7 +163,7 @@ def perform(fd, installed, target, observed, notify, route):
                 raise SetupError("Check the original services.")
         except (SetupError, OSError, ValueError, KeyError, TypeError):
             raise UpgradeFailure(
-                f"{reason} Check Compose and the original services before retrying. Check the backup folder at {backup}.",
+                f"{reason} Check Compose and the original services before retrying. Check the {backup_kind} at {backup}.",
                 stage, "checkOriginal", backup,
             ) from None
         raise UpgradeFailure(
@@ -182,10 +207,20 @@ def perform(fd, installed, target, observed, notify, route):
 
 def run_upgrade(command, options, image, route):
     plan_only = command == "upgrade-plan"
-    if options.keys() != ({"--directory"} if plan_only else {"--directory", "--approve"}):
-        raise SetupError("Check the required upgrade options with --help.")
     for sig in (signal.SIGHUP, signal.SIGTERM):
         signal.signal(sig, _interrupted)
+
+    if command == "upgrade-verify-backup":
+        if options.keys() != _BACKUP_OPTIONS:
+            raise SetupError("Supply both --backup-file and --recovery-identity to verify an encrypted backup.")
+        verified = verify_encrypted_backup(options)
+        report_status("verified", backup=str(verified))
+        return 0
+
+    required = {"--directory"} if plan_only else {"--directory", "--approve"}
+    with_encryption = command != "upgrade-interactive" and options.keys() == required | _BACKUP_OPTIONS
+    if options.keys() != required and not with_encryption:
+        raise SetupError("Check the required upgrade options with --help.")
 
     def notify(status, text, **fields):
         try:
@@ -204,11 +239,13 @@ def run_upgrade(command, options, image, route):
         installed = wizard_project(directory, raw)
         target = installed.candidate(image)
         observed = installed.observe()
-        plan = review(installed, target, observed)
+        with preflight("encryptedBackup"):
+            encrypted = review_encrypted_backup(options, directory, fd) if with_encryption else None
+        plan = review(installed, target, observed, encrypted)
         if plan_only:
             print(json.dumps(plan))
             return 0
         if options["--approve"] != plan.get("approval"):
             raise SetupError("The installation or target differs from the approved plan. Review a new upgrade plan.")
-        perform(fd, installed, target, observed, notify, route)
+        perform(fd, installed, target, observed, notify, route, encrypted)
         return 0

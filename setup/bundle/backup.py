@@ -104,30 +104,46 @@ def _volume_archive(stack: Stack, output: BinaryIO | None = None) -> str:
             _docker("container", "rm", "--force", matches[0], error=cleanup_error)
 
 
-def _verify_archive(stream: BinaryIO, roles: tuple[str, ...]) -> None:
+def _verify_archive_members(archive: tarfile.TarFile, roles: tuple[str, ...], *,
+                            path_budget: int | None = None) -> None:
     roots, directories, seen = set(), set(), set()
+    for member in iter(archive.next, None):
+        archive.members.clear()
+        if path_budget is not None:
+            path_budget -= 128 + len(member.name) * 4
+            if path_budget < 0:
+                raise SetupError(_ARCHIVE_ERROR)
+        parts = member.name.split("/")
+        if (parts[0] not in roles or any(part in ("", ".", "..") for part in parts)
+                or member.name in seen or not (member.isdir() or member.isreg())):
+            raise SetupError(_ARCHIVE_ERROR)
+        if len(parts) == 1:
+            if (not member.isdir() or (member.uid, member.gid) != (_STATE_OWNER, _STATE_OWNER)
+                    or member.mode != 0o700):
+                raise SetupError(_ARCHIVE_ERROR)
+            roots.add(member.name)
+        elif "/".join(parts[:-1]) not in directories:
+            raise SetupError(_ARCHIVE_ERROR)
+        if member.isdir():
+            directories.add(member.name)
+        seen.add(member.name)
+    if roots != set(roles):
+        raise SetupError(_ARCHIVE_ERROR)
+
+
+def _archive_padding(end: int) -> int:
+    return 1024 + (-(end + 1024) % _TAR_RECORD_SIZE)
+
+
+def _verify_archive(stream: BinaryIO, roles: tuple[str, ...]) -> None:
     with tarfile.open(fileobj=stream, mode="r:") as archive:
-        for member in archive:
-            parts = member.name.split("/")
-            if (parts[0] not in roles or any(part in ("", ".", "..") for part in parts)
-                    or member.name in seen or not (member.isdir() or member.isreg())):
-                raise SetupError(_ARCHIVE_ERROR)
-            if len(parts) == 1:
-                if (not member.isdir() or (member.uid, member.gid) != (_STATE_OWNER, _STATE_OWNER)
-                        or member.mode != 0o700):
-                    raise SetupError(_ARCHIVE_ERROR)
-                roots.add(member.name)
-            elif "/".join(parts[:-1]) not in directories:
-                raise SetupError(_ARCHIVE_ERROR)
-            if member.isdir():
-                directories.add(member.name)
-            seen.add(member.name)
+        _verify_archive_members(archive, roles)
         end = archive.offset
     # Python's tar reader accepts EOF after a whole member. Require both GNU
     # tar end blocks and the complete final padded record.
-    padding = 1024 + (-(end + 1024) % _TAR_RECORD_SIZE)
+    padding = _archive_padding(end)
     stream.seek(end)
-    if roots != set(roles) or stream.read(padding + 1) != bytes(padding):
+    if stream.read(padding + 1) != bytes(padding):
         raise SetupError(_ARCHIVE_ERROR)
 
 

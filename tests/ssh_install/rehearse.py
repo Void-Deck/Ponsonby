@@ -370,8 +370,10 @@ def isolated():
         remove_project(guided[0])
         print("Guided local installation and upgrade passed over SSH with headless Chrome.", flush=True)
         doctor = exercise_remote(login, fixture, binary, root)
-        upgrade_installed(login, fixture, upgrade_binary, remote, doctor, with_events=True)
-        print("Planned remote installation and upgrade passed over SSH with event delivery enabled.", flush=True)
+        upgrade_installed(login, fixture, upgrade_binary, remote, doctor, with_events=True,
+                          failure_binary=failure_binary)
+        print("Remote installation, encrypted backup and upgrade passed over SSH with event delivery enabled.",
+              flush=True)
 
 
 def supervise_client():

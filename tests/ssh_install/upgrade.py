@@ -13,10 +13,11 @@ import subprocess
 import tarfile
 from time import monotonic, sleep
 
-from ssh_session import OUTPUT_LIMIT, RehearsalError, recorded_command, require, run, terminal
+from ssh_session import OUTPUT_LIMIT, RehearsalError, recorded_command, require, run, running, terminal
 
 
 APPROVAL = re.compile(r"[0-9a-f]{64}")
+DURABLE_OWNER = 62070
 CORE_VOLUMES = {"config", "key", "reader", "grants", "anchor", "sessions"}
 TASK_VOLUMES = {"task-state", "task-anchor"}
 BACKUP_FILES = ("compose.yaml", "state.tar")
@@ -65,6 +66,19 @@ class InstallationSnapshot:
     home_paths: set[Path]
 
 
+@dataclass(frozen=True)
+class EncryptedRecovery:
+    backup: Path
+    identity: Path
+    recipient: str
+
+    def options(self):
+        return ("--backup-file", self.backup, "--recovery-identity", self.identity)
+
+    def plan_fields(self):
+        return {"format": "age-tar-v1", "destination": str(self.backup), "recipient": self.recipient}
+
+
 def known_value(value, allowed):
     return value if value in allowed else "unknown"
 
@@ -88,11 +102,13 @@ def machine_summary(records):
     return details
 
 
-def upgrade_command(login, binary, directory, operation, *options, expected, stage, timeout=30):
+def upgrade_command(login, binary, directory, operation, *options, expected, stage, timeout=30,
+                    private_identities=()):
     pid_path = binary.with_suffix(".pid")
+    directory_options = ("--directory", directory) if directory is not None else ()
     try:
         with recorded_command(
-            login, pid_path, binary, "upgrade", operation, "--directory", directory, *options,
+            login, pid_path, binary, "upgrade", operation, *directory_options, *options,
             stderr=subprocess.PIPE, transaction_directory=directory if operation == "apply" else None,
         ) as process:
             stdout, stderr = process.communicate(timeout=timeout)
@@ -100,8 +116,11 @@ def upgrade_command(login, binary, directory, operation, *options, expected, sta
         raise RehearsalError(f"{stage} (SSH command did not complete)") from None
     require(len(stdout) + len(stderr) <= OUTPUT_LIMIT and stdout.strip(),
             f"{stage} (missing or oversized machine output)")
-    require(b"private-override-contents" not in stdout + stderr,
+    output = stdout + stderr
+    require(b"private-override-contents" not in output,
             f"{stage} (configuration content appeared in output)")
+    require(b"AGE-SECRET-KEY-" not in output and all(os.fsencode(path) not in output for path in private_identities),
+            f"{stage} (recovery identity appeared in output)")
     try:
         records = [json.loads(line) for line in stdout.splitlines()]
     except (UnicodeError, json.JSONDecodeError):
@@ -271,13 +290,20 @@ def refuse_changed_installation(login, binary, directory, project, approval, ori
             compose.write_bytes(original_compose)
 
 
-def review_upgrade(login, binary, directory, project, current_image, target_image, services, *, stage):
-    plan, = upgrade_command(login, binary, directory, "plan", expected="ready", stage=stage)
+def reviewed_plan(login, binary, directory, project, current_image, target_image, services, *options, stage,
+                  private_identities=()):
+    plan, = upgrade_command(login, binary, directory, "plan", *options, expected="ready", stage=stage,
+                            private_identities=private_identities)
     require(APPROVAL.fullmatch(plan.get("approval", "")) and plan.get("project") == project
             and plan.get("directory") == str(directory) and plan.get("currentImage") == current_image
             and plan.get("image") == target_image and plan.get("services") == sorted(services),
             f"{stage} (plan did not match the existing and target installations)")
-    return plan["approval"]
+    return plan
+
+
+def review_upgrade(login, binary, directory, project, current_image, target_image, services, *, stage):
+    return reviewed_plan(login, binary, directory, project, current_image, target_image, services,
+                         stage=stage)["approval"]
 
 
 def refuse_runtime_drift(login, binary, directory, project, approval):
@@ -405,18 +431,39 @@ def exercise_offline_failure(login, fixture, binary, directory, project, service
     config_volume = compose["volumes"]["config"]["name"]
     enrollment = enrollment_hashes(login, project, fixture.image, config_volume)
     before = project_snapshot(login, directory, project)
-    approval = review_upgrade(login, binary, directory, project, fixture.image, fixture.failure_image, services,
-                              stage="review the guided upgrade with the offline refusal target")
+    recovery = None
+    options = ()
+    private_identities = ()
+    if "event-delivery" in services:
+        recovery = new_encrypted_recovery(login, binary.parent, "failed-encrypted-recovery")
+        options = recovery.options()
+        private_identities = (recovery.identity,)
+    plan = reviewed_plan(login, binary, directory, project, fixture.image, fixture.failure_image, services,
+                         *options, stage="review the upgrade with the offline refusal target",
+                         private_identities=private_identities)
+    if recovery is not None:
+        require(plan.get("encryptedBackup") == recovery.plan_fields(),
+                "plan encryption when the target will fail after shutdown")
     require(project_snapshot(login, directory, project) == before, "plan the failing target without downtime")
-    records = upgrade_command(login, binary, directory, "apply", "--approve", approval,
-                              expected="error", stage="reject the target after offline verification", timeout=150)
+    root_entries = set(binary.parent.iterdir())
+    records = upgrade_command(login, binary, directory, "apply", "--approve", plan["approval"], *options,
+                              expected="error", stage="reject the target after offline verification", timeout=150,
+                              private_identities=private_identities)
     outcome = error_outcome(records[-1])
     receipts = [record for record in records[:-1] if record.get("status") == "backedUp"]
     require(len(receipts) == 1
             and not any(record.get("status") in ("installed", "verified") for record in records[:-1]),
             f"report a completed backup before the offline refusal "
             f"({machine_summary(records)}, backupReceipts={len(receipts)})")
-    check_backup(binary.parent, receipts[0], original, durable_roles(compose), enrollment)
+    if recovery is None:
+        check_backup(binary.parent, receipts[0], original, durable_roles(compose), enrollment)
+    else:
+        require(receipts[0].get("backup") == str(recovery.backup),
+                "retain the completed encrypted archive after the target fails")
+        check_encrypted_backup(recovery.backup, recovery.identity, original, durable_roles(compose), enrollment)
+        require(set(binary.parent.iterdir()) == root_entries
+                and list(recovery.backup.parent.iterdir()) == [recovery.backup],
+                "leave only the requested ciphertext after the target fails")
 
     deadline = monotonic() + 40
     while True:
@@ -444,6 +491,182 @@ def exercise_offline_failure(login, fixture, binary, directory, project, service
             f"report failed target enrollment and verified recovery ({outcome})")
     require(enrollment_hashes(login, project, fixture.image, config_volume) == enrollment,
             "keep the original enrollment files after failed verification")
+
+
+def check_encrypted_backup(backup, identity, original_compose, roles, enrollment):
+    metadata = backup.lstat()
+    require(stat.S_ISREG(metadata.st_mode) and stat.S_IMODE(metadata.st_mode) == 0o600
+            and metadata.st_uid == os.getuid(), "store the age recovery archive as an owner-private file")
+    with backup.open("rb") as encrypted:
+        require(encrypted.readline(32) == b"age-encryption.org/v1\n", "store a binary age archive")
+
+    names = set()
+    archived_roles = set()
+    archived_enrollment = {}
+    with running(["age", "-d", "-i", identity, backup], stdin=subprocess.DEVNULL,
+                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as decryption:
+        with tarfile.open(mode="r|", fileobj=decryption.stdout) as archive:
+            compose = archive.next()
+            require(compose is not None and compose.name == "compose.yaml" and compose.isfile()
+                    and compose.mode == 0o600 and compose.size == len(original_compose)
+                    and compose.uid == compose.gid == compose.mtime == 0
+                    and compose.uname == compose.gname == "",
+                    "archive the original owner-private Compose file first")
+            require(archive.extractfile(compose).read() == original_compose, "match the original Compose bytes")
+            for member in iter(archive.next, None):
+                member_path = PurePosixPath(member.name)
+                require(member_path.parts and not member_path.is_absolute() and ".." not in member_path.parts
+                        and member_path.parts[0] in roles and member_path not in names
+                        and (member.isdir() or member.isfile()),
+                        "archive only distinct regular entries within the durable role trees")
+                role = member_path.parts[0]
+                if len(member_path.parts) == 1:
+                    require(member.isdir() and member.mode == 0o700 and member.uid == member.gid == DURABLE_OWNER,
+                            "preserve the private durable role directory and its owner")
+                    archived_roles.add(role)
+                else:
+                    require(role in archived_roles and member_path.parent in names,
+                            "place each durable entry after its parent directory")
+                names.add(member_path)
+                if role == "config" and member.isfile():
+                    with archive.extractfile(member) as contents:
+                        archived_enrollment[str(member_path)] = file_digest(contents, "sha256").hexdigest()
+        # Read to EOF so the independent age process authenticates the entire stream.
+        while decryption.stdout.read(64 * 1024):
+            pass
+        require(decryption.wait(timeout=20) == 0, "decrypt and authenticate the recovery archive with real age")
+
+    require(archived_roles == roles, "include every installed durable role in the recovery archive")
+    require(archived_enrollment == enrollment, "preserve the installed enrollment in the recovery archive")
+
+
+def new_encrypted_recovery(login, root, name):
+    backup_directory = root / name
+    backup_directory.mkdir(mode=0o700)
+    identity = root / f"{name}-identity"
+    run(login.command("age-keygen", "-pq=false", "-o", identity), "generate a disposable recovery identity")
+    recipient = run(login.command("age-keygen", "-y", identity), "derive the fixture recovery recipient").decode().strip()
+    require(re.fullmatch(r"age1[0-9a-z]+", recipient), "derive a native age recovery recipient")
+    return EncryptedRecovery(backup_directory / "original.age", identity, recipient)
+
+
+def refuse_read_only_backup_destination(login, binary, directory, project, before, recovery, approval):
+    destination = recovery.backup.parent
+    mount_namespace = run(login.command("readlink", "/proc/self/ns/mnt"), "read the SSH mount namespace").strip()
+    require(mount_namespace != os.fsencode(os.readlink("/proc/self/ns/mnt")),
+            "run the mount fixture in the separate SSH namespace")
+    propagation = run(login.command("findmnt", "--noheadings", "--output", "PROPAGATION", "--target", destination),
+                      "check recovery mount propagation").strip()
+    require(propagation == b"private", "keep the read-only mount private to the SSH fixture")
+    run(login.command("sudo", "-n", "mount", "--bind", "--", destination, destination),
+        "bind the recovery directory inside the SSH mount namespace")
+    try:
+        run(login.command("sudo", "-n", "mount", "-o", "remount,bind,ro", "--", destination),
+            "make the approved private recovery directory read-only")
+        write_probe = '''
+import errno
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+try:
+    path.touch(exist_ok=False)
+except OSError as error:
+    sys.exit(0 if error.errno == errno.EROFS else 1)
+path.unlink()
+sys.exit(1)
+'''
+        run(login.command("python3", "-I", "-B", "-c", write_probe, destination / "write-probe"),
+            "observe EROFS when the SSH operator tries to create a new file")
+        records = upgrade_command(
+            login, binary, directory, "apply", "--approve", approval, *recovery.options(),
+            expected="error", stage="refuse the read-only recovery destination",
+            private_identities=(recovery.identity,),
+        )
+        require(not any(record.get("status") in ("stopping", "backedUp", "installed", "verified") for record in records),
+                "refuse a read-only recovery destination before stopping services or reporting a backup")
+        require(project_snapshot(login, directory, project) == before and not list(destination.iterdir()),
+                "preserve the original running services and empty recovery directory after preflight refusal")
+    finally:
+        run(login.command("sudo", "-n", "umount", "--", destination),
+            "remove the private read-only mount from the recovery directory")
+
+
+def prepare_encrypted_upgrade(login, fixture, binary, directory, project, services, before, recovery):
+    backup, identity = recovery.backup, recovery.identity
+    backup_directory = backup.parent
+    alternate = binary.parent / "alternate-offline-identity"
+    run(login.command("age-keygen", "-pq=false", "-o", alternate), "generate a different recovery identity")
+    options = recovery.options()
+    plan = reviewed_plan(login, binary, directory, project, fixture.image, fixture.upgrade_image, services, *options,
+                         stage="review an encrypted recovery archive", private_identities=(identity,))
+    require(plan.get("encryptedBackup") == recovery.plan_fields(),
+            "bind the archive destination, format, and public recipient to the plan")
+    require(not list(backup_directory.iterdir()), "leave the archive destination empty during planning")
+    require(project_snapshot(login, directory, project) == before, "plan the encrypted upgrade without downtime")
+    refuse_read_only_backup_destination(login, binary, directory, project, before, recovery, plan["approval"])
+
+    shared = binary.parent / "shared-recovery-directory"
+    shared.mkdir()
+    shared.chmod(0o755)
+    linked = binary.parent / "linked-recovery-directory"
+    linked.symlink_to(backup_directory, target_is_directory=True)
+    refused_options = (
+        ("missing backup option", options[2:]),
+        ("missing identity option", options[:2]),
+        ("duplicate backup option", (*options, *options[:2])),
+        ("duplicate identity option", (*options, *options[2:])),
+        ("relative backup", ("--backup-file", "original.age", *options[2:])),
+        ("relative identity", (*options[:2], "--recovery-identity", "offline-identity")),
+        ("destination within the installation", ("--backup-file", directory / "original.age", *options[2:])),
+        ("destination in a shared directory", ("--backup-file", shared / "original.age", *options[2:])),
+        ("destination through a symlink", ("--backup-file", linked / "original.age", *options[2:])),
+    )
+    for label, refused in refused_options:
+        for operation, approval in (("plan", ()), ("apply", ("--approve", plan["approval"]))):
+            upgrade_command(login, binary, directory, operation, *approval, *refused, expected="error",
+                            stage=f"refuse {label} during upgrade {operation}", private_identities=(identity,))
+
+    records = upgrade_command(
+        login, binary, directory, "apply", "--approve", plan["approval"],
+        *options[:2], "--recovery-identity", alternate,
+        expected="error", stage="refuse the reviewed approval after changing recovery keys",
+        private_identities=(identity, alternate),
+    )
+    require(not any(record.get("status") in ("stopping", "backedUp", "installed", "verified") for record in records),
+            "refuse a changed recovery identity before stopping the installation")
+
+    alternate_recovery = EncryptedRecovery(backup.with_name("alternate.age"), identity, recovery.recipient)
+    alternate_plan = reviewed_plan(
+        login, binary, directory, project, fixture.image, fixture.upgrade_image, services,
+        *alternate_recovery.options(), stage="review another unused recovery destination for the same key",
+        private_identities=(identity,),
+    )
+    require(alternate_plan.get("encryptedBackup") == alternate_recovery.plan_fields()
+            and alternate_plan["approval"] != plan["approval"],
+            "bind approval to the exact destination even when the recipient stays the same")
+    records = upgrade_command(
+        login, binary, directory, "apply", "--approve", plan["approval"], *alternate_recovery.options(),
+        expected="error", stage="refuse the reviewed approval at another valid destination",
+        private_identities=(identity,),
+    )
+    require(not any(record.get("status") in ("stopping", "backedUp", "installed", "verified") for record in records),
+            "refuse a changed destination before stopping the installation")
+    require(project_snapshot(login, directory, project) == before
+            and not list(backup_directory.iterdir()) and not list(shared.iterdir()),
+            "leave the installation and destinations unchanged after rejecting invalid archive options")
+
+    with backup.open("xb") as occupied:
+        occupied.write(b"existing fixture archive")
+    backup.chmod(0o600)
+    old_inode = backup.stat().st_ino
+    upgrade_command(login, binary, directory, "apply", "--approve", plan["approval"], *options, expected="error",
+                    stage="refuse to replace a destination occupied after review", private_identities=(identity,))
+    require(backup.stat().st_ino == old_inode and backup.read_bytes() == b"existing fixture archive"
+            and project_snapshot(login, directory, project) == before,
+            "preserve the existing recovery file and running installation")
+    backup.unlink()
+    return plan["approval"]
 
 
 def exercise_upgrade(login, fixture, binary, directory, project, services, *, check_refusals):
@@ -480,11 +703,39 @@ def exercise_upgrade(login, fixture, binary, directory, project, services, *, ch
         approval = review_upgrade(login, binary, directory, project, fixture.image, fixture.upgrade_image, services,
                                   stage="review the guided upgrade after recreating MCP from the original recipe")
 
-    receipts = upgrade_command(login, binary, directory, "apply", "--approve", approval,
-                               expected="verified", stage=f"apply the reviewed {layout} upgrade", timeout=150)
+    recovery = None
+    encrypted_options = ()
+    private_identities = ()
+    if "event-delivery" in services:
+        recovery = new_encrypted_recovery(login, root, "encrypted-recovery")
+        unencrypted_approval = approval
+        approval = prepare_encrypted_upgrade(login, fixture, binary, directory, project, services, before, recovery)
+        encrypted_options = recovery.options()
+        private_identities = (recovery.identity,)
+        require(approval != unencrypted_approval, "bind encryption to a new upgrade approval")
+    root_entries = set(root.iterdir())
+    receipts = upgrade_command(login, binary, directory, "apply", "--approve", approval, *encrypted_options,
+                               expected="verified", stage=f"apply the reviewed {layout} upgrade", timeout=150,
+                               private_identities=private_identities)
     receipt = receipts[-1]
     require(receipt.get("image") == fixture.upgrade_image, "report the verified target image")
-    check_backup(root, receipt, original_compose, roles, enrollment)
+    if recovery is not None:
+        encrypted_backup = recovery.backup
+        backup_receipts = [record for record in receipts if record.get("status") == "backedUp"]
+        require(len(backup_receipts) == 1
+                and backup_receipts[0].get("backup") == receipt.get("backup") == str(encrypted_backup),
+                "report the encrypted backup path at creation and after verification")
+        require(set(root.iterdir()) == root_entries and list(encrypted_backup.parent.iterdir()) == [encrypted_backup],
+                "leave only the requested ciphertext and no plaintext staging artifacts")
+        check_encrypted_backup(encrypted_backup, recovery.identity, original_compose, roles, enrollment)
+        verification = upgrade_command(
+            login, binary, None, "verify-backup", *encrypted_options, expected="verified",
+            stage="verify the recovery archive through the installed CLI", private_identities=private_identities,
+        )
+        require(len(verification) == 1 and verification[0].get("backup") == str(encrypted_backup),
+                "report the checked archive without a supplied installation directory")
+    else:
+        check_backup(root, receipt, original_compose, roles, enrollment)
     expected = deepcopy(original)
     for service in expected["services"].values():
         service["image"] = fixture.upgrade_image

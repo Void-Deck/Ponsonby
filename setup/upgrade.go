@@ -25,7 +25,7 @@ type upgradePreview struct {
 
 func defaultInstallDirectory() string {
 	home, err := os.UserHomeDir()
-	if err != nil || !validUpgradeDirectory(home) {
+	if err != nil || !validUpgradePath(home) {
 		return ""
 	}
 	return filepath.Join(home, "ponsonby")
@@ -39,8 +39,8 @@ func hasComposeFile(directory string) bool {
 	return err == nil
 }
 
-func validUpgradeDirectory(directory string) bool {
-	return filepath.IsAbs(directory) && utf8.ValidString(directory) && safeTerminalText(directory) == directory
+func validUpgradePath(path string) bool {
+	return filepath.IsAbs(path) && utf8.ValidString(path) && safeTerminalText(path) == path
 }
 
 func validUpgradeApproval(approval string) bool {
@@ -59,7 +59,7 @@ func runUpgrade(args []string, machine bool) error {
 		return errors.New("Use a private terminal for a guided upgrade, or run ponsonby-setup upgrade plan --directory ABS.")
 	}
 
-	var directory, approval string
+	var directory, approval, backupFile, recoveryIdentity string
 	var plain bool
 	for len(args) > 0 {
 		option := args[0]
@@ -71,7 +71,7 @@ func runUpgrade(args []string, machine bool) error {
 			}
 			plain = true
 		case "--directory":
-			if directory != "" || len(args) == 0 || !validUpgradeDirectory(args[0]) {
+			if command == "verify-backup" || directory != "" || len(args) == 0 || !validUpgradePath(args[0]) {
 				return errors.New("Use --directory once with an absolute path. See --help.")
 			}
 			directory, args = args[0], args[1:]
@@ -80,15 +80,34 @@ func runUpgrade(args []string, machine bool) error {
 				return errors.New("Use --approve once with the reviewed plan's hash when applying an upgrade. See --help.")
 			}
 			approval, args = args[0], args[1:]
+		case "--backup-file", "--recovery-identity":
+			value := &backupFile
+			if option == "--recovery-identity" {
+				value = &recoveryIdentity
+			}
+			if !machine || *value != "" || len(args) == 0 || !validUpgradePath(args[0]) {
+				return errors.New("Use each encrypted backup option once with an absolute path. See --help.")
+			}
+			*value, args = args[0], args[1:]
 		default:
 			return errors.New("Check the upgrade options with --help.")
 		}
 	}
 	if machine {
+		if (backupFile == "") != (recoveryIdentity == "") || (command == "verify-backup" && backupFile == "") {
+			return errors.New("Supply both --backup-file and --recovery-identity for an encrypted backup.")
+		}
+		hostArgs := []string{"upgrade-" + command}
+		if backupFile != "" {
+			hostArgs = append(hostArgs, "--backup-file", backupFile, "--recovery-identity", recoveryIdentity)
+		}
+		if command == "verify-backup" {
+			return runHost(hostArgs, nil, nil)
+		}
 		if directory == "" || (command == "apply" && approval == "") {
 			return errors.New("Supply --directory with an absolute path, and supply --approve when applying an upgrade.")
 		}
-		hostArgs := []string{"upgrade-" + command, "--directory", directory}
+		hostArgs = append(hostArgs, "--directory", directory)
 		if command == "apply" {
 			hostArgs = append(hostArgs, "--approve", approval)
 		}
@@ -114,9 +133,9 @@ func guidedUpgrade(directory string, prompt setupPrompt) error {
 		prompt.line("This installation already uses the image in this installer.")
 		return nil
 	case "ready":
-		if preview.Project == "" || !validUpgradeDirectory(preview.Directory) ||
+		if preview.Project == "" || !validUpgradePath(preview.Directory) ||
 			preview.CurrentImage == "" || preview.Image == "" || len(preview.Services) == 0 ||
-			!validUpgradeDirectory(preview.BackupParent) || !validUpgradeApproval(preview.Approval) {
+			!validUpgradePath(preview.BackupParent) || !validUpgradeApproval(preview.Approval) {
 			return errors.New("Setup could not read the upgrade plan.")
 		}
 	default:
