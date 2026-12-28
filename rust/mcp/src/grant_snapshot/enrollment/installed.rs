@@ -188,6 +188,28 @@ pub(crate) struct Files {
     imap_password: Option<Vec<u8>>,
 }
 
+#[derive(Clone, Copy)]
+enum KeySource<'a> {
+    Managed(&'a PrivateDirectory),
+    Supplied {
+        file: &'a Path,
+        managed: &'a PrivateDirectory,
+    },
+}
+
+impl KeySource<'_> {
+    fn read(self) -> Option<[u8; 32]> {
+        const KEY_BYTES: usize = 32;
+        let bytes = match self {
+            Self::Managed(directory) => directory.read_bounded("grant.key", KEY_BYTES).ok()??,
+            Self::Supplied { file, managed } => managed
+                .read_external_copy("grant.key", file, KEY_BYTES)
+                .ok()?,
+        };
+        bytes.try_into().ok()
+    }
+}
+
 fn secret(bytes: &[u8]) -> Option<&str> {
     let text = str::from_utf8(bytes).ok()?;
     let line = text
@@ -217,7 +239,7 @@ impl Current {
 
     pub(crate) fn verify(&self) -> Option<()> {
         let [config, reader, key] = &self.directories;
-        let files = Files::read(config, reader, key)?;
+        let files = Files::read(config, reader, KeySource::Managed(key))?;
         let (static_files, imap_password) = files.fingerprints();
         let (expected_files, expected_password) = &self.fingerprints;
         let static_match = expected_files
@@ -261,7 +283,7 @@ impl Files {
     fn read(
         config: &PrivateDirectory,
         reader: &PrivateDirectory,
-        key: &PrivateDirectory,
+        key: KeySource<'_>,
     ) -> Option<Self> {
         const LIMIT: usize = 128 * 1024;
         for pending in [
@@ -280,7 +302,7 @@ impl Files {
         }
         Some(Self {
             config: config.read_bounded("config.json", LIMIT).ok()??,
-            grant_key: key.read_bounded("grant.key", 32).ok()??.try_into().ok()?,
+            grant_key: key.read()?,
             public_key: read("issuer.pem")?,
             private_key: read("issuer-private.pem")?,
             client_secrets,
@@ -301,9 +323,30 @@ pub fn verify_installed(root: &Path, uid: u32) -> Result<(), GrantUnavailable> {
     load(root, uid).map(|_| ())
 }
 
+/// Authenticate an existing enrollment with the supplied key file alone.
+/// This check neither adopts the file nor changes the enrollment.
+pub fn verify_installation_key(
+    root: &Path,
+    uid: u32,
+    key_file: &Path,
+) -> Result<(), GrantUnavailable> {
+    if !key_file.is_absolute() || key_file.starts_with(root) {
+        return Err(GrantUnavailable);
+    }
+    load_with_key(root, uid, Some(key_file)).map(|_| ())
+}
+
 pub(crate) fn load(
     root: &Path,
     uid: u32,
+) -> Result<(InstallationIdentity, Files), GrantUnavailable> {
+    load_with_key(root, uid, None)
+}
+
+fn load_with_key(
+    root: &Path,
+    uid: u32,
+    supplied_key: Option<&Path>,
 ) -> Result<(InstallationIdentity, Files), GrantUnavailable> {
     if uid == 0
         || !root.is_absolute()
@@ -326,6 +369,10 @@ pub(crate) fn load(
     }
     let [config, reader, key, _, _, _] = directories.as_slice() else {
         return Err(GrantUnavailable);
+    };
+    let key = match supplied_key {
+        Some(file) => KeySource::Supplied { file, managed: key },
+        None => KeySource::Managed(key),
     };
     let files = Files::read(config, reader, key).ok_or(GrantUnavailable)?;
     let enrollment = files.identity(root).ok_or(GrantUnavailable)?;

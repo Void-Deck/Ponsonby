@@ -70,6 +70,41 @@ fn private_config(info: &Metadata, uid: u32) -> Result<Identity, Unavailable> {
     Ok(info.into())
 }
 
+fn read_private_config(
+    path: &Path,
+    uid: u32,
+    limit: usize,
+) -> Result<Option<(Identity, Vec<u8>)>, Unavailable> {
+    let initial = match fs::symlink_metadata(path) {
+        Ok(info) => info,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(Unavailable),
+    };
+    let expected = private_config(&initial, uid)?;
+    if initial.len() > limit as u64 {
+        return Err(Unavailable);
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let check = |info: Metadata| {
+        if info.len() != initial.len() || private_config(&info, uid)? != expected {
+            return Err(Unavailable);
+        }
+        Ok(())
+    };
+    check(file.metadata()?)?;
+    let mut bytes = Vec::new();
+    (&file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != initial.len() {
+        return Err(Unavailable);
+    }
+    check(file.metadata()?)?;
+    check(fs::symlink_metadata(path)?)?;
+    Ok(Some((expected, bytes)))
+}
+
 #[derive(PartialEq, Eq)]
 pub(crate) struct PrivateDirectory {
     original: PathBuf,
@@ -142,35 +177,32 @@ impl PrivateDirectory {
     ) -> Result<Option<Vec<u8>>, Unavailable> {
         self.verify()?;
         let path = self.canonical.join(name);
-        let initial = match fs::symlink_metadata(&path) {
-            Ok(info) => info,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(Unavailable),
+        let Some((_, bytes)) = read_private_config(&path, self.uid, limit)? else {
+            return Ok(None);
         };
-        let expected = private_config(&initial, self.uid)?;
-        if initial.len() > limit as u64 {
-            return Err(Unavailable);
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)?;
-        let check = |info: Metadata| {
-            if info.len() != initial.len() || private_config(&info, self.uid)? != expected {
-                return Err(Unavailable);
-            }
-            Ok(())
-        };
-        check(file.metadata()?)?;
-        let mut bytes = Vec::new();
-        (&file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 != initial.len() {
-            return Err(Unavailable);
-        }
-        check(file.metadata()?)?;
-        check(fs::symlink_metadata(&path)?)?;
         self.verify()?;
         Ok(Some(bytes))
+    }
+
+    /// A second mount of the managed file is not a separate recovery copy.
+    pub(crate) fn read_external_copy(
+        &self,
+        name: &str,
+        path: &Path,
+        limit: usize,
+    ) -> Result<Vec<u8>, Unavailable> {
+        self.verify()?;
+        if path.canonicalize()?.as_os_str() != path.as_os_str() {
+            return Err(Unavailable);
+        }
+        let (candidate, bytes) = read_private_config(path, self.uid, limit)?.ok_or(Unavailable)?;
+        match fs::symlink_metadata(self.canonical.join(name)) {
+            Ok(managed) if Identity::from(&managed) != candidate => (),
+            Err(error) if error.kind() == ErrorKind::NotFound => (),
+            _ => return Err(Unavailable),
+        }
+        self.verify()?;
+        Ok(bytes)
     }
 
     pub(crate) fn read_record<const N: usize>(&self, name: &str) -> Result<[u8; N], Unavailable> {

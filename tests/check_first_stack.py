@@ -691,6 +691,80 @@ fi
                          {name: item["Id"] for name, item in running.items()})
         self.assert_direct_event_overlay(after_stop)
 
+    def test_offline_key_verification_refuses_a_second_mount_of_the_managed_key(self):
+        stack = Stack(self.host)
+        stack.prepare()
+        mailcow = MailcowRegistration(client_id="upstream", client_secret="fictional-secret",
+                                      listing=True, body=True)
+        Registration.generate(self.host, mailcow).install(stack)
+        stack.stop_link()
+        self.assertEqual(self.running_services(), {})
+        stopped_containers = set(self.project_containers())
+
+        installation = "/var/lib/ponsonby"
+        candidate_mount = "/key-candidate"
+        mounts = []
+        for suffix in ("config", "key", "reader", "grants", "anchor", "sessions"):
+            mounts.extend(("--mount", f"type=volume,src={self.volume_names[suffix]},"
+                                      f"dst={installation}/{suffix},readonly,volume-nocopy"))
+
+        script = r"""
+installation=$1
+candidate=$2
+kind=$3
+managed="$installation/key/grant.key"
+if test "$kind" = copy; then
+    umask 077
+    cat "$managed" > "$candidate"
+    chmod 400 "$candidate"
+else
+    awk -v path="${candidate%/*}" '$5 == path && $6 ~ /(^|,)ro(,|$)/ {found=1} END {exit !found}' /proc/self/mountinfo
+fi
+test -f "$candidate"
+test "$(readlink -f "$candidate")" = "$candidate"
+test "$(wc -c < "$candidate")" -eq 32
+case "$(stat -c '%u:%h:%a' "$candidate")" in
+    "$(id -u):1:400"|"$(id -u):1:600") ;;
+    *) exit 21 ;;
+esac
+managed_identity=$(stat -c '%d:%i' "$managed")
+candidate_identity=$(stat -c '%d:%i' "$candidate")
+if test "$kind" = copy; then
+    test "$candidate_identity" != "$managed_identity"
+else
+    test "$candidate_identity" = "$managed_identity"
+fi
+exec /opt/ponsonby/ponsonby-stage owner-installed "$installation" verify-installation-key "$candidate"
+"""
+        for kind, additional_mount in (
+            ("copy", ("--tmpfs", f"{candidate_mount}:rw,nosuid,nodev,noexec,mode=0700,uid=62070,gid=62070")),
+            ("alias", ("--mount", f"type=volume,src={self.volume_names['key']},"
+                                  f"dst={candidate_mount},readonly,volume-nocopy")),
+        ):
+            with self.subTest(kind=kind):
+                result = subprocess.run(
+                    (
+                        "docker", "run", "--rm", "--pull=never", "--network", "none", "--read-only",
+                        "--cap-drop=ALL", "--security-opt=no-new-privileges", "--log-driver=none",
+                        "--user", "62070:62070", "--label", f"{PROJECT_LABEL}={self.host.project}",
+                        *mounts, *additional_mount, "--entrypoint", "/bin/sh", self.host.image,
+                        "-ec", script, "verify-key-fixture", installation, f"{candidate_mount}/grant.key", kind,
+                    ),
+                    capture_output=True, timeout=60, check=False,
+                )
+                if kind == "copy":
+                    self.assertEqual(result.returncode, 0, "verification of the distinct mounted copy failed")
+                    self.assertTrue(result.stdout == b'{"status":"installation-key-verified"}\n',
+                                    "mounted copy returned an unexpected receipt")
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertTrue(result.stdout == b"", "aliased key produced unexpected stdout")
+                    self.assertTrue(result.stderr == b"Installed owner command refused.\n",
+                                    "aliased key did not reach the expected CLI refusal")
+
+        self.assertEqual(self.running_services(), {})
+        self.assertEqual(set(self.project_containers()), stopped_containers)
+
     def test_configured_event_delivery_starts_healthy_and_idle(self):
         event_network = f"{self.host.project}-events"
         self.assert_event_network_refused(event_network)

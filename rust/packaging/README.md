@@ -44,6 +44,56 @@ mailbox within the configured limits. The published v0.1.0-rc.1 image predates t
 For an unchanged wizard installation, [use the new version's installer](../../setup/README.md#upgrade-a-wizard-installation).
 The older private launcher expects a digest from the private package. A local image ID is not a registry manifest digest.
 
+## Check a separately stored installation key
+
+For a stopped direct Compose installation, the `verify-installation-key`
+owner command checks whether a separately stored copy of the existing key
+can authenticate the installation's grant and sign-in stores. The check
+verifies compatibility only. It leaves startup, storage and backups as they
+were. Use a verified owner image that includes the command.
+
+Keep the copy outside the installation and its backups. The file must
+contain the exact 32 raw bytes of the existing `grant.key`. A new key
+cannot authenticate the existing installation. In the owner container the file
+must be a regular file with one link, owned by the owner UID (62070 in the
+standard Compose layout) and mode 0400 or 0600. Keep the host copy private and
+mount it read-only. Use an absolute path with no symlinks in the container,
+outside `/var/lib/ponsonby`. The check rejects a second mount of the same
+managed file by comparing file identities. It cannot establish where the
+host keeps separate copies or who controls that storage.
+
+Save the following temporary Compose overlay as `key-check.compose.yaml`.
+`PONSONBY_KEY_CHECK_FILE` is the absolute path to the copy on the Docker
+host. Keep key contents out of environment variables and command arguments.
+
+```yaml
+services:
+  owner:
+    volumes:
+      - type: bind
+        source: ${PONSONBY_KEY_CHECK_FILE:?Set the path to the key copy}
+        target: /run/secrets/ponsonby-installation-key
+        read_only: true
+        bind:
+          create_host_path: false
+```
+
+Stop the installation with its usual Compose options. Use the same project
+name, project files and environment options for the check. Add the overlay
+last. For an installation with one `compose.yaml` file, run
+
+```sh
+docker compose -f compose.yaml -f key-check.compose.yaml run --rm --no-deps owner \
+  verify-installation-key /run/secrets/ponsonby-installation-key
+```
+
+Success prints `{"status":"installation-key-verified"}`. A missing,
+unreadable, malformed or incorrect copy causes refusal. The check uses
+only the supplied file. Remove the temporary overlay from the Compose
+command when restarting with the original configuration. Keep the
+managed key and its backup for recovery. Host and Docker administrators
+can still access keys that a running container can read.
+
 ## Enable more mailboxes on an rc.1 installation
 
 Use this procedure once for an existing **direct HTTPS** deployment with
