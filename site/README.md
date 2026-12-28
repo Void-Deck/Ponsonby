@@ -1,6 +1,6 @@
 # Ponsonby project site
 
-[The project page](index.html) explains the source preview and shows how
+[The project page](index.html) links to guided installation and shows how
 permissions affect mail, tasks and appointments. The examples use fictional
 data. They do not contact a mail server, an assistant or a model provider.
 
@@ -15,7 +15,9 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory site
 ```
 
 The [source check](../tests/check_site.py) checks the site files, links within
-the page, disclosures and common ways a page can load external resources.
+the page, release instructions, disclosures and common ways a page can load external resources.
+When updating the version, link to the releases list so the page works
+while the installer and its checksum are still being published.
 Also try the page at phone and desktop widths. Use Tab to reach the examples,
 the arrow keys to change the example and Enter to expand each FAQ. Check
 that keyboard focus stays visible and that the page fits without sideways scrolling.
