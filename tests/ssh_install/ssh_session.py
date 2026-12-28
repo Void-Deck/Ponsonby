@@ -20,6 +20,7 @@ SSH_ALIAS = "ponsonby-rehearsal"
 FORWARD = "127.0.0.1:8766:127.0.0.1:8766"
 SETUP_URL = "http://127.0.0.1:8766/"
 OUTPUT_LIMIT = 256 * 1024
+TERMINAL_CSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
 class RehearsalError(Exception):
@@ -210,17 +211,18 @@ def operator(root, network, edge, ca):
 
 
 @contextmanager
-def terminal(operator, binary, *arguments):
+def terminal(operator, binary, *arguments, plain=True, forbidden_output=()):
     master, slave = os.openpty()
     try:
         size = struct.pack("HHHH", 28, 100, 0, 0)
         fcntl.ioctl(slave, termios.TIOCSWINSZ, size)
-        with running(operator.command(binary, *arguments, "--plain", tty=True),
+        options = ("--plain",) if plain else ()
+        with running(operator.command(binary, *arguments, *options, tty=True),
                      stdin=slave, stdout=slave, stderr=slave) as process:
             os.close(slave)
             slave = None
             try:
-                yield Terminal(master, process)
+                yield Terminal(master, process, forbidden_output)
             finally:
                 if process.poll() is None:
                     try:
@@ -235,10 +237,13 @@ def terminal(operator, binary, *arguments):
 
 
 class Terminal:
-    def __init__(self, fd, process):
+    def __init__(self, fd, process, forbidden_output):
         self.fd = fd
         self.process = process
         self.pending = ""
+        self.forbidden_output = forbidden_output
+        self.output_overlap = ""
+        self.overlap_size = max(map(len, forbidden_output), default=1) - 1
 
     def read(self, deadline, stage):
         if not select.select([self.fd], [], [], max(0, deadline - monotonic()))[0]:
@@ -249,7 +254,13 @@ class Terminal:
             if error.errno != errno.EIO:
                 raise
             data = b""
-        return data.decode("utf-8", errors="replace").replace("\r", "")
+        text = data.decode("utf-8", errors="replace").replace("\r", "")
+        if self.forbidden_output:
+            observed = self.output_overlap + text
+            require(not any(value in observed for value in self.forbidden_output),
+                    "keep sensitive inputs and forbidden prompts out of the guided transcript")
+            self.output_overlap = observed[-self.overlap_size:] if self.overlap_size else ""
+        return text
 
     def expect(self, pattern, stage, timeout=25):
         deadline = monotonic() + timeout
@@ -260,6 +271,21 @@ class Terminal:
                 return found
             part = self.read(deadline, stage)
             require(part and len(self.pending) < OUTPUT_LIMIT, stage)
+            self.pending += part
+        raise RehearsalError(stage)
+
+    def screen(self, *labels, stage, timeout=25):
+        deadline = monotonic() + timeout
+        while monotonic() < deadline:
+            visible = TERMINAL_CSI.sub("", self.pending)
+            if all(label in visible for label in labels):
+                # Let the current redraw settle before sending another keystroke.
+                remaining = max(0, deadline - monotonic())
+                if not select.select([self.fd], [], [], min(remaining, 0.08))[0]:
+                    self.pending = ""
+                    return visible
+            part = self.read(deadline, stage)
+            require(part and len(self.pending) + len(part) <= OUTPUT_LIMIT, stage)
             self.pending += part
         raise RehearsalError(stage)
 
@@ -277,12 +303,15 @@ class Terminal:
             self.pending += part
         raise RehearsalError(stage)
 
-    def answer(self, text):
-        os.write(self.fd, text.encode() + b"\r")
+    def send_keys(self, keys):
+        os.write(self.fd, keys)
 
-    def finish(self, *, successful=True):
+    def answer(self, text):
+        self.send_keys(text.encode() + b"\r")
+
+    def finish(self, *, successful=True, timeout=15):
         stage = "guided installer exits with the expected status"
-        deadline = monotonic() + 15
+        deadline = monotonic() + timeout
         while self.read(deadline, stage):
             require(monotonic() < deadline, stage)
         require((self.process.wait(timeout=5) == 0) == successful, stage)

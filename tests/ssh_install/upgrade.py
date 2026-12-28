@@ -13,7 +13,7 @@ import subprocess
 import tarfile
 from time import monotonic, sleep
 
-from ssh_session import OUTPUT_LIMIT, RehearsalError, recorded_command, require, run, running, terminal
+from ssh_session import OUTPUT_LIMIT, TERMINAL_CSI, RehearsalError, recorded_command, require, run, running, terminal
 
 
 APPROVAL = re.compile(r"[0-9a-f]{64}")
@@ -34,6 +34,16 @@ KNOWN_SERVICES = ("ponsonby", "mail-link", "mcp", "sign-in", "event-delivery")
 CONTAINER_STATES = ("created", "running", "paused", "restarting", "removing", "exited", "dead")
 CONTAINER_HEALTH = ("none", "starting", "healthy", "unhealthy")
 
+
+BACKUP_CHOICE = (
+    r"(?s)Choose a backup for this upgrade.*?"
+    r"1[.)][^\n]*\bCancel\b.*?2[.)][^\n]*\bEncrypted age archive\b.*?"
+    r"3[.)][^\n]*\bUnencrypted backup folder\b.*?Choose a number[^\n]*:\s*$"
+)
+APPLY_CHOICE = (
+    r"Apply this upgrade\?.*?1[.)][^\n]*\bNo\b.*?"
+    r"2[.)][^\n]*\bUpgrade now\b.*?Choose a number[^\n]*:\s*$"
+)
 
 @dataclass(frozen=True)
 class RestartPolicy:
@@ -74,6 +84,9 @@ class EncryptedRecovery:
 
     def options(self):
         return ("--backup-file", self.backup, "--recovery-identity", self.identity)
+
+    def private_output(self):
+        return (str(self.identity), self.identity.name, "AGE-SECRET-KEY-")
 
     def plan_fields(self):
         return {"format": "age-tar-v1", "destination": str(self.backup), "recipient": self.recipient}
@@ -669,6 +682,248 @@ def prepare_encrypted_upgrade(login, fixture, binary, directory, project, servic
     return plan["approval"]
 
 
+def rendered_value_pattern(value):
+    # Preserve spaces on the same line and allow a wrap at a space or inside a word.
+    line_wrap = r"[ \t]*\n[ \t]*"
+    characters = (rf"(?: |{line_wrap})" if char == " " else re.escape(char) for char in str(value))
+    return rf"(?:{line_wrap})?".join(characters)
+
+
+def require_hidden_values(display, values, stage):
+    visible = TERMINAL_CSI.sub("", display)
+    require(not any(re.search(rendered_value_pattern(value), visible) for value in values), stage)
+
+
+def require_visible_value(display, value, description):
+    visible = TERMINAL_CSI.sub("", display)
+    value_pattern = rendered_value_pattern(value)
+    token = r"[\w./:@+-]"
+    require(re.search(rf"(?<!{token}){value_pattern}(?!{token})", visible) is not None,
+            f"review the exact {description}")
+
+
+def encrypted_review_rows(display):
+    visible = TERMINAL_CSI.sub("", display)
+    labels = (
+        "Compose project", "Install directory", "Services", "Current image", "Upgrade image",
+        "Encrypted backup file", "Public age recipient",
+    )
+    row_labels = "|".join(map(re.escape, labels))
+    row_start = rf"(?P<label>{row_labels})(?:[ \t]*:[ \t]*|[ \t]+)"
+    warning = rendered_value_pattern("Setup will write and verify an age-encrypted archive")
+    boundaries = list(re.finditer(rf"(?m)^[ \t]*(?:{row_start}|{warning}\b)", visible))
+    require(tuple(boundary["label"] for boundary in boundaries) == (*labels, None),
+            "show one of each encrypted review row followed by the archive verification notice")
+    return {
+        row["label"]: visible[row.end():next_row.start()].strip(" \t\n")
+        for row, next_row in zip(boundaries[:-1], boundaries[1:], strict=True)
+    }
+
+
+def require_encrypted_review(display, recovery, directory, current, target):
+    rows = encrypted_review_rows(display)
+    for label, value, description in (
+        ("Install directory", directory, "installation directory"),
+        ("Current image", current, "installed image"),
+        ("Upgrade image", target, "target image"),
+        ("Encrypted backup file", recovery.backup, "encrypted archive destination"),
+        ("Public age recipient", recovery.recipient, "public age recipient"),
+    ):
+        require(re.fullmatch(rendered_value_pattern(value), rows[label]) is not None,
+                f"review the exact {description}")
+    require("Backup parent" not in display, "review only the selected encrypted backup")
+
+
+def enter_encrypted_backup(session, recovery):
+    session.expect(BACKUP_CHOICE, "offer the numbered upgrade backup choices")
+    session.answer("2")
+    session.expect(r"(?s)Encrypted backup file.*?[>:]\s*$",
+                   "prompt for the absolute encrypted archive path")
+    session.answer(str(recovery.backup))
+    before_identity = session.expect(r"(?s).*?Recovery identity file.*?[>:]\s*$",
+                                     "prompt for the absolute recovery identity path")
+    require_hidden_values(before_identity[0], (recovery.backup.name, recovery.backup.parent.name),
+                          "hide the archive input until review")
+    session.answer(str(recovery.identity))
+
+
+def review_encrypted_backup(session, recovery, directory, current, target):
+    review = session.expect(r"(?s)(.*?)\bReview upgrade\b(.*?)" + APPLY_CHOICE,
+                            "review the encrypted backup and confirm the exact installation upgrade")
+    require_hidden_values(review[1], (recovery.backup.name, recovery.backup.parent.name),
+                          "hide the archive input until review")
+    require_hidden_values(review[0], recovery.private_output(), "keep the recovery identity out of the review")
+    require_encrypted_review(review[2], recovery, directory, current, target)
+
+
+def decline_encrypted_backup_in_charm(login, binary, directory, project, before, recovery, current, target):
+    root_entries = set(binary.parent.iterdir())
+    with terminal(login, binary, "upgrade", "--directory", directory, plain=False,
+                  forbidden_output=recovery.private_output()) as session:
+        session.screen(
+            "Choose a backup for this upgrade", "Cancel", "Encrypted age archive", "Unencrypted backup folder",
+            stage="show the three Charm backup choices",
+        )
+        session.send_keys(b"\x1b[B")
+        session.screen(stage="settle the Charm backup selection")
+        session.answer("")
+        session.screen("Encrypted backup file", stage="open the Charm encrypted archive field")
+
+        session.send_keys(os.fsencode(recovery.backup))
+        archive_edit = session.screen(stage="observe the encrypted archive field while editing")
+        session.answer("")
+        identity_prompt = session.screen("Recovery identity file", stage="open the Charm recovery identity field")
+        session.send_keys(os.fsencode(recovery.identity))
+        identity_edit = session.screen(stage="observe the recovery identity field while editing")
+        session.answer("")
+
+        rendered = session.screen(
+            "Review upgrade", "Apply this upgrade?", "Upgrade now",
+            stage="show the reviewed encrypted backup and confirmation in Charm",
+        )
+        before_review, _, review = rendered.partition("Review upgrade")
+        inputs = archive_edit + identity_prompt + identity_edit + before_review
+        require_hidden_values(inputs, (recovery.backup.name, recovery.backup.parent.name),
+                              "hide the encrypted archive path while editing in Charm")
+        require_hidden_values(inputs + review, recovery.private_output(),
+                              "hide the recovery identity path and contents in Charm")
+        require_encrypted_review(review, recovery, directory, current, target)
+        require(re.search(r"\bNo\b", review.partition("Apply this upgrade?")[2]) is not None,
+                "offer No at the Charm upgrade confirmation")
+        session.answer("")
+        session.finish(successful=False)
+
+    require(project_snapshot(login, directory, project) == before
+            and set(binary.parent.iterdir()) == root_entries
+            and not list(recovery.backup.parent.iterdir()),
+            "leave the installation and archive destination unchanged after the Charm No default")
+
+
+def exercise_guided_refusals(login, binary, directory, project, before, current, target):
+    no_apply = ("Apply this upgrade?",)
+    with terminal(login, binary, forbidden_output=no_apply + ("Encrypted backup file",)) as session:
+        choice = session.expect(
+            r"(?s)^[ \t]*([0-9]+)[.)][ \t]*Upgrade existing installation\b.*?Choose a number[^\n]*:\s*$",
+            "offer an upgrade from the default wizard",
+        )
+        session.answer(choice[1])
+        session.expect(BACKUP_CHOICE, "offer Cancel first at the backup menu in the default wizard")
+        session.answer("")
+        session.finish(successful=False)
+    require(project_snapshot(login, directory, project) == before,
+            "keep the installation and services intact after the backup default in the wizard")
+
+    with terminal(login, binary, "upgrade", "--directory", directory, plain=False,
+                  forbidden_output=no_apply + ("Encrypted backup file",)) as session:
+        session.expect(
+            r"(?s)\x1b\[.*?Choose a backup for this upgrade"
+            r"(?=.*?\bCancel\b)(?=.*?\bEncrypted age archive\b)(?=.*?\bUnencrypted backup folder\b)",
+            "draw all three backup choices in the SSH terminal UI",
+        )
+        session.answer("")
+        session.finish(successful=False)
+    require(project_snapshot(login, directory, project) == before,
+            "keep the installation and services intact after the terminal UI backup default")
+
+    recovery = new_encrypted_recovery(login, binary.parent, "guided-refusals")
+    root_entries = set(binary.parent.iterdir())
+    private_output = recovery.private_output()
+    recovery.identity.chmod(0o644)
+    with terminal(login, binary, "upgrade", "--directory", directory,
+                  forbidden_output=private_output + no_apply + (str(recovery.backup),)) as session:
+        enter_encrypted_backup(session, recovery)
+        session.finish(successful=False)
+    require(project_snapshot(login, directory, project) == before
+            and set(binary.parent.iterdir()) == root_entries
+            and not list(recovery.backup.parent.iterdir()),
+            "refuse an unsafe recovery identity before confirmation without creating a fallback backup")
+    recovery.identity.chmod(0o600)
+    decline_encrypted_backup_in_charm(login, binary, directory, project, before, recovery, current, target)
+
+    with terminal(login, binary, "upgrade", "--directory", directory,
+                  forbidden_output=private_output) as session:
+        enter_encrypted_backup(session, recovery)
+        review_encrypted_backup(session, recovery, directory, current, target)
+        session.answer("")
+        session.finish(successful=False)
+    require(project_snapshot(login, directory, project) == before
+            and set(binary.parent.iterdir()) == root_entries
+            and not list(recovery.backup.parent.iterdir()),
+            "leave both the project and encrypted destination intact when declining the reviewed upgrade")
+
+    occupying_bytes = b"existing guided backup fixture"
+    with terminal(login, binary, "upgrade", "--directory", directory,
+                  forbidden_output=private_output) as session:
+        enter_encrypted_backup(session, recovery)
+        review_encrypted_backup(session, recovery, directory, current, target)
+        with recovery.backup.open("xb") as stream:
+            stream.write(occupying_bytes)
+        recovery.backup.chmod(0o600)
+        occupied_inode = recovery.backup.stat().st_ino
+        session.answer("2")
+        session.finish(successful=False, timeout=150)
+    require(project_snapshot(login, directory, project) == before
+            and set(binary.parent.iterdir()) == root_entries
+            and list(recovery.backup.parent.iterdir()) == [recovery.backup]
+            and recovery.backup.stat().st_ino == occupied_inode
+            and recovery.backup.read_bytes() == occupying_bytes,
+            "preserve both the running project and an occupied destination after encrypted approval")
+
+
+def check_upgraded_installation(login, directory, project, original, before, enrollment, target):
+    expected = deepcopy(original)
+    for service in expected["services"].values():
+        service["image"] = target
+    require(compose_config(login, directory, project) == expected,
+            "change only the Compose image pins, including the owner and any event service")
+    require(enrollment_hashes(login, project, target, original["volumes"]["config"]["name"]) == enrollment,
+            "retain the original enrollment files on the upgraded installation")
+    after = project_snapshot(login, directory, project)
+    require(after.volumes == before.volumes and set(after.files) == {"compose.yaml"},
+            "keep volume identities and leave only Compose in the install directory")
+    return after
+
+
+def exercise_guided_encrypted_upgrade(login, fixture, binary, directory, project):
+    # The two local fixture images run identical candidate code and differ by a fixture label.
+    original = compose_config(login, directory, project)
+    require({service["image"] for service in original["services"].values()} == {fixture.upgrade_image},
+            "start guided encryption from the distinct, already-tested fixture image")
+    original_compose = (directory / "compose.yaml").read_bytes()
+    roles = durable_roles(original)
+    enrollment = enrollment_hashes(login, project, fixture.upgrade_image, original["volumes"]["config"]["name"])
+    before = project_snapshot(login, directory, project)
+    recovery = new_encrypted_recovery(login, binary.parent, "guided-encrypted-recovery")
+    root_entries = set(binary.parent.iterdir())
+
+    with terminal(login, binary, "upgrade", "--directory", directory,
+                  forbidden_output=recovery.private_output()) as session:
+        enter_encrypted_backup(session, recovery)
+        review_encrypted_backup(session, recovery, directory, fixture.upgrade_image, fixture.image)
+        require(project_snapshot(login, directory, project) == before and not list(recovery.backup.parent.iterdir()),
+                "keep the project running and the destination unused before guided approval")
+        session.answer("2")
+        session.finish(timeout=150)
+
+    require(set(binary.parent.iterdir()) == root_entries
+            and list(recovery.backup.parent.iterdir()) == [recovery.backup],
+            "leave only the reviewed age archive without any plaintext backup fallback")
+    check_encrypted_backup(recovery.backup, recovery.identity, original_compose, roles, enrollment)
+    verification = upgrade_command(
+        login, binary, None, "verify-backup", *recovery.options(), expected="verified",
+        stage="verify the guided recovery archive through the installed CLI", private_identities=(recovery.identity,),
+    )
+    require(len(verification) == 1 and verification[0].get("backup") == str(recovery.backup),
+            "report the verified archive from the guided destination")
+    after = check_upgraded_installation(login, directory, project, original, before, enrollment, fixture.image)
+    require(after.home_paths == before.home_paths, "create no extra backup files in the SSH operator's home")
+    with terminal(login, binary, "upgrade", "--directory", directory,
+                  forbidden_output=("Choose a backup for this upgrade", "Apply this upgrade?")) as session:
+        session.finish(timeout=30)
+    require(project_snapshot(login, directory, project) == after,
+            "keep the current installation running and leave its files intact")
+
+
 def exercise_upgrade(login, fixture, binary, directory, project, services, *, check_refusals):
     layout = "remote event-enabled" if "event-delivery" in services else "guided local"
     root = binary.parent
@@ -687,9 +942,16 @@ def exercise_upgrade(login, fixture, binary, directory, project, services, *, ch
                               stage=f"review the initial {layout} upgrade")
     require(project_snapshot(login, directory, project) == before, "plan without changes or downtime")
     if check_refusals:
+        exercise_guided_refusals(login, binary, directory, project, before, fixture.image, fixture.upgrade_image)
         with terminal(login, binary, "upgrade", "--directory", directory) as session:
-            session.expect(r"\bNo\b[^\n]*\n\s*[^\n]*\bUpgrade now\b",
-                           "show the default No choice at the SSH upgrade preview")
+            session.expect(BACKUP_CHOICE, "offer an explicit unencrypted backup choice")
+            session.answer("3")
+            review = session.expect(r"(?s)\bReview upgrade\b(.*?)" + APPLY_CHOICE,
+                                    "show the default No choice at the unencrypted SSH upgrade preview")
+            require("Backup parent" in review[1]
+                    and re.search(r"\b(?:sensitive|private|secrets?|credentials)\b", review[1], re.I),
+                    "disclose the unencrypted backup parent and the sensitive-data warning")
+            require_visible_value(review[1], directory.parent, "unencrypted backup parent")
             session.answer("")
             session.finish(successful=False)
         require(project_snapshot(login, directory, project) == before,
@@ -736,16 +998,7 @@ def exercise_upgrade(login, fixture, binary, directory, project, services, *, ch
                 "report the checked archive without a supplied installation directory")
     else:
         check_backup(root, receipt, original_compose, roles, enrollment)
-    expected = deepcopy(original)
-    for service in expected["services"].values():
-        service["image"] = fixture.upgrade_image
-    require(compose_config(login, directory, project) == expected,
-            "change only the Compose image pins, including the owner and any event service")
-    require(enrollment_hashes(login, project, fixture.upgrade_image, original["volumes"]["config"]["name"])
-            == enrollment, "retain the original enrollment files on the upgraded installation")
-    after = project_snapshot(login, directory, project)
-    require(after.volumes == before.volumes and set(after.files) == {"compose.yaml"},
-            "keep volume identities and leave only Compose in the install directory")
+    after = check_upgraded_installation(login, directory, project, original, before, enrollment, fixture.upgrade_image)
     upgrade_command(login, binary, directory, "plan", expected="current",
                     stage=f"plan with the {layout} target already installed")
     require(project_snapshot(login, directory, project) == after, "read the current plan without downtime or changes")

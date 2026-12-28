@@ -218,7 +218,7 @@ def run_upgrade(command, options, image, route):
         return 0
 
     required = {"--directory"} if plan_only else {"--directory", "--approve"}
-    with_encryption = command != "upgrade-interactive" and options.keys() == required | _BACKUP_OPTIONS
+    with_encryption = options.keys() == required | _BACKUP_OPTIONS
     if options.keys() != required and not with_encryption:
         raise SetupError("Check the required upgrade options with --help.")
 

@@ -13,14 +13,15 @@ import (
 var errUpgradeCanceled = errors.New("Upgrade canceled before any changes.")
 
 type upgradePreview struct {
-	Status       string   `json:"status"`
-	Project      string   `json:"project"`
-	Directory    string   `json:"directory"`
-	CurrentImage string   `json:"currentImage"`
-	Image        string   `json:"image"`
-	Services     []string `json:"services"`
-	BackupParent string   `json:"backupParent"`
-	Approval     string   `json:"approval"`
+	EncryptedBackup *encryptedBackupPreview `json:"encryptedBackup"`
+	Status          string                  `json:"status"`
+	Project         string                  `json:"project"`
+	Directory       string                  `json:"directory"`
+	CurrentImage    string                  `json:"currentImage"`
+	Image           string                  `json:"image"`
+	Services        []string                `json:"services"`
+	BackupParent    string                  `json:"backupParent"`
+	Approval        string                  `json:"approval"`
 }
 
 func defaultInstallDirectory() string {
@@ -122,24 +123,75 @@ func runUpgrade(args []string, machine bool) error {
 	return guidedUpgrade(directory, newSetupPrompt(plain || os.Getenv("TERM") == "dumb"))
 }
 
+func readUpgradePreview(directory string, backup *encryptedBackupPaths) (upgradePreview, error) {
+	var preview upgradePreview
+	args := []string{"upgrade-plan", "--directory", directory}
+	if backup != nil {
+		args = append(args, backup.hostOptions()...)
+	}
+	if err := runHost(args, nil, &preview); err != nil {
+		return upgradePreview{}, errors.New(safeTerminalText(err.Error()))
+	}
+	if preview.Status == "current" {
+		return preview, nil
+	}
+	if preview.Status != "ready" || preview.Project == "" || !validUpgradePath(preview.Directory) ||
+		preview.CurrentImage == "" || preview.Image == "" || len(preview.Services) == 0 ||
+		!validUpgradePath(preview.BackupParent) || !validUpgradeApproval(preview.Approval) ||
+		!preview.EncryptedBackup.matches(backup) {
+		return upgradePreview{}, errors.New("Setup could not read the upgrade plan.")
+	}
+	return preview, nil
+}
+
+const currentImageNotice = "This installation already uses the image in this installer."
+
 func guidedUpgrade(directory string, prompt setupPrompt) error {
 	prompt.line("Checking the installation and the upgrade image…")
-	var preview upgradePreview
-	if err := runHost([]string{"upgrade-plan", "--directory", directory}, nil, &preview); err != nil {
-		return errors.New(safeTerminalText(err.Error()))
+	preview, err := readUpgradePreview(directory, nil)
+	if err != nil {
+		return err
 	}
-	switch preview.Status {
-	case "current":
-		prompt.line("This installation already uses the image in this installer.")
+	if preview.Status == "current" {
+		prompt.line(currentImageNotice)
 		return nil
-	case "ready":
-		if preview.Project == "" || !validUpgradePath(preview.Directory) ||
-			preview.CurrentImage == "" || preview.Image == "" || len(preview.Services) == 0 ||
-			!validUpgradePath(preview.BackupParent) || !validUpgradeApproval(preview.Approval) {
-			return errors.New("Setup could not read the upgrade plan.")
+	}
+
+	choice, err := prompt.choose("Choose a backup for this upgrade",
+		"Both options back up the stopped installation. An unencrypted folder contains readable private data.",
+		"cancel", []setupChoice{{"Cancel", "cancel"}, {"Encrypted age archive", "encrypted"}, {"Unencrypted backup folder", "unencrypted"}})
+	if errors.Is(err, errSetupCanceled) {
+		return errUpgradeCanceled
+	}
+	if err != nil {
+		return err
+	}
+
+	var backup *encryptedBackupPaths
+	switch choice {
+	case "cancel":
+		return errUpgradeCanceled
+	case "encrypted":
+		paths, err := prompt.encryptedBackupPaths()
+		if errors.Is(err, errSetupCanceled) {
+			return errUpgradeCanceled
 		}
+		if err != nil {
+			return err
+		}
+		backup = &paths
+		preview, err = readUpgradePreview(directory, backup)
+		if err != nil {
+			return err
+		}
+		if preview.Status == "current" {
+			prompt.line(currentImageNotice)
+			return nil
+		}
+	case "unencrypted":
+		// The first plan already describes the folder backup.
 	default:
-		return errors.New("Setup could not read the upgrade plan.")
+		return errUpgradeCanceled
 	}
 
 	prompt.heading("Review upgrade")
@@ -148,12 +200,18 @@ func guidedUpgrade(directory string, prompt setupPrompt) error {
 	prompt.row("Services", strings.Join(preview.Services, ", "))
 	prompt.row("Current image", preview.CurrentImage)
 	prompt.row("Upgrade image", preview.Image)
-	prompt.row("Backup parent", preview.BackupParent)
+	if encrypted := preview.EncryptedBackup; encrypted != nil {
+		prompt.row("Encrypted backup file", encrypted.Destination)
+		prompt.row("Public age recipient", encrypted.Recipient)
+		prompt.line("Setup will write and verify an age-encrypted archive of the stopped installation before changing the image. Keep the recovery identity separate from the archive.")
+	} else {
+		prompt.row("Backup parent", preview.BackupParent)
+		prompt.line("Setup will make and verify an unencrypted backup folder beside the install directory before changing the image. The private folder contains readable private keys and mailbox access.")
+	}
 	prompt.line("Ponsonby will be temporarily unavailable during the upgrade.")
-	prompt.line("Setup will make and verify a private backup of the stopped installation beside the install directory before changing the image.")
 	prompt.line("The Compose file will retain your existing settings and change only the Ponsonby image.")
 	prompt.line("If the available tools change, mailbox holders may need to review consent again and resubscribe to alerts.")
-	choice, err := prompt.choose("Apply this upgrade?", "", "no", []setupChoice{{"No", "no"}, {"Upgrade now", "yes"}})
+	choice, err = prompt.choose("Apply this upgrade?", "", "no", []setupChoice{{"No", "no"}, {"Upgrade now", "yes"}})
 	if errors.Is(err, errSetupCanceled) {
 		return errUpgradeCanceled
 	}
@@ -163,5 +221,9 @@ func guidedUpgrade(directory string, prompt setupPrompt) error {
 	if choice != "yes" {
 		return errUpgradeCanceled
 	}
-	return runHost([]string{"upgrade-interactive", "--directory", directory, "--approve", preview.Approval}, nil, nil)
+	args := []string{"upgrade-interactive", "--directory", directory, "--approve", preview.Approval}
+	if backup != nil {
+		args = append(args, backup.hostOptions()...)
+	}
+	return runHost(args, nil, nil)
 }
