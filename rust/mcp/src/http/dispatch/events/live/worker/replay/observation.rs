@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod inbox;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
