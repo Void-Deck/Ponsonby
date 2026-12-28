@@ -260,9 +260,12 @@ Use the original Linux AMD64 server with rootful Docker and the original
 local named volumes. Docker user namespace remapping is unsupported.
 Keep both the current and archived images locally available. Use system
 installations of Python 3.11 or newer at `/usr/bin/python3`, Docker,
-OpenSSL, age and age-keygen. Restore accepts root-owned age tools in
-`/usr/bin`, `/bin` or `/usr/local/bin`. Run the verified installer with `sudo` from
-the account that owns the installation, backup and recovery identity.
+OpenSSL, age and age-keygen. Install both age tools as root in
+`/usr/bin`, `/bin` or `/usr/local/bin`. Keep the programs and their parent
+directories owned by root and protected against writes by other users.
+If restore stops at `tools`, check the installed files and every directory
+in their resolved paths. Run the verified installer with `sudo` from the
+account that owns the installation, backup and recovery identity.
 
 Isolate public access and stop notifications first. From the original
 installation directory, run `docker compose down` without `--volumes`.

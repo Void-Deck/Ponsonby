@@ -309,7 +309,7 @@ class RestoreRehearsal:
         return entries, self.containers(), set(self.root.rglob("*"))
 
     def restore(self, operation, stage, *, approval=None, identity=None, backup=None, expected=None,
-                readonly_sessions=False, failure_stages=None):
+                readonly_sessions=False, expected_failures=()):
         identity = identity or self.identity
         options = [
             "--directory", self.directory, "--backup-file", backup or self.backup,
@@ -345,8 +345,7 @@ class RestoreRehearsal:
             require(expected is None, f"{stage} ({details})")
             require(0 < result.returncode < 124 and failure is not None,
                     f"{stage} (expected a structured CLI refusal, {details})")
-            require(failure_stages is None or failed_stage in failure_stages,
-                    f"{stage} (refused at an unexpected stage, {details})")
+            require(failure in expected_failures, f"{stage} (unexpected refusal, {details})")
             return None
         try:
             receipt = json.loads(result.stdout)
@@ -356,9 +355,9 @@ class RestoreRehearsal:
                 f"{stage} (unexpected machine status)")
         return receipt
 
-    def refuse(self, operation, stage, **options):
+    def refuse(self, operation, stage, *, expected_failures, **options):
         before = self.snapshot()
-        self.restore(operation, stage, **options)
+        self.restore(operation, stage, expected_failures=expected_failures, **options)
         require(self.snapshot() == before, f"{stage} (modified installation state)")
 
     def plan(self, stage, backup_digest, *, expect_fixture_changes=True):
@@ -370,7 +369,7 @@ class RestoreRehearsal:
                 and APPROVAL.fullmatch(plan.get("approval", "")),
                 f"{stage} (wrong target, current image, archive digest or approval)")
         changes = plan.get("changes")
-        require(isinstance(changes, dict) and changes.keys() <= self.volumes.keys()
+        require(isinstance(changes, dict) and changes.keys() == self.volumes.keys()
                 and all(type(count) is int and count >= 0 for count in changes.values())
                 and isinstance(plan.get("warnings"), list),
                 f"{stage} (missing durable change counts or warnings)")
@@ -388,7 +387,8 @@ class RestoreRehearsal:
         ), "attach an independent stopped fixture container to the sessions volume").decode().strip()
         require(APPROVAL.fullmatch(name), "identify the exact attached fixture container")
         try:
-            self.refuse("plan", "reject a stopped foreign container attached to a durable volume")
+            self.refuse("plan", "reject a stopped foreign container attached to a durable volume",
+                        expected_failures={("storage", "unavailable")})
         finally:
             run(self.login.command("docker", "container", "rm", name),
                 "remove the exact independently attached fixture container")
@@ -397,9 +397,10 @@ class RestoreRehearsal:
         wrong = new_encrypted_recovery(self.login, self.root, "restore-wrong-identity")
         self.refuse("plan", "reject the encrypted backup without a recovery identity",
                     identity=wrong.identity.with_suffix(".absent"),
-                    failure_stages={"identity", "storage", "ciphertext"})
+                    expected_failures={("identity", "unavailable")})
+        unreadable_archive = {("archive", "unavailable"), ("members", "unavailable")}
         self.refuse("plan", "reject a separate, incorrect recovery identity", identity=wrong.identity,
-                    failure_stages={"identity", "ciphertext", "archive"})
+                    expected_failures=unreadable_archive)
         ciphertext = self.backup.read_bytes()
         require(len(ciphertext) > 64, "prepare damaged copies of a nonempty encrypted backup")
         from_compose = io.BytesIO()
@@ -414,35 +415,35 @@ class RestoreRehearsal:
         with TemporaryDirectory(prefix="restore-refusals-", dir=self.root) as folder:
             backup = Path(folder) / "rejected.age"
             damaged = ciphertext[:-13] + bytes([ciphertext[-13] ^ 1]) + ciphertext[-12:]
-            stream_stages = {"ciphertext", "archive", "members"}
-            for description, payload, failure_stages in (
-                ("truncated ciphertext", ciphertext[:-17], stream_stages),
-                ("modified ciphertext", damaged, stream_stages),
-                ("authenticated but incomplete tar", incomplete, {"archive", "members", "inventory"}),
+            incomplete_archive = unreadable_archive | {("archive", "layout"), ("members", "layout")}
+            for description, payload, expected_failures in (
+                ("truncated ciphertext", ciphertext[:-17], unreadable_archive),
+                ("modified ciphertext", damaged, unreadable_archive),
+                ("authenticated but incomplete tar", incomplete, incomplete_archive),
             ):
                 with os.fdopen(os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
                     out.write(payload)
-                self.refuse("plan", f"reject {description}", backup=backup, failure_stages=failure_stages)
+                self.refuse("plan", f"reject {description}", backup=backup, expected_failures=expected_failures)
                 backup.unlink()
 
     def refuse_changed_storage(self, approval):
-        membership_stages = {"storage", "volumes", "inventory", "archive", "members"}
-        for introduce, revert, stage in (
-            ("toggle-key", "toggle-key", "reject a changed installation key"),
-            ("toggle-ledger", "toggle-ledger", "reject a changed second mailbox draft ledger"),
-            ("add-sidecar", "remove-sidecar", "reject a new nested SQLite sidecar"),
-            ("remove-marker", "replace-marker", "reject a missing durable file"),
-            ("add-extra-file", "remove-extra-file", "reject an extra durable file"),
-            ("add-link", "remove-link", "reject a symbolic link inside durable state"),
-            ("public-mode", "private-mode", "reject changed file permissions"),
-            ("foreign-owner", "original-owner", "reject changed file ownership"),
+        ledger_change = {("members", "ledger"), ("members", "layout")}
+        layout_change = {("inventory", "layout"), ("members", "layout")}
+        for introduce, revert, stage, expected_failures in (
+            ("toggle-key", "toggle-key", "reject a changed installation key", {("members", "key")}),
+            ("toggle-ledger", "toggle-ledger", "reject a changed second mailbox draft ledger", ledger_change),
+            ("add-sidecar", "remove-sidecar", "reject a new nested SQLite sidecar", ledger_change),
+            ("remove-marker", "replace-marker", "reject a missing durable file", layout_change),
+            ("add-extra-file", "remove-extra-file", "reject an extra durable file", layout_change),
+            ("add-link", "remove-link", "reject a symbolic link inside durable state", layout_change),
+            ("public-mode", "private-mode", "reject changed file permissions", layout_change),
+            ("foreign-owner", "original-owner", "reject changed file ownership", layout_change),
         ):
             self.volume_probe(introduce)
             try:
-                stages = membership_stages | {"enrollment"} if introduce == "toggle-key" else membership_stages
-                self.refuse("plan", stage, failure_stages=stages)
+                self.refuse("plan", stage, expected_failures=expected_failures)
                 self.refuse("apply", stage + " with an earlier approval", approval=approval,
-                            failure_stages=stages | {"approval"})
+                            expected_failures=expected_failures)
             finally:
                 self.volume_probe(revert)
         override = self.directory / "compose.override.yaml"
@@ -450,9 +451,10 @@ class RestoreRehearsal:
             contents.write(b"x-restore-rehearsal: true\n")
         override.chmod(0o600)
         try:
-            self.refuse("plan", "reject an unexpected installation file")
+            unexpected_file = {("installation", "layout")}
+            self.refuse("plan", "reject an unexpected installation file", expected_failures=unexpected_file)
             self.refuse("apply", "reject an unexpected installation file with an earlier approval",
-                        approval=approval)
+                        approval=approval, expected_failures=unexpected_file)
         finally:
             override.unlink()
 
@@ -474,7 +476,8 @@ def exercise_restore(login, fixture, binary, directory, project):
     active = project_snapshot(login, directory, project)
     require(active.containers and all(container.state == "running" for container in active.containers.values()),
             "test refusal while the upgraded services are running")
-    rehearsal.restore("plan", "refuse a running installation with a valid archive")
+    rehearsal.restore("plan", "refuse a running installation with a valid archive",
+                      expected_failures={("storage", "unavailable")})
     require(project_snapshot(login, directory, project) == active,
             "leave the upgraded services running and the original storage in place after refusal")
     run(compose_command(login, directory, project, "down"), "take down the upgraded fixture without deleting volumes",
@@ -492,7 +495,8 @@ def exercise_restore(login, fixture, binary, directory, project):
     rehearsal.refuse_bad_archives(compose)
     rehearsal.refuse_changed_storage(approval)
     rehearsal.volume_probe("stale")
-    rehearsal.refuse("apply", "reject the reviewed approval after ordinary durable state changes", approval=approval)
+    rehearsal.refuse("apply", "reject the reviewed approval after ordinary durable state changes",
+                     approval=approval, expected_failures={("approval", "unavailable")})
     revised_approval = rehearsal.plan("review the stopped installation again after its state changed", backup_digest)
     require(revised_approval != approval, "bind a restore approval to the reviewed durable state")
 
@@ -510,7 +514,8 @@ def exercise_restore(login, fixture, binary, directory, project):
             "simulate a private interrupted preparation before any durable writes")
     started = time_ns()
     rehearsal.restore("apply", "refuse successful restore while session writes are blocked",
-                      approval=revised_approval, readonly_sessions=True)
+                      approval=revised_approval, readonly_sessions=True,
+                      expected_failures={("applying", "interrupted")})
     interrupted, containers, _ = rehearsal.snapshot()
     require(not containers and installed_compose.read_bytes() == compose_before
             and all(interrupted[path][:6] == before[path][:6] for path in ledger_paths),
@@ -521,10 +526,12 @@ def exercise_restore(login, fixture, binary, directory, project):
     require(preparing not in interrupted and RESTORE_MARKER in interrupted
             and interrupted[RESTORE_MARKER][:3] == [stat.S_IFREG | 0o600, 0, 0],
             "recover the interrupted preparation and keep a private record of partial progress")
-    rehearsal.refuse("plan", "reject a new plan while an interrupted apply awaits the original approval")
+    pending_resume = {("installation", "interrupted"), ("approval", "interrupted")}
+    rehearsal.refuse("plan", "reject a new plan while an interrupted apply awaits the original approval",
+                     expected_failures=pending_resume)
     different_approval = ("0" if revised_approval[0] != "0" else "1") + revised_approval[1:]
     rehearsal.refuse("apply", "refuse an unrelated approval after a blocked restore",
-                     approval=different_approval)
+                     approval=different_approval, expected_failures=pending_resume)
     with installed_compose.open("r+b") as contents:
         original_stat = os.fstat(contents.fileno())
         try:
@@ -532,7 +539,7 @@ def exercise_restore(login, fixture, binary, directory, project):
             contents.truncate()
             contents.flush()
             rehearsal.refuse("apply", "reject archived Compose bytes before the data phase finishes",
-                             approval=revised_approval)
+                             approval=revised_approval, expected_failures={("approval", "interrupted")})
         finally:
             contents.seek(0)
             contents.write(compose_before)
@@ -544,14 +551,15 @@ def exercise_restore(login, fixture, binary, directory, project):
     require(durable_contents(torn) == durable_contents(interrupted),
             "simulate a torn append without changing the restored or blocked file contents")
     rehearsal.refuse("apply", "refuse an unrelated approval after a torn progress append",
-                     approval=different_approval)
+                     approval=different_approval, expected_failures=pending_resume)
     receipt = rehearsal.restore("apply", "resume with the original approval after a torn progress append",
                                 approval=revised_approval, expected="restored")
     finished = time_ns()
     with idle_installation(directory):
         after, containers, after_paths = rehearsal.snapshot()
-    require(receipt.get("project") == project and receipt.get("image") == fixture.image
-            and receipt.get("backupDigest") == backup_digest, "identify the applied archive and original image")
+    require(receipt == {
+        "status": "restored", "project": project, "image": fixture.image, "backupDigest": backup_digest,
+    }, "identify the applied archive and original image using the exact restored receipt fields")
     require(not containers, "restore without creating or starting the installation services")
     require_no_service_start(login, project, started, finished)
     require(installed_compose.read_bytes() == compose
