@@ -24,7 +24,7 @@ with Docker Compose, Traefik and a private network to Mailcow.
 
 - **Existing installation** — [Upgrade a wizard installation](setup/README.md#upgrade-a-wizard-installation)
   over SSH or [review a plan with an agent](setup/README.md#upgrade-with-an-agent).
-  For older or customized deployments, review [the manual upgrade and rollback steps](rust/packaging/README.md#development-images)
+  For older or customized deployments, review [the manual upgrade and rollback steps](rust/packaging/README.md#upgrade-a-direct-rc3-installation)
   before changing the image. An [rc.1 installation](rust/packaging/README.md#enable-more-mailboxes-on-an-rc1-installation)
   needs a one-time activation to accept other mailboxes.
 - **Build from source** — [Set up a server from a checkout](deploy/first_install/README.md).
@@ -85,10 +85,11 @@ without mailbox credentials. They do not set up a live installation.
 
 ## Receive notifications
 
-On development builds, a connected assistant can subscribe to
+With the optional delivery service enabled, a compatible assistant can subscribe to
 [new mail, task changes, appointment changes and reminders](deploy/notifications.md).
-Each mailbox holder chooses what to allow. The optional delivery service
-also supports a [one-time fictional test](deploy/event-trial.md).
+Each mailbox holder chooses which alerts to allow. Ask the assistant to
+subscribe on each connection and check its registrations after reconnecting.
+You can also run a [one-time fictional test](deploy/event-trial.md).
 
 ## What stays private
 

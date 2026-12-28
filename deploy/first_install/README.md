@@ -1,12 +1,11 @@
 # Set up Ponsonby for a Mailcow server
 
-This preview sets up a **new** Ponsonby Docker project on Linux AMD64.
+Use this guide to set up a **new** Ponsonby Docker project on Linux AMD64.
 The operator sets the permissions mailbox holders can offer their apps.
 Each holder chooses access for a single mailbox on **Allow access**.
-For the [expanded permissions](permissions.md), use a
-[development image](../../rust/packaging/README.md#development-images)
+For the [expanded permissions](permissions.md), use the 0.2.0 image
 with its matching source checkout or build this checkout locally.
-The published rc.3 image offers fewer choices. Sending mail stays disabled.
+Sending mail stays disabled.
 
 For an SSH session or an installation agent, use the [guided installer](../../setup/README.md).
 It bundles the matching host scripts and image address. The commands below
@@ -48,7 +47,7 @@ ssh -o ExitOnForwardFailure=yes -L 127.0.0.1:8766:127.0.0.1:8766 operator@server
 Use one of these image sources. Both require a matching checkout on the
 Docker host. Run the commands from the repository root.
 
-**Verified development image** — Follow the [digest and revision checks](../../rust/packaging/README.md#development-images).
+**Published image** — Follow the [digest and revision checks](../../rust/packaging/README.md#verify-the-image-digest).
 With `PIN` set to that digest reference, confirm that the checkout matches
 the pulled image before saving the pin.
 
@@ -86,7 +85,7 @@ all system options. No mailbox settings go on the command line.
 
 ### Add event delivery during setup
 
-Use a verified development image that includes event delivery. Pass
+Use the same verified image for the reader and event delivery. Pass
 `--event-network ponsonby-events` with the name of an existing dedicated
 Docker bridge. Start with an empty local bridge that you manage separately
 from the installation. Keep the bridge exclusive to the event service. On
@@ -169,7 +168,7 @@ replacement record. For rollback, stop the services and restore the complete
 pre-upgrade backup with its matching image. This restores earlier approvals
 and sessions. It cannot restore a password revoked in Mailcow.
 
-The preview stores up to 4,096 accounts and permits up to 256 sessions
+Ponsonby stores up to 4,096 accounts and permits up to 256 sessions
 across the installation. Run separate connections for separate mailboxes.
 Each access token represents exactly one mailbox and its approved choices.
 

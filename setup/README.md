@@ -348,7 +348,7 @@ data out of chat. Use a trusted account. The agent needs Docker access.
 ## Build from source
 
 Use the Go version in [go.mod](go.mod), Python 3.11+ and a trusted
-checkout matching the [verified development image](../rust/packaging/README.md#development-images).
+checkout matching the [verified image](../rust/packaging/README.md#verify-the-image-digest).
 From the repository root, set `PIN` to the complete package address including
 `@sha256:` and its digest. Use a new output path.
 

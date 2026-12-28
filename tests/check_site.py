@@ -144,16 +144,62 @@ def check_release_links(page):
         require(Path(guide).is_file(), f"linked guide is missing from source: {guide}")
 
 
+def check_install_disclosure(sentences):
+    installer = r"\bponsonby-setup\b"
+    checksums = r"\bsha256sums\b"
+    verify = r"\b(?:verify|check|compare|validate|confirm|sha256sum)\b"
+    wait = r"\b(?:wait|until|only after|only when|once|when|after)\b"
+    publication = r"\b(?:appear\w*|publish\w*|available|listed|posted|uploaded)\b"
+    both_files = r"\bboth (?:release )?(?:files|assets)\b"
+    use = r"\b(?:before|then)\b[^.!?]*\b(?:run|use|install|execute)\w*\b"
+    available_now = (
+        r"\b(?:(?:now|already|currently) available|available (?:now|today)|"
+        r"(?:can|may) now download|download now)\b"
+    )
+    verification_waiver = (
+        r"\b(?:never need|no need|need not|don.t need|do not need|optional|"
+        r"not (?:required|necessary|needed)|skip(?:ping)?|without)\b"
+    )
+    all_copy = " ".join(sentences)
+    require(re.search(installer, all_copy), "missing the ponsonby-setup installer name")
+    require(re.search(checksums, all_copy), "missing the SHA256SUMS checksum file name")
+
+    waits_for_files = False
+    verifies_before_use = False
+    for sentence in sentences:
+        names_both_files = re.search(installer, sentence) and re.search(checksums, sentence)
+        mentions_release_files = names_both_files or re.search(both_files, sentence)
+        mentions_release_files = mentions_release_files or (
+            re.search(r"\binstaller\b", sentence) and re.search(r"\bchecksums?\b", sentence)
+        )
+        unqualified_availability = re.search(r"\b(?:are|is) available\b", sentence) and not re.search(
+            wait, sentence
+        )
+        claims_availability = re.search(available_now, sentence) or unqualified_availability
+        require(not (mentions_release_files and claims_availability),
+                "page claims the installer and checksum are already available")
+
+        concerns_verification = re.search(checksums, sentence) or re.search(
+            r"\b(?:verify|verification|checksum|sha256sum)\w*\b", sentence
+        )
+        require(not (concerns_verification and re.search(verification_waiver, sentence)),
+                "page waives installer checksum verification")
+
+        if mentions_release_files and re.search(wait, sentence) and re.search(publication, sentence):
+            waits_for_files = True
+        if re.search(checksums, sentence) and re.search(verify, sentence) and re.search(use, sentence):
+            verifies_before_use = True
+
+    require(waits_for_files, "missing instructions to wait for both 0.2.0 installer files")
+    require(verifies_before_use, "missing instructions to verify the installer with SHA256SUMS before use")
+
+
 def check_release(body, links):
     require(re.search(RELEASE_VERSION, body), "missing visible 0.2.0 version")
     require(not re.search(r"\bsource[\s-]+preview\b", body), "page still presents a source preview")
-    require(re.search(r"\bponsonby-setup\b", body), "missing the ponsonby-setup installer name")
-    require(re.search(r"\bsha256sums\b", body), "missing the SHA256SUMS checksum file name")
-
     sentences = re.split(r"(?<=[.!?])\s+", body)
-    require(any(re.search(r"\bsha256sums\b", sentence)
-                and re.search(r"\b(?:verify|check|compare|validate|confirm|sha256sum)\b", sentence)
-                for sentence in sentences), "missing instructions to verify the installer with SHA256SUMS")
+    check_install_disclosure(sentences)
+
     install_direction = r"\b(?:install|default|recommended|latest|current|download|use|pull)\b"
     historical = r"\b(?:earlier|older|previous|historical|superseded)\b"
     for sentence in sentences:

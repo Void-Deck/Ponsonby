@@ -61,7 +61,7 @@ rc.3 image offers additional accounts inbox listing and message text only.
 
 The original mailbox keeps its identity, IMAP credential, grants, consent,
 message references and valid sessions. Its draft folder, calendar and
-task settings stay in place. In the development source, other accounts can
+task settings stay in place. In 0.2.0, other accounts can
 select their own eligible resources. See [per-mailbox limits and storage](../../deploy/first_install/permissions.md)
 before updating a server that already accepts multiple accounts.
 The migration adds account storage to the sign-in
@@ -161,6 +161,13 @@ builds a Linux AMD64 image from that exact commit. It checks that the commit
 is still current before login and again before upload. The only new tag is
 `ghcr.io/void-deck/ponsonby-server:dev-<full commit SHA>`. There is no
 Git tag, GitHub Release, moving `latest` tag or automatic deployment.
+
+## Verify the image digest
+
+For a release, match the Git tag and commit to the
+[publishing run](https://github.com/Void-Deck/Ponsonby/actions/workflows/publish-image.yml)
+that followed the release. For a development build, use the run for the
+corresponding push to `main`.
 
 Choose the successful publishing job for your commit. A skipped job publishes
 nothing. Check for the anonymous pull confirmation and copy the complete

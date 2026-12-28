@@ -1,6 +1,6 @@
 # Permissions for each mailbox
 
-These instructions apply to the development source after rc.3. The
+These instructions apply to Ponsonby 0.2.0. The
 [setup wizard](README.md) sets limits for the installation. Signing in
 through Mailcow selects one mailbox. A token carries only the choices that
 holder approved for that connection. A second mailbox needs its own sign-in,
@@ -315,7 +315,7 @@ additional folder options stay off. Preserve `sessions/account-outboxes`
 with the sessions database. If draft history is missing, private folder
 access can stop. Restore that history before granting access again.
 
-The development server can use an existing installed calendar policy as
+Ponsonby can use an existing installed calendar policy as
 the ceiling for additional accounts. An explicit service-owned
 `config/account-calendars.json` takes precedence. Verify unlimited DAV
 history on the server before setting `davHistoryDays` to zero. For example,
