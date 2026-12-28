@@ -257,8 +257,14 @@ Both check that the new tool requires fresh approval on each mailbox.
 They check access after review, expand permissions on the candidate and
 restore a stopped backup on rc.3. The fresh enrollment also checks that
 rc.3 accepts the original credentials and can renew them after restoration.
-These tests use disposable directories. They
-do not exercise a live Mailcow server or restore production Docker volumes.
+A separate [notification rehearsal](../README.md) starts two mailbox
+subscriptions on the published v0.2.1 executable. It loses one receipt,
+switches to the candidate and checks that the same event retries and stays
+acknowledged after restart. The script pins the old image by digest and
+checks its source revision before use.
+
+These tests use disposable directories. They do not exercise a live
+Mailcow server or restore production Docker volumes.
 The publishing job compares the remote manifest by tag and digest with its
 tested export, then pulls by digest without credentials into an empty
 directory and compares the downloaded manifest with the original.

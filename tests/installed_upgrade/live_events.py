@@ -46,6 +46,8 @@ BASELINE_UID = 8_831_023
 CHAT = "fictional-inbox-conversation"
 OTHER_CHAT = "fictional-other-inbox-conversation"
 EXPIRY_CHAT = "fictional-expiring-inbox-conversation"
+SQLITE_HEADER = b"SQLite format 3\0"
+LEGACY_MINIMUM_SIZE = 12 + 16 + 1
 
 
 @dataclass(frozen=True)
@@ -561,9 +563,10 @@ def observe_expiry(client, session, deadline, private):
     inbox_status(client, session, EXPIRY_CHAT, "missing", stage="expired unpaired registration", private=private)
 
 
-def exercise(stage, work):
-    runtime, reader = mail.install_runtime(work, stage, legacy=True, peer_type=ArrivalPeers)
-    activation = runtime.installed(stage, "enable-multi-mailbox")
+def exercise(candidate, work, *, previous=None):
+    initial = previous or candidate
+    runtime, reader = mail.install_runtime(work, initial, legacy=True, peer_type=ArrivalPeers)
+    activation = runtime.installed(initial, "enable-multi-mailbox")
     require(activation.get("status") == "multi-mailbox-enabled", "could not activate synthetic second mailbox")
     peers = reader.peers
     holder_parameters = {**subscription("holder"), "ttlMs": 1_200_000}
@@ -573,7 +576,7 @@ def exercise(stage, work):
     with peers.serve(runtime.relay), notify_peer(directory) as listener, ThreadPoolExecutor(1) as worker:
         with patch.dict(os.environ):
             os.environ.pop(trial.TRIAL_ENV, None)
-            with runtime.listening(stage):
+            with runtime.listening(initial):
                 review = forms.open_review(reader, HOLDER)
                 old = forms.approve(reader, review, {"listing": True})
                 client = trial.TrialClient(reader, old, old)
@@ -582,7 +585,7 @@ def exercise(stage, work):
                 status.require_refused(client, old, CHAT, private=(CHAT,))
 
         with patch.dict(os.environ, {trial.TRIAL_ENV: str(directory)}):
-            with runtime.listening(stage):
+            with runtime.listening(initial):
                 old = reader.refresh(old)
                 require_ineligible(client, listener, old, "refresh of a pre-feature grant")
                 check_incompatible(reader, client, listener, scope=mail.SCOPE, listing=False)
@@ -644,7 +647,15 @@ def exercise(stage, work):
                     authorize_delivery(connection)
                     connection.sendall(b"?")
 
-            with runtime.listening(stage):
+            if previous is not None:
+                notification_store = runtime.install.data / "sessions" / "notifications.v1"
+                require(notification_store.is_file(), "previous reader did not leave a notification store")
+                with notification_store.open("rb") as state:
+                    prefix = state.read(LEGACY_MINIMUM_SIZE)
+                require(len(prefix) == LEGACY_MINIMUM_SIZE, "previous reader left an incomplete notification store")
+                require(not prefix.startswith(SQLITE_HEADER), "previous reader did not leave a pre-SQLite store")
+
+            with runtime.listening(candidate):
                 with next_notify(listener, holder_parameters) as (connection, frame):
                     retry = validate_notice(frame, holder_receipt, first_arrival)
                     require(retry == pending_notice, "reader assigned a new event identity after restart")
@@ -698,7 +709,13 @@ def exercise(stage, work):
                 peers.set_offline(mail.BOB, False)
                 expires, expiry_private = expiry_subscription(client, worker, listener, other)
 
-            with runtime.listening(stage):
+            if previous is not None:
+                require(notification_store.is_file(), "candidate did not leave the notification store at its original path")
+                with notification_store.open("rb") as state:
+                    require(state.read(len(SQLITE_HEADER)) == SQLITE_HEADER,
+                            "candidate did not convert the notification store in place")
+
+            with runtime.listening(candidate):
                 require(holder_status()["delivery"] == "acknowledged",
                         "clean restart lost the original registration's persisted acknowledgment")
                 live_arrival = unix_ms()
@@ -745,19 +762,22 @@ def exercise(stage, work):
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", required=True, type=Path, help="Absolute installed stage executable path")
+    parser.add_argument("--previous", type=Path, help="Absolute previous installed executable for the upgrade case")
     parser.add_argument("--scratch-root", required=True, type=Path, help="Canonical temporary parent directory")
     options = parser.parse_args()
     if os.geteuid() == 0:
         parser.error("Run the installed event test as an unprivileged account")
     if not options.candidate.is_absolute() or not options.candidate.is_file():
         parser.error("--candidate must name an existing binary by absolute path")
+    if options.previous is not None and (not options.previous.is_absolute() or not options.previous.is_file()):
+        parser.error("--previous must name an existing binary by absolute path")
     scratch = options.scratch_root
     if not scratch.is_absolute() or scratch.resolve() != scratch or not scratch.is_dir():
         parser.error("--scratch-root must be an existing canonical absolute directory")
     os.umask(0o077)
     try:
         with TemporaryDirectory(prefix="pnav-", dir=scratch) as work:
-            exercise(options.candidate, Path(work))
+            exercise(options.candidate, Path(work), previous=options.previous)
     except (RehearsalError, forms.JourneyFailure, CheckFailed) as failure:
         print(f"Installed INBOX events failed: {failure}", file=sys.stderr)
         return 1

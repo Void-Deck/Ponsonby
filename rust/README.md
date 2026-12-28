@@ -130,6 +130,34 @@ python3 -I -B ../tests/installed_upgrade/live_reminders.py \
   --candidate "$PWD/target/release/ponsonby-stage" --scratch-root "$(cd /tmp && pwd -P)"
 ```
 
+Notification storage uses a dedicated SQLite database at the existing
+`notifications.v1` path in the sessions volume. This keeps notification
+writes independent of sign-in transactions. The directory lock still
+serializes registration, delivery and inspection. SQLite commits a changed
+subscription and its authenticated inventory together. Each row seals
+the callback, credential, cursor, baseline, pending queue and delivery
+history under the opaque subscription ID. The inventory binds all IDs to
+their encrypted rows, so a missing or substituted row stops the read.
+The record count, IDs, sizes and file activity remain visible. Readers
+still check the full bounded inventory. An unchanged row keeps its ciphertext.
+
+The first save builds the database in memory, verifies its contents and
+atomically replaces any authenticated 0.2 snapshot. Status queries never
+perform conversion. For rollback, see [Stop and recover](../deploy/notifications.md#stop-and-recover).
+Run `cargo test --frozen --release --lib storage_tests` for the migration,
+integrity and interrupted write cases. The Linux image check runs the
+upgrade journey with the published v0.2.1 executable. To repeat it locally,
+build the `ponsonby-stage` binary from the `v0.2.1` tag in a separate
+checkout and set `previous_stage` to its absolute path. The following
+journey starts two mailbox subscriptions, loses the delivery receipt,
+switches readers and checks retry identity and acknowledgment after restart.
+
+```sh
+python3 -I -B ../tests/installed_upgrade/live_events.py \
+  --previous "$previous_stage" --candidate "$PWD/target/release/ponsonby-stage" \
+  --scratch-root "$(cd /tmp && pwd -P)"
+```
+
 The change feeds keep one encrypted baseline per subscription. Each entry
 pairs a scoped reference with a keyed digest of the visible fields. The
 worker compares complete projections, repeats the provider check before

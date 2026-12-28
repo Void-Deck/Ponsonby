@@ -108,7 +108,7 @@ cargo metadata --frozen --format-version 1 --filter-platform x86_64-unknown-linu
 | quoted_printable 0.5.2 | default, std | 0BSD | – |
 | ring 0.17.14 | alloc, default, dev_urandom_fallback | Apache-2.0 AND ISC | custom-build, links ring_core_0_17_14_ |
 | roxmltree 0.21.3 | – | MIT OR Apache-2.0 | – |
-| rusqlite 0.44.0 | bundled, modern_sqlite | MIT | – |
+| rusqlite 0.44.0 | bundled, modern_sqlite, serialize | MIT | – |
 | rustc-hash 2.1.5 | default, std | Apache-2.0 OR MIT | – |
 | rustc_version 0.4.1 | – | MIT OR Apache-2.0 | – |
 | rustls 0.23.49 | ring, std, tls12 | Apache-2.0 OR ISC OR MIT | custom-build |

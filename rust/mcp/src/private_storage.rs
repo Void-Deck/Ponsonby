@@ -5,7 +5,9 @@
 
 mod calendar_read;
 mod initialize;
+mod notifications;
 pub(crate) use calendar_read::{CalendarReadMarker, StartReadError};
+pub(crate) use notifications::NotificationFile;
 
 use std::{
     ffi::CStr,
@@ -284,6 +286,7 @@ pub(crate) enum Database {
     TaskClaimAttemptLock,
     DraftLedger,
     DraftSelection,
+    Notifications,
 }
 
 #[derive(Clone, Copy)]
@@ -298,6 +301,7 @@ enum RollbackJournal {
 impl Database {
     fn name(self) -> &'static str {
         match self {
+            Self::Notifications => "notifications.v1",
             Self::SignIn => "sign-in.sqlite",
             Self::GrantAnchor => "grant-anchor.sqlite",
             Self::TaskClaims => "task-note-claims.sqlite",
@@ -338,7 +342,9 @@ impl Database {
                             entry.dev() == info.dev()
                         }
                         (Self::DraftSelection, _) => entry.len() == 0 && entry.dev() == info.dev(),
-                        (Self::DraftLedger, _) => entry.dev() == info.dev(),
+                        // An interrupted writer can leave a private journal even
+                        // when SQLite can read the last commit without recovery.
+                        (Self::Notifications | Self::DraftLedger, _) => entry.dev() == info.dev(),
                         _ => false,
                     };
                     if !allowed {
