@@ -38,3 +38,15 @@ python3 -I -B tests/installed_upgrade/mailbox_consent.py \
 python3 -I -B tests/installed_upgrade/account_calendar.py --candidate "$scratch/candidate"
 python3 -I -B tests/installed_upgrade/fresh_rc3_upgrade.py \
     --previous "$scratch/previous" --candidate "$scratch/candidate" --scratch-root "$scratch"
+
+# Keep the last pre-SQLite release as the source of real pending deliveries.
+stable=ghcr.io/void-deck/ponsonby-server@sha256:a4c082a6a765b573ef8f862efe04ff29269e6a68f2cd68a98ce441696d611f2f
+docker pull --platform linux/amd64 "$stable"
+[[ $(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$stable") == 0f99cc1db4e0ef9658ea280f888618ffebbf830f ]] || {
+    echo 'Unexpected source revision for the notification upgrade baseline.' >&2
+    exit 1
+}
+extract_stage "$stable" "$scratch/previous-notifications"
+python3 -I -B tests/installed_upgrade/live_events.py \
+    --previous "$scratch/previous-notifications" --candidate "$scratch/candidate" \
+    --scratch-root "$(cd /tmp && pwd -P)"

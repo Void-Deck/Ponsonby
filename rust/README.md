@@ -145,8 +145,9 @@ The first save builds the database in memory, verifies its contents and
 atomically replaces any authenticated 0.2 snapshot. Status queries never
 perform conversion. For rollback, see [Stop and recover](../deploy/notifications.md#stop-and-recover).
 Run `cargo test --frozen --release --lib storage_tests` for the migration,
-integrity and interrupted write cases. To test a real format change,
-build the `ponsonby-stage` binary from the `v0.2.0` tag in a separate
+integrity and interrupted write cases. The Linux image check runs the
+upgrade journey with the published v0.2.1 executable. To repeat it locally,
+build the `ponsonby-stage` binary from the `v0.2.1` tag in a separate
 checkout and set `previous_stage` to its absolute path. The following
 journey starts two mailbox subscriptions, loses the delivery receipt,
 switches readers and checks retry identity and acknowledgment after restart.
