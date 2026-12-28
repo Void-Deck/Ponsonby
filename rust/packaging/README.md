@@ -368,9 +368,13 @@ later. Keep the existing layout in either case.
    Use the original Compose directory, project name, environment and overrides
    for every command. Keep the networks, registration and volumes. Skip the
    setup wizard, the private-image launcher and the rc.1 activation command.
-2. Stop the services. Take and verify a private backup of the entire stopped
-   installation, including Compose files, configuration, session database,
-   outboxes, keys, grants, anchors and task volumes. Keep the rollback image.
+2. Stop the services. Back up the Compose files, configuration and all
+   active durable volumes, including sessions, outboxes, grants, anchors
+   and tasks. Include the installation key volume only if Ponsonby still
+   manages the key. For an [external key](#recover-an-external-key-installation),
+   keep the key and any retired key volume separate from this backup.
+   Verify the backup and, if applicable, the separate key copy.
+   Keep the rollback image.
    Run these checks before and after changing the pin. Keep the results private.
 
    ```sh
@@ -409,6 +413,9 @@ client access and restore matching files and volume contents in place, preservin
 ownership and modes. Keep each original `outbox-ledger.sqlite` file. Replacing
 it can break access to saved drafts even if the contents match.
 See [draft history and file identity](../../setup/README.md#recover-a-stopped-installation).
+If the installation uses an external key, follow the
+[external key recovery steps](#recover-an-external-key-installation)
+to verify the original key separately before restarting.
 Restore the old image references. Verify the baseline
 again before reopening access. Reconcile later revocations and approvals first.
 Restoring local state cannot undo changes already made in Mailcow.
