@@ -68,11 +68,11 @@ fn private_config(info: &Metadata, uid: u32) -> Result<Identity, Unavailable> {
     Ok(info.into())
 }
 
-pub(crate) fn read_private_config(
+fn read_private_config(
     path: &Path,
     uid: u32,
     limit: usize,
-) -> Result<Option<Vec<u8>>, Unavailable> {
+) -> Result<Option<(Identity, Vec<u8>)>, Unavailable> {
     let initial = match fs::symlink_metadata(path) {
         Ok(info) => info,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -100,7 +100,7 @@ pub(crate) fn read_private_config(
     }
     check(file.metadata()?)?;
     check(fs::symlink_metadata(path)?)?;
-    Ok(Some(bytes))
+    Ok(Some((expected, bytes)))
 }
 
 #[derive(PartialEq, Eq)]
@@ -175,10 +175,31 @@ impl PrivateDirectory {
     ) -> Result<Option<Vec<u8>>, Unavailable> {
         self.verify()?;
         let path = self.canonical.join(name);
-        let bytes = read_private_config(&path, self.uid, limit)?;
-        if bytes.is_some() {
-            self.verify()?;
+        let Some((_, bytes)) = read_private_config(&path, self.uid, limit)? else {
+            return Ok(None);
+        };
+        self.verify()?;
+        Ok(Some(bytes))
+    }
+
+    /// A second mount of the managed file is not a separate recovery copy.
+    pub(crate) fn read_external_copy(
+        &self,
+        name: &str,
+        path: &Path,
+        limit: usize,
+    ) -> Result<Vec<u8>, Unavailable> {
+        self.verify()?;
+        if path.canonicalize()?.as_os_str() != path.as_os_str() {
+            return Err(Unavailable);
         }
+        let (candidate, bytes) = read_private_config(path, self.uid, limit)?.ok_or(Unavailable)?;
+        match fs::symlink_metadata(self.canonical.join(name)) {
+            Ok(managed) if Identity::from(&managed) != candidate => (),
+            Err(error) if error.kind() == ErrorKind::NotFound => (),
+            _ => return Err(Unavailable),
+        }
+        self.verify()?;
         Ok(bytes)
     }
 

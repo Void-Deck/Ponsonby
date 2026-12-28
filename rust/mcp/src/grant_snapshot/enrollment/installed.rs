@@ -14,7 +14,7 @@ use crate::{
     authorization::{Issuer, SigningKey},
     grant_snapshot::{EnrolledStores, GrantUnavailable},
     mailcow_https::Origin,
-    private_storage::{PrivateDirectory, read_private_config},
+    private_storage::PrivateDirectory,
 };
 
 #[derive(Deserialize)]
@@ -191,7 +191,10 @@ pub(crate) struct Files {
 #[derive(Clone, Copy)]
 enum KeySource<'a> {
     Managed(&'a PrivateDirectory),
-    Supplied { file: &'a Path, uid: u32 },
+    Supplied {
+        file: &'a Path,
+        managed: &'a PrivateDirectory,
+    },
 }
 
 impl KeySource<'_> {
@@ -199,12 +202,9 @@ impl KeySource<'_> {
         const KEY_BYTES: usize = 32;
         let bytes = match self {
             Self::Managed(directory) => directory.read_bounded("grant.key", KEY_BYTES).ok()??,
-            Self::Supplied { file, uid } => {
-                if file.canonicalize().ok()?.as_os_str() != file.as_os_str() {
-                    return None;
-                }
-                read_private_config(file, uid, KEY_BYTES).ok()??
-            }
+            Self::Supplied { file, managed } => managed
+                .read_external_copy("grant.key", file, KEY_BYTES)
+                .ok()?,
         };
         bytes.try_into().ok()
     }
@@ -371,7 +371,7 @@ fn load_with_key(
         return Err(GrantUnavailable);
     };
     let key = match supplied_key {
-        Some(file) => KeySource::Supplied { file, uid },
+        Some(file) => KeySource::Supplied { file, managed: key },
         None => KeySource::Managed(key),
     };
     let files = Files::read(config, reader, key).ok_or(GrantUnavailable)?;

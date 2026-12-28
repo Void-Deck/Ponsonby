@@ -58,7 +58,9 @@ cannot authenticate the existing installation. In the owner container the file
 must be a regular file with one link, owned by the owner UID (62070 in the
 standard Compose layout) and mode 0400 or 0600. Keep the host copy private and
 mount it read-only. Use an absolute path with no symlinks in the container,
-outside `/var/lib/ponsonby`.
+outside `/var/lib/ponsonby`. The check rejects a second mount of the same
+managed file by comparing file identities. It cannot establish where the
+host keeps separate copies or who controls that storage.
 
 Save the following temporary Compose overlay as `key-check.compose.yaml`.
 `PONSONBY_KEY_CHECK_FILE` is the absolute path to the copy on the Docker
