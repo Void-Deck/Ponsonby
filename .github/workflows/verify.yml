@@ -27,10 +27,18 @@ jobs:
           test -z "$(gofmt -l setup/*.go)"
           go -C setup vet -mod=readonly ./...
           go -C setup mod verify
+      - &age-tools
+        name: Install the backup tools for the upgrade tests
+        run: |
+          export GOBIN="$RUNNER_TEMP/age-tools"
+          go install filippo.io/age/cmd/age@v1.4.0 filippo.io/age/cmd/age-keygen@v1.4.0
+          sudo install -m 0755 "$GOBIN/age" "$GOBIN/age-keygen" /usr/local/bin/
       - name: Exercise a packaged installer against simulated Docker hosts
         run: |
           export IMAGE="ghcr.io/void-deck/ponsonby-server@sha256:$(printf '%064d' 1)"
           bash Scripts/package-setup
+      - name: Verify encrypted backups without an installation
+        run: python3 -I -B tests/check_upgrade_backup.py "$RUNNER_TEMP/setup/ponsonby-setup"
 
   install:
     name: First installation
@@ -71,6 +79,7 @@ jobs:
           chromedriver --version
           go -C setup mod download
           go -C setup mod verify
+      - *age-tools
       - name: Install through SSH with local and remote mail settings
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}

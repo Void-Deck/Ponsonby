@@ -22,6 +22,7 @@ const usage = `Ponsonby setup · Install or upgrade on a Docker host
   ponsonby-setup upgrade [--directory ABS] [--plain]
   ponsonby-setup upgrade plan --directory ABS
   ponsonby-setup upgrade apply --directory ABS --approve HASH
+  ponsonby-setup upgrade verify-backup --backup-file ABS --recovery-identity ABS
 
 Use - for a JSON configuration on stdin. Inspect and plan make no changes
 to Docker. Review the plan before using its approval hash. Choose a new
@@ -29,6 +30,8 @@ file inside a private directory for the one-time browser code. Keep the
 installer running while the operator completes setup on their computer.
 Guided upgrades default to $HOME/ponsonby. Review the upgrade plan before
 using its approval hash. Upgrade plans make no changes to Docker.
+For an encrypted backup, add --backup-file ABS and --recovery-identity ABS
+to both upgrade plan and apply. The identity must be a private age key file.
 `
 
 func main() {
@@ -64,7 +67,7 @@ func usesJSON(args []string) bool {
 		return false
 	}
 	if args[0] == "upgrade" {
-		return len(args) > 1 && (args[1] == "plan" || args[1] == "apply")
+		return len(args) > 1 && (args[1] == "plan" || args[1] == "apply" || args[1] == "verify-backup")
 	}
 	return true
 }

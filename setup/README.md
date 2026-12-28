@@ -151,12 +151,67 @@ is complete.
 | `isolated` | Verify public access and notifications are stopped. Review the backup before recovery. |
 | `isolateNow` | Immediately isolate public access and notifications. The installer could not confirm shutdown. |
 
+### Make an encrypted upgrade backup
+
+Use the plan and apply commands over SSH or through an installation agent.
+Install [age](https://age-encryption.org/) and `age-keygen` from a trusted source.
+Use a dedicated native X25519 age identity, separate from the installation key.
+Create it in a private location with `age-keygen -o FILE` on older releases,
+or `age-keygen -pq=false -o FILE` on releases that default to hybrid keys.
+Keep the recovery identity in separate trusted storage. For the upgrade,
+make the identity available to the installer in an operator-owned file with
+mode `0600` or `0400`. Keep the identity and its contents out of agent logs.
+
+Choose an unused absolute path for the archive outside the installation.
+Use a folder owned by the operator with mode `0700`. Supply both options
+when planning and applying the upgrade.
+
+```sh
+./ponsonby-setup upgrade plan --directory "$INSTALL" \
+  --backup-file "$BACKUP" --recovery-identity "$RECOVERY_IDENTITY"
+
+./ponsonby-setup upgrade apply --directory "$INSTALL" --approve "$APPROVAL" \
+  --backup-file "$BACKUP" --recovery-identity "$RECOVERY_IDENTITY"
+```
+
+Before applying, show the operator `encryptedBackup.destination` and
+`encryptedBackup.recipient` along with the rest of the plan. The recipient is
+the public age key. The approval hash covers the destination and recipient.
+The installer checks them before stopping services. The file must still be
+unused. If the encrypted backup preflight fails, check the destination,
+the age programs and the separate identity before reviewing a fresh plan.
+
+Setup writes an age-encrypted tar without making a readable archive on disk.
+The tar contains the original `compose.yaml` and the durable volume trees
+at its root. Setup verifies decryption and compares the archived volumes
+against a second read of the stopped installation before changing the image.
+It saves the new archive with mode `0600` and preserves existing archives.
+Keep the archive and previous image, and keep another accessible copy of the
+recovery identity separately. If backup creation stops, retain the previous
+verified backup and check the service state before trying again. An interrupted
+write can leave a hidden `.ponsonby-backup-…` ciphertext file. The path of a
+failed backup or a hidden file does not establish that it is usable.
+
+You can verify the encrypted archive on a recovery host with the installer,
+age, and the separate identity. This command does not need Docker or access to
+the original installation. Keep the archive file private with mode `0600`.
+
+```sh
+./ponsonby-setup upgrade verify-backup \
+  --backup-file "$BACKUP" --recovery-identity "$RECOVERY_IDENTITY"
+```
+
+Use an archive from your trusted backup storage. `verified` and exit zero
+confirm decryption and the expected archive structure. Review the safeguards
+below before using the contents for offline recovery. Setup does not apply the
+archive to an installation.
+
 ### During the upgrade
 
 Leave the files, Docker project and networks alone until the command exits.
 Setup verifies the target and existing public routes before downtime.
-It creates a private `ponsonby-backup-…` folder beside the installation and
-stops the services. Each service must exit successfully. If Docker forces
+For a default upgrade, it creates a private `ponsonby-backup-…` folder beside
+the installation. Each service must exit successfully. If Docker forces
 a service to quit or reports an out-of-memory kill, setup stops before
 copying data or switching images. Inspect the original services before
 restarting them. An empty backup folder is unusable.
@@ -193,14 +248,17 @@ and backups private.
 
 ### Recover a stopped installation
 
-Keep the previous image and verified backup together. The backup contains
-private keys and mailbox access. Treat the entire backup directory as
-sensitive. The checksums detect damage. They do not encrypt the files.
-Restrict access to the backup and use encrypted storage for any copies.
-Keep the means to decrypt those copies separately.
+Keep the previous image and verified backup. The backup contains private keys
+and mailbox access. For an age archive, [verify it before recovery](#make-an-encrypted-upgrade-backup).
+Its decrypted tar includes `compose.yaml` and the volume roles at the root.
+Handle the decrypted contents only in a trusted offline environment and keep
+them out of shared or ordinary temporary storage.
 
-To check the stored files, run the following inside the backup directory.
-Both files must match the complete checksum list written by setup.
+Earlier and default upgrades produce plaintext files in a private folder.
+Restrict access to the entire folder and use encrypted storage for any copies.
+Keep the means to decrypt those copies separately. To check a folder backup,
+run the following inside that folder. Both files must match the complete
+checksum list written by setup.
 
 ```sh
 actual="$(sha256sum compose.yaml state.tar)" &&
@@ -380,7 +438,10 @@ GOOS=linux GOARCH=amd64 python3 -I -B Scripts/build-setup --image "$PIN" --outpu
 ```
 
 On Linux AMD64, run `python3 -I -B tests/check_setup_cli.py ./ponsonby-setup`
-for simulated Docker checks. Use `./ponsonby-setup --licenses` for notices.
+for simulated Docker checks. With age and age-keygen v1.4.0 on your path, run
+`python3 -I -B tests/check_upgrade_backup.py ./ponsonby-setup` to test
+offline verification with disposable identities and archives.
+Use `./ponsonby-setup --licenses` for notices.
 The [Compose checks](../tests/check_first_stack.py) exercise actual Docker
 when invoked with `--docker` and a local `--image` ID.
 
@@ -395,7 +456,9 @@ agent commands with explicit addresses for a remote mail server.
 
 The upgrade rehearsal uses distinct local image IDs, checks the private backup
 and inspects the original storage after switching. It exercises both the
-four-service setup and the optional notification service. It checks that
+four-service setup and the optional notification service. The first uses
+the ordinary backup folder. The second uses an encrypted backup and checks
+it by decrypting the saved file independently. The job also verifies that
 changed service settings block the plan and that the original containers
 restart when a target refuses the existing enrollment. It does not pull a
 new release or restore production data.
