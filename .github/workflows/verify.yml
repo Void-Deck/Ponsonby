@@ -117,7 +117,7 @@ jobs:
           go -C setup mod download
           go -C setup mod verify
       - *age-tools
-      - name: Install through SSH with local and remote mail settings
+      - name: Install through SSH and recover after losing the original Docker host
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
           TRAEFIK: traefik:v3.8.3@sha256:dcd30d229a11fabc2294845349b5a5b12b9d7a7a7fba5fde72c799394e1de56d
@@ -127,7 +127,8 @@ jobs:
           docker pull --platform linux/amd64 "$PEER_IMAGE"
           candidate="$(docker image inspect --format '{{.Id}}' ponsonby:first-install)"
           python3 -I -B tests/ssh_install/rehearse.py \
-            --image "$candidate" --traefik "$TRAEFIK" --peer-image "$PEER_IMAGE"
+            --image "$candidate" --traefik "$TRAEFIK" --peer-image "$PEER_IMAGE" \
+            --recover-after-host-loss
 
   verify:
     name: Verify Rust

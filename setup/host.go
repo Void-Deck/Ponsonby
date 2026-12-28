@@ -55,7 +55,7 @@ var errPublicDNS = errors.New("Check DNS for the public names, then review setup
 var reportedFailure = errors.New("setup reported a failure")
 
 func hostCommand(script string, args []string, config *Config) (*exec.Cmd, error) {
-	if strings.HasPrefix(args[0], "restore-") {
+	if strings.HasPrefix(args[0], "restore-") || strings.HasPrefix(args[0], "recover-") {
 		// Recovery runs as root. Use system tools and pass only the sudo identity.
 		cmd := exec.Command("/usr/bin/python3", append([]string{"-I", "-B", script}, args...)...)
 		cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C"}

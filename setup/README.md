@@ -218,8 +218,9 @@ the original installation. Keep the archive file private with mode `0600`.
 
 Use an archive from your trusted backup storage. `verified` and exit zero
 confirm decryption and the expected archive structure. Review the safeguards
-below before using the contents for offline recovery. To use the archive on the original server, follow
-[Restore a verified encrypted backup](#restore-a-verified-encrypted-backup).
+below before using the contents for offline recovery. Choose
+[original host restore](#restore-a-verified-encrypted-backup) or
+[replacement host recovery](#recover-after-losing-the-original-host).
 
 ### During the upgrade
 
@@ -260,6 +261,81 @@ This protection applies to account history. Operator configuration can
 still name the allowed folders. Earlier backups and files left by a
 previous interrupted setup can contain older records. Keep the volumes
 and backups private.
+
+### Recover after losing the original host
+
+Use `recover` for an unchanged wizard installation on a **new, empty
+Docker host**. If the original volumes are still available, use
+[restore on the original host](#restore-a-verified-encrypted-backup).
+An external key mount or a customized Compose project requires its own
+[manual recovery procedure](../rust/packaging/README.md#recover-an-external-key-installation).
+
+**Check the draft history constraint before relying on this path.**
+An archive with a draft ledger, selection database or related SQLite
+files cannot prove the identity of the original files on a new disk.
+Planning stops at `archive` with reason `ledger`. Do not remove those
+files from a backup or try to use copied ledgers as originals.
+
+Before losing the original host, verify the encrypted backup. Save
+`sha256sum "$BACKUP"` in an independent trusted record along with the
+project name, original image digest, network names and required routes.
+Keep the recovery identity separately. The backup contains the version
+**before** the upgrade. Protect its exact image and installer too.
+A replacement must never reconnect while the original could still run.
+
+1. Arrange a trusted Linux AMD64 host with rootful local Docker, no user
+   namespace remapping and no containers, even stopped ones. Keep the
+   Docker storage path under root control. Install the system tools
+   specified for [offline restore](#restore-a-verified-encrypted-backup).
+   Reserve space for the restored data and a private copy of the encrypted
+   file. The archive and durable data must each fit within 4 GiB.
+2. Block incoming traffic and outgoing delivery. Isolate the original
+   installation. Stop any automation that could start services. Recreate
+   the external bridge networks with their original names and isolation.
+   Preload the verified archived image by digest. Use a verified public
+   installer with `recover` support. It restores the image in the archive
+   even if the installer normally installs a newer version.
+3. Use the installation account. Create a new empty private directory
+   with mode `0700`. Keep the backup and recovery identity outside it.
+   Set `BACKUP_SHA256` to the 64 lowercase hexadecimal characters from
+   your **independent** record. Do not take it from the file you just
+   received. Anyone who knows the public recipient can encrypt a new file.
+
+```sh
+sudo ./ponsonby-setup recover plan --directory "$INSTALL" \
+  --backup-file "$BACKUP" --recovery-identity "$RECOVERY_IDENTITY" \
+  --backup-sha256 "$BACKUP_SHA256"
+```
+
+Require exit zero and `ready`. Check `directory`, `project`, `image`,
+`backupDigest` and `warnings`. Plan leaves Docker unchanged. Review
+which approvals, revoked sessions and pending deliveries the backup could
+restore. If you cannot reconcile them, keep the installation isolated.
+Give the agent the plan's `approval` value only for this exact recovery.
+
+```sh
+sudo ./ponsonby-setup recover apply --directory "$INSTALL" \
+  --backup-file "$BACKUP" --recovery-identity "$RECOVERY_IDENTITY" \
+  --backup-sha256 "$BACKUP_SHA256" --approve "$APPROVAL"
+```
+
+Apply checks the archive, engine, networks, image and directory again.
+It creates fresh local volumes and checks their ownership, permissions
+and contents before installing `compose.yaml`. Require exit zero and
+`recovered` with the same project, image, directory and backup digest.
+All services remain stopped. With public access still isolated, verify
+enrollment, inbox permissions and local health using the owner commands
+before any restart. Review restored sessions and delivery state again.
+Check each mailbox connection and its subscriptions after a controlled
+restart. Restoring Ponsonby cannot undo changes in Mailcow.
+
+On failure, share only the `stage` and `reason` codes. If interrupted
+after writing begins, keep the host offline. Preserve the private
+`.ponsonby-recovering` marker if present, the files and any new volumes.
+The marker records the attempt and its Docker volume label. Treat these
+resources as incomplete. Investigate before trying again on clean
+storage. The command neither removes existing resources nor resumes
+a partial replacement.
 
 ### Restore a verified encrypted backup
 
@@ -580,6 +656,17 @@ and restores the encrypted backup to the original volumes. It compares
 the saved files and two fictional draft ledger identities. It also tries
 a damaged archive, a stale approval and a volume with writes blocked.
 The project must stay offline throughout the restore.
+
+With `--recover-after-host-loss`, the SSH rehearsal then removes the
+original fixture. It starts a second Docker daemon with a different ID,
+empty storage and an isolated network on the same disposable runner.
+The test checks the archive digest and separate identity, occupied targets,
+unproven draft files, the entire recovered volume inventory and the
+original Compose file. It checks that recovery started no services.
+Only then does the test start a separate network-isolated reader.
+It renews the two fictional clients established before backup. Each
+can reopen its own message and must be denied the other's reference.
+Local TLS peers stand in for Mailcow.
 
 The browser submits the form once. A click can finish before the next
 page loads, so the rehearsal waits for the confirmation within the same

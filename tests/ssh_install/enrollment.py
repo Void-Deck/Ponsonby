@@ -359,7 +359,7 @@ def chrome(profile):
                     raise
 
 
-def enroll_chrome(profile: Path, code, before_install):
+def enroll_chrome(profile: Path, code, before_install, *, allow_recovery_inbox=False):
     with chrome(profile) as browser:
         with _browser_operation("open the browser setup page"):
             browser.call("POST", "/url", {"url": SETUP_URL})
@@ -384,6 +384,14 @@ def enroll_chrome(profile: Path, code, before_install):
                 browser.click(saved)
             checked = browser.evaluate(script)
         require(checked is True, "confirm the fictional assistant registration was saved")
+        if allow_recovery_inbox:
+            with _browser_operation("approve inbox listing and message text for the recovery fixture"):
+                for option in ("listing", "body"):
+                    selector = f'input[type="checkbox"][name="{option}"]'
+                    read_checked = f"return document.querySelector({json.dumps(selector)})?.checked;"
+                    require(browser.evaluate(read_checked) is False, "confirm the inbox options start unchecked")
+                    browser.click(selector)
+                    require(browser.evaluate(read_checked) is True, "confirm the fixture inbox option was selected")
         before_install()
         submit_install(browser)
 

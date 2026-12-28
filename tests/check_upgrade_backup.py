@@ -340,6 +340,54 @@ class UpgradeBackupCLI(unittest.TestCase):
                 self.assertTrue(self.identity.read_bytes() == identity, "Refusal modified the recovery identity")
 
 
+class RecoverCLI(unittest.TestCase):
+    def test_refuses_invalid_recovery_options_before_host_access(self):
+        host = fixture.SetupCLI()
+        self.addCleanup(host.doCleanups)
+        host.setUp()
+        help_result = host.command("--help")
+        self.assertEqual(help_result.returncode, 0)
+        self.assertIn(b"recover", help_result.stdout, "Find recover in the packaged CLI help")
+        backup = host.private / "restore-source.age"
+        identity = host.private / "offline-recovery-identity"
+        for path, contents in ((backup, STATE), (identity, b"AGE-SECRET-KEY-FICTIONAL-RECOVERY\n")):
+            path.write_bytes(contents)
+            path.chmod(0o600)
+        directory = ("--directory", str(host.installation))
+        ciphertext = ("--backup-file", str(backup))
+        secret = ("--recovery-identity", str(identity))
+        digest = ("--backup-sha256", "ab" * 32)
+        approval = ("--approve", "cd" * 32)
+        paths = (*directory, *ciphertext, *secret)
+        before = set(host.root.rglob("*"))
+        for label, args in (
+            ("missing directory", ("plan", *ciphertext, *secret, *digest)),
+            ("missing backup", ("plan", *directory, *secret, *digest)),
+            ("missing identity", ("plan", *directory, *ciphertext, *digest)),
+            ("relative directory", ("plan", "--directory", "install", *ciphertext, *secret, *digest)),
+            ("missing plan digest", ("plan", *paths)),
+            ("uppercase digest", ("plan", *paths, digest[0], digest[1].upper())),
+            ("short digest", ("plan", *paths, digest[0], digest[1][:-1])),
+            ("non-hex digest", ("plan", *paths, digest[0], "z" + digest[1][1:])),
+            ("duplicate digest", ("plan", *paths, *digest, *digest)),
+            ("approval during planning", ("plan", *paths, *digest, *approval)),
+            ("missing apply digest", ("apply", *paths, *approval)),
+            ("missing apply approval", ("apply", *paths, *digest)),
+            ("malformed approval", ("apply", *paths, *digest, approval[0], "not-a-hash")),
+        ):
+            with self.subTest(label=label):
+                result = host.command("recover", *args)
+                self.assertGreater(result.returncode, 0, "Expected a recovery option refusal")
+                output = result.stdout + result.stderr
+                for private in (os.fsencode(identity), b"AGE-SECRET-KEY-", STATE):
+                    self.assertFalse(private in output, "Recovery refused with private data in its output")
+                self.assertFalse((host.root / "docker.calls").exists(), "Invalid options reached Docker")
+                self.assertEqual(before, set(host.root.rglob("*")), "Refusal left additional files")
+                self.assertTrue(backup.read_bytes() == STATE, "Refusal modified the backup")
+                self.assertTrue(identity.read_bytes() == b"AGE-SECRET-KEY-FICTIONAL-RECOVERY\n",
+                                "Refusal modified the recovery identity")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
