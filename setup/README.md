@@ -88,10 +88,22 @@ wizard installed the project in `$HOME/ponsonby`. For another location, run
 ./ponsonby-setup upgrade --directory "$HOME/my-ponsonby"
 ```
 
-Append `--plain` for simple prompts. Review the folder, project, services,
-installed image, target and backup location. **No** cancels. Choose **Upgrade
-now** during a maintenance window. No browser, mailbox credentials or one-time
-code are needed. If the image already matches, setup leaves everything running.
+Append `--plain` for simple prompts. If the image already matches, setup
+leaves everything running. Otherwise, choose **Encrypted age archive** or
+**Unencrypted backup folder**. **Cancel** is the default. The unencrypted
+folder contains readable private keys and mailbox access.
+
+For an encrypted archive, prepare age and a separate recovery identity as
+described in [Make an encrypted upgrade backup](#make-an-encrypted-upgrade-backup).
+Enter the new archive's absolute path and the recovery identity file's absolute
+path on the Docker host. Enter only the path to the identity file. Setup hides
+both entries, checks the backup settings and shows the destination and public
+age recipient for review. If the checks fail, correct the settings and start
+a fresh review.
+
+Review the folder, project, services, installed image, target and backup
+location. **No** cancels. Choose **Upgrade now** during a maintenance window.
+No browser, mailbox credentials or one-time code are needed.
 
 Use this only for a healthy installation with the original wizard layout and
 local named volumes. Keep the private installation directory unchanged with
@@ -154,8 +166,8 @@ is complete.
 
 ### Make an encrypted upgrade backup
 
-Use the plan and apply commands over SSH or through an installation agent.
-Install [age](https://age-encryption.org/) and `age-keygen` from a trusted source.
+For guided and agent upgrades, install [age](https://age-encryption.org/)
+and `age-keygen` from a trusted source.
 Use a dedicated native X25519 age identity, separate from the installation key.
 Create it in a private location with `age-keygen -o FILE` on older releases,
 or `age-keygen -pq=false -o FILE` on releases that default to hybrid keys.
@@ -164,8 +176,8 @@ make the identity available to the installer in an operator-owned file with
 mode `0600` or `0400`. Keep the identity and its contents out of agent logs.
 
 Choose an unused absolute path for the archive outside the installation.
-Use a folder owned by the operator with mode `0700`. Supply both options
-when planning and applying the upgrade.
+Use a folder owned by the operator with mode `0700`. For an agent upgrade,
+supply both options when planning and applying the upgrade.
 
 ```sh
 ./ponsonby-setup upgrade plan --directory "$INSTALL" \
@@ -213,8 +225,8 @@ archive to an installation.
 
 Leave the files, Docker project and networks alone until the command exits.
 Setup verifies the target and existing public routes before downtime.
-For a default upgrade, it creates a private `ponsonby-backup-…` folder beside
-the installation. Each service must exit successfully. If Docker forces
+If you choose an unencrypted backup, setup creates a private
+`ponsonby-backup-…` folder beside the installation. Each service must exit successfully. If Docker forces
 a service to quit or reports an out-of-memory kill, setup stops before
 copying data or switching images. Inspect the original services before
 restarting them. An empty backup folder is unusable.
@@ -257,7 +269,7 @@ Its decrypted tar includes `compose.yaml` and the volume roles at the root.
 Handle the decrypted contents only in a trusted offline environment and keep
 them out of shared or ordinary temporary storage.
 
-Earlier and default upgrades produce plaintext files in a private folder.
+An unencrypted upgrade backup stores plaintext files in a private folder.
 Restrict access to the entire folder and use encrypted storage for any copies.
 Keep the means to decrypt those copies separately. To check a folder backup,
 run the following inside that folder. Both files must match the complete

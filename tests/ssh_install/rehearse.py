@@ -22,7 +22,7 @@ from ssh_session import (
     OUTPUT_LIMIT, SETUP_URL, SSH_ALIAS, RehearsalError, forward, idle_installation,
     operator, recorded_command, require, run, terminal,
 )
-from upgrade import exercise_offline_failure, exercise_upgrade
+from upgrade import exercise_guided_encrypted_upgrade, exercise_offline_failure, exercise_upgrade
 
 SERVICES = {"ponsonby", "mail-link", "mcp", "sign-in"}
 MCP = "mcp.example.org"
@@ -366,9 +366,14 @@ def isolated():
         require_mail_handshakes(Path(fixture.observations), expected=3)
         upgrade_installed(login, fixture, upgrade_binary, guided, doctor, with_events=False,
                           failure_binary=failure_binary)
+        guided_project, guided_directory = guided
+        exercise_guided_encrypted_upgrade(login, fixture, binary, guided_directory, guided_project)
+        assert_closed_listener(login)
+        require(check_installation(login, guided_directory, guided_project, fixture.image, with_events=False) == doctor,
+                "retain the installed grant settings after the guided encrypted upgrade")
         # The two cases use the same public names. Remove the first router before installing the second.
         remove_project(guided[0])
-        print("Guided local installation and upgrade passed over SSH with headless Chrome.", flush=True)
+        print("Guided local installation and both upgrade paths passed over SSH with headless Chrome.", flush=True)
         doctor = exercise_remote(login, fixture, binary, root)
         upgrade_installed(login, fixture, upgrade_binary, remote, doctor, with_events=True,
                           failure_binary=failure_binary)
