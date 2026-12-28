@@ -398,9 +398,8 @@ class RestoreRehearsal:
         self.refuse("plan", "reject the encrypted backup without a recovery identity",
                     identity=wrong.identity.with_suffix(".absent"),
                     expected_failures={("identity", "unavailable")})
-        unreadable_archive = {("archive", "unavailable"), ("members", "unavailable")}
         self.refuse("plan", "reject a separate, incorrect recovery identity", identity=wrong.identity,
-                    expected_failures=unreadable_archive)
+                    expected_failures={("archive", "unavailable")})
         ciphertext = self.backup.read_bytes()
         require(len(ciphertext) > 64, "prepare damaged copies of a nonempty encrypted backup")
         from_compose = io.BytesIO()
@@ -415,11 +414,12 @@ class RestoreRehearsal:
         with TemporaryDirectory(prefix="restore-refusals-", dir=self.root) as folder:
             backup = Path(folder) / "rejected.age"
             damaged = ciphertext[:-13] + bytes([ciphertext[-13] ^ 1]) + ciphertext[-12:]
-            incomplete_archive = unreadable_archive | {("archive", "layout"), ("members", "layout")}
+            damaged_archive = {("archive", "unavailable"), ("members", "unavailable")}
+            incomplete_members = {("members", "unavailable"), ("members", "layout")}
             for description, payload, expected_failures in (
-                ("truncated ciphertext", ciphertext[:-17], unreadable_archive),
-                ("modified ciphertext", damaged, unreadable_archive),
-                ("authenticated but incomplete tar", incomplete, incomplete_archive),
+                ("truncated ciphertext", ciphertext[:-17], damaged_archive),
+                ("corrupted ciphertext tail", damaged, damaged_archive),
+                ("authenticated but incomplete tar", incomplete, incomplete_members),
             ):
                 with os.fdopen(os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
                     out.write(payload)
@@ -427,7 +427,7 @@ class RestoreRehearsal:
                 backup.unlink()
 
     def refuse_changed_storage(self, approval):
-        ledger_change = {("members", "ledger"), ("members", "layout")}
+        ledger_change = {("members", "ledger")}
         layout_change = {("inventory", "layout"), ("members", "layout")}
         for introduce, revert, stage, expected_failures in (
             ("toggle-key", "toggle-key", "reject a changed installation key", {("members", "key")}),
