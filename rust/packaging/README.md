@@ -257,6 +257,25 @@ tested export, then pulls by digest without credentials into an empty
 directory and compares the downloaded manifest with the original.
 No image moves between jobs. Never overwrite a mismatched tag.
 
+## Diagnose a failed publication
+
+The image and installer publishers report the phase, operation and observed
+command result on standard error. For example, an installer upload can report
+`phase=write operation=asset-upload asset=ponsonby-setup exit=28 cause=timeout outcome=unresolved`.
+An exit of zero with a failure means the command completed but its response
+failed validation. A signal, launch failure, deadline or output limit can
+stop the check before a usable response arrives. The scripts omit raw command
+output and report `cause=unknown` when they cannot establish a safe explanation.
+
+If you see `outcome=unresolved`, an upload started and delivery remains
+unverified. Inspect the exact tag and digest or both installer assets before
+considering another run. A failed command may already have stored the bytes.
+The scripts never repeat the write automatically. Stop on a mismatch.
+
+Exercise the publication and recovery paths offline with
+`python3 -I -B tests/check_publish_image.py` and
+`python3 -I -B tests/check_publish_setup.py` from the repository root.
+
 ## Versioned images
 
 To release an approved commit, a maintainer publishes a GitHub Release in

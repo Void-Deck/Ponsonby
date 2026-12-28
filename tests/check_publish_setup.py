@@ -4,9 +4,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
@@ -31,6 +34,10 @@ CHECKSUM = "SHA256SUMS"
 ASSET_NAMES = (INSTALLER, CHECKSUM)
 TOKEN = "synthetic-setup-publisher-token"
 RAW_ERROR = "synthetic provider diagnostic after a possible write"
+UNSAFE_OUTPUT = (
+    f"{RAW_ERROR}: {TOKEN}\r\n::error::synthetic workflow command\n"
+    "https://fixture.invalid/private-diagnostic /fixture/private-diagnostic\n"
+).encode("ascii")
 INSTALLER_BYTES = b"\x7fELF fixture only\x00" + IMAGE.encode("ascii") + b"\x00"
 
 
@@ -54,14 +61,24 @@ def unexpected(reason):
     return 1
 
 
-def provider_error():
-    print(f"{RAW_ERROR}: {TOKEN}", file=sys.stderr)
-    return 56
+def provider_error(exit_code=56, *, stdout=UNSAFE_OUTPUT):
+    sys.stderr.buffer.write(UNSAFE_OUTPUT)
+    sys.stdout.buffer.write(stdout)
+    return exit_code
+
+
+def oversized_response(valid_prefix, padding_bytes):
+    sys.stderr.buffer.write(UNSAFE_OUTPUT)
+    sys.stdout.buffer.write(valid_prefix + b" " * padding_bytes)
+    return 0
 
 
 def git_double(args, version, scenario, delivered):
     if not args or args[0] != "ls-remote" or ORIGIN not in args:
         return unexpected("Git read")
+    if scenario == "git-read-error":
+        record("git-refs")
+        return provider_error(128)
     tag = f"refs/tags/{version}"
     refs = {
         MAIN_REF: OTHER_SOURCE if scenario == "stale-main" else SOURCE,
@@ -111,6 +128,11 @@ def github_double(args, version, scenario, stored):
     record("github-release")
     if scenario == "release-read-error":
         return provider_error()
+    if scenario == "release-read-after-first-upload" and (stored / INSTALLER).exists():
+        return provider_error()
+    if scenario == "malformed-release-response":
+        sys.stdout.buffer.write(b"{\xff" + UNSAFE_OUTPUT)
+        return 0
     assets = [asset_metadata(path, version) for path in sorted(stored.iterdir())]
     if scenario == "duplicate-asset":
         assets.append(dict(assets[0], id=assets[0]["id"] + 10))
@@ -126,6 +148,10 @@ def github_double(args, version, scenario, stored):
         "assets": assets,
         "upload_url": "https://fixture.invalid/upload{?name,label}",
     }
+    if scenario == "oversized-release-response":
+        return oversized_response(json.dumps(release).encode("ascii"), 8 * 1024 * 1024)
+    if scenario == "oversized-release-stderr":
+        sys.stderr.buffer.write(UNSAFE_OUTPUT + b"x" * (64 * 1024))
     print(json.dumps(release))
     return 0
 
@@ -140,6 +166,10 @@ def skopeo_double(args, version, scenario, delivered):
     record("inspect-tag")
     if scenario == "registry-error":
         return provider_error()
+    if scenario == "registry-signal":
+        sys.stderr.buffer.write(UNSAFE_OUTPUT)
+        sys.stderr.buffer.flush()
+        signal.raise_signal(signal.SIGTERM)
     if scenario == "inputs-changed-during-preflight":
         stage = Path(os.environ["SETUP_TEST_ROOT"]) / "stage"
         different_image = f"{PACKAGE}@sha256:" + "9" * 64
@@ -175,8 +205,13 @@ def curl_double(args, version, scenario, stored):
         if not asset.exists():
             return provider_error()
         content = asset.read_bytes()
+        if scenario == "download-timeout" and download_name == CHECKSUM:
+            return provider_error(28, stdout=b"::error::synthetic workflow command\n")
+        if scenario == "oversized-download" and download_name == CHECKSUM:
+            return oversized_response(content, 64 * 1024)
         if scenario == "download-mismatch" and download_name == CHECKSUM:
-            content = b"0" + content[1:]
+            first_byte = b"1" if content.startswith(b"0") else b"0"
+            content = first_byte + content[1:]
         sys.stdout.buffer.write(content)
         return 0
 
@@ -205,6 +240,26 @@ def curl_double(args, version, scenario, stored):
     asset.write_bytes(content)
     if scenario == "lost-first-upload-response" and name == INSTALLER:
         return provider_error()
+    if scenario == "second-upload-timeout" and name == CHECKSUM:
+        return provider_error(28)
+    if name == INSTALLER:
+        if scenario == "malformed-upload-response":
+            sys.stdout.buffer.write(b"{\xff" + UNSAFE_OUTPUT)
+            return 0
+        if scenario == "oversized-upload-response":
+            metadata = json.dumps(asset_metadata(asset, version)).encode("ascii")
+            return oversized_response(metadata, 1024 * 1024)
+        if scenario == "cancel-after-upload":
+            sys.stderr.buffer.write(UNSAFE_OUTPUT)
+            sys.stderr.buffer.flush()
+            root = Path(os.environ["SETUP_TEST_ROOT"])
+            marker = root / "upload-pid"
+            pending = marker.with_suffix(".pending")
+            pending.write_text(str(os.getpid()), encoding="ascii")
+            pending.replace(marker)
+            # Bound the double even if the test or publisher exits before cancelling it.
+            signal.alarm(15)
+            signal.pause()
     print(json.dumps(asset_metadata(asset, version)))
     return 0
 
@@ -251,7 +306,7 @@ class PublicationFixture:
             )
             executable.chmod(0o700)
 
-    def publish(self, scenario, version, completion_overrides, event_action, env_overrides):
+    def command(self, scenario, version, completion_overrides, event_action, env_overrides):
         self.trace.write_text("", encoding="utf-8")
         event = self.root / "event.json"
         completion = {
@@ -290,8 +345,13 @@ class PublicationFixture:
             "SETUP_TEST_VERSION": version,
             **env_overrides,
         }
+        command = [sys.executable, "-I", "-B", "Scripts/publish-setup", str(self.stage)]
+        return command, env
+
+    def publish(self, scenario, version, completion_overrides, event_action, env_overrides):
+        command, env = self.command(scenario, version, completion_overrides, event_action, env_overrides)
         result = subprocess.run(
-            [sys.executable, "-I", "-B", "Scripts/publish-setup", str(self.stage)],
+            command,
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -310,11 +370,40 @@ class PublishSetupContract(unittest.TestCase):
         self, fixture, scenario="new", *, version="v1.2.3", completion=None, action="completed", **env
     ):
         result, trace = fixture.publish(scenario, version, completion, action, env)
-        output = result.stdout + result.stderr
-        self.assertFalse(TOKEN.encode() in output, "Publisher disclosed the synthetic credential")
-        self.assertFalse(RAW_ERROR.encode() in output, "Publisher disclosed raw provider diagnostics")
-        self.assertEqual([step for step in trace if step.startswith("unexpected:")], [], output)
+        self.assert_safe_output(result.stdout, result.stderr)
+        self.assertEqual([step for step in trace if step.startswith("unexpected:")], [], result.stderr)
         return result, trace
+
+    def assert_safe_output(self, stdout, stderr):
+        output = stdout + stderr
+        for private_value in (
+            TOKEN.encode(), RAW_ERROR.encode(), b"::error::", b"/fixture/private-diagnostic", b"Traceback",
+        ):
+            self.assertFalse(private_value in output, "Publisher disclosed unsafe diagnostic data")
+
+    def assert_diagnostic(self, result, phase, operation, *, asset=None, cause=None, unresolved=False, **status):
+        self.assertNotEqual(result.returncode, 0)
+        self.assertLessEqual(len(result.stderr), 512)
+        self.assertRegex(result.stderr, rb"\A[ -~]+\n?\Z")
+        self.assertNotIn(b"/", result.stderr)
+        self.assertNotIn(b"::", result.stderr)
+        entries = re.findall(rb"\b([a-z][a-z-]*)=([a-zA-Z0-9._-]+)", result.stderr)
+        fields = dict(entries)
+        self.assertEqual(len(entries), len(fields), result.stderr)
+        self.assertEqual(fields.get(b"phase"), phase.encode(), result.stderr)
+        self.assertEqual(fields.get(b"operation"), operation.encode(), result.stderr)
+        self.assertEqual(fields.get(b"outcome") == b"unresolved", unresolved, result.stderr)
+        if asset is not None:
+            self.assertEqual(fields.get(b"asset"), asset.encode(), result.stderr)
+        self.assertIn(b"cause", fields, result.stderr)
+        if cause is not None:
+            self.assertEqual(fields[b"cause"], cause.encode(), result.stderr)
+        if status:
+            observed = {key: fields[key] for key in (b"exit", b"signal", b"launch", b"timeout") if key in fields}
+            expected = {key.encode(): str(value).encode() for key, value in status.items()}
+            self.assertEqual(observed, expected, result.stderr)
+        if status.get("exit") == 0:
+            self.assertNotEqual(fields[b"cause"], b"unknown", result.stderr)
 
     def assert_refused(self, result, trace, reached=None):
         self.assertNotEqual(result.returncode, 0)
@@ -337,6 +426,116 @@ class PublishSetupContract(unittest.TestCase):
         self.assertTrue({"git-main", "git-tag", "github-release", "inspect-tag"} <= set(before_upload))
         for name in ASSET_NAMES:
             self.assertIn(f"download:{name}", trace[trace.index(f"upload:{name}") + 1:])
+
+    def test_read_failures_identify_operation_and_phase_without_provider_output(self):
+        for scenario, reached, phase, operation, exit_code in (
+            ("git-read-error", "git-refs", "preflight", "git-refs", 128),
+            ("release-read-error", "github-release", "preflight", "release-api", 56),
+            ("registry-error", "inspect-tag", "before-write", "image-readback", 56),
+            ("malformed-release-response", "github-release", "preflight", "release-api", 0),
+        ):
+            with self.subTest(scenario=scenario):
+                result, trace = self.publish(self.fixture(), scenario)
+                self.assert_refused(result, trace, reached=reached)
+                self.assert_diagnostic(result, phase, operation, exit=exit_code)
+
+    def test_failed_launch_and_child_signal_are_distinguishable(self):
+        fixture = self.fixture()
+        (fixture.tools / "git").unlink()
+        result, trace = self.publish(fixture)
+        self.assert_refused(result, trace)
+        self.assert_diagnostic(result, "preflight", "git-refs", launch="failed")
+
+        result, trace = self.publish(self.fixture(), "registry-signal")
+        self.assert_refused(result, trace, reached="inspect-tag")
+        self.assert_diagnostic(result, "before-write", "image-readback", signal=int(signal.SIGTERM))
+
+    def test_release_api_output_limits_apply_independently_to_both_streams(self):
+        for scenario in ("oversized-release-response", "oversized-release-stderr"):
+            with self.subTest(scenario=scenario):
+                result, trace = self.publish(self.fixture(), scenario)
+                self.assert_refused(result, trace, reached="github-release")
+                self.assert_diagnostic(result, "preflight", "release-api", cause="output-limit")
+
+    def test_unusable_first_upload_response_stops_before_the_checksum_write(self):
+        for scenario, diagnostic in (
+            ("malformed-upload-response", {"exit": 0}),
+            ("oversized-upload-response", {"cause": "output-limit"}),
+            ("lost-first-upload-response", {"exit": 56}),
+        ):
+            with self.subTest(scenario=scenario):
+                fixture = self.fixture()
+                result, trace = self.publish(fixture, scenario)
+                self.assert_diagnostic(
+                    result, "write", "asset-upload", asset=INSTALLER, unresolved=True, **diagnostic
+                )
+                self.assertEqual([step for step in trace if step.startswith("upload:")], [f"upload:{INSTALLER}"])
+                self.assertEqual((fixture.stored / INSTALLER).read_bytes(), INSTALLER_BYTES)
+                self.assertFalse((fixture.stored / CHECKSUM).exists())
+
+    def test_failure_rechecking_release_before_second_write_keeps_first_write_unresolved(self):
+        fixture = self.fixture()
+        result, trace = self.publish(fixture, "release-read-after-first-upload")
+        self.assert_diagnostic(result, "before-write", "release-api", unresolved=True, exit=56)
+        self.assertEqual([step for step in trace if step.startswith("upload:")], [f"upload:{INSTALLER}"])
+        self.assertIn("github-release", trace[trace.index(f"upload:{INSTALLER}") + 1:])
+        self.assertEqual(list(fixture.stored.iterdir()), [fixture.stored / INSTALLER])
+
+    def test_second_upload_timeout_is_unresolved_and_is_not_retried(self):
+        fixture = self.fixture()
+        result, trace = self.publish(fixture, "second-upload-timeout")
+        self.assert_diagnostic(
+            result, "write", "asset-upload", asset=CHECKSUM, cause="timeout", unresolved=True, exit=28
+        )
+        self.assertEqual([step for step in trace if step.startswith("upload:")], [f"upload:{name}" for name in ASSET_NAMES])
+        for name, content in ASSETS.items():
+            self.assertEqual((fixture.stored / name).read_bytes(), content)
+
+    def test_failed_anonymous_checksum_readback_leaves_delivery_unresolved(self):
+        for scenario, diagnostic in (
+            ("download-timeout", {"exit": 28, "cause": "timeout"}),
+            ("oversized-download", {"cause": "output-limit"}),
+            ("download-mismatch", {"exit": 0, "cause": "content-mismatch"}),
+        ):
+            with self.subTest(scenario=scenario):
+                fixture = self.fixture()
+                result, trace = self.publish(fixture, scenario)
+                self.assert_diagnostic(
+                    result, "verification", "anonymous-download", asset=CHECKSUM, unresolved=True, **diagnostic
+                )
+                uploads = [step for step in trace if step.startswith("upload:")]
+                self.assertEqual(uploads, [f"upload:{name}" for name in ASSET_NAMES])
+                self.assertIn(f"download:{CHECKSUM}", trace[trace.index(f"upload:{CHECKSUM}") + 1:])
+                for name, content in ASSETS.items():
+                    self.assertEqual((fixture.stored / name).read_bytes(), content)
+
+    def test_cancel_running_upload_without_a_second_write_or_snapshot_leak(self):
+        fixture = self.fixture()
+        command, env = fixture.command("cancel-after-upload", "v1.2.3", None, "completed", {})
+        original_paths = set(fixture.root.iterdir())
+        marker = fixture.root / "upload-pid"
+        with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as publisher:
+            try:
+                deadline = time.monotonic() + 10
+                while not marker.exists() and publisher.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(marker.exists(), "Upload never signalled readiness for cancellation")
+                upload_pid = int(marker.read_text(encoding="ascii"))
+                publisher.send_signal(signal.SIGTERM)
+                stdout, stderr = publisher.communicate(timeout=5)
+                self.assertNotEqual(publisher.returncode, 0)
+                self.assert_safe_output(stdout, stderr)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(upload_pid, 0)
+            finally:
+                if publisher.poll() is None:
+                    publisher.kill()
+        marker.unlink()
+        self.assertEqual(set(fixture.root.iterdir()), original_paths)
+        trace = fixture.trace.read_text(encoding="utf-8").splitlines()
+        self.assertEqual([step for step in trace if step.startswith("upload:")], [f"upload:{INSTALLER}"])
+        self.assertEqual((fixture.stored / INSTALLER).read_bytes(), INSTALLER_BYTES)
+        self.assertFalse((fixture.stored / CHECKSUM).exists())
 
     def test_accepts_release_candidate_with_peeled_tag(self):
         fixture = self.fixture()
