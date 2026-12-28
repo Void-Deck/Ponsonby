@@ -26,6 +26,15 @@ CHANGED_STATE = b"fictional post-upgrade state\n"
 EARLY_PATH = "reader/client-secret"
 RESTORE_MARKER = "installation/.ponsonby-restoring"
 PREPARING_PREFIX = "installation/.ponsonby-restore-preparing-"
+ERROR_STAGES = frozenset({
+    "installation", "settings", "tools", "identity", "prerequisites", "images", "storage", "volumes",
+    "inventory", "enrollment", "ciphertext", "archive", "archivedSettings", "archivedImage", "members",
+    "approval", "progress", "applying", "completion",
+})
+ERROR_REASONS = frozenset({
+    "access", "missing", "invalid", "unavailable", "changed", "layout", "ledger", "key", "interrupted",
+    "private", "unknown",
+})
 READ_ONLY_READY = b"restore-fixture-read-only-mount"
 READ_ONLY_VOLUME = r'''
 mount --bind -- "$1" "$1"
@@ -258,6 +267,22 @@ def require_no_service_start(login, project, start_ns, end_ns):
     require(not events.strip(), "keep all installation services down throughout restore")
 
 
+def classified_restore_error(stdout):
+    if len(stdout) > OUTPUT_LIMIT:
+        return None
+    try:
+        receipt = json.loads(stdout)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(receipt, dict) or receipt.get("status") != "error":
+        return None
+    stage, reason = receipt.get("stage"), receipt.get("reason")
+    return (
+        stage if isinstance(stage, str) and stage in ERROR_STAGES else "unknown",
+        reason if isinstance(reason, str) and reason in ERROR_REASONS else "unknown",
+    )
+
+
 class RestoreRehearsal:
     def __init__(self, login, fixture, binary, directory, project):
         self.login = login
@@ -284,7 +309,7 @@ class RestoreRehearsal:
         return entries, self.containers(), set(self.root.rglob("*"))
 
     def restore(self, operation, stage, *, approval=None, identity=None, backup=None, expected=None,
-                readonly_sessions=False):
+                readonly_sessions=False, failure_stages=None):
         identity = identity or self.identity
         options = [
             "--directory", self.directory, "--backup-file", backup or self.backup,
@@ -304,7 +329,8 @@ class RestoreRehearsal:
         except (OSError, subprocess.TimeoutExpired):
             raise RehearsalError(f"{stage} (SSH command did not complete)") from None
         output = result.stdout + result.stderr
-        require(len(output) <= OUTPUT_LIMIT, f"{stage} (oversized CLI output)")
+        require(len(output) <= OUTPUT_LIMIT,
+                f"{stage} (exit {result.returncode}, stage=unknown, reason=unknown, oversized CLI output)")
         if readonly_sessions:
             require(result.stderr.splitlines().count(READ_ONLY_READY) == 1,
                     f"{stage} (did not set up the private read-only mount)")
@@ -312,10 +338,16 @@ class RestoreRehearsal:
             b"AGE-SECRET-KEY-", os.fsencode(identity), os.fsencode(self.identity),
             ORIGINAL_STATE.strip(), CHANGED_STATE.strip(), *(name.encode() for name in MAILBOXES),
         )), f"{stage} (private fixture contents appeared in CLI output)")
-        if expected is None:
-            require(0 < result.returncode < 124, f"{stage} (expected a CLI refusal)")
+        if expected is None or result.returncode != 0:
+            failure = classified_restore_error(result.stdout)
+            failed_stage, reason = failure or ("unknown", "unknown")
+            details = f"exit {result.returncode}, stage={failed_stage}, reason={reason}"
+            require(expected is None, f"{stage} ({details})")
+            require(0 < result.returncode < 124 and failure is not None,
+                    f"{stage} (expected a structured CLI refusal, {details})")
+            require(failure_stages is None or failed_stage in failure_stages,
+                    f"{stage} (refused at an unexpected stage, {details})")
             return None
-        require(result.returncode == 0, f"{stage} (CLI exited {result.returncode})")
         try:
             receipt = json.loads(result.stdout)
         except (UnicodeError, json.JSONDecodeError):
@@ -329,7 +361,7 @@ class RestoreRehearsal:
         self.restore(operation, stage, **options)
         require(self.snapshot() == before, f"{stage} (modified installation state)")
 
-    def plan(self, stage, backup_digest):
+    def plan(self, stage, backup_digest, *, expect_fixture_changes=True):
         before = self.snapshot()
         plan = self.restore("plan", stage, expected="ready")
         require(plan.get("directory") == str(self.directory) and plan.get("project") == self.project
@@ -340,9 +372,11 @@ class RestoreRehearsal:
         changes = plan.get("changes")
         require(isinstance(changes, dict) and changes.keys() <= self.volumes.keys()
                 and all(type(count) is int and count >= 0 for count in changes.values())
-                and changes.get("reader", 0) >= 1 and changes.get("sessions", 0) >= 2
                 and isinstance(plan.get("warnings"), list),
                 f"{stage} (missing durable change counts or warnings)")
+        if expect_fixture_changes:
+            require(changes.get("reader", 0) >= 1 and changes.get("sessions", 0) >= 2,
+                    f"{stage} (missing the reviewed fixture changes)")
         require(self.snapshot() == before, f"{stage} (modified installation state)")
         return plan["approval"]
 
@@ -362,8 +396,10 @@ class RestoreRehearsal:
     def refuse_bad_archives(self, compose_bytes):
         wrong = new_encrypted_recovery(self.login, self.root, "restore-wrong-identity")
         self.refuse("plan", "reject the encrypted backup without a recovery identity",
-                    identity=wrong.identity.with_suffix(".absent"))
-        self.refuse("plan", "reject a separate, incorrect recovery identity", identity=wrong.identity)
+                    identity=wrong.identity.with_suffix(".absent"),
+                    failure_stages={"identity", "storage", "ciphertext"})
+        self.refuse("plan", "reject a separate, incorrect recovery identity", identity=wrong.identity,
+                    failure_stages={"identity", "ciphertext", "archive"})
         ciphertext = self.backup.read_bytes()
         require(len(ciphertext) > 64, "prepare damaged copies of a nonempty encrypted backup")
         from_compose = io.BytesIO()
@@ -377,17 +413,20 @@ class RestoreRehearsal:
                          data=from_compose.getvalue())
         with TemporaryDirectory(prefix="restore-refusals-", dir=self.root) as folder:
             backup = Path(folder) / "rejected.age"
-            for description, payload in (
-                ("truncated ciphertext", ciphertext[:-17]),
-                ("modified ciphertext", ciphertext[:-13] + bytes([ciphertext[-13] ^ 1]) + ciphertext[-12:]),
-                ("authenticated but incomplete tar", incomplete),
+            damaged = ciphertext[:-13] + bytes([ciphertext[-13] ^ 1]) + ciphertext[-12:]
+            stream_stages = {"ciphertext", "archive", "members"}
+            for description, payload, failure_stages in (
+                ("truncated ciphertext", ciphertext[:-17], stream_stages),
+                ("modified ciphertext", damaged, stream_stages),
+                ("authenticated but incomplete tar", incomplete, {"archive", "members", "inventory"}),
             ):
                 with os.fdopen(os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
                     out.write(payload)
-                self.refuse("plan", f"reject {description}", backup=backup)
+                self.refuse("plan", f"reject {description}", backup=backup, failure_stages=failure_stages)
                 backup.unlink()
 
     def refuse_changed_storage(self, approval):
+        membership_stages = {"storage", "volumes", "inventory", "archive", "members"}
         for introduce, revert, stage in (
             ("toggle-key", "toggle-key", "reject a changed installation key"),
             ("toggle-ledger", "toggle-ledger", "reject a changed second mailbox draft ledger"),
@@ -400,8 +439,10 @@ class RestoreRehearsal:
         ):
             self.volume_probe(introduce)
             try:
-                self.refuse("plan", stage)
-                self.refuse("apply", stage + " with an earlier approval", approval=approval)
+                stages = membership_stages | {"enrollment"} if introduce == "toggle-key" else membership_stages
+                self.refuse("plan", stage, failure_stages=stages)
+                self.refuse("apply", stage + " with an earlier approval", approval=approval,
+                            failure_stages=stages | {"approval"})
             finally:
                 self.volume_probe(revert)
         override = self.directory / "compose.override.yaml"
@@ -440,13 +481,15 @@ def exercise_restore(login, fixture, binary, directory, project):
         timeout=90)
     require(not rehearsal.containers(), "start the offline restore checks without installation containers")
 
+    rehearsal.plan("review the stopped installation before editing fixture data",
+                   backup_digest, expect_fixture_changes=False)
     original, _, _ = rehearsal.snapshot()
     require(original[EARLY_PATH][:4] == archive_files[EARLY_PATH],
             "start with the archived contents of the disposable reader file")
     rehearsal.volume_probe("post-upgrade")
+    approval = rehearsal.plan("review the original backup against the changed fixture data", backup_digest)
     rehearsal.refuse_attached_container()
     rehearsal.refuse_bad_archives(compose)
-    approval = rehearsal.plan("review the original backup against the stopped installation", backup_digest)
     rehearsal.refuse_changed_storage(approval)
     rehearsal.volume_probe("stale")
     rehearsal.refuse("apply", "reject the reviewed approval after ordinary durable state changes", approval=approval)

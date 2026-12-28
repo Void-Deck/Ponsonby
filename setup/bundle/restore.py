@@ -14,7 +14,7 @@ import stat
 import sys
 from tempfile import TemporaryFile
 
-from backup import _STATE_OWNER, _private_file
+from backup import _BACKUP_ERROR, _STATE_OWNER, _private_file
 from discovery import docker_engine_id, prerequisites
 from encrypted_backup import _BACKUP_OPTIONS, _absolute_file, _decrypt, _read_identity, _same_file
 from first_install.handoff import report_status
@@ -468,7 +468,34 @@ def _interrupted(_signal, _frame):
     raise KeyboardInterrupt
 
 
-def _restore(command, options):
+@dataclass
+class RestoreChecks:
+    """Expose the last operation without logging paths, command output or secrets."""
+
+    stage: str = "installation"
+
+    def failure(self, error):
+        if isinstance(error, SetupError):
+            failure = error
+            reason = {
+                _CHANGED: "changed", _LAYOUT: "layout", _LEDGER: "ledger", _KEY: "key",
+                _BACKUP_ERROR: "private", journal.RECOVERY: "interrupted",
+            }.get(str(error), "unavailable")
+        else:
+            failure = SetupError(_DISK)
+            if isinstance(error, PermissionError):
+                reason = "access"
+            elif isinstance(error, FileNotFoundError):
+                reason = "missing"
+            elif isinstance(error, (ValueError, KeyError, TypeError, RecursionError)):
+                reason = "invalid"
+            else:
+                reason = "unknown"
+        failure.outcome = {"stage": self.stage, "reason": reason}
+        return failure
+
+
+def _restore(command, options, checks):
     owner = _operator()
     plan_only = command == "restore-plan"
     for sig in (signal.SIGHUP, signal.SIGTERM):
@@ -483,20 +510,30 @@ def _restore(command, options):
             raise SetupError(journal.RECOVERY)
         preparation = None if plan_only or pending else journal.preparation_name(options["--approve"])
         current, compose_identity = _read_compose(directory, fd, owner, preparation)
+        checks.stage = "settings"
         project = wizard_project(directory, current)
+        checks.stage = "tools"
         tools = _recovery_program("age"), _recovery_program("age-keygen")
+        checks.stage = "identity"
         key = _read_identity(str(identity), owner=owner, tools=tools)
+        checks.stage = "prerequisites"
         prerequisites()
+        checks.stage = "images"
         project.check_image()
+        checks.stage = "storage"
         storage = _inspect_stopped_storage(project)
+        checks.stage = "volumes"
         paths = storage.paths
         roots = {}
         for role, path in paths.items():
             root = _open_root(path)
             resources.callback(os.close, root)
             roots[role] = root
+        checks.stage = "inventory"
         entries = _inventory(roots, resuming=pending is not None)
+        checks.stage = "enrollment"
         enrollment = _enrollment(roots, entries)
+        checks.stage = "ciphertext"
         source, backup_digest = resources.enter_context(_ciphertext(backup, owner))
         scope = _fingerprint([_identity(os.fstat(fd)), [storage.engine_id, storage.volume_creation_times],
                               {name: entry.layout_identity for name, entry in entries.items()}, key.recipient])
@@ -505,13 +542,18 @@ def _restore(command, options):
 
         def check_compose(compose):
             nonlocal archived_compose, target
+            checks.stage = "archivedSettings"
             target = wizard_project(directory, compose)
             if project.candidate(target.host.image)._compose_bytes != compose:
                 raise SetupError(_LAYOUT)
+            checks.stage = "archivedImage"
             target.check_image()
+            checks.stage = "members"
             archived_compose = compose
 
+        checks.stage = "archive"
         archived = _archive_entries(source, key, entries, enrollment, check_compose)
+        checks.stage = "approval"
         before, after = sha256(current).hexdigest(), sha256(archived_compose).hexdigest()
         counts = dict.fromkeys(roots, 0)
         for name, entry in entries.items():
@@ -539,12 +581,15 @@ def _restore(command, options):
                 or _inspect_stopped_storage(project) != storage
                 or _inventory(roots, resuming=pending is not None) != entries):
             raise SetupError(_CHANGED)
+        checks.stage = "progress"
         try:
             if pending is None:
                 pending = journal.start_journal(fd, receipt)
+            checks.stage = "applying"
             with pending.progress(fd) as progress:
                 _restore_files(source, key, archived_compose, roots, entries, archived, progress, pending.active)
             _check_roots(paths, roots)
+            checks.stage = "completion"
             restored = _inventory(roots)
             if (restored.keys() != entries.keys() or any(
                 entry.layout_identity != entries[name].layout_identity or entry.digest != archived[name]
@@ -569,8 +614,9 @@ def run_restore(command, options):
         required.add("--approve")
     if options.keys() != required:
         raise SetupError("Check the required restore options with --help.")
+    checks = RestoreChecks()
     try:
-        _restore(command, options)
-    except (OSError, ValueError, KeyError, TypeError, RecursionError):
-        raise SetupError(_DISK) from None
+        _restore(command, options, checks)
+    except (SetupError, OSError, ValueError, KeyError, TypeError, RecursionError) as error:
+        raise checks.failure(error) from None
     return 0

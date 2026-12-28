@@ -302,6 +302,10 @@ Compose configuration last. It streams decrypted contents without saving
 a plaintext tar. The archive and original durable data must each fit
 within 4 GiB. Allow space in `/tmp` for a private copy of the ciphertext.
 
+If a restore check fails, the error includes a `stage` and a short
+`reason`. Share only these codes when asking for help. Keep the setup
+output and any paths private.
+
 The command requires matching volume paths, types, owners and modes.
 The installation key and local enrollment configuration must be unchanged.
 Use the [manual recovery guide below](#recover-a-stopped-installation) for missing
