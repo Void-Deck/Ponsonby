@@ -2,6 +2,8 @@
 
 //! The configured account ceiling and private draft enrollment history.
 
+mod destination;
+
 use std::{
     fs::{self, DirBuilder, File},
     io::ErrorKind,
@@ -19,7 +21,6 @@ use crate::{
 };
 
 const DIRECTORY: &str = "account-outboxes";
-const RECORD: &str = "folder.json";
 const POLICY: &str = "account-mail-policy.json";
 
 impl Settings<'_> {
@@ -48,19 +49,7 @@ impl Settings<'_> {
         // The sealed account record is the commit point. Staged folders left
         // behind by an interrupted approval confer no rights or exclusions.
         for name in expected {
-            if !super::valid_enrollment(name) {
-                return None;
-            }
-            let storage = PrivateDirectory::open(&history.path.join(name), self.uid).ok()?;
-            let saved = storage.read_bounded(RECORD, 4096).ok()??;
-            let folder: AccountFolder = serde_json::from_slice(&saved).ok()?;
-            if history
-                .enrollment(&folder, self.connection_id)?
-                .enrollment_id
-                != *name
-            {
-                return None;
-            }
+            let folder = history.load_destination(self.uid, self.connection_id, name)?;
             exclusions.exclude_account_folder(&folder);
         }
         history.storage.verify().ok()?;
@@ -74,9 +63,9 @@ impl Settings<'_> {
     ) -> Option<Enrollment> {
         let history = self.account_history(mailbox, false)??;
         let enrollment = history.enrollment(&choice.folder, self.connection_id)?;
-        let storage = PrivateDirectory::open(&enrollment.directory, self.uid).ok()?;
-        let record = storage.read_bounded(RECORD, 4096).ok()??;
-        (record == serde_json::to_vec(&choice.folder).ok()?).then_some(enrollment)
+        let folder =
+            history.load_destination(self.uid, self.connection_id, &enrollment.enrollment_id)?;
+        (folder == choice.folder).then_some(enrollment)
     }
 
     pub(crate) fn prepare_account_enrollment(
@@ -86,7 +75,6 @@ impl Settings<'_> {
     ) -> Option<String> {
         let history = self.account_history(mailbox, true)??;
         let enrollment = history.enrollment(&choice.folder, self.connection_id)?;
-        let record = serde_json::to_vec(&choice.folder).ok()?;
         let exists = history.storage.exists(&enrollment.enrollment_id).ok()?;
         if !exists {
             let existing = fs::read_dir(&history.path)
@@ -106,7 +94,7 @@ impl Settings<'_> {
                 return None;
             }
             let storage = PrivateDirectory::open(&staged.directory, self.uid).ok()?;
-            storage.initialize_slot(RECORD, &record).ok()?;
+            history.initialize_destination(&storage, &enrollment.enrollment_id, &choice.folder)?;
             Ledger::initialize(self.uid, &staged).ok()?;
             storage.verify().ok()?;
             history.storage.verify().ok()?;
@@ -114,8 +102,9 @@ impl Settings<'_> {
             File::open(&history.path).ok()?.sync_all().ok()?;
             File::open(parent).ok()?.sync_all().ok()?;
         }
-        let storage = PrivateDirectory::open(&enrollment.directory, self.uid).ok()?;
-        if storage.read_bounded(RECORD, 4096).ok()?? != record {
+        if history.load_destination(self.uid, self.connection_id, &enrollment.enrollment_id)?
+            != choice.folder
+        {
             return None;
         }
         Ledger::open(self.uid, &enrollment).ok()?;

@@ -28,7 +28,7 @@ You will need access to register a sign-in client in Mailcow.
 
 ## Download a release over SSH
 
-Find `v0.2.0` in [GitHub Releases](https://github.com/Void-Deck/Ponsonby/releases).
+Find `v0.2.1` in [GitHub Releases](https://github.com/Void-Deck/Ponsonby/releases).
 Wait until **Assets** lists both `ponsonby-setup` and `SHA256SUMS`. The
 installer uses the verified Docker image for that release. You do not need
 a GitHub login or Go. Releases through `v0.1.0-rc.3` have no installer.
@@ -38,7 +38,7 @@ change `VERSION` to its exact tag first. The commands download both files
 into a private directory and verify the checksum. Stop if any command fails.
 
 ```sh
-VERSION='v0.2.0'
+VERSION='v0.2.1'
 URL="https://github.com/Void-Deck/Ponsonby/releases/download/$VERSION"
 mkdir -m 700 ponsonby-download &&
   cd ponsonby-download &&
@@ -172,12 +172,35 @@ service health, storage, the anonymous MCP challenge and both discovery
 documents. This does not sign in to Mailcow or verify delivery to an assistant.
 If the tool catalog changed, [reconnect each mailbox and check its alerts](../deploy/notifications.md#after-an-upgrade-adds-tools).
 
+### Keep access to existing drafts
+
+Version 0.2.1 encrypts the saved draft destination for each account.
+The first time Ponsonby verifies an existing destination, it converts
+that record in place. Open a saved draft to exercise the upgrade for
+that mailbox. This keeps the draft reference, version and permissions.
+An unused destination can stay in the old format until the next check.
+
+Keep your stopped backup. A 0.2.0 reader cannot use a converted record.
+Before rolling back, isolate the services and recover the matching
+destination records from that backup. Keep the original draft ledgers
+in place. Stop if you cannot match the records to the ledgers, or if
+the recorded choices have changed since the backup.
+
+This protection applies to account history. Operator configuration can
+still name the allowed folders. Earlier backups and files left by a
+previous interrupted setup can contain older records. Keep the volumes
+and backups private.
+
 ### Recover a stopped installation
 
 Keep the previous image and verified backup together. The backup contains
-private keys and mailbox access. Protect it like the server. To check the
-stored files, run the following inside the backup directory. Both files must
-match the complete checksum list written by setup.
+private keys and mailbox access. Treat the entire backup directory as
+sensitive. The checksums detect damage. They do not encrypt the files.
+Restrict access to the backup and use encrypted storage for any copies.
+Keep the means to decrypt those copies separately.
+
+To check the stored files, run the following inside the backup directory.
+Both files must match the complete checksum list written by setup.
 
 ```sh
 actual="$(sha256sum compose.yaml state.tar)" &&
