@@ -73,16 +73,23 @@ class Publication:
     """One invocation. A write stays unverified until all readbacks succeed."""
 
     def __init__(self):
-        self.started_write = False
+        self.write_pending = False
         self.launching = False
+        self.stopping = False
         self.cancel_signal = None
         self.begin("preflight", "inputs")
 
     def cancel(self, signum, frame):
-        # Defer cancellation during Popen until the child has a cleanup owner.
+        # Keep the first failure in charge of terminating and reaping the child.
+        if self.cancel_signal or self.stopping:
+            return
         self.cancel_signal = signum
         if not self.launching:
-            self.observation = f" signal={signum}"
+            self.check_cancelled()
+
+    def check_cancelled(self):
+        if self.cancel_signal:
+            self.observation = f" signal={self.cancel_signal}"
             self.fail("cancelled")
 
     def begin(self, phase, operation, asset=None):
@@ -91,8 +98,17 @@ class Publication:
             self.step += f" asset={asset}"
         self.observation = ""
 
+    def verified(self):
+        self.write_pending = False
+
+    def summary(self, message, digest):
+        self.begin("summary", "report")
+        # Flush once here so a closed summary pipe fails inside the publisher.
+        data = f"{message}\n{digest}\n".encode("ascii")
+        self.check(os.write(sys.stdout.fileno(), data) == len(data), "local-io")
+
     def fail(self, cause):
-        outcome = " outcome=unresolved" if self.started_write else ""
+        outcome = " outcome=unresolved" if self.write_pending else ""
         raise SystemExit(f"Publication failed {self.step}{self.observation} cause={cause}{outcome}")
 
     def check(self, condition, cause="invalid-response"):
@@ -111,6 +127,7 @@ class Publication:
             )
         except OSError as error:
             self.launching = False
+            self.check_cancelled()
             self.observation = " launch=failed"
             if isinstance(error, FileNotFoundError):
                 self.fail("not-found")
@@ -118,15 +135,16 @@ class Publication:
                 self.fail("permission-denied")
             self.fail("unknown")
         if phase == "write":
-            self.started_write = True
+            self.write_pending = True
         try:
             with child:
                 try:
+                    # Popen now has a cleanup owner, even if cancelled during launch.
                     self.launching = False
-                    if self.cancel_signal:
-                        self.cancel(self.cancel_signal, None)
+                    self.check_cancelled()
                     stdout, stderr = capture(child, data, limit, timeout)
                 except BaseException:
+                    self.stopping = True
                     # A helper can keep pipes open after its parent exits.
                     with suppress(ProcessLookupError):
                         os.killpg(child.pid, signal.SIGKILL)

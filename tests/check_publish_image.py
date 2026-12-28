@@ -35,6 +35,34 @@ HOSTILE_STDERR = (
     TOKEN.encode() + b"\x1b[31m\x00\n::error::/fictional/private/registry-auth.json\n"
 )
 
+AUTH_CLEANUP_FAILURE_LAUNCHER = r"""
+import os
+from pathlib import Path
+import runpy
+import sys
+import tempfile
+from unittest.mock import patch
+
+trace = Path(os.environ["PUBLISHER_TEST_TRACE"])
+auth_path_record = trace.with_name("registry-authfile")
+real_cleanup = tempfile.TemporaryDirectory.cleanup
+
+
+def cleanup(directory):
+    real_cleanup(directory)
+    if auth_path_record.is_file():
+        authfile = Path(auth_path_record.read_text(encoding="utf-8"))
+        if Path(directory.name).resolve() == authfile.parent.resolve():
+            with trace.open("a", encoding="utf-8") as operations:
+                print("auth-directory-cleanup-failed", file=operations)
+            raise OSError("fixture-private-cleanup /fictional/private/registry-auth.json\n::error::untrusted-cleanup")
+
+
+sys.argv = sys.argv[1:]
+with patch.object(tempfile.TemporaryDirectory, "cleanup", cleanup):
+    runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
 MANIFEST = (
     json.dumps(
         {
@@ -161,6 +189,15 @@ def missing_manifest_log(reference):
     return f'time="2026-10-12T04:00:00Z" level=fatal msg={json.dumps(message)}'
 
 
+def registry_authfile(args):
+    for index, arg in enumerate(args):
+        if arg == "--authfile" and index + 1 < len(args):
+            return args[index + 1]
+        if arg.startswith("--authfile="):
+            return arg.removeprefix("--authfile=")
+    return ""
+
+
 def skopeo_double(args, scenario, target):
     command = args[0] if args else ""
     auth_flag = "--dest-authfile" if command == "copy" else "--authfile"
@@ -183,6 +220,13 @@ def skopeo_double(args, scenario, target):
         if sys.stdin.buffer.read() not in {TOKEN.encode(), (TOKEN + "\n").encode()}:
             record("unexpected")
             return tool_failure("Registry login stdin did not contain the fixture token")
+        if os.environ.get("PUBLISHER_TEST_FAIL_AUTH_CLEANUP") == "1":
+            authfile = registry_authfile(args)
+            if not authfile:
+                record("unexpected")
+                return tool_failure("Missing authfile path for cleanup fixture")
+            trace = Path(os.environ["PUBLISHER_TEST_TRACE"])
+            trace.with_name("registry-authfile").write_text(authfile, encoding="utf-8")
         if scenario == "login-denied":
             return tool_failure("unauthorized: authentication required")
         if scenario == "login-error-containing-credential":
@@ -285,6 +329,8 @@ class PublishImageContract(unittest.TestCase):
         run_overrides=None,
         reconcile=False,
         timeout=15,
+        close_stdout=False,
+        fail_auth_cleanup=False,
         **overrides,
     ):
         with tempfile.TemporaryDirectory(prefix="ponsonby-publish-test-") as temporary:
@@ -349,10 +395,26 @@ class PublishImageContract(unittest.TestCase):
                 "PUBLISHER_TEST_STAGE": str(stage),
                 "PUBLISHER_TEST_TARGET": DEVELOPMENT_REF if development else TAG,
                 "PUBLISHER_TEST_TRACE": str(trace),
+                "PUBLISHER_TEST_FAIL_AUTH_CLEANUP": "1" if fail_auth_cleanup else "0",
                 **overrides,
             }
-            command = [sys.executable, "-I", "-B", "Scripts/publish-image", str(stage)]
-            result = subprocess.run(command, env=env, capture_output=True, check=False, timeout=timeout)
+            command = [sys.executable, "-I", "-B"]
+            if close_stdout:
+                command.append("-u")
+            if fail_auth_cleanup:
+                command.extend(("-c", AUTH_CLEANUP_FAILURE_LAUNCHER))
+            command.extend(("Scripts/publish-image", str(stage)))
+            if close_stdout:
+                read_fd, write_fd = os.pipe()
+                os.close(read_fd)
+                try:
+                    result = subprocess.run(
+                        command, env=env, stdout=write_fd, stderr=subprocess.PIPE, check=False, timeout=timeout
+                    )
+                finally:
+                    os.close(write_fd)
+            else:
+                result = subprocess.run(command, env=env, capture_output=True, check=False, timeout=timeout)
             operations = trace.read_text(encoding="utf-8").splitlines()
             if reconcile:
                 trace.write_text("", encoding="utf-8")
@@ -372,7 +434,7 @@ class PublishImageContract(unittest.TestCase):
                 self.assertIn("inspect-tag", followup_operations)
                 self.assertNotIn("unexpected", followup_operations)
                 self.assertNotIn("credential-exposure", followup_operations)
-        self.assertNotIn(TOKEN.encode(), result.stdout + result.stderr, "Credential in publisher output")
+        self.assertNotIn(TOKEN.encode(), (result.stdout or b"") + result.stderr, "Credential in publisher output")
         self.assertNotIn("credential-exposure", operations)
         self.assertNotIn("unexpected", operations)
         return result, operations
@@ -390,7 +452,9 @@ class PublishImageContract(unittest.TestCase):
             TOKEN.encode(), b"fixture-private-stdout", b"::notice::", b"::error::",
             b"/fictional/private/", temporary_root, b"Traceback", b"manifest unknown",
         ):
-            self.assertTrue(marker not in result.stderr + result.stdout, "Unsafe bytes escaped into publisher output")
+            self.assertTrue(
+                marker not in result.stderr + (result.stdout or b""), "Unsafe bytes escaped into publisher output"
+            )
         fields = diagnostic.decode("ascii").split()
         self.assertIn(f"phase={phase}", fields)
         self.assertIn(f"operation={operation}", fields)
@@ -631,6 +695,30 @@ class PublishImageContract(unittest.TestCase):
                 self.assert_operation_failure(result, "verification", operation, status=status, unresolved=True)
                 self.assertEqual(operations.count("copy"), 1)
                 self.assertIn(readback, operations[operations.index("copy") + 1 :])
+
+    def test_report_failure_after_verified_upload_does_not_mark_delivery_unresolved(self):
+        result, operations = self.run_publisher("new", close_stdout=True)
+        self.assert_operation_failure(result, "summary", "report", cause="local-io")
+        self.assertNotIn(b"outcome=unresolved", result.stderr)
+        self.assertEqual(operations.count("copy"), 1)
+        readback_operations = operations[operations.index("copy") + 1 :]
+        self.assertIn("inspect-tag", readback_operations)
+        self.assertIn("inspect-digest", readback_operations)
+
+    def test_cleanup_failure_after_verified_upload_does_not_mark_delivery_unresolved(self):
+        result, operations = self.run_publisher("new", fail_auth_cleanup=True)
+        self.assert_operation_failure(result, "cleanup", "private-directory", cause="local-io")
+        self.assertNotIn(b"outcome=unresolved", result.stderr)
+        self.assertEqual(operations.count("copy"), 1)
+        readback_operations = operations[operations.index("copy") + 1 : operations.index("auth-directory-cleanup-failed")]
+        self.assertIn("inspect-tag", readback_operations)
+        self.assertIn("inspect-digest", readback_operations)
+
+    def test_auth_cleanup_failure_keeps_the_primary_unresolved_upload_error(self):
+        result, operations = self.run_publisher("partial-copy", fail_auth_cleanup=True)
+        self.assert_operation_failure(result, "write", "image-upload", status="exit=75", unresolved=True)
+        self.assertEqual(operations.count("copy"), 1)
+        self.assertLess(operations.index("copy"), operations.index("auth-directory-cleanup-failed"))
 
     def assert_development_image_output(self, result):
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -68,8 +68,8 @@ def publish(stage, report):
         remote = report.run("verification", "digest-readback", [*inspect, by_digest],
                             timeout=600, limit=MANIFEST_LIMIT)
         report.check(remote == raw, "content-mismatch")
-    print(f"Verified {PACKAGE}:{tag_name} at {source}")
-    print(f"{PACKAGE}@{digest}")
+        report.verified()
+    report.summary(f"Verified {PACKAGE}:{tag_name} at {source}", f"{PACKAGE}@{digest}")
 
 
 if __name__ == "__main__":

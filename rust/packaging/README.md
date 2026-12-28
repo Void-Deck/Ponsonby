@@ -271,6 +271,8 @@ If you see `outcome=unresolved`, an upload started and delivery remains
 unverified. Inspect the exact tag and digest or both installer assets before
 considering another run. A failed command may already have stored the bytes.
 The scripts never repeat the write automatically. Stop on a mismatch.
+After the required readbacks succeed, a local cleanup or summary failure
+still stops the job. It does not mark the verified write as unresolved.
 
 Exercise the publication and recovery paths offline with
 `python3 -I -B tests/check_publish_image.py` and

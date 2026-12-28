@@ -123,8 +123,9 @@ def publish(directory, report):
         download(tag, name, data, report, "verification")
 
     check_targets("verification")
-    print(f"Verified both public installer downloads for {tag} at {source}")
-    print(files[CHECKSUMS].decode("ascii").strip())
+    report.verified()
+    report.summary(f"Verified both public installer downloads for {tag} at {source}",
+                   files[CHECKSUMS].decode("ascii").strip())
 
 
 if __name__ == "__main__":

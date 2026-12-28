@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import signal
 import subprocess
 import sys
@@ -281,6 +282,26 @@ def provider_double(tool, args):
     return curl_double(args, version, scenario, stored)
 
 
+def publish_with_repeated_cancellation():
+    root = Path(os.environ["SETUP_TEST_ROOT"])
+    repeated_signal = root / "repeated-signal"
+    terminate_group = os.killpg
+
+    def interrupt_group_termination(group, signum):
+        upload_pid = int((root / "upload-pid").read_text(encoding="ascii"))
+        if group != upload_pid or group != os.getpgid(upload_pid):
+            raise ProcessLookupError("Fixture upload process group unavailable")
+        try:
+            if not repeated_signal.exists():
+                repeated_signal.touch()
+                signal.raise_signal(signal.SIGINT)
+        finally:
+            terminate_group(group, signum)
+
+    os.killpg = interrupt_group_termination
+    runpy.run_path(sys.argv[0], run_name="__main__")
+
+
 class PublicationFixture:
     def __init__(self, root):
         self.root = root
@@ -510,10 +531,26 @@ class PublishSetupContract(unittest.TestCase):
                     self.assertEqual((fixture.stored / name).read_bytes(), content)
 
     def test_cancel_running_upload_without_a_second_write_or_snapshot_leak(self):
+        self.assert_cancelled_upload()
+
+    def test_repeated_cancellation_preserves_the_original_upload_signal(self):
+        self.assert_cancelled_upload(repeat_during_cleanup=True)
+
+    def assert_cancelled_upload(self, *, repeat_during_cleanup=False):
         fixture = self.fixture()
         command, env = fixture.command("cancel-after-upload", "v1.2.3", None, "completed", {})
         original_paths = set(fixture.root.iterdir())
         marker = fixture.root / "upload-pid"
+        repeated_signal = fixture.root / "repeated-signal"
+        if repeat_during_cleanup:
+            launcher = (
+                "import runpy\n"
+                "import sys\n"
+                f"fixture = runpy.run_path({str(Path(__file__).resolve())!r})\n"
+                "sys.argv.pop(0)\n"
+                "fixture['publish_with_repeated_cancellation']()\n"
+            )
+            command[3:3] = ["-c", launcher]
         with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as publisher:
             try:
                 deadline = time.monotonic() + 10
@@ -523,14 +560,22 @@ class PublishSetupContract(unittest.TestCase):
                 upload_pid = int(marker.read_text(encoding="ascii"))
                 publisher.send_signal(signal.SIGTERM)
                 stdout, stderr = publisher.communicate(timeout=5)
-                self.assertNotEqual(publisher.returncode, 0)
                 self.assert_safe_output(stdout, stderr)
+                self.assertEqual(publisher.returncode, -signal.SIGTERM, stderr)
+                self.assert_diagnostic(
+                    subprocess.CompletedProcess(command, publisher.returncode, stdout, stderr),
+                    "write", "asset-upload", asset=INSTALLER, signal=int(signal.SIGTERM),
+                    cause="cancelled", unresolved=True,
+                )
                 with self.assertRaises(ProcessLookupError):
                     os.kill(upload_pid, 0)
             finally:
                 if publisher.poll() is None:
                     publisher.kill()
         marker.unlink()
+        if repeat_during_cleanup:
+            self.assertTrue(repeated_signal.is_file(), "Second signal did not reach upload group cleanup")
+            repeated_signal.unlink()
         self.assertEqual(set(fixture.root.iterdir()), original_paths)
         trace = fixture.trace.read_text(encoding="utf-8").splitlines()
         self.assertEqual([step for step in trace if step.startswith("upload:")], [f"upload:{INSTALLER}"])
