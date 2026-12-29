@@ -492,6 +492,64 @@ class UpgradeBackupCLI(unittest.TestCase):
                 self.assertTrue(self.identity.read_bytes() == identity, "Refusal modified the recovery identity")
 
 
+class WizardRestoreLayout(unittest.TestCase):
+    def test_existing_wizard_override_refuses_plan_and_apply_before_host_access(self):
+        restore, stack = bundle_modules("restore", "first_install.stack")
+        host = fixture.SetupCLI()
+        self.addCleanup(host.doCleanups)
+        host.setUp()
+        directory = host.installation
+        directory.mkdir(mode=0o700)
+
+        with tarfile.open(fileobj=io.BytesIO(archive_bytes())) as archive:
+            with archive.extractfile("compose.yaml") as member:
+                compose = member.read()
+
+        backup = host.private / "wizard-backup.age"
+        identity = host.private / "offline-recovery-identity"
+        files = {
+            directory / "compose.yaml": compose,
+            directory / "compose.override.yaml": b"services: {}\n",
+            backup: BACKUP_BYTES,
+            identity: b"fixture identity bytes\n",
+        }
+        for path, content in files.items():
+            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+                stream.write(content)
+
+        def file_identities():
+            metadata = {path: path.stat() for path in files}
+            return {
+                path: (status.st_ino, status.st_mode, status.st_mtime_ns)
+                for path, status in metadata.items()
+            }
+
+        before = file_identities()
+        paths_before = set(host.root.rglob("*"))
+        options = {
+            "--directory": str(directory),
+            "--backup-file": str(backup),
+            "--recovery-identity": str(identity),
+        }
+        previous_approval = "d" * 64
+        for command, approval in (("restore-plan", {}), ("restore-apply", {"--approve": previous_approval})):
+            with self.subTest(command=command), ExitStack() as cleanup:
+                for kind in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+                    cleanup.callback(signal.signal, kind, signal.getsignal(kind))
+                cleanup.enter_context(patch.dict(os.environ, host.env, clear=True))
+                cleanup.enter_context(patch.object(restore, "_operator", return_value=os.geteuid()))
+
+                with self.assertRaises(stack.SetupError) as refusal:
+                    restore.run_restore(command, options | approval)
+
+                self.assertEqual(refusal.exception.outcome["stage"], "installation")
+                self.assertEqual(refusal.exception.outcome["reason"], "layout")
+                self.assertFalse((host.root / "docker.calls").exists(), "Refusal touched Docker")
+                self.assertEqual(set(host.root.rglob("*")), paths_before)
+                self.assertEqual(file_identities(), before)
+                self.assertEqual({path: path.read_bytes() for path in files}, files)
+
+
 class RecoverCLI(unittest.TestCase):
     def test_recovery_admits_only_compatible_wizard_images(self):
         archive, stack = bundle_modules("replacement_archive", "first_install.stack")

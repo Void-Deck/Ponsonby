@@ -20,7 +20,9 @@ from encrypted_backup import _BACKUP_OPTIONS, _absolute_file, _decrypt, _read_id
 from first_install.handoff import report_status
 from first_install.stack import SetupError, _DIRECTORY_FLAGS, _STATE, _docker, _json_object, _trusted_parent
 from direct import DirectProject, installed_project
-from direct_files import BASE, PREVIOUS, check_exchange, exchange_project, file_digest, read_project
+from direct_files import (
+    BASE, PREVIOUS, UnexpectedProjectFiles, check_exchange, exchange_project, file_digest, read_project,
+)
 from plan import unique_settings
 import restore_journal as journal
 
@@ -505,9 +507,15 @@ def _restore(command, options, checks):
         if pending is not None and (plan_only or options["--approve"] != pending.receipt["approval"]):
             raise SetupError(journal.RECOVERY)
         preparation = None if plan_only or pending else journal.preparation_name(options["--approve"])
-        current, compose_identity = _read_compose(directory, fd, owner, preparation)
-        checks.stage = "settings"
-        project = installed_project(directory, current)
+        try:
+            current, compose_identity = _read_compose(directory, fd, owner, preparation)
+            checks.stage = "settings"
+            project = installed_project(directory, current)
+        except UnexpectedProjectFiles:
+            # Some overlays are valid only for direct projects. Classifying
+            # the base later must not change the wizard's restore receipt.
+            checks.stage = "installation"
+            raise SetupError(_LAYOUT) from None
         checks.stage = "tools"
         tools = _recovery_program("age"), _recovery_program("age-keygen")
         checks.stage = "identity"

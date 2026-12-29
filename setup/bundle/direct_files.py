@@ -26,6 +26,10 @@ _CHANGED = "The direct project changed. Check the stopped project and its backup
 _SWITCH = "The project needs a writable local directory with Linux atomic directory exchange support."
 
 
+class UnexpectedProjectFiles(SetupError):
+    """The active files do not belong to this installation layout."""
+
+
 def read_file(fd, name, owner):
     source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     with os.fdopen(source, "rb") as stream:
@@ -47,9 +51,9 @@ def read_project(directory, fd, *, owner=None, ignored=()):
     if not os.path.samestat(os.fstat(fd), directory.lstat()) or BASE not in names:
         raise SetupError(_FILES)
     if names - LIMITS.keys():
-        raise SetupError("Unexpected files or unfinished upgrade in the project. Check overrides and recovery files.")
+        raise UnexpectedProjectFiles("Unexpected files or unfinished upgrade in the project. Check overrides and recovery files.")
     if (ENV in names) != (EVENTS in names):
-        raise SetupError("Keep the original event delivery file and its .env settings together.")
+        raise UnexpectedProjectFiles("Keep the original event delivery file and its .env settings together.")
     files = {}
     for name in LIMITS:
         if name in names:

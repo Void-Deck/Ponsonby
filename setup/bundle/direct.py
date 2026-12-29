@@ -11,7 +11,9 @@ from pathlib import Path
 import re
 import runpy
 
-from direct_files import BASE, ENV, EVENTS, OVERRIDE, PREVIOUS, compose_model, file_digest, read_project
+from direct_files import (
+    BASE, ENV, EVENTS, OVERRIDE, PREVIOUS, UnexpectedProjectFiles, compose_model, file_digest, read_project,
+)
 from first_install.stack import (
     Host, SetupError, _DIRECTORY_FLAGS, _DOCKER_NAME, _EVENT_RECIPE, _EVENT_SERVICE, _IMAGE_ID,
     _MAILBOX_ONLY_DIGEST, _PROJECT_LABEL, _PUBLIC_PACKAGE, _RECIPE, _RUN_LABEL, _VOLUME_LABEL,
@@ -139,7 +141,7 @@ def installed_project(directory, files):
     model = compose_model(files[BASE])
     if not isinstance(model.get("networks"), dict) or "mcp-clients" not in model["networks"]:
         if files.keys() != {BASE}:
-            raise SetupError("Keep only compose.yaml for wizard upgrades. Review extra files before continuing.")
+            raise UnexpectedProjectFiles("Keep only compose.yaml for wizard upgrades. Review extra files before continuing.")
         return wizard_project(directory, files[BASE])
     try:
         return _direct_project(directory, files, model)
