@@ -660,12 +660,16 @@ the saved files and two fictional draft ledger identities. It also tries
 a damaged archive, a stale approval and a volume with writes blocked.
 The project must stay offline throughout the restore.
 
-With `--recover-after-host-loss`, the SSH rehearsal then removes the
-original fixture. It starts a second Docker daemon with a different ID,
-empty storage and an isolated network on the same disposable runner.
-The test checks the archive digest and separate identity, occupied targets,
-unproven draft files, the entire recovered volume inventory and the
-original Compose file. It checks that recovery started no services.
+With `--recover-after-host-loss`, the SSH rehearsal removes the original
+fixture. It starts two fresh Docker engines in turn on the disposable
+runner, each with its own ID, empty storage and an isolated network.
+On the first engine it interrupts recovery after Docker creates the first
+volume. It checks that the marker and the volume stay intact, Compose
+is absent and both recovery commands refuse to use the partial installation.
+
+On the second engine it checks the archive digest and separate identity,
+occupied targets, unproven draft files, the entire recovered volume inventory
+and the original Compose file. It checks that recovery started no services.
 Only then does the test start a separate network-isolated reader.
 It renews the two fictional clients established before backup. Each
 can reopen its own message and must be denied the other's reference.

@@ -137,6 +137,13 @@ def recovery_failure(record):
     return f"{safe_stage}/{safe_reason}"
 
 
+def recovery_receipt(stdout):
+    try:
+        return json.loads(stdout)
+    except (UnicodeError, ValueError, RecursionError):
+        return None
+
+
 def recovery_command(operator, saved, target, operation, stage, *, status, digest=None, identity=None, approval=None,
                      backup=None):
     argv, expected, identity = recovery_arguments(operator, saved, target, operation, digest=digest, identity=identity,
@@ -147,10 +154,7 @@ def recovery_command(operator, saved, target, operation, stage, *, status, diges
     except (OSError, subprocess.TimeoutExpired) as error:
         raise RehearsalError(f"{stage} ({type(error).__name__})") from None
     require_private_output(saved, identity, result.stdout + result.stderr)
-    try:
-        record = json.loads(result.stdout)
-    except (UnicodeError, ValueError):
-        raise RehearsalError(f"{stage} (exit {result.returncode}, invalid recovery machine receipt)") from None
+    record = recovery_receipt(result.stdout)
     outcome = f"{stage} (exit {result.returncode}, {recovery_failure(record)})"
     if status == "error":
         require(result.returncode > 0 and isinstance(record, dict) and record.get("status") == "error", outcome)
@@ -311,6 +315,7 @@ def verify_recovery(root, engine, operator):
     approval = plan.get("approval")
     require(isinstance(approval, str) and SHA256.fullmatch(approval), "bind recovery to a reviewable approval")
     require_empty_target(target)
+    print("Reviewed recovery from the intact backup on the second fresh engine.", flush=True)
     wrong_approval = ("0" if approval[0] != "0" else "1") + approval[1:]
     recovery_command(operator, saved, target, "apply", "refuse to apply with an unrelated approval",
                      status="error", approval=wrong_approval)
@@ -405,6 +410,19 @@ def interrupted_installation(target, engine, volume):
     return entries, marker_identity, inspected, locations, volume_contents
 
 
+def wait_for_owned_volume(process, gate, saved, identity):
+    deadline = monotonic() + 60
+    while process.poll() is None:
+        remaining = deadline - monotonic()
+        require(remaining > 0, "hold the recovery process after the daemon committed its first owned volume (deadline)")
+        if gate.reached.wait(timeout=min(0.1, remaining)) and process.poll() is None:
+            return
+    stdout, stderr = process.communicate(timeout=5)
+    require_private_output(saved, identity, stdout + stderr)
+    outcome = recovery_failure(recovery_receipt(stdout))
+    raise RehearsalError(f"interrupted apply exited before the volume gate (exit {process.returncode}, {outcome})")
+
+
 def verify_interruption(root, engine, operator, gate):
     saved, target, _, _, volumes = prepare_case(root, "clean", destination="installation-interrupted")
     docker(["image", "load", "--input", root / "images.tar"], "preload the matching trusted image", timeout=150)
@@ -416,12 +434,14 @@ def verify_interruption(root, engine, operator, gate):
     inputs = (identity, saved / "backup.age", saved / "expected.json", saved / "ponsonby-setup")
     input_identities = [file_identity(path) for path in inputs]
     gate.names = frozenset(volumes.values())
-    command = ["/usr/bin/unshare", "--pid", "--fork", "--kill-child=SIGKILL", "--mount-proc", *argv]
+    print("Reviewed the interruption plan. Applying with the same mount namespace.", flush=True)
+    # A new /proc mount would also clone the mount namespace and invalidate the reviewed mount identity.
+    command = ["/usr/bin/unshare", "--pid", "--fork", "--kill-child=SIGKILL", *argv]
     with running(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
         try:
-            require(gate.reached.wait(timeout=60) and process.poll() is None,
-                    "hold the recovery process after the daemon committed its first owned volume")
+            wait_for_owned_volume(process, gate, saved, identity)
             before = interrupted_installation(target, engine, gate.name)
+            print("Observed the committed recovery volume and matching private marker. Interrupting apply.", flush=True)
             process.kill()
             stdout, stderr = process.communicate(timeout=20)
             require(process.returncode < 0, "interrupt the isolated recovery process with a signal")
@@ -532,20 +552,32 @@ def run_replacement_case(root, case):
         "--kill-child=SIGKILL", "--mount-proc", "/usr/bin/env", "-i", "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
         "/usr/bin/python3", "-I", "-B", str(Path(__file__).resolve()), str(root), str(engine), case,
     ]
+    passed = False
     try:
         with running(command, stdin=subprocess.DEVNULL, start_new_session=True) as process:
-            require(process.wait(timeout=420) == 0, f"complete the separate replacement-host {case} case")
+            try:
+                passed = process.wait(timeout=420) == 0
+            except subprocess.TimeoutExpired:
+                print(f"Replacement-host {case} case exceeded its deadline.", file=sys.stderr, flush=True)
     finally:
         run(["/usr/bin/sudo", "-n", "/usr/bin/rm", "--recursive", "--force", "--one-file-system", "--", engine],
             "remove only the assigned disposable Docker data root", timeout=60)
         require(not engine.exists(), "confirm cleanup of the isolated Docker engine files")
+    return passed
 
 
 def replacement_host(root):
-    run_replacement_case(root, "interruption")
-    print("Interrupted recovery retained quarantine and refused both follow-up commands.", flush=True)
-    run_replacement_case(root, "success")
-    print("Recovered both fictional mailboxes on a fresh Docker engine and left services stopped.", flush=True)
+    cases = (
+        ("interruption", "Interrupted recovery retained quarantine and refused both follow-up commands."),
+        ("success", "Recovered both fictional mailboxes on a fresh Docker engine and left services stopped."),
+    )
+    failures = []
+    for case, completed in cases:
+        if run_replacement_case(root, case):
+            print(completed, flush=True)
+        else:
+            failures.append(case)
+    require(not failures, f"complete both replacement-host cases ({', '.join(failures)} failed)")
 
 
 def interrupted(_signal, _frame):
