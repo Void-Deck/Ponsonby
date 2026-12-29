@@ -31,12 +31,17 @@ class BuildChecks(Publication):
         environment = os.environ.copy()
         for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
             environment.pop(name, None)
+        if command[0] == "go":
+            environment.update(GOWORK="off", CGO_ENABLED="0")
         result = self.run("preflight", operation, command, timeout=timeout, limit=65536, env=environment)
         self.check(result.strip(), "empty-response")
         return result.strip()
 
     def tool(self, name):
         return self.probe(name, [name, "--version"], f"Install a working {name} executable on PATH.")
+
+    def certificate_fixtures(self):
+        self.probe("openssl", ["openssl", "version"], "Install the OpenSSL command for the TLS fixtures.")
 
     def image(self, mode):
         platform = self.probe(
@@ -57,6 +62,7 @@ class BuildChecks(Publication):
         self.check(b"GNU coreutils" in self.tool("timeout"), "need-gnu-coreutils")
         if mode != "image":
             self.tool("skopeo")
+            self.certificate_fixtures()
         if mode in {"publish", "release-image"}:
             self.tool("sha256sum")
             self.tool("cmp")
@@ -64,8 +70,13 @@ class BuildChecks(Publication):
             self.tool("gh")
 
     def setup(self, mode):
-        go = self.probe("go", ["go", "version"], "Install the Linux AMD64 Go toolchain from setup/go.mod.")
+        go = self.probe("go", ["go", "-C", "setup", "version"],
+                        "Install the Linux AMD64 Go toolchain from setup/go.mod.")
         self.check(go.endswith(b" linux/amd64"), "unexpected-go-platform")
+        target = self.probe("go-target", ["go", "-C", "setup", "env", "GOOS", "GOARCH"],
+                            "Set GOOS=linux and GOARCH=amd64 for the installer build.")
+        self.check(target == b"linux\namd64", "unexpected-go-target")
+        self.certificate_fixtures()
         self.tool("sha256sum")
         if mode == "release-setup":
             self.tool("gh")

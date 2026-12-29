@@ -22,9 +22,11 @@ bash Scripts/build-image
 
 The script checks the Docker server and selected Buildx builder before
 building. Both must support Linux AMD64. The image checks use jq even for
-a local build. Staging an image also requires Skopeo. The installer jobs
-check Go and the checksum tool before packaging. The release job also
-checks the GitHub CLI, Skopeo and curl before building the installer.
+a local build. The staged image jobs require Skopeo for export and OpenSSL
+for their test certificates. The installer jobs check the Go toolchain in
+`setup/`, its Linux AMD64 target, OpenSSL and the checksum tool before
+packaging. The versioned installer job also checks the GitHub CLI, Skopeo
+and HTTPS support in curl. Each job checks Python before first use.
 
 The [build script](../../Scripts/build-image) sends the required files from
 the current Git commit to Docker. Uncommitted changes are excluded. The build

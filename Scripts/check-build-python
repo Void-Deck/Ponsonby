@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# Check the interpreter before starting either the offline suite or the packager.
+set -euo pipefail
+command -v timeout >/dev/null || { echo 'Python startup check requires GNU timeout on PATH.' >&2; exit 1; }
+command -v python3 >/dev/null || { echo 'Missing python3 for startup check. Install Python 3.11 or newer on PATH.' >&2; exit 1; }
+if timeout --kill-after=1s 5s python3 -I -B -c 'import sys; sys.exit(sys.version_info < (3, 11))' \
+    </dev/null >/dev/null 2>&1; then
+    exit 0
+else
+    status=$?
+    echo "Python startup check failed (exit $status). Check Python 3.11+ and GNU timeout on PATH." >&2
+    exit "$status"
+fi

@@ -19,7 +19,8 @@ HOST = ("uname", "-sm")
 SERVER = ("docker", "version", "--format", "{{.Server.Os}}/{{.Server.Arch}}")
 BUILDX_VERSION = ("docker", "buildx", "version")
 BUILDX_INSPECT = ("docker", "buildx", "inspect")
-GO = ("go", "version")
+GO_VERSION = ("go", "-C", "setup", "version")
+GO_TARGET = ("go", "-C", "setup", "env", "GOOS", "GOARCH")
 TIMEOUT = ("timeout", "--version")
 CURL = ("curl", "--version")
 CURL_WITHOUT_CONFIG = ("curl", "--disable", "--version")
@@ -37,7 +38,9 @@ PROBE_OUTPUT = {
         "Status:    running\n"
         "Platforms: linux/amd64, linux/amd64/v2, linux/arm64\n"
     ),
-    GO: "go version go1.27.5 linux/amd64\n",
+    GO_VERSION: "go version go1.27.5 linux/amd64\n",
+    GO_TARGET: "linux\namd64\n",
+    ("openssl", "version"): "OpenSSL 3.0.13 30 Jan 2024 (Library: OpenSSL 3.0.13 30 Jan 2024)\n",
     TIMEOUT: "timeout (GNU coreutils) 9.4\n",
     ("git", "--version"): "git version 2.43.0\n",
     ("jq", "--version"): "jq-1.7\n",
@@ -49,11 +52,12 @@ PROBE_OUTPUT = {
     CURL_WITHOUT_CONFIG: CURL_VERSION + "Protocols: http https\n",
 }
 IMAGE_TOOLS = {"uname", "git", "docker", "jq", "timeout"}
-PUBLISH_IMAGE_TOOLS = IMAGE_TOOLS | {"skopeo", "cmp", "sha256sum"}
-SETUP_TOOLS = {"uname", "git", "go", "sha256sum"}
+STAGE_TOOLS = IMAGE_TOOLS | {"openssl", "skopeo"}
+PUBLISH_IMAGE_TOOLS = STAGE_TOOLS | {"cmp", "sha256sum"}
+SETUP_TOOLS = {"uname", "git", "go", "openssl", "sha256sum"}
 TOOLS_BY_MODE = {
     "image": IMAGE_TOOLS,
-    "stage": IMAGE_TOOLS | {"skopeo"},
+    "stage": STAGE_TOOLS,
     "publish": PUBLISH_IMAGE_TOOLS,
     "release-image": PUBLISH_IMAGE_TOOLS | {"gh"},
     "setup": SETUP_TOOLS,
@@ -79,6 +83,8 @@ responses = json.loads((directory / "responses.json").read_text(encoding="utf-8"
 response = next((value for args, value in responses if args == command), None)
 if response is None:
     sys.exit(93)
+if command[0] == "go" and (os.environ.get("GOWORK"), os.environ.get("CGO_ENABLED")) != ("off", "0"):
+    sys.exit(94)
 if response.get("wait"):
     time.sleep(30)
 if response.get("signal"):
@@ -99,6 +105,24 @@ if response.get("hold"):
     time.sleep(30)
     os.close(keepalive)
 sys.exit(response.get("exit", 0))
+"""
+
+
+PYTHON_TIMEOUT_DOUBLE = r"""
+from pathlib import Path
+import subprocess
+import sys
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("timeout (GNU coreutils) 9.4")
+    sys.exit(0)
+if len(args) != 7 or args[:2] != ["--kill-after=1s", "5s"]:
+    sys.exit(93)
+if Path(args[2]).name != "python3" or args[3:6] != ["-I", "-B", "-c"]:
+    sys.exit(93)
+Path(__file__).with_name("timed-python").touch()
+sys.exit(subprocess.run(args[2:], timeout=5, check=False).returncode)
 """
 
 
@@ -132,8 +156,20 @@ class BuildToolChecks(unittest.TestCase):
                 if path:
                     (self.commands / tool).symlink_to(path)
 
+    def configure_python_startup(self):
+        self.configure({"timeout"}, shell=True)
+        (self.commands / "python3").unlink()
+        timeout = self.commands / "timeout"
+        timeout.write_text(f"#!{sys.executable}\n{PYTHON_TIMEOUT_DOUBLE}", encoding="utf-8")
+
     def start(self, *arguments):
-        environment = {"PATH": str(self.commands), "HOME": str(self.directory), "LC_ALL": "C"}
+        environment = {
+            "PATH": str(self.commands),
+            "HOME": str(self.directory),
+            "LC_ALL": "C",
+            "GOWORK": str(self.directory / "unrelated.go.work"),
+            "CGO_ENABLED": "1",
+        }
         return subprocess.Popen(
             arguments, cwd=REPOSITORY, env=environment, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, start_new_session=True,
@@ -184,6 +220,8 @@ class BuildToolChecks(unittest.TestCase):
                 self.assertEqual({args[0] for args in calls}, tools)
                 if "docker" in tools:
                     self.assertTrue({SERVER, BUILDX_VERSION, BUILDX_INSPECT}.issubset(calls))
+                if "go" in tools:
+                    self.assertTrue({GO_VERSION, GO_TARGET}.issubset(calls))
 
     def test_missing_required_tools_fail_in_each_mode(self):
         for mode, tools in TOOLS_BY_MODE.items():
@@ -207,9 +245,26 @@ class BuildToolChecks(unittest.TestCase):
         calls = self.assert_failure(self.check("image"), "buildx", r"amd64|architecture|platform")
         self.assertIn(BUILDX_INSPECT, calls)
 
-    def test_go_must_target_linux_amd64(self):
-        self.configure(SETUP_TOOLS, overrides={GO: {"stdout": "go version go1.27.5 linux/arm64\n"}})
-        self.assert_failure(self.check("setup"), r"\bgo\b", r"amd64|architecture|platform")
+    def test_go_toolchain_must_be_native_linux_amd64(self):
+        for mode in ("setup", "release-setup"):
+            with self.subTest(mode=mode):
+                self.configure(TOOLS_BY_MODE[mode], overrides={
+                    GO_VERSION: {"stdout": "go version go1.27.5 linux/arm64\n"},
+                })
+                calls = self.assert_failure(
+                    self.check(mode), r"\bgo\b", r"amd64|architecture|platform",
+                )
+                self.assertIn(GO_VERSION, calls)
+
+    def test_go_effective_target_must_be_linux_amd64(self):
+        for mode in ("setup", "release-setup"):
+            for target in ("linux\narm64\n", f"linux\namd64\n{UNTRUSTED_OUTPUT}"):
+                with self.subTest(mode=mode, target=target):
+                    self.configure(TOOLS_BY_MODE[mode], overrides={GO_TARGET: {"stdout": target}})
+                    calls = self.assert_failure(
+                        self.check(mode), r"\bgo\b", r"target|amd64|architecture|platform|invalid",
+                    )
+                    self.assertIn(GO_TARGET, calls)
 
     def test_timeout_must_be_gnu(self):
         self.configure(IMAGE_TOOLS, overrides={TIMEOUT: {"stdout": "timeout (BusyBox) 1.36.1\n"}})
@@ -297,10 +352,10 @@ class BuildToolChecks(unittest.TestCase):
         self.assertFalse(stage_directory.exists())
 
     def test_setup_entry_stops_before_packaging(self):
-        self.configure(SETUP_TOOLS, overrides={GO: {"exit": 17}}, shell=True)
+        self.configure(SETUP_TOOLS, overrides={GO_VERSION: {"exit": 17}}, shell=True)
         result = self.invoke("/bin/bash", "Scripts/package-setup")
         calls = self.assert_failure(result, r"\bgo\b", r"(exit|status|code)[^\n]*\b17\b")
-        self.assertIn(GO, calls)
+        self.assertIn(GO_VERSION, calls)
 
     def test_release_setup_entry_refuses_missing_gh_without_blocking_local_setup(self):
         self.configure(TOOLS_BY_MODE["release-setup"] - {"gh"}, shell=True)
@@ -309,6 +364,25 @@ class BuildToolChecks(unittest.TestCase):
         local = self.check("setup")
         self.assertEqual((local.returncode, local.stdout, local.stderr), (0, b"", b""))
         self.assert_probe_calls()
+
+    def test_python_startup_reports_missing_interpreter(self):
+        self.configure_python_startup()
+        result = self.invoke("/bin/bash", "Scripts/check-build-python")
+        self.assert_failure(result, "python3?", r"missing|not found|unavailable|required")
+        self.assertFalse((self.commands / "timed-python").exists())
+
+    def test_python_startup_reports_exit_without_raw_output(self):
+        self.configure_python_startup()
+        interpreter = self.commands / "python3"
+        interpreter.write_text(
+            f"#!/bin/sh\nprintf '%s\\n' '::error::{PRIVATE_MARKER}'\n"
+            f"printf '%s\\n' '::error::{PRIVATE_MARKER}' >&2\nexit 17\n",
+            encoding="utf-8",
+        )
+        interpreter.chmod(0o700)
+        result = self.invoke("/bin/bash", "Scripts/check-build-python")
+        self.assertTrue((self.commands / "timed-python").exists(), "Python ran without the startup deadline")
+        self.assert_failure(result, "python3?", r"(exit|status|code)[^\n]*\b17\b")
 
 
 if __name__ == "__main__":
