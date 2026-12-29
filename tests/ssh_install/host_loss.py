@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Rehearse offline recovery after losing the original Docker engine and directory."""
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+from select import select
 import shutil
 import signal
 import socket
@@ -23,7 +24,9 @@ from ssh_session import OUTPUT_LIMIT, RehearsalError, require, run, running
 DOCKER = ["docker", "--host", "unix:///var/run/docker.sock"]
 SHA256 = re.compile(r"[a-f0-9]{64}")
 ATTEMPT = re.compile(r"[a-f0-9]{32}")
+ENGINE_ID = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}")
 VOLUME_OWNER_LABEL = "io.void-deck.ponsonby.replacement"
+NAMESPACE_EXIT_TIMEOUT = 5
 RECOVERY_STAGES = frozenset({
     "installation", "settings", "tools", "identity", "prerequisites", "images", "storage", "volumes",
     "inventory", "enrollment", "ciphertext", "archive", "archivedSettings", "archivedImage", "members",
@@ -82,14 +85,20 @@ def capture_backup(root, case, recovery, binary, image, directory, project):
     }))
 
 
-def daemon_id():
-    return run([*DOCKER, "info", "--format", "{{.ID}}"], "identify the selected Docker engine").strip()
+def daemon_identity(stage, *, timeout=30):
+    info = recovery_receipt(docker(["info", "--format", "json"], stage, timeout=timeout))
+    # A successful formatted CLI exit can contain only client data or a suppressed server error.
+    require(isinstance(info, dict) and not info.get("ServerErrors"), f"{stage} (no successful Docker server reply)")
+    identity, data_root = info.get("ID"), info.get("DockerRootDir")
+    require(isinstance(identity, str) and ENGINE_ID.fullmatch(identity) and identity != "00000000-0000-0000-0000-000000000000"
+            and isinstance(data_root, str) and Path(data_root).is_absolute(),
+            f"{stage} (missing complete Docker engine identity)")
+    return identity, data_root
 
 
 def save_matching_images(root, *images):
-    identity = daemon_id()
-    require(identity, "record the original Docker engine identity")
-    (root / "source-engine").write_bytes(identity)
+    identity, _ = daemon_identity("record the original Docker engine identity")
+    (root / "source-engine").write_text(identity, encoding="ascii")
     archive = root / "images.tar"
     with archive.open("xb") as output:
         os.fchmod(output.fileno(), 0o600)
@@ -417,10 +426,61 @@ def wait_for_owned_volume(process, gate, saved, identity):
         require(remaining > 0, "hold the recovery process after the daemon committed its first owned volume (deadline)")
         if gate.reached.wait(timeout=min(0.1, remaining)) and process.poll() is None:
             return
+    report_early_apply_exit(process, saved, identity)
+
+
+def report_early_apply_exit(process, saved, identity):
     stdout, stderr = process.communicate(timeout=5)
     require_private_output(saved, identity, stdout + stderr)
     outcome = recovery_failure(recovery_receipt(stdout))
     raise RehearsalError(f"interrupted apply exited before the volume gate (exit {process.returncode}, {outcome})")
+
+
+@contextmanager
+def interruption_process(argv, saved, identity):
+    # Keeping /proc mounted by this namespace preserves the reviewed mount identity and our view of the child PID.
+    command = ["/usr/bin/unshare", "--pid", "--fork", *argv]
+    with running(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+        wrapper = Path("/proc") / str(process.pid)
+        children = wrapper / "task" / str(process.pid) / "children"
+        deadline = monotonic() + NAMESPACE_EXIT_TIMEOUT
+        while process.poll() is None:
+            try:
+                reported = children.read_text().split()
+            except FileNotFoundError:
+                if process.poll() is not None:
+                    report_early_apply_exit(process, saved, identity)
+                raise RehearsalError("read the interruption supervisor's children from procfs") from None
+            if reported:
+                break
+            require(monotonic() < deadline, "find the interruption supervisor's child")
+            sleep(0.01)
+        else:
+            report_early_apply_exit(process, saved, identity)
+        require(len(reported) == 1 and re.fullmatch(r"[1-9][0-9]{0,9}", reported[0]),
+                "identify the interruption supervisor's sole child")
+        init_pid = int(reported[0])
+        init = os.pidfd_open(init_pid)
+        try:
+            proc = Path("/proc") / str(init_pid)
+            status = dict(line.split(":", 1) for line in (proc / "status").read_text().splitlines() if ":" in line)
+            require(status["PPid"].strip() == str(process.pid) and status["NSpid"].split() == [str(init_pid), "1"],
+                    "bind the exit descriptor to the supervisor's exact namespace init")
+            require(os.readlink(proc / "ns/pid") == os.readlink(wrapper / "ns/pid_for_children"),
+                    "use the exact PID namespace created by the interruption supervisor")
+            require(os.readlink(proc / "ns/mnt") == os.readlink("/proc/self/ns/mnt"),
+                    "retain the reviewed mount namespace in the interruption process")
+            try:
+                yield process, init
+            finally:
+                if not select([init], [], [], 0)[0]:
+                    try:
+                        signal.pidfd_send_signal(init, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    require(select([init], [], [], NAMESPACE_EXIT_TIMEOUT)[0], "stop the recovery namespace before cleanup")
+        finally:
+            os.close(init)
 
 
 def verify_interruption(root, engine, operator, gate):
@@ -435,19 +495,22 @@ def verify_interruption(root, engine, operator, gate):
     input_identities = [file_identity(path) for path in inputs]
     gate.names = frozenset(volumes.values())
     print("Reviewed the interruption plan. Applying with the same mount namespace.", flush=True)
-    # A new /proc mount would also clone the mount namespace and invalidate the reviewed mount identity.
-    command = ["/usr/bin/unshare", "--pid", "--fork", "--kill-child=SIGKILL", *argv]
-    with running(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
-        try:
-            wait_for_owned_volume(process, gate, saved, identity)
-            before = interrupted_installation(target, engine, gate.name)
-            print("Observed the committed recovery volume and matching private marker. Interrupting apply.", flush=True)
-            process.kill()
-            stdout, stderr = process.communicate(timeout=20)
-            require(process.returncode < 0, "interrupt the isolated recovery process with a signal")
-            require_private_output(saved, identity, stdout + stderr)
-        finally:
-            gate.release.set()
+    with interruption_process(argv, saved, identity) as (process, init):
+        wait_for_owned_volume(process, gate, saved, identity)
+        deadline = monotonic() + NAMESPACE_EXIT_TIMEOUT
+        before = interrupted_installation(target, engine, gate.name)
+        require(process.poll() is None and not select([init], [], [], 0)[0] and monotonic() < deadline,
+                "interrupt a live recovery while the committed volume response is held")
+        print("Observed the committed recovery volume and matching private marker. Interrupting apply.", flush=True)
+        signal.pidfd_send_signal(init, signal.SIGKILL)
+        remaining = deadline - monotonic()
+        require(remaining > 0 and select([init], [], [], remaining)[0],
+                "confirm kernel termination of the recovery namespace before releasing Docker")
+        stdout, stderr = process.communicate(timeout=max(0, deadline - monotonic()))
+        require_private_output(saved, identity, stdout + stderr)
+        require(process.returncode != 0 and not stdout.strip(),
+                "observe a forced interruption without a completed recovery receipt")
+    gate.release.set()
     require(interrupted_installation(target, engine, gate.name) == before,
             "retain the exact volume identity, data and marker after the interruption")
     for operation in ("plan", "apply"):
@@ -479,6 +542,25 @@ def engine_startup_failure(log, status):
         if marker in tail:
             return RehearsalError(f"start the replacement Docker daemon ({status}, {issue})")
     return RehearsalError(f"start the replacement Docker daemon ({status})")
+
+
+def wait_for_replacement_engine(daemon, log, engine, source_identity):
+    deadline = monotonic() + 45
+    waiting = "no Docker server reply"
+    while (remaining := deadline - monotonic()) > 0:
+        status = daemon.poll()
+        if status is not None:
+            raise engine_startup_failure(log, f"exit {status}")
+        try:
+            identity, data_root = daemon_identity("query the replacement engine", timeout=min(3, remaining))
+        except RehearsalError as error:
+            waiting = str(error)
+            sleep(0.25)
+            continue
+        require(identity != source_identity, "refuse the original Docker engine identity on the replacement socket")
+        require(data_root == str(engine), "refuse a Docker data root other than the assigned fresh directory")
+        return
+    raise engine_startup_failure(log, f"deadline, {waiting}")
 
 
 def run_replacement_daemon(root, engine, case):
@@ -514,24 +596,8 @@ def run_replacement_daemon(root, engine, case):
     with plugin as gate, Path("/run/ponsonby-engine.log").open("x+b") as log:
         os.fchmod(log.fileno(), 0o600)
         with running(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log) as daemon:
-            deadline = monotonic() + 45
-            while monotonic() < deadline:
-                status = daemon.poll()
-                if status is not None:
-                    raise engine_startup_failure(log, f"exit {status}")
-                try:
-                    identity = run([*DOCKER, "info", "--format", "{{.ID}}"], "query the replacement engine", timeout=3).strip()
-                except RehearsalError:
-                    sleep(0.25)
-                    continue
-                break
-            else:
-                raise engine_startup_failure(log, "deadline")
-            require(identity and identity != (root / "source-engine").read_bytes(),
-                    "use a genuinely different Docker engine")
-            docker_root = docker(["info", "--format", "{{.DockerRootDir}}"], "read back the replacement Docker data root")
-            require(docker_root.strip() == os.fsencode(engine) and not objects("image")
-                    and not objects("volume") and not objects("container"),
+            wait_for_replacement_engine(daemon, log, engine, (root / "source-engine").read_text(encoding="ascii"))
+            require(not objects("image") and not objects("volume") and not objects("container"),
                     "start with an empty independent Docker data root")
             docker(["compose", "version"], "resolve the system Compose plugin inside the replacement host")
             elevated = run([*operator, "sudo", "-n", "/usr/bin/id", "-u"],
