@@ -38,29 +38,35 @@ def read_file(fd, name, owner):
                 or stat.S_IMODE(info.st_mode) != 0o600 or not 0 < info.st_size <= LIMITS[name]):
             raise SetupError(f"Check {name}. Use a regular file owned by the installation account with mode 0600.")
         raw = stream.read(LIMITS[name] + 1)
-        if (len(raw) != info.st_size or not os.path.samestat(
-                info, os.stat(name, dir_fd=fd, follow_symlinks=False))):
+        current = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if (len(raw) != info.st_size or not os.path.samestat(info, current)
+                or info.st_size != current.st_size or info.st_mtime_ns != current.st_mtime_ns
+                or info.st_ctime_ns != current.st_ctime_ns):
             raise SetupError(_CHANGED)
         return raw
+
+
+def project_file_names(directory, fd, ignored):
+    names = set(os.listdir(fd)) - set(ignored)
+    if not os.path.samestat(os.fstat(fd), directory.lstat()) or BASE not in names:
+        raise UnexpectedProjectFiles(_FILES)
+    if names - LIMITS.keys():
+        raise UnexpectedProjectFiles(
+            "Unexpected files or unfinished upgrade in the project. Check overrides and recovery files.")
+    if (ENV in names) != (EVENTS in names):
+        raise UnexpectedProjectFiles("Keep the original event delivery file and its .env settings together.")
+    return tuple(name for name in LIMITS if name in names)
 
 
 def read_project(directory, fd, *, owner=None, ignored=()):
     if owner is None:
         owner = os.geteuid()
-    names = set(os.listdir(fd)) - set(ignored)
-    if not os.path.samestat(os.fstat(fd), directory.lstat()) or BASE not in names:
-        raise SetupError(_FILES)
-    if names - LIMITS.keys():
-        raise UnexpectedProjectFiles("Unexpected files or unfinished upgrade in the project. Check overrides and recovery files.")
-    if (ENV in names) != (EVENTS in names):
-        raise UnexpectedProjectFiles("Keep the original event delivery file and its .env settings together.")
     files = {}
-    for name in LIMITS:
-        if name in names:
-            try:
-                files[name] = read_file(fd, name, owner)
-            except OSError:
-                raise SetupError(f"Check {name}. Use a private regular file owned by the installation account.") from None
+    for name in project_file_names(directory, fd, ignored):
+        try:
+            files[name] = read_file(fd, name, owner)
+        except OSError:
+            raise SetupError(f"Check {name}. Use a private regular file owned by the installation account.") from None
     return files
 
 

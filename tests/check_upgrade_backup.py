@@ -493,61 +493,89 @@ class UpgradeBackupCLI(unittest.TestCase):
 
 
 class WizardRestoreLayout(unittest.TestCase):
-    def test_existing_wizard_override_refuses_plan_and_apply_before_host_access(self):
-        restore, stack = bundle_modules("restore", "first_install.stack")
-        host = fixture.SetupCLI()
-        self.addCleanup(host.doCleanups)
-        host.setUp()
-        directory = host.installation
-        directory.mkdir(mode=0o700)
+    def setUp(self):
+        self.host = fixture.SetupCLI()
+        self.addCleanup(self.host.doCleanups)
+        self.host.setUp()
+        self.directory = self.host.installation
+        self.directory.mkdir(mode=0o700)
+        self.compose = self.directory / "compose.yaml"
 
         with tarfile.open(fileobj=io.BytesIO(archive_bytes())) as archive:
             with archive.extractfile("compose.yaml") as member:
-                compose = member.read()
+                self.compose_bytes = member.read()
 
-        backup = host.private / "wizard-backup.age"
-        identity = host.private / "offline-recovery-identity"
-        files = {
-            directory / "compose.yaml": compose,
-            directory / "compose.override.yaml": b"services: {}\n",
-            backup: BACKUP_BYTES,
-            identity: b"fixture identity bytes\n",
-        }
-        for path, content in files.items():
-            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
-                stream.write(content)
+        self.backup = self.host.private / "wizard-backup.age"
+        self.identity = self.host.private / "offline-recovery-identity"
+        self.write_file(self.backup, BACKUP_BYTES)
+        self.write_file(self.identity, b"fixture identity bytes\n")
 
-        def file_identities():
+    def write_file(self, path, contents, *, mode=0o600):
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+            stream.write(contents)
+        path.chmod(mode)
+
+    def assert_layout_refusal(self, reason, *, extra_files=()):
+        restore, stack = bundle_modules("restore", "first_install.stack")
+        files = (self.backup, self.identity, *self.directory.iterdir(), *extra_files)
+
+        def file_snapshot():
             metadata = {path: path.stat() for path in files}
             return {
-                path: (status.st_ino, status.st_mode, status.st_mtime_ns)
+                path: (status.st_ino, status.st_mode, status.st_mtime_ns, status.st_nlink, path.read_bytes())
                 for path, status in metadata.items()
             }
 
-        before = file_identities()
-        paths_before = set(host.root.rglob("*"))
+        before = file_snapshot()
+        paths_before = set(self.host.root.rglob("*"))
         options = {
-            "--directory": str(directory),
-            "--backup-file": str(backup),
-            "--recovery-identity": str(identity),
+            "--directory": str(self.directory),
+            "--backup-file": str(self.backup),
+            "--recovery-identity": str(self.identity),
         }
         previous_approval = "d" * 64
         for command, approval in (("restore-plan", {}), ("restore-apply", {"--approve": previous_approval})):
             with self.subTest(command=command), ExitStack() as cleanup:
                 for kind in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
                     cleanup.callback(signal.signal, kind, signal.getsignal(kind))
-                cleanup.enter_context(patch.dict(os.environ, host.env, clear=True))
+                cleanup.enter_context(patch.dict(os.environ, self.host.env, clear=True))
                 cleanup.enter_context(patch.object(restore, "_operator", return_value=os.geteuid()))
 
                 with self.assertRaises(stack.SetupError) as refusal:
                     restore.run_restore(command, options | approval)
 
                 self.assertEqual(refusal.exception.outcome["stage"], "installation")
-                self.assertEqual(refusal.exception.outcome["reason"], "layout")
-                self.assertFalse((host.root / "docker.calls").exists(), "Refusal touched Docker")
-                self.assertEqual(set(host.root.rglob("*")), paths_before)
-                self.assertEqual(file_identities(), before)
-                self.assertEqual({path: path.read_bytes() for path in files}, files)
+                self.assertEqual(refusal.exception.outcome["reason"], reason)
+                self.assertFalse((self.host.root / "docker.calls").exists(), "Refusal touched Docker")
+                self.assertEqual(set(self.host.root.rglob("*")), paths_before)
+                for path, after in file_snapshot().items():
+                    self.assertTrue(after == before[path], f"Restore refusal changed {path.name}")
+
+    def test_existing_wizard_override_refuses_plan_and_apply_before_host_access(self):
+        self.write_file(self.compose, self.compose_bytes)
+        self.write_file(self.directory / "compose.override.yaml", b"services: {}\n")
+        self.assert_layout_refusal("layout")
+
+    def test_missing_compose_refuses_plan_and_apply(self):
+        self.assert_layout_refusal("layout")
+
+    def test_compose_readable_by_other_users_refuses_plan_and_apply(self):
+        self.write_file(self.compose, self.compose_bytes, mode=0o644)
+        self.assert_layout_refusal("private")
+
+    def test_hardlinked_compose_refuses_plan_and_apply(self):
+        self.write_file(self.compose, self.compose_bytes)
+        alias = self.host.private / "compose-alias.yaml"
+        os.link(self.compose, alias)
+        self.assert_layout_refusal("private", extra_files=(alias,))
+
+    def test_empty_compose_refuses_plan_and_apply(self):
+        self.write_file(self.compose, b"")
+        self.assert_layout_refusal("changed")
+
+    def test_compose_over_one_mib_refuses_plan_and_apply(self):
+        self.write_file(self.compose, self.compose_bytes.ljust((1 << 20) + 1, b" "))
+        self.assert_layout_refusal("changed")
 
 
 class RecoverCLI(unittest.TestCase):

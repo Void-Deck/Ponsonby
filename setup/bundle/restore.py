@@ -21,7 +21,7 @@ from first_install.handoff import report_status
 from first_install.stack import SetupError, _DIRECTORY_FLAGS, _STATE, _docker, _json_object, _trusted_parent
 from direct import DirectProject, installed_project
 from direct_files import (
-    BASE, PREVIOUS, UnexpectedProjectFiles, check_exchange, exchange_project, file_digest, read_project,
+    BASE, LIMITS, PREVIOUS, UnexpectedProjectFiles, check_exchange, exchange_project, file_digest, project_file_names,
 )
 from plan import unique_settings
 import restore_journal as journal
@@ -102,9 +102,18 @@ def _read_compose(directory, fd, owner, preparation=None):
         ignored = [journal.MARKER, _COMPOSE_STAGE]
     elif preparation:
         ignored = [preparation]
-    files = read_project(directory, fd, owner=owner, ignored=ignored)
-    info = os.stat(BASE, dir_fd=fd, follow_symlinks=False)
-    return files, (_identity(info), info.st_gid)
+    files = {}
+    identities = {}
+    for name in project_file_names(directory, fd, ignored):
+        with _private_file(fd, name, owner=owner) as source:
+            info = os.fstat(source.fileno())
+            content = source.read(LIMITS[name] + 1)
+            if (not 0 < len(content) <= LIMITS[name]
+                    or not _same_file(info, os.stat(name, dir_fd=fd, follow_symlinks=False))):
+                raise SetupError(_CHANGED)
+            files[name] = content
+            identities[name] = (_identity(info), info.st_gid)
+    return files, identities[BASE]
 
 
 @contextmanager
@@ -473,6 +482,12 @@ class RestoreChecks:
     stage: str = "installation"
 
     def failure(self, error):
+        if isinstance(error, UnexpectedProjectFiles):
+            # The base determines whether an overlay is allowed. Preserve
+            # the original layout diagnosis even when this is learned later.
+            if self.stage == "settings":
+                self.stage = "installation"
+            error = SetupError(_LAYOUT)
         if isinstance(error, SetupError):
             failure = error
             reason = {
@@ -507,15 +522,9 @@ def _restore(command, options, checks):
         if pending is not None and (plan_only or options["--approve"] != pending.receipt["approval"]):
             raise SetupError(journal.RECOVERY)
         preparation = None if plan_only or pending else journal.preparation_name(options["--approve"])
-        try:
-            current, compose_identity = _read_compose(directory, fd, owner, preparation)
-            checks.stage = "settings"
-            project = installed_project(directory, current)
-        except UnexpectedProjectFiles:
-            # Some overlays are valid only for direct projects. Classifying
-            # the base later must not change the wizard's restore receipt.
-            checks.stage = "installation"
-            raise SetupError(_LAYOUT) from None
+        current, compose_identity = _read_compose(directory, fd, owner, preparation)
+        checks.stage = "settings"
+        project = installed_project(directory, current)
         checks.stage = "tools"
         tools = _recovery_program("age"), _recovery_program("age-keygen")
         checks.stage = "identity"

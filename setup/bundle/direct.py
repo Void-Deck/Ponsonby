@@ -141,7 +141,8 @@ def installed_project(directory, files):
     model = compose_model(files[BASE])
     if not isinstance(model.get("networks"), dict) or "mcp-clients" not in model["networks"]:
         if files.keys() != {BASE}:
-            raise UnexpectedProjectFiles("Keep only compose.yaml for wizard upgrades. Review extra files before continuing.")
+            raise UnexpectedProjectFiles(
+                "Keep only compose.yaml for wizard upgrades. Review extra files before continuing.")
         return wizard_project(directory, files[BASE])
     try:
         return _direct_project(directory, files, model)
