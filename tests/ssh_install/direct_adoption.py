@@ -3,11 +3,9 @@
 
 from copy import deepcopy
 from hashlib import file_digest, sha256
-from http.client import HTTPSConnection
 import json
 import os
 from pathlib import Path
-import ssl
 import stat
 import subprocess
 import sys
@@ -16,7 +14,10 @@ from time import monotonic, sleep, time_ns
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from enrollment import registration
 from fixtures import DIRECT_MCP_ADDRESS
-from restore import require_no_service_start
+from public_probe import (
+    ProbeFailure, https_connection, json_body, probe_context, probe_worker, response_body, run_https_probe,
+)
+from restore import classified_restore_error, require_no_service_start
 from ssh_session import OUTPUT_LIMIT, RehearsalError, require, run, terminal
 from upgrade import (
     APPROVAL, BACKUP_CHOICE, check_encrypted_backup, durable_roles, enrollment_hashes, new_encrypted_recovery,
@@ -32,6 +33,7 @@ PREVIOUS = "compose.previous.yaml"
 ACTIVE_FILES = (COMPOSE, OVERRIDE, EVENTS, ENV)
 MCP_HOST = "mcp.example.org"
 SIGN_IN_HOST = "login.example.org"
+MAILBOX_TOOLS = ["get_message", "list_messages"]
 DATA = "/var/lib/ponsonby"
 SERVICES = {"ponsonby", "mail-link", "mcp", "sign-in", "event-delivery"}
 DURABLE = {"config", "key", "reader", "grants", "anchor", "sessions", "task-state", "task-anchor"}
@@ -223,56 +225,59 @@ def add_fixture_route(path):
 
 def public_mailbox_tools():
     require(os.environ.get("SSH_CONNECTION"), "read direct grants through the fixture SSH connection")
-    context = ssl.create_default_context(cafile=os.environ["SSL_CERT_FILE"])
+    context = probe_context()
     payload = sys.stdin.buffer.read(OUTPUT_LIMIT + 1)
     require(len(payload) <= OUTPUT_LIMIT, "read only bounded private mailbox proofs")
-    tokens = json.loads(payload)
+    try:
+        tokens = json.loads(payload)
+    except (ValueError, RecursionError):
+        raise ProbeFailure("setup", "invalid-json") from None
     require(isinstance(tokens, list) and len(tokens) == 2
             and all(isinstance(token, str) and token.isascii() for token in tokens)
             and len(set(tokens)) == 2, "check two distinct original mailbox clients")
-    expected_grant = ["get_message", "list_messages"]
-    for token in tokens:
-        connection = HTTPSConnection(MCP_HOST, 443, context=context, timeout=7)
-        try:
+    for number, token in enumerate(tokens, start=1):
+        check = f"mailbox-{number}-tools"
+        with https_connection(check, MCP_HOST, context) as connection:
             connection.request("POST", "/mcp", body=json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}),
                                headers={"Accept": "application/json, text/event-stream",
                                         "Content-Type": "application/json", "MCP-Protocol-Version": "2025-11-25",
                                         "Authorization": "Bearer " + token})
             response = connection.getresponse()
-            body = response.read(OUTPUT_LIMIT + 1)
-            require(response.status == 200 and len(body) <= OUTPUT_LIMIT,
-                    "authorize each original connection on the fixed-address HTTPS route")
-            envelope = json.loads(body)
-            require(envelope.get("id") == 7 and envelope.get("jsonrpc") == "2.0" and "error" not in envelope,
-                    "return the original client's tool list over HTTPS")
-            names = sorted(tool["name"] for tool in envelope["result"]["tools"])
-            require(names == expected_grant, "list only the original mailbox listing and body permissions")
-        finally:
-            connection.close()
-    print(json.dumps([expected_grant, expected_grant]))
+            envelope = json_body(response_body(response, check, 200), check, 200)
+            result = envelope.get("result")
+            tools = result.get("tools") if isinstance(result, dict) else None
+            if (envelope.get("id") != 7 or envelope.get("jsonrpc") != "2.0" or "error" in envelope
+                    or not isinstance(tools, list)
+                    or not all(isinstance(tool, dict) and isinstance(tool.get("name"), str) for tool in tools)
+                    or sorted(tool["name"] for tool in tools) != MAILBOX_TOOLS):
+                raise ProbeFailure(check, "invalid-grant", 200)
+    print(json.dumps([MAILBOX_TOOLS, MAILBOX_TOOLS]))
 
 
-def check_direct_runtime(login, directory, project, image, expected, volume_metadata, verify_public, clients):
+def check_direct_runtime(login, directory, project, image, expected, volume_metadata, verify_public, clients, phase):
     actual = effective_direct(login, directory, project)
-    require(actual == expected, "preserve installed direct settings apart from the reviewed image pins")
+    require(actual == expected, f"{phase}: preserve direct settings apart from the reviewed image pins")
     current = project_snapshot(login, directory, project)
     require({row.service for row in current.containers.values()} == SERVICES
             and len(current.containers) == len(SERVICES)
             and all((row.image, row.state, row.health) == (image, "running", "healthy")
                     for row in current.containers.values()),
-            "run exactly the original direct services, including healthy event delivery, on the selected image")
+            f"{phase}: run the original direct services, including healthy event delivery, on the selected image")
     mcp = next(identity for identity, row in current.containers.items() if row.service == "mcp")
     networks = json.loads(run(login.command("docker", "inspect", "--format", "{{json .NetworkSettings.Networks}}", mcp),
                               "read the direct MCP container's actual network address"))
     network = expected["networks"]["mcp-clients"]["name"]
     require(set(networks) == {network} and networks[network]["IPAddress"] == DIRECT_MCP_ADDRESS,
-            "keep the actual MCP container on its original bridge and fixed address")
+            f"{phase}: keep the actual MCP container on its original bridge and fixed address")
     require(read_volumes(login, project, expected) == volume_metadata,
-            "keep the original Docker volumes and durable root identities")
-    verify_public()
-    return json.loads(run(login.command(sys.executable, "-I", "-B", Path(__file__)),
-                          "check both original grants through the external HTTPS proxy",
-                          data=json.dumps([client.session.access for client in clients]).encode(), timeout=20))
+            f"{phase}: keep the original Docker volumes and durable root identities")
+    verify_public(phase)
+    checked = run_https_probe(login.command(sys.executable, "-I", "-B", Path(__file__)),
+                              f"{phase}: check both original grants through the external HTTPS proxy",
+                              data=json.dumps([client.session.access for client in clients]).encode(), timeout=20)
+    expected_receipt = (json.dumps([MAILBOX_TOOLS, MAILBOX_TOOLS]) + "\n").encode("ascii")
+    require(checked == expected_receipt, f"{phase}: read the expected two-grant HTTPS probe receipt")
+    return checked
 
 
 def read_volumes(login, project, recipe):
@@ -342,10 +347,19 @@ def restore_command(login, binary, directory, recovery, operation, private_value
         raise RehearsalError("complete the offline direct restore command") from None
     output = result.stdout + result.stderr
     require(len(output) <= OUTPUT_LIMIT and os.fsencode(recovery.identity) not in output
-            and b"AGE-SECRET-KEY-" not in output and all(value not in output for value in private_values)
-            and result.returncode == 0,
-            f"complete the direct restore {operation} without private output (exit {result.returncode})")
-    return json.loads(result.stdout)
+            and b"AGE-SECRET-KEY-" not in output and all(value not in output for value in private_values),
+            f"keep the direct restore {operation} output bounded and private")
+    if result.returncode != 0:
+        stage, reason = classified_restore_error(result.stdout) or ("unknown", "unknown")
+        raise RehearsalError(
+            f"complete direct restore {operation} (exit {result.returncode}, stage={stage}, reason={reason})"
+        )
+    try:
+        receipt = json.loads(result.stdout)
+    except (ValueError, RecursionError):
+        raise RehearsalError(f"read the direct restore {operation} receipt as JSON") from None
+    require(isinstance(receipt, dict), f"read a direct restore {operation} receipt object")
+    return receipt
 
 
 def archive_hash(recovery):
@@ -382,7 +396,8 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
     client_proofs = [value for client in clients for value in (*client.session, client.reference)]
     private_values = (upstream_secret, *(value.encode("ascii") for value in mailbox_values + client_proofs))
     require(all(private_values), "seed nonempty private values for the direct CLI output checks")
-    route = Path(fixture.edge_configuration) / "direct-mcp.json"
+    # The Traefik file provider accepts YAML and TOML suffixes. The route is JSON-shaped YAML.
+    route = Path(fixture.edge_configuration) / "direct-mcp.yml"
     add_fixture_route(route)
     try:
         run(direct_compose(login, directory, project, "up", "--detach", "--wait"),
@@ -407,7 +422,7 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
         compose_inputs = {name: original_files[name] for name in (OVERRIDE, EVENTS, ENV)}
         volume_metadata = read_volumes(login, project, original)
         grants = check_direct_runtime(login, directory, project, fixture.image, original, volume_metadata,
-                                      verify_public, clients)
+                                      verify_public, clients, "before direct adoption")
         enrollment = enrollment_hashes(login, project, fixture.image, volumes["config"])
         before = project_snapshot(login, directory, project)
         approval = adoption_plan(login, upgrade_binary, directory, project, fixture.image, fixture.upgrade_image,
@@ -502,7 +517,7 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
         for service in changed["services"].values():
             service["image"] = fixture.upgrade_image
         require(check_direct_runtime(login, directory, project, fixture.upgrade_image, changed, volume_metadata,
-                                     verify_public, clients) == grants,
+                                     verify_public, clients, "after direct adoption") == grants,
                 "preserve both original client grants across direct adoption")
 
         next_backup = new_encrypted_recovery(login, root, "direct-ordinary-upgrade")
@@ -511,7 +526,7 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
         apply_upgrade(login, binary, directory, approval, next_backup, private_values, adopt=False, expected="verified",
                       stage="upgrade the adopted direct project without the adoption switch")
         require(check_direct_runtime(login, directory, project, fixture.image, original, volume_metadata,
-                                     verify_public, clients) == grants,
+                                     verify_public, clients, "after ordinary direct upgrade") == grants,
                 "keep the same direct configuration and grants through an ordinary upgrade")
         upgraded_files = direct_files(directory)
         require(archive_hash(failed) == failed_hash and archive_hash(backup) == adoption_hash
@@ -548,7 +563,4 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
 
 
 if __name__ == "__main__":
-    try:
-        public_mailbox_tools()
-    except (OSError, ValueError, RehearsalError):
-        sys.exit(1)
+    sys.exit(probe_worker(public_mailbox_tools))

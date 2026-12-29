@@ -20,6 +20,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from direct_adoption import direct_installation, exercise_direct_adoption
 from enrollment import enroll_chrome, enroll_http, wait_for_setup
 from host_loss import capture_backup, replacement_host, save_matching_images
+from public_probe import (
+    ProbeFailure, https_connection, json_body, probe_context, probe_worker, response_body, run_https_probe,
+)
 from restore import exercise_restore, seed_restore_fixture
 from ssh_session import (
     OUTPUT_LIMIT, SETUP_URL, SSH_ALIAS, RehearsalError, forward, idle_installation,
@@ -129,53 +132,49 @@ def check_installation(login, directory, project, image, with_events):
     doctor = run(login.command("docker", "compose", "--project-directory", directory, "-f", compose,
                               "--project-name", project, "run", "--rm", "--no-deps",
                               "owner", "doctor-local"), "run owner doctor-local over SSH", timeout=45)
-    run(login.command("python3", "-I", "-B", Path(__file__), "--verify-public"),
-        "verify live Traefik HTTPS challenge and OAuth discovery", timeout=30)
+    run_https_probe(login.command("python3", "-I", "-B", Path(__file__), "--verify-public"),
+                    "verify live Traefik HTTPS challenge and OAuth discovery", timeout=30)
     return json.loads(doctor)
 
 
 def verify_public():
     disposable_runner()
     require(os.environ.get("SSH_CONNECTION"), "run the public check inside the isolated SSH session")
-    from http.client import HTTPSConnection
-    import ssl
+    context = probe_context()
 
-    context = ssl.create_default_context(cafile=os.environ["SSL_CERT_FILE"])
-
-    def https(host, method, path, body=None):
-        connection = HTTPSConnection(host, 443, context=context, timeout=7)
-        try:
+    def https(check, host, method, path, expected, body=None):
+        with https_connection(check, host, context) as connection:
             headers = {"Accept": "application/json, text/event-stream"}
             if body is not None:
                 headers["Content-Type"] = "application/json"
             connection.request(method, path, body=body, headers=headers)
             response = connection.getresponse()
-            return response.status, response.getheader("WWW-Authenticate", ""), response.read(65536)
-        finally:
-            connection.close()
+            contents = response_body(response, check, expected)
+            return response.getheader("WWW-Authenticate", ""), contents
 
     initialize = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
         "protocolVersion": "2025-03-26", "capabilities": {},
         "clientInfo": {"name": "ssh-install-rehearsal", "version": "1"},
     }})
     metadata_path = "/.well-known/oauth-protected-resource/mcp"
-    status, challenge, _ = https(MCP, "POST", "/mcp", initialize)
-    require(status == 401 and challenge.startswith("Bearer ")
-            and f"https://{MCP}{metadata_path}" in challenge, "check unauthenticated MCP challenge")
-    status, _, body = https(MCP, "GET", metadata_path)
-    require(status == 200, "read public protected-resource metadata")
-    metadata = json.loads(body)
-    require(metadata["resource"] == f"https://{MCP}/mcp"
-            and metadata["authorization_servers"] == [f"https://{ISSUER}"],
-            "check installed protected resource and issuer")
-    status, _, body = https(ISSUER, "GET", "/.well-known/oauth-authorization-server")
-    require(status == 200, "read public authorization-server metadata")
-    issuer = json.loads(body)
-    require(issuer["issuer"] == f"https://{ISSUER}"
-            and issuer["authorization_endpoint"] == f"https://{ISSUER}/authorize"
-            and issuer["token_endpoint"] == f"https://{ISSUER}/token"
-            and "S256" in issuer["code_challenge_methods_supported"],
-            "check installed issuer, OAuth routes and PKCE support")
+    challenge, _ = https("mcp-challenge", MCP, "POST", "/mcp", 401, initialize)
+    if not (challenge.startswith("Bearer ") and f"https://{MCP}{metadata_path}" in challenge):
+        raise ProbeFailure("mcp-challenge", "invalid-challenge", 401)
+
+    _, body = https("resource-metadata", MCP, "GET", metadata_path, 200)
+    metadata = json_body(body, "resource-metadata", 200)
+    if (metadata.get("resource") != f"https://{MCP}/mcp"
+            or metadata.get("authorization_servers") != [f"https://{ISSUER}"]):
+        raise ProbeFailure("resource-metadata", "invalid-metadata", 200)
+
+    _, body = https("issuer-metadata", ISSUER, "GET", "/.well-known/oauth-authorization-server", 200)
+    issuer = json_body(body, "issuer-metadata", 200)
+    pkce = issuer.get("code_challenge_methods_supported")
+    if (issuer.get("issuer") != f"https://{ISSUER}"
+            or issuer.get("authorization_endpoint") != f"https://{ISSUER}/authorize"
+            or issuer.get("token_endpoint") != f"https://{ISSUER}/token"
+            or not isinstance(pkce, list) or "S256" not in pkce):
+        raise ProbeFailure("issuer-metadata", "invalid-metadata", 200)
 
 
 def assert_private_listener(login, fixture):
@@ -429,10 +428,11 @@ def isolated():
             "attach only the fixture edge to the direct project's private MCP bridge")
         require(edge_networks(login, fixture.edge_container) == {fixture.proxy_network, fixture.direct_network},
                 "route the direct project's private MCP address through the fixture edge")
-        exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_binary, root, lambda: run(
-            login.command("python3", "-I", "-B", Path(__file__), "--verify-public"),
-            "verify direct HTTPS challenge and OAuth discovery through the fixed-address proxy", timeout=30,
-        ))
+        def verify_direct_route(phase):
+            run_https_probe(login.command("python3", "-I", "-B", Path(__file__), "--verify-direct-public"),
+                            f"{phase}: verify direct HTTPS challenge and OAuth discovery", timeout=45)
+
+        exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_binary, root, verify_direct_route)
         print("Direct adoption, ordinary upgrade and offline restore preserved both fictional mailbox grants.",
               flush=True)
 
@@ -572,7 +572,9 @@ if __name__ == "__main__":
         elif sys.argv[1:] == ["--isolated"]:
             isolated()
         elif sys.argv[1:] == ["--verify-public"]:
-            verify_public()
+            sys.exit(probe_worker(verify_public))
+        elif sys.argv[1:] == ["--verify-direct-public"]:
+            sys.exit(probe_worker(verify_public, settle=True))
         else:
             main()
     except (RehearsalError, RuntimeError) as error:
