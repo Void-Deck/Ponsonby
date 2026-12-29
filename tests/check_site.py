@@ -152,7 +152,7 @@ def check_install_disclosure(sentences):
     wait = r"\b(?:wait|until|only after|only when|once|when|after)\b"
     publication = r"\b(?:appear\w*|publish\w*|available|listed|posted|uploaded)\b"
     both_files = r"\bboth (?:release )?(?:files|assets)\b"
-    matching_version = r"\b(?:(?:the )?same (?:release|version)|matching (?:release|version))\b"
+    latest_release = r"\blatest (?:available )?release\b"
     use = r"\b(?:before|then)\b[^.!?]*\b(?:run|use|install|execute)\w*\b"
     available_now = (
         r"\b(?:(?:now|already|currently) available|available (?:now|today)|"
@@ -160,7 +160,11 @@ def check_install_disclosure(sentences):
     )
     verification_waiver = (
         r"\b(?:never need|no need|need not|don.t need|do not need|optional|"
-        r"not (?:required|necessary|needed)|skip(?:ping)?|without)\b"
+        r"not (?:required|necessary|needed|mandatory)|skip(?:ping)?|without)\b"
+    )
+    negative_verification = (
+        r"\b(?:do not|don[’']t|never|must not|should not)\s+(?:\w+ly\s+)?"
+        rf"(?:{verify}|use (?:the )?{checksums})"
     )
     all_copy = " ".join(sentences)
     require(re.search(installer, all_copy), "missing the ponsonby-setup installer name")
@@ -184,11 +188,12 @@ def check_install_disclosure(sentences):
         concerns_verification = re.search(checksums, sentence) or re.search(
             r"\b(?:verify|verification|checksum|sha256sum)\w*\b", sentence
         )
-        require(not (concerns_verification and re.search(verification_waiver, sentence)),
+        require(not (re.search(negative_verification, sentence)
+                     or (concerns_verification and re.search(verification_waiver, sentence))),
                 "page waives installer checksum verification")
 
-        matches_release = re.search(CURRENT_RELEASE, sentence) or re.search(matching_version, sentence)
-        if (mentions_release_files and matches_release
+        if (mentions_release_files and re.search(CURRENT_RELEASE, sentence)
+                and not re.search(latest_release, sentence)
                 and re.search(wait, sentence) and re.search(publication, sentence)):
             waits_for_files = True
         if re.search(checksums, sentence) and re.search(verify, sentence) and re.search(use, sentence):
