@@ -92,6 +92,76 @@ if response["file"] is not None:
 sys.exit(response["status"])
 """
 
+SSH_DOUBLE = r"""
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+arguments = sys.argv[1:]
+fixture = Path(os.environ["INSTALL_TEST_FIXTURE"])
+home = fixture / "remote home"
+remote_tmp = fixture / "remote tmp"
+options = arguments[:-2]
+terminal = "-t" in options or "-tt" in options
+request = {
+    "destination": arguments[-2],
+    "terminal": terminal,
+    "stdin_tty": os.isatty(0),
+}
+payload = None if terminal else sys.stdin.buffer.read()
+if payload is not None:
+    request["sha256"] = hashlib.sha256(payload).hexdigest()
+with (fixture / "ssh-requests").open("a") as log:
+    log.write(json.dumps(request) + "\n")
+environment = dict(os.environ, HOME=str(home), TMPDIR=str(remote_tmp), INSTALL_TEST_OS="Linux")
+result = subprocess.run(
+    ["/bin/sh", "-c", arguments[-1]],
+    input=payload,
+    cwd=home,
+    env=environment,
+    check=False,
+)
+if payload is not None and os.environ["INSTALL_TEST_SSH_TAMPER"] == "yes" and result.returncode == 0:
+    staged = [
+        entry
+        for root in (home, remote_tmp)
+        for entry in root.rglob("*")
+        if entry.is_file() and entry.read_bytes() == payload
+    ]
+    if len(staged) != 1:
+        sys.exit(96)
+    with staged[0].open("ab") as installer:
+        installer.write(b"\n# changed in remote staging\n")
+    (fixture / "ssh-tampered").touch()
+sys.exit(result.returncode)
+"""
+
+SSH_INSTALLER = b"""#!/usr/bin/env python3
+# Fictional installer payload with UTF-8 bytes: \xc3\xa9
+import json
+import os
+import stat
+import sys
+from pathlib import Path
+
+installer = Path(sys.argv[0]).absolute()
+Path(os.environ["INSTALL_TEST_EXECUTION"]).write_text(json.dumps({
+    "argv": sys.argv[1:],
+    "stdin_tty": os.isatty(0),
+    "path": str(installer),
+    "mode": stat.S_IMODE(installer.stat().st_mode),
+    "parent_mode": stat.S_IMODE(installer.parent.stat().st_mode),
+}))
+print("Fixture question? ", end="", flush=True)
+answer = sys.stdin.readline().rstrip("\\n")
+print(f"Fixture received <{answer}>")
+sys.exit(int(os.environ["INSTALL_TEST_STATUS"]))
+"""
+
+
 CONTROL_TTY = """
 import fcntl
 import os
@@ -418,6 +488,136 @@ class InstallScriptTests(unittest.TestCase):
         self.release_fixture()
         self.assert_refused(metadata_requested=False)
 
+    def prepare_ssh(self):
+        self.ssh_home = self.fixture / "remote home"
+        self.ssh_tmp = self.fixture / "remote tmp"
+        for directory in (self.ssh_home, self.ssh_tmp):
+            directory.mkdir()
+        self.ssh_keep = self.ssh_tmp / "preexisting"
+        self.ssh_keep.write_text("unrelated server file")
+        self.ssh_installer = self.fixture / "already downloaded installer"
+        self.ssh_installer.write_bytes(SSH_INSTALLER)
+        self.ssh_digest = hashlib.sha256(SSH_INSTALLER).hexdigest()
+        self.environment["INSTALL_TEST_SSH_TAMPER"] = "no"
+        (self.fixture / "responses.json").write_text("{}")
+        ssh = self.bin / "ssh"
+        ssh.write_text("#!/usr/bin/env python3\n" + SSH_DOUBLE)
+        ssh.chmod(0o755)
+
+    def ssh_requests(self):
+        log = self.fixture / "ssh-requests"
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def ssh_arguments(self, destination="operator@server.example.org"):
+        return [
+            "--ssh", destination, "--installer", str(self.ssh_installer),
+            "--sha256", self.ssh_digest,
+        ]
+
+    def assert_ssh_transport(self, destination):
+        self.assertEqual(self.ssh_requests(), [
+            {
+                "destination": destination, "terminal": False, "stdin_tty": False,
+                "sha256": self.ssh_digest,
+            },
+            {"destination": destination, "terminal": True, "stdin_tty": True},
+        ])
+
+    def assert_ssh_cleanup(self):
+        self.assertEqual(list(self.ssh_home.iterdir()), [])
+        self.assertEqual(list(self.ssh_tmp.iterdir()), [self.ssh_keep])
+        self.assertEqual(self.ssh_keep.read_text(), "unrelated server file")
+        self.assertEqual(self.requests(), [])
+        self.assertEqual(self.ssh_installer.read_bytes(), SSH_INSTALLER)
+        self.assert_cleanup()
+
+    def test_ssh_guided_upgrade_preserves_terminal_arguments_and_status(self):
+        cases = [
+            ("operator@server.example.org", "Darwin", [], 0),
+            ("server-alias", "Linux", ["--plain"], 29),
+        ]
+        self.prepare_ssh()
+        for destination, local_os, plain, status in cases:
+            with self.subTest(destination=destination, local_os=local_os, status=status):
+                self.execution.unlink(missing_ok=True)
+                (self.fixture / "ssh-requests").unlink(missing_ok=True)
+                self.environment["INSTALL_TEST_STATUS"] = str(status)
+                self.environment["INSTALL_TEST_OS"] = local_os
+                upgrade = ["upgrade", "--directory", "/srv/a project's $(printf literal)", *plain]
+                args = [*self.ssh_arguments(destination), "--", *upgrade]
+                transcript = self.run_ssh_terminal(*args, status=status)
+                self.assertIn(b"Fixture received <fictional answer>", transcript)
+                execution = json.loads(self.execution.read_text())
+                self.assertEqual(execution["argv"], upgrade)
+                self.assertTrue(execution["stdin_tty"])
+                staged = Path(execution["path"])
+                self.assertTrue(staged.is_relative_to(self.ssh_home) or staged.is_relative_to(self.ssh_tmp))
+                self.assertFalse(staged.exists())
+                installer_is_private = execution["mode"] & 0o077 == 0
+                parent_is_private = execution["parent_mode"] & 0o077 == 0
+                self.assertTrue(installer_is_private or parent_is_private, execution)
+                self.assert_ssh_transport(destination)
+                self.assert_ssh_cleanup()
+
+    def test_ssh_refuses_remote_checksum_change_after_upload(self):
+        self.prepare_ssh()
+        self.environment["INSTALL_TEST_SSH_TAMPER"] = "yes"
+        args = [*self.ssh_arguments(), "--", "upgrade", "--directory", "/srv/ponsonby"]
+        self.run_ssh_terminal(*args, status=None)
+        self.assertTrue((self.fixture / "ssh-tampered").exists(), self.ssh_requests())
+        self.assertFalse(self.execution.exists())
+        self.assert_ssh_cleanup()
+
+    def test_ssh_refuses_invalid_request_before_contacting_the_server(self):
+        self.prepare_ssh()
+        options = self.ssh_arguments()
+        upgrade = ["--", "upgrade", "--directory", "/srv/ponsonby"]
+        link = self.fixture / "installer link"
+        link.symlink_to(self.ssh_installer)
+        cases = [
+            ("empty pin", [*options[:-1], "", *upgrade]),
+            ("missing pin", [*options[:-2], *upgrade]),
+            ("different pin", [*options[:-1], "0" * 64, *upgrade]),
+            ("upper-case pin", [*options[:-1], self.ssh_digest.upper(), *upgrade]),
+            ("option-like host", [*self.ssh_arguments("-oProxyCommand=false"), *upgrade]),
+            ("unsafe name", [*self.ssh_arguments("operator@server;false"), *upgrade]),
+            ("release selector", [*options, "--release", TAG, *upgrade]),
+            ("symlink", [*options[:3], str(link), *options[4:], *upgrade]),
+            ("directory input", [*options[:3], str(self.cwd), *options[4:], *upgrade]),
+            ("relative directory", [*options, *upgrade[:-1], "relative/directory"]),
+            ("extra argument", [*options, *upgrade, "--yes"]),
+        ]
+        cases.extend(
+            (operation, [*options, "--", *operation.split(), "--directory", "/srv/ponsonby"])
+            for operation in ("inspect", "upgrade plan", "upgrade apply")
+        )
+        for label, args in cases:
+            with self.subTest(label=label):
+                self.execution.unlink(missing_ok=True)
+                (self.fixture / "ssh-requests").unlink(missing_ok=True)
+                self.run_ssh_terminal(*args, status=None)
+                self.assertEqual(self.ssh_requests(), [])
+                self.assertFalse(self.execution.exists())
+                self.assert_ssh_cleanup()
+
+    def test_ssh_refuses_without_a_tty_before_contacting_the_server(self):
+        self.prepare_ssh()
+        args = [*self.ssh_arguments(), "--", "upgrade", "--directory", "/srv/ponsonby"]
+        result = subprocess.run(
+            ["/bin/sh", str(LAUNCHER), *args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            cwd=self.cwd,
+            env=self.environment,
+            start_new_session=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.ssh_requests(), [])
+        self.assertFalse(self.execution.exists())
+        self.assert_ssh_cleanup()
+
     def test_documented_bootstrap_command_matches_in_all_published_locations(self):
         for relative_path in ("README.md", "setup/README.md"):
             with self.subTest(path=relative_path):
@@ -462,11 +662,22 @@ class InstallScriptTests(unittest.TestCase):
         self.release_fixture()
         (self.fixture / "responses.json").write_text(json.dumps(self.responses))
         self.environment["INSTALL_TEST_GUIDED"] = "yes"
+        transcript = self.run_terminal(source, *arguments)
+        self.assertIn(b"Fixture received <fictional answer>", transcript)
+        self.assert_verified_downloads(f"{API}/latest")
+        self.assert_cleanup()
+
+    def run_ssh_terminal(self, *arguments, status):
+        return self.run_terminal(
+            'exec sh "$@"', "sh", str(LAUNCHER), *arguments, status=status, attach_stdin=True,
+        )
+
+    def run_terminal(self, source, *arguments, status=0, attach_stdin=False):
         master, slave = pty.openpty()
         try:
             child = subprocess.Popen(
                 [sys.executable, "-I", "-c", CONTROL_TTY, source, *arguments],
-                stdin=subprocess.DEVNULL,
+                stdin=slave if attach_stdin else subprocess.DEVNULL,
                 stdout=slave,
                 stderr=slave,
                 cwd=self.cwd,
@@ -496,19 +707,21 @@ class InstallScriptTests(unittest.TestCase):
                 if not chunk:
                     break
                 transcript.extend(chunk)
-                if not answered and b"Fixture question? " in transcript:
+                if status is not None and not answered and b"Fixture question? " in transcript:
                     os.write(master, b"fictional answer\n")
                     answered = True
-            self.assertTrue(answered, bytes(transcript))
-            self.assertIn(b"Fixture received <fictional answer>", transcript)
-            self.assertEqual(child.wait(timeout=2), 0, bytes(transcript))
+            completed = child.wait(timeout=2)
+            if status is None:
+                self.assertNotEqual(completed, 0, bytes(transcript))
+            else:
+                self.assertTrue(answered, bytes(transcript))
+                self.assertEqual(completed, status, bytes(transcript))
         finally:
             os.close(master)
             if child.poll() is None:
                 os.killpg(child.pid, signal.SIGKILL)
                 child.wait(timeout=2)
-        self.assert_verified_downloads(f"{API}/latest")
-        self.assert_cleanup()
+        return bytes(transcript)
 
 
 if __name__ == "__main__":

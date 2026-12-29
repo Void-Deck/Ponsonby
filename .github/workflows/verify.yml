@@ -70,6 +70,8 @@ jobs:
             cmp -s -- "$GOBIN/$tool" "$active" && cmp -s -- "$GOBIN/$tool" "$ssh_active" ||
               fail "active $tool differs from the trusted build"
           done
+      - name: Check guided backup preparation and cancellation
+        run: go -C setup test -mod=readonly ./...
       - name: Exercise a packaged installer against simulated Docker hosts
         run: |
           export IMAGE="ghcr.io/void-deck/ponsonby-server@sha256:$(printf '%064d' 1)"

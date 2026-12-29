@@ -20,8 +20,8 @@ from public_probe import (
 from restore import classified_restore_error, require_no_service_start
 from ssh_session import OUTPUT_LIMIT, RehearsalError, require, run, terminal
 from upgrade import (
-    APPROVAL, BACKUP_CHOICE, check_encrypted_backup, durable_roles, enrollment_hashes, new_encrypted_recovery,
-    project_snapshot, reviewed_plan, upgrade_command,
+    APPROVAL, APPLY_CHOICE, BACKUP_CHOICE, check_encrypted_backup, durable_roles, enrollment_hashes, new_encrypted_recovery,
+    project_snapshot, reviewed_automatic_recovery, reviewed_plan, upgrade_command,
 )
 
 TEMPLATES = Path(__file__).resolve().parents[2] / "rust" / "packaging"
@@ -434,7 +434,7 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
         with terminal(login, upgrade_binary, "upgrade", "--directory", directory,
                       forbidden_output=guided_private) as session:
             session.expect(BACKUP_CHOICE, "offer a backup before reviewing the direct installation")
-            session.answer("3")
+            session.answer("4")
             session.expect(r"(?s)Review upgrade.*?Use the installer for future upgrades\?"
                            r".*?1[.)][^\n]*\bNo\b.*?2[.)][^\n]*Adopt this installation"
                            r".*?Choose a number[^\n]*:\s*$",
@@ -443,6 +443,39 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
             session.finish(successful=False)
         require(project_snapshot(login, directory, project) == before and not backup.backup.exists(),
                 "leave the direct project intact when guided adoption is declined by default")
+
+        preserved = login.home / "existing-recovery-fixture"
+        with preserved.open("xb") as contents:
+            contents.write(b"existing operator recovery fixture")
+        preserved_before = preserved.stat()
+        try:
+            automatic_before = project_snapshot(login, directory, project)
+            for approve_adoption in (False, True):
+                forbidden = ("AGE-SECRET-KEY-", "Recovery identity file",
+                             *(value.decode("ascii") for value in private_values))
+                if not approve_adoption:
+                    forbidden += ("Apply this upgrade?",)
+                with terminal(login, upgrade_binary, "upgrade", "--directory", directory,
+                              forbidden_output=forbidden) as session:
+                    session.expect(BACKUP_CHOICE, "offer automatic encryption for a direct installation")
+                    session.answer("2")
+                    review = session.expect(r"(?s)Review upgrade(.*?)Use the installer for future upgrades\?"
+                                            r".*?1[.)][^\n]*\bNo\b.*?2[.)][^\n]*Adopt this installation"
+                                            r".*?Choose a number[^\n]*:\s*$",
+                                            "review automatic recovery before the independent adoption choice")
+                    reviewed_automatic_recovery(login, directory, review[1], automatic_before)
+                    if approve_adoption:
+                        session.answer("2")
+                        session.expect(r"(?s)" + APPLY_CHOICE, "require a second, default-No upgrade choice")
+                    session.answer("")
+                    session.finish(successful=False)
+                require(project_snapshot(login, directory, project) == automatic_before,
+                        "remove unused automatic recovery paths and leave the direct project intact")
+                require(preserved.stat().st_ino == preserved_before.st_ino
+                        and preserved.read_bytes() == b"existing operator recovery fixture",
+                        "preserve unrelated files in the SSH operator home")
+        finally:
+            preserved.unlink()
 
         extra = directory / "compose.override.yml"
         extra.write_bytes(b"x-fixture-private: private-override-contents\n")

@@ -28,7 +28,10 @@ from ssh_session import (
     OUTPUT_LIMIT, SETUP_URL, SSH_ALIAS, RehearsalError, forward, idle_installation,
     operator, recorded_command, require, run, terminal,
 )
-from upgrade import compose_command, exercise_guided_encrypted_upgrade, exercise_offline_failure, exercise_upgrade
+from upgrade import (
+    compose_command, exercise_automatic_encrypted_upgrade, exercise_guided_encrypted_upgrade, exercise_offline_failure,
+    exercise_upgrade,
+)
 
 SERVICES = {"ponsonby", "mail-link", "mcp", "sign-in"}
 MCP = "mcp.example.org"
@@ -406,10 +409,13 @@ def isolated():
         assert_closed_listener(login)
         require(check_installation(login, guided_directory, guided_project, fixture.image, with_events=False) == doctor,
                 "retain the installed grant settings after the guided encrypted upgrade")
+        exercise_automatic_encrypted_upgrade(login, fixture, upgrade_binary, guided_directory, guided_project)
+        require(check_installation(login, guided_directory, guided_project, fixture.upgrade_image, with_events=False)
+                == doctor, "retain healthy services, HTTPS discovery and grants after the automatic encrypted upgrade")
         # The wizard and direct projects share the fixture's public HTTPS names.
         stop_guided_fixture(login, guided_directory, guided_project)
         remove_project(guided_project)
-        print("Guided local installation and both upgrade paths passed over SSH with headless Chrome.", flush=True)
+        print("Guided local installation and upgrades passed over SSH with headless Chrome.", flush=True)
         doctor = exercise_remote(login, fixture, binary, root)
         remote_backup = upgrade_installed(login, fixture, upgrade_binary, remote, doctor, with_events=True,
                                           failure_binary=failure_binary)

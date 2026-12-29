@@ -87,7 +87,7 @@ func hostCommand(script string, args []string, config *Config) (*exec.Cmd, error
 }
 
 // The private directory exists only for the lifetime of a host command.
-// Interactive prompts and their cancellation run without files on disk.
+// The upgrade wizard manages its recovery files separately.
 func runHost(args []string, config *Config, result any) error {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGHUP, syscall.SIGTERM)

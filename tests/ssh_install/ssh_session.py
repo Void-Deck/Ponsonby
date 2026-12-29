@@ -309,12 +309,17 @@ class Terminal:
     def answer(self, text):
         self.send_keys(text.encode() + b"\r")
 
-    def finish(self, *, successful=True, timeout=15):
+    def finish(self, *, successful=True, timeout=15, capture=False):
         stage = "guided installer exits with the expected status"
         deadline = monotonic() + timeout
-        while self.read(deadline, stage):
+        transcript = self.pending if capture else ""
+        while part := self.read(deadline, stage):
             require(monotonic() < deadline, stage)
+            if capture:
+                require(len(transcript) + len(part) <= OUTPUT_LIMIT, stage)
+                transcript += part
         require((self.process.wait(timeout=5) == 0) == successful, stage)
+        return transcript
 
 
 @contextmanager

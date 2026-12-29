@@ -32,8 +32,10 @@ Use - for a JSON configuration on stdin. Inspect and plan make no changes
 to Docker. Review the plan before using its approval hash. Choose a new
 file inside a private directory for the one-time browser code. Keep the
 installer running while the operator completes setup on their computer.
-Guided upgrades default to $HOME/ponsonby. Review the upgrade plan before
-using its approval hash. Upgrade plans make no changes to Docker.
+Guided upgrades default to $HOME/ponsonby. Choose Encrypted backup to let
+setup prepare a recovery key and archive location with age and age-keygen.
+Review the upgrade plan before using its approval hash. Upgrade plans make
+no changes to Docker.
 For a compatible direct Compose installation, review the direct settings.
 Add --adopt to apply only when the plan requests one-time approval.
 For an encrypted backup, add --backup-file ABS and --recovery-identity ABS

@@ -34,6 +34,7 @@ The first notification save [converts the store to SQLite](deploy/notifications.
 An older reader needs the matching backup to resume delivery.
 
 - **Wizard and supported direct installations** can [encrypt the upgrade backup with age](setup/README.md#make-an-encrypted-upgrade-backup).
+  The development installer can prepare the recovery key and backup location for you.
   Keep the recovery identity separately. You can [restore on the original host](setup/README.md#restore-a-verified-encrypted-backup).
   [Recovery on a replacement host](setup/README.md#recover-after-losing-the-original-host)
   requires a wizard installation, an empty Docker host and an archive without draft ledgers,
@@ -44,7 +45,8 @@ An older reader needs the matching backup to resume delivery.
 ### Other ways to get started
 
 - **Existing installation** — [Upgrade a wizard installation](setup/README.md#upgrade-a-wizard-installation)
-  over SSH or [review a plan with an agent](setup/README.md#upgrade-with-an-agent).
+  over SSH, [run a downloaded installer from your computer](setup/README.md#run-a-downloaded-installer-from-your-computer)
+  or [review a plan with an agent](setup/README.md#upgrade-with-an-agent).
   If you already use the public direct Compose files, [check your running
   installation](setup/README.md#upgrade-an-existing-direct-installation) with
   a development installer before changing anything.
