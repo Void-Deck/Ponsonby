@@ -10,6 +10,8 @@ on:
       - LICENSE
       - LICENSES/MIT.txt
       - Scripts/build-image
+      - Scripts/check-build-tools
+      - tests/check_build_tools.py
       - Scripts/check-image-upgrade
       - Scripts/publish-image
       - Scripts/publication.py
@@ -30,6 +32,8 @@ on:
       - LICENSE
       - LICENSES/MIT.txt
       - Scripts/build-image
+      - Scripts/check-build-tools
+      - tests/check_build_tools.py
       - Scripts/check-image-upgrade
       - Scripts/publish-image
       - Scripts/publication.py
@@ -61,6 +65,7 @@ jobs:
           persist-credentials: false
       - name: Test publication decisions offline
         run: |
+          python3 -I -B tests/check_build_tools.py
           python3 -I -B tests/check_publish_image.py
           python3 -I -B tests/check_publish_setup.py
       - name: Build, test and stage the image without registry credentials

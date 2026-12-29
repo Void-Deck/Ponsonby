@@ -13,12 +13,18 @@ does not manage this additional service.
 
 ## Build and check the image
 
-Use a clean checkout on Linux x86-64 with Git, Bash, Docker Engine with
+Use a clean checkout on Linux x86-64 with Python 3.11+, Git, Bash, Docker Engine with
 Buildx, jq and GNU coreutils. From the repository root, run
 
 ```sh
 bash Scripts/build-image
 ```
+
+The script checks the Docker server and selected Buildx builder before
+building. Both must support Linux AMD64. The image checks use jq even for
+a local build. Staging an image also requires Skopeo. The installer jobs
+check Go and the checksum tool before packaging. The release job also
+checks the GitHub CLI, Skopeo and curl before building the installer.
 
 The [build script](../../Scripts/build-image) sends the required files from
 the current Git commit to Docker. Uncommitted changes are excluded. The build
