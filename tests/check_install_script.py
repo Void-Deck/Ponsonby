@@ -147,7 +147,7 @@ import stat
 import sys
 from pathlib import Path
 
-installer = Path(sys.argv[0]).absolute()
+installer = Path(sys.argv[0]).resolve(strict=True)
 Path(os.environ["INSTALL_TEST_EXECUTION"]).write_text(json.dumps({
     "argv": sys.argv[1:],
     "stdin_tty": os.isatty(0),
