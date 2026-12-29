@@ -60,6 +60,13 @@ def archive_bytes(*, compose_mode=0o600, compose_mtime=0, compose_first=True, ro
     return state_tar[:tarfile.BLOCKSIZE] + compose_tar + state_tar[tarfile.BLOCKSIZE:]
 
 
+def bundle_modules(*names):
+    checkout = Path(__file__).resolve().parents[1]
+    module_paths = [str(checkout / "setup" / "bundle"), str(checkout / "deploy")]
+    with patch.object(sys, "path", module_paths + sys.path):
+        return tuple(import_module(name) for name in names)
+
+
 class UpgradeBackupCLI(unittest.TestCase):
     def setUp(self):
         self.host = fixture.SetupCLI()
@@ -131,14 +138,8 @@ class UpgradeBackupCLI(unittest.TestCase):
         self.assertEqual(set(self.host.root.rglob("*")), entries, "Verification left extra files")
 
     def upgrade_modules(self):
-        checkout = Path(__file__).resolve().parents[1]
-        module_paths = [str(checkout / "setup" / "bundle"), str(checkout / "deploy")]
-        with patch.object(sys, "path", module_paths + sys.path):
-            return (
-                import_module("encrypted_backup"),
-                import_module("upgrade"),
-                import_module("first_install.stack").SetupError,
-            )
+        encrypted, upgrade, stack = bundle_modules("encrypted_backup", "upgrade", "first_install.stack")
+        return encrypted, upgrade, stack.SetupError
 
     def reviewed_destination(self, encrypted, directory, directory_fd):
         return encrypted.review_encrypted_backup(
@@ -338,6 +339,89 @@ class UpgradeBackupCLI(unittest.TestCase):
                 self.assertEqual(before, set(self.host.root.rglob("*")), "Refusal left extra files")
                 self.assertTrue(self.backup.read_bytes() == original, "Refusal modified the backup")
                 self.assertTrue(self.identity.read_bytes() == identity, "Refusal modified the recovery identity")
+
+
+class RecoverCLI(unittest.TestCase):
+    def test_recovery_admits_only_compatible_wizard_images(self):
+        archive, stack = bundle_modules("replacement_archive", "first_install.stack")
+        local = "sha256:" + "0123456789abcdef" * 4
+        other_local = "sha256:" + "fedcba9876543210" * 4
+        package = "ghcr.io/void-deck/ponsonby-server"
+        published = f"{package}@{local}"
+        other_published = f"{package}@{other_local}"
+        wrong_package = f"ghcr.io/void-deck/unrelated-server@{local}"
+
+        for label, archived, installer in (
+            ("same local image ID", local, local),
+            ("same published digest", published, published),
+            ("different digests of the public package", published, other_published),
+        ):
+            with self.subTest(label=label):
+                self.assertIsNone(archive.require_compatible_image(archived, installer))
+
+        for label, archived, installer in (
+            ("different local image IDs", local, other_local),
+            ("local archive with a public installer", local, published),
+            ("public archive with a local installer", published, local),
+            ("unrelated archived package", wrong_package, published),
+            ("unrelated installer package", published, wrong_package),
+            ("identical unrelated packages", wrong_package, wrong_package),
+            ("identical tags", f"{package}:latest", f"{package}:latest"),
+            ("identical invalid strings", "invalid-image", "invalid-image"),
+            ("truncated archived digest", published[:-1], published),
+            ("nonhex installer digest", published, other_published[:-1] + "g"),
+            ("uppercase local digest", "sha256:" + "AB" * 32, local),
+            ("published digest with trailing newline", published + "\n", published),
+        ):
+            with self.subTest(label=label):
+                with self.assertRaises(stack.SetupError):
+                    archive.require_compatible_image(archived, installer)
+
+    def test_refuses_invalid_recovery_options_before_host_access(self):
+        host = fixture.SetupCLI()
+        self.addCleanup(host.doCleanups)
+        host.setUp()
+        help_result = host.command("--help")
+        self.assertEqual(help_result.returncode, 0)
+        self.assertIn(b"recover", help_result.stdout, "Find recover in the packaged CLI help")
+        backup = host.private / "restore-source.age"
+        identity = host.private / "offline-recovery-identity"
+        for path, contents in ((backup, STATE), (identity, b"AGE-SECRET-KEY-FICTIONAL-RECOVERY\n")):
+            path.write_bytes(contents)
+            path.chmod(0o600)
+        directory = ("--directory", str(host.installation))
+        ciphertext = ("--backup-file", str(backup))
+        secret = ("--recovery-identity", str(identity))
+        digest = ("--backup-sha256", "ab" * 32)
+        approval = ("--approve", "cd" * 32)
+        paths = (*directory, *ciphertext, *secret)
+        before = set(host.root.rglob("*"))
+        for label, args in (
+            ("missing directory", ("plan", *ciphertext, *secret, *digest)),
+            ("missing backup", ("plan", *directory, *secret, *digest)),
+            ("missing identity", ("plan", *directory, *ciphertext, *digest)),
+            ("relative directory", ("plan", "--directory", "install", *ciphertext, *secret, *digest)),
+            ("missing plan digest", ("plan", *paths)),
+            ("uppercase digest", ("plan", *paths, digest[0], digest[1].upper())),
+            ("short digest", ("plan", *paths, digest[0], digest[1][:-1])),
+            ("non-hex digest", ("plan", *paths, digest[0], "z" + digest[1][1:])),
+            ("duplicate digest", ("plan", *paths, *digest, *digest)),
+            ("approval during planning", ("plan", *paths, *digest, *approval)),
+            ("missing apply digest", ("apply", *paths, *approval)),
+            ("missing apply approval", ("apply", *paths, *digest)),
+            ("malformed approval", ("apply", *paths, *digest, approval[0], "not-a-hash")),
+        ):
+            with self.subTest(label=label):
+                result = host.command("recover", *args)
+                self.assertGreater(result.returncode, 0, "Expected a recovery option refusal")
+                output = result.stdout + result.stderr
+                for private in (os.fsencode(identity), b"AGE-SECRET-KEY-", STATE):
+                    self.assertFalse(private in output, "Recovery refused with private data in its output")
+                self.assertFalse((host.root / "docker.calls").exists(), "Invalid options reached Docker")
+                self.assertEqual(before, set(host.root.rglob("*")), "Refusal left additional files")
+                self.assertTrue(backup.read_bytes() == STATE, "Refusal modified the backup")
+                self.assertTrue(identity.read_bytes() == b"AGE-SECRET-KEY-FICTIONAL-RECOVERY\n",
+                                "Refusal modified the recovery identity")
 
 
 if __name__ == "__main__":

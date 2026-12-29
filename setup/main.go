@@ -25,6 +25,8 @@ const usage = `Ponsonby setup · Install, upgrade or recover on a Docker host
   ponsonby-setup upgrade verify-backup --backup-file ABS --recovery-identity ABS
   ponsonby-setup restore plan --directory ABS --backup-file ABS --recovery-identity ABS
   ponsonby-setup restore apply --directory ABS --backup-file ABS --recovery-identity ABS --approve HASH
+  ponsonby-setup recover plan --directory ABS --backup-file ABS --recovery-identity ABS --backup-sha256 SHA
+  ponsonby-setup recover apply --directory ABS --backup-file ABS --recovery-identity ABS --backup-sha256 SHA --approve HASH
 
 Use - for a JSON configuration on stdin. Inspect and plan make no changes
 to Docker. Review the plan before using its approval hash. Choose a new
@@ -34,7 +36,9 @@ Guided upgrades default to $HOME/ponsonby. Review the upgrade plan before
 using its approval hash. Upgrade plans make no changes to Docker.
 For an encrypted backup, add --backup-file ABS and --recovery-identity ABS
 to both upgrade plan and apply. The identity must be a private age key file.
-Restore requires local root access and the original stopped wizard volumes.
+Use restore on the original stopped wizard volumes. Use recover on a new
+host with an empty installation directory and the separately saved backup
+checksum. Both operations require local root access and leave services off.
 Read the offline recovery guide and review the plan before applying it.
 `
 
@@ -84,15 +88,15 @@ func run(args []string, machine bool) error {
 	if len(args) > 0 && args[0] == "upgrade" {
 		return runUpgrade(args[1:], machine)
 	}
-	if len(args) > 0 && args[0] == "restore" {
-		return runRestore(args[1:])
+	if len(args) > 0 && (args[0] == "restore" || args[0] == "recover") {
+		return runRestore(args[0], args[1:])
 	}
 	if !machine && (len(args) > 1 || !privateTerminal()) {
 		return errors.New("Use a private terminal for guided setup, or run ponsonby-setup inspect for agent instructions.")
 	}
 	if machine {
 		if args[0] != "inspect" && args[0] != "plan" && args[0] != "apply" {
-			return errors.New("Choose inspect, plan, apply, upgrade or restore. See --help.")
+			return errors.New("Choose inspect, plan, apply, upgrade, restore or recover. See --help.")
 		}
 		for i := 1; i+1 < len(args); i += 2 {
 			if args[i] == "--config" && args[i+1] == "-" && term.IsTerminal(0) {

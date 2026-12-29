@@ -18,6 +18,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from enrollment import enroll_chrome, enroll_http, wait_for_setup
+from host_loss import capture_backup, replacement_host, save_matching_images
 from restore import exercise_restore, seed_restore_fixture
 from ssh_session import (
     OUTPUT_LIMIT, SETUP_URL, SSH_ALIAS, RehearsalError, forward, idle_installation,
@@ -205,7 +206,7 @@ def assert_closed_listener(login):
     run(login.command("python3", "-I", "-c", probe), "close wizard after successful enrollment")
 
 
-def exercise_guided(login, fixture, binary, root):
+def exercise_guided(login, fixture, binary, root, *, allow_recovery_inbox=False):
     (project, directory), _ = rehearsal_projects(root)
 
     def before_install():
@@ -235,7 +236,8 @@ def exercise_guided(login, fixture, binary, root):
         assert_private_listener(login, fixture)
         with forward(login, prompted) as connection:
             wait_for_setup(connection)
-            enroll_chrome(root / "chrome-profile", code, before_install)
+            enroll_chrome(root / "chrome-profile", code, before_install,
+                          allow_recovery_inbox=allow_recovery_inbox)
             connect = (rf"Connect\s+to\s+https://{re.escape(MCP)}/mcp\s+with\s+OAuth"
                        r"\s+and\s+approve\s+access\s+in\s+your\s+browser\.")
             proof = session.expect(r"(?s)(.*?)Both public addresses passed the sign-in checks.*?" + connect,
@@ -340,9 +342,10 @@ def upgrade_installed(login, fixture, binary, installation, original_doctor, *, 
         require(recovered_doctor == original_doctor, "retain the owner findings and grants after offline refusal")
     if with_events:
         seed_restore_fixture(login, directory, project)
-    exercise_upgrade(login, fixture, binary, directory, project, services, check_refusals=not with_events)
+    recovery = exercise_upgrade(login, fixture, binary, directory, project, services, check_refusals=not with_events)
     doctor = check_installation(login, directory, project, fixture.upgrade_image, with_events=with_events)
     require(doctor == original_doctor, "retain the owner doctor findings and installed grant settings")
+    return recovery
 
 
 def isolated():
@@ -356,6 +359,7 @@ def isolated():
     binary = Path(inputs.pop("binary"))
     upgrade_binary = Path(inputs.pop("upgrade_binary"))
     failure_binary = Path(inputs.pop("failure_binary"))
+    recovery_root = inputs.pop("recovery_root")
     fixture = SimpleNamespace(**inputs)
     images = {fixture.image, fixture.upgrade_image, fixture.failure_image}
     require(root.parent == Path("/tmp") and root.is_dir()
@@ -365,12 +369,19 @@ def isolated():
             "use a private fixture directory and distinct immutable images")
     guided, remote = rehearsal_projects(root)
     with operator(root, root / "ssh-holder-net", fixture.edge, Path(fixture.ca)) as login:
-        doctor = exercise_guided(login, fixture, binary, root)
+        doctor = exercise_guided(login, fixture, binary, root, allow_recovery_inbox=recovery_root is not None)
         require_mail_handshakes(Path(fixture.observations), expected=3)
         upgrade_installed(login, fixture, upgrade_binary, guided, doctor, with_events=False,
                           failure_binary=failure_binary)
         guided_project, guided_directory = guided
-        exercise_guided_encrypted_upgrade(login, fixture, binary, guided_directory, guided_project)
+        if recovery_root is not None:
+            from recovery_accounts import seed_recovery_accounts
+            seed_recovery_accounts(login, guided_directory, guided_project, fixture.upgrade_image,
+                                   Path(recovery_root) / "mailbox-clients.json")
+        guided_backup = exercise_guided_encrypted_upgrade(login, fixture, binary, guided_directory, guided_project)
+        if recovery_root is not None:
+            capture_backup(Path(recovery_root), "clean", guided_backup, upgrade_binary,
+                           fixture.upgrade_image, guided_directory, guided_project)
         assert_closed_listener(login)
         require(check_installation(login, guided_directory, guided_project, fixture.image, with_events=False) == doctor,
                 "retain the installed grant settings after the guided encrypted upgrade")
@@ -378,11 +389,13 @@ def isolated():
         remove_project(guided[0])
         print("Guided local installation and both upgrade paths passed over SSH with headless Chrome.", flush=True)
         doctor = exercise_remote(login, fixture, binary, root)
-        upgrade_installed(login, fixture, upgrade_binary, remote, doctor, with_events=True,
-                          failure_binary=failure_binary)
+        remote_backup = upgrade_installed(login, fixture, upgrade_binary, remote, doctor, with_events=True,
+                                          failure_binary=failure_binary)
         print("Remote installation, encrypted backup and upgrade passed over SSH with event delivery enabled.",
               flush=True)
         exercise_restore(login, fixture, upgrade_binary, remote[1], remote[0])
+        if recovery_root is not None:
+            capture_backup(Path(recovery_root), "drafts", remote_backup, binary, fixture.image, remote[1], remote[0])
         assert_closed_listener(login)
         print("Offline restore kept both fictional mailbox draft ledgers and left all services down.", flush=True)
 
@@ -441,13 +454,7 @@ def run_isolated_client(command, inputs):
                     raise RehearsalError("isolated client supervisor did not stop") from None
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--image", required=True)
-    parser.add_argument("--traefik", required=True)
-    parser.add_argument("--peer-image", required=True)
-    args = parser.parse_args()
-    disposable_runner()
+def rehearse_source_host(args, recovery_root):
     from fixtures import environment
 
     require(IMAGE_ID.fullmatch(args.image), "require an immutable local candidate image ID")
@@ -467,6 +474,7 @@ def main():
                      "--output", str(binary)], stage, timeout=300)
                 input_values[field] = str(binary)
             input_values.update(root=str(root), ca=str(fixture.ca), observations=str(fixture.observations))
+            input_values["recovery_root"] = str(recovery_root) if recovery_root is not None else None
             clean_env = [
                 f"PATH={os.environ['PATH']}", f"HOME={root}", "TERM=xterm",
                 *[f"{key}={os.environ[key]}" for key in
@@ -488,6 +496,25 @@ def main():
             ]
             with admitted_projects(root):
                 require(run_isolated_client(command, input_values) == 0, "complete both isolated SSH installations and upgrades")
+            if recovery_root is not None:
+                save_matching_images(recovery_root, fixture.image, fixture.upgrade_image)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--image", required=True)
+    parser.add_argument("--traefik", required=True)
+    parser.add_argument("--peer-image", required=True)
+    parser.add_argument("--recover-after-host-loss", action="store_true")
+    args = parser.parse_args()
+    disposable_runner()
+    if not args.recover_after_host_loss:
+        rehearse_source_host(args, None)
+        return
+    with TemporaryDirectory(prefix="ponsonby-replacement-", dir="/tmp") as folder:
+        recovery_root = Path(folder)
+        rehearse_source_host(args, recovery_root)
+        replacement_host(recovery_root)
 
 
 def interrupted(_signal, _frame):

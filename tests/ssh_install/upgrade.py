@@ -922,6 +922,7 @@ def exercise_guided_encrypted_upgrade(login, fixture, binary, directory, project
         session.finish(timeout=30)
     require(project_snapshot(login, directory, project) == after,
             "keep the current installation running and leave its files intact")
+    return recovery
 
 
 def exercise_upgrade(login, fixture, binary, directory, project, services, *, check_refusals):
@@ -1002,3 +1003,4 @@ def exercise_upgrade(login, fixture, binary, directory, project, services, *, ch
     upgrade_command(login, binary, directory, "plan", expected="current",
                     stage=f"plan with the {layout} target already installed")
     require(project_snapshot(login, directory, project) == after, "read the current plan without downtime or changes")
+    return recovery
