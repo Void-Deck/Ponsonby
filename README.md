@@ -9,16 +9,22 @@ mail, task and calendar permissions without connecting an account.
 
 ## Set up a server
 
-**[Install Ponsonby 0.3.0 over SSH](setup/README.md)** on a Linux AMD64 host
-with Docker Compose, Traefik and a private network to Mailcow.
+On a Linux AMD64 server, [prepare Docker Compose, Traefik and the Mailcow network](setup/README.md#prepare-the-host).
+Open an SSH terminal and start the wizard for the **latest stable release**.
 
-1. Find `v0.3.0` in [GitHub Releases](https://github.com/Void-Deck/Ponsonby/releases).
-   Wait until both `ponsonby-setup` and `SHA256SUMS` appear under **Assets**.
-2. Follow the [download and checksum instructions](setup/README.md#download-a-release-over-ssh)
-   on the server. Run `./ponsonby-setup` to configure Docker Compose.
-3. [Finish setup in your own browser](setup/README.md#finish-in-your-own-browser).
-   The server needs no browser. You can also [delegate the host setup to an agent](setup/README.md#instructions-for-an-installation-agent)
-   and enter credentials yourself.
+```sh
+(setup=$(curl -qfsS https://void-deck.github.io/Ponsonby/install.sh) && [ -n "$setup" ] && sh -c "$setup")
+```
+
+This runs the [launcher](setup/install.sh) from the project site. It checks
+the installer against the release checksums before opening it. To choose a
+version or inspect the download first, see the [setup guide](setup/README.md#start-with-one-command).
+For v0.3.0, wait for both `ponsonby-setup` and `SHA256SUMS` on
+[GitHub Releases](https://github.com/Void-Deck/Ponsonby/releases).
+
+[Finish setup in your own browser](setup/README.md#finish-in-your-own-browser).
+The server needs no browser. You can also [delegate host setup to an agent](setup/README.md#instructions-for-an-installation-agent)
+and enter credentials yourself.
 
 ### Upgrading from 0.2
 

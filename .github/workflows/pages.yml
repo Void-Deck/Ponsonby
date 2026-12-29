@@ -4,13 +4,19 @@ on:
   pull_request:
     branches: [main]
     paths:
+      - README.md
+      - setup/README.md
       - site/**
+      - setup/install.sh
+      - tests/check_install_script.py
       - tests/check_site.py
       - .github/workflows/pages.yml
   push:
     branches: [main]
     paths:
       - site/**
+      - setup/install.sh
+      - tests/check_install_script.py
       - tests/check_site.py
       - .github/workflows/pages.yml
   workflow_dispatch:
@@ -31,11 +37,15 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
-      - name: Check the page and stage only its entry point
+      - name: Test the SSH installer launcher with offline releases
+        run: python3 -I -B tests/check_install_script.py
+      - name: Check and stage the page and installer launcher
         run: |
           python3 -I -B tests/check_site.py
+          test -f setup/install.sh && test ! -L setup/install.sh || exit 1
           mkdir "$RUNNER_TEMP/pages"
           install -m 0644 site/index.html "$RUNNER_TEMP/pages/index.html"
+          install -m 0644 setup/install.sh "$RUNNER_TEMP/pages/install.sh"
       - name: Confirm the deployment source
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository_id == '1507871327'
         run: |
