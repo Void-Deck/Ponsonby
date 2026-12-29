@@ -5,9 +5,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 )
 
@@ -184,8 +186,13 @@ func guidedUpgrade(directory string, prompt setupPrompt) error {
 	}
 
 	choice, err := prompt.choose("Choose a backup for this upgrade",
-		"Both options back up the stopped installation. An unencrypted folder contains readable private data.",
-		"cancel", []setupChoice{{"Cancel", "cancel"}, {"Encrypted age archive", "encrypted"}, {"Unencrypted backup folder", "unencrypted"}})
+		"Let setup create a recovery key, supply your own age key, or keep a folder with readable private data.",
+		"cancel", []setupChoice{
+			{"Cancel", "cancel"},
+			{"Encrypted backup (recommended)", "automatic"},
+			{"Encrypted age archive (use my key)", "encrypted"},
+			{"Unencrypted backup folder", "unencrypted"},
+		})
 	if errors.Is(err, errSetupCanceled) {
 		return errUpgradeCanceled
 	}
@@ -194,9 +201,29 @@ func guidedUpgrade(directory string, prompt setupPrompt) error {
 	}
 
 	var backup *encryptedBackupPaths
+	var generated *generatedBackup
+	var applySignals chan os.Signal
 	switch choice {
 	case "cancel":
 		return errUpgradeCanceled
+	case "automatic":
+		// Keep cleanup active from key generation through both approvals.
+		// Arm forwarding now so a signal between approval and the host
+		// command starting is either a cancellation or forwarded to it.
+		applySignals = hostSignals()
+		defer signal.Stop(applySignals)
+		ctx, stop := signal.NotifyContext(prompt.ctx, os.Interrupt, syscall.SIGHUP, syscall.SIGTERM)
+		defer stop()
+		prompt.ctx = ctx
+		generated, err = prepareBackup(directory)
+		if err != nil {
+			return err
+		}
+		defer generated.finish(prompt)
+		if ctx.Err() != nil {
+			return errUpgradeCanceled
+		}
+		backup = &generated.paths
 	case "encrypted":
 		paths, err := prompt.encryptedBackupPaths()
 		if errors.Is(err, errSetupCanceled) {
@@ -206,6 +233,12 @@ func guidedUpgrade(directory string, prompt setupPrompt) error {
 			return err
 		}
 		backup = &paths
+	case "unencrypted":
+		// The first plan already describes the folder backup.
+	default:
+		return errUpgradeCanceled
+	}
+	if backup != nil {
 		preview, err = readUpgradePreview(directory, backup)
 		if err != nil {
 			return err
@@ -214,10 +247,6 @@ func guidedUpgrade(directory string, prompt setupPrompt) error {
 			prompt.line(currentImageNotice)
 			return nil
 		}
-	case "unencrypted":
-		// The first plan already describes the folder backup.
-	default:
-		return errUpgradeCanceled
 	}
 
 	prompt.heading("Review upgrade")
@@ -237,6 +266,10 @@ func guidedUpgrade(directory string, prompt setupPrompt) error {
 	if encrypted := preview.EncryptedBackup; encrypted != nil {
 		prompt.row("Encrypted backup file", encrypted.Destination)
 		prompt.row("Public age recipient", encrypted.Recipient)
+		if generated != nil {
+			prompt.row("Recovery key file", backup.recoveryIdentity)
+			prompt.line("Save a protected copy of this new key file off the server before continuing. You need it to restore the backup. Never paste its contents into chat.")
+		}
 		prompt.line("Setup will write and verify an age-encrypted archive of the stopped installation before changing the image. Keep the recovery identity separate from the archive.")
 	} else {
 		prompt.row("Backup parent", preview.BackupParent)
@@ -274,6 +307,16 @@ func guidedUpgrade(directory string, prompt setupPrompt) error {
 	}
 	if backup != nil {
 		args = append(args, backup.hostOptions()...)
+	}
+	if generated != nil {
+		select {
+		case <-applySignals:
+			return errUpgradeCanceled
+		default:
+		}
+		// An interrupted apply may have saved a backup even without a receipt.
+		generated.keep = true
+		return runHostWithSignals(args, nil, nil, applySignals)
 	}
 	return runHost(args, nil, nil)
 }

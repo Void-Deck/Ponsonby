@@ -86,12 +86,21 @@ func hostCommand(script string, args []string, config *Config) (*exec.Cmd, error
 	return cmd, nil
 }
 
-// The private directory exists only for the lifetime of a host command.
-// Interactive prompts and their cancellation run without files on disk.
-func runHost(args []string, config *Config, result any) error {
+func hostSignals() chan os.Signal {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGHUP, syscall.SIGTERM)
+	return stop
+}
+
+func runHost(args []string, config *Config, result any) error {
+	stop := hostSignals()
 	defer signal.Stop(stop)
+	return runHostWithSignals(args, config, result, stop)
+}
+
+// The private directory exists only for the lifetime of a host command.
+// The upgrade wizard manages its recovery files separately.
+func runHostWithSignals(args []string, config *Config, result any, stop <-chan os.Signal) error {
 	root, err := os.MkdirTemp("/tmp", "ponsonby-setup-")
 	if err != nil {
 		return errors.New("Setup needs space for a private temporary folder in /tmp.")
@@ -117,6 +126,13 @@ func runHost(args []string, config *Config, result any) error {
 	// Forward each signal once, including when the entire terminal group
 	// receives Ctrl+C. The browser wizard must remove any one-time code.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if args[0] == "upgrade-interactive" {
+		select {
+		case <-stop:
+			return errUpgradeCanceled
+		default:
+		}
+	}
 	if err := cmd.Start(); err != nil {
 		return pythonRequired
 	}

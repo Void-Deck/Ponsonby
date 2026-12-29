@@ -96,8 +96,186 @@ except OSError:
 PY
 }
 
+upgrade_over_ssh() {
+    [ -t 0 ] && [ -t 1 ] && [ -t 2 ] ||
+        fail 'Use a private terminal for an SSH upgrade.'
+    command -v python3 >/dev/null || fail 'Install Python 3.9 or newer as python3 for the SSH launcher.'
+    python3 -I -B - "$@" 3<&0 <<'PY'
+import hashlib
+import os
+import re
+import secrets
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+def stop(message):
+    sys.exit("Ponsonby: " + message)
+
+
+def run_ssh(host, mode, script, arguments, stdin):
+    command = shlex.join(["sh", "-c", script, "sh", *arguments])
+    try:
+        status = subprocess.run([
+            "ssh", mode, "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes",
+            "--", host, command,
+        ], stdin=stdin).returncode
+    except OSError:
+        stop("Could not start OpenSSH. Install ssh and check your PATH.")
+    if status:
+        sys.exit(status if status > 0 else 128 - status)
+
+
+if sys.version_info < (3, 9):
+    stop("Install Python 3.9 or newer as python3 for the SSH launcher.")
+
+arguments = sys.argv[1:]
+usage = "Use --ssh HOST --installer FILE --sha256 HASH -- upgrade --directory /ABSOLUTE/PATH [--plain]."
+if len(arguments) not in (9, 10):
+    stop(usage)
+host, installer_option, filename, checksum_option, expected, separator, *upgrade = arguments
+if (installer_option != "--installer" or checksum_option != "--sha256" or separator != "--"
+        or upgrade[:2] != ["upgrade", "--directory"] or not upgrade[2].startswith("/")
+        or upgrade[3:] not in ([], ["--plain"])):
+    stop(usage)
+
+name = r"[A-Za-z0-9_][A-Za-z0-9_.-]*"
+if not re.fullmatch(rf"(?:{name}@)?{name}", host):
+    stop("Use a simple SSH alias or user@host.")
+if not re.fullmatch(r"[0-9a-f]{64}", expected):
+    stop("Use the 64 lowercase hexadecimal digits of the installer SHA-256.")
+if re.search(r"[\x00-\x1f\x7f-\x9f]", filename + upgrade[2]):
+    stop("Remove control characters from the installer and installation paths.")
+
+stage_name = ".ponsonby-ssh." + secrets.token_hex(16)
+remote_paths = r'''
+case "$HOME" in
+    /*) ;;
+    *) printf '%s\n' 'Ponsonby: The SSH account needs an absolute home directory.' >&2
+       exit 1 ;;
+esac
+cd -P "$HOME" || exit
+stage=$1
+installer=$stage/ponsonby-setup
+shift
+'''
+remote_cleanup = r'''
+trap 'if [ ! -L "$stage" ]; then rm -f -- "$installer"; rmdir -- "$stage"; fi' 0
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+'''
+receive = remote_paths + r'''
+umask 077
+mkdir -- "$stage" || exit
+''' + remote_cleanup + r'''
+cat >"$installer" || exit
+trap - 0
+'''
+launch = remote_paths + remote_cleanup + r'''
+[ -t 0 ] && [ -t 1 ] && [ -t 2 ] || {
+    printf '%s\n' 'Ponsonby: The remote upgrade needs an SSH terminal.' >&2
+    exit 1
+}
+python3 -I -B - "$stage" "$@" 3<&0 <<'REMOTE_PYTHON'
+import hashlib
+import os
+import stat
+import sys
+
+
+def stop(message):
+    sys.exit("Ponsonby: " + message)
+
+
+stage, expected, *arguments = sys.argv[1:]
+try:
+    directory = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    details = os.fstat(directory)
+    if details.st_uid != os.geteuid() or stat.S_IMODE(details.st_mode) != 0o700:
+        stop("The remote staging directory must be private and owned by the SSH account.")
+    descriptor = os.open("ponsonby-setup", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(descriptor, "rb") as installer:
+        details = os.fstat(descriptor)
+        if (not stat.S_ISREG(details.st_mode) or details.st_uid != os.geteuid()
+                or details.st_nlink != 1 or details.st_mode & 0o022):
+            stop("The remote installer must be a regular file owned by the SSH account.")
+        remaining = details.st_size
+        if not 0 < remaining <= 64 * 1024 * 1024:
+            stop("The remote installer must be nonempty and no larger than 64 MiB.")
+        digest = hashlib.sha256()
+        while remaining:
+            chunk = installer.read(min(1024 * 1024, remaining))
+            if not chunk:
+                stop("The received installer ended early. Upgrade did not start.")
+            digest.update(chunk)
+            remaining -= len(chunk)
+        if installer.read(1) or digest.hexdigest() != expected:
+            stop("The received installer SHA-256 does not match. Upgrade did not start.")
+        os.fchmod(descriptor, 0o700)
+        executable = "./ponsonby-setup"
+        if os.execve in os.supports_fd:
+            # On Linux, execute the checked open file even if its path changes.
+            os.set_inheritable(descriptor, True)
+            executable = descriptor
+        else:
+            os.fchdir(directory)
+        os.close(directory)
+        os.dup2(3, 0)
+        os.close(3)
+        os.execve(executable, ["./ponsonby-setup", *arguments], os.environ)
+except OSError:
+    stop("Could not verify or start the remote installer. Check the SSH account and its staging directory.")
+REMOTE_PYTHON
+'''
+
+try:
+    # Keep the bytes checked locally stable until OpenSSH has consumed them.
+    with tempfile.TemporaryFile() as snapshot:
+        if not stat.S_ISREG(os.lstat(filename).st_mode):
+            stop("Choose a regular installer file.")
+        descriptor = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as installer:
+            info = os.fstat(installer.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                stop("Choose a regular installer file.")
+            limit = 64 * 1024 * 1024
+            if not 0 < info.st_size <= limit:
+                stop("Use a nonempty installer no larger than 64 MiB.")
+            remaining = limit
+            digest = hashlib.sha256()
+            while chunk := installer.read(min(1024 * 1024, remaining + 1)):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    stop("Use a nonempty installer no larger than 64 MiB.")
+                digest.update(chunk)
+                snapshot.write(chunk)
+            if remaining == limit:
+                stop("Use a nonempty installer no larger than 64 MiB.")
+        if digest.hexdigest() != expected:
+            stop("Local installer SHA-256 does not match. Upgrade did not start.")
+        snapshot.seek(0)
+        # The upload may complete even if its SSH acknowledgement never arrives.
+        print(f"Ponsonby: Temporary installer on the SSH host: $HOME/{stage_name}/ponsonby-setup",
+              file=sys.stderr, flush=True)
+        run_ssh(host, "-T", receive, [stage_name], snapshot)
+except OSError:
+    stop("Could not read a regular installer or prepare its private copy. Check the file and temporary space.")
+
+run_ssh(host, "-t", launch, [stage_name, expected, *upgrade], 3)
+PY
+}
+
 launch_setup() {
     set -eu
+    if [ "${1-}" = --ssh ]; then
+        shift
+        upgrade_over_ssh "$@"
+        return
+    fi
     release='' checksum=''
     while [ "$#" -gt 0 ]; do
         case "$1" in

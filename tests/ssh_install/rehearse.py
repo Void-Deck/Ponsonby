@@ -28,7 +28,10 @@ from ssh_session import (
     OUTPUT_LIMIT, SETUP_URL, SSH_ALIAS, RehearsalError, forward, idle_installation,
     operator, recorded_command, require, run, terminal,
 )
-from upgrade import compose_command, exercise_guided_encrypted_upgrade, exercise_offline_failure, exercise_upgrade
+from upgrade import (
+    compose_command, exercise_automatic_encrypted_upgrade, exercise_guided_encrypted_upgrade, exercise_offline_failure,
+    exercise_upgrade,
+)
 
 SERVICES = {"ponsonby", "mail-link", "mcp", "sign-in"}
 MCP = "mcp.example.org"
@@ -135,6 +138,10 @@ def check_installation(login, directory, project, image, with_events):
     run_https_probe(login.command("python3", "-I", "-B", Path(__file__), "--verify-public"),
                     "verify live Traefik HTTPS challenge and OAuth discovery", timeout=30)
     return json.loads(doctor)
+
+
+def settle_public_route(login, stage):
+    run_https_probe(login.command("python3", "-I", "-B", Path(__file__), "--settle-public"), stage, timeout=45)
 
 
 def verify_public():
@@ -342,7 +349,8 @@ def upgrade_installed(login, fixture, binary, installation, original_doctor, *, 
         require(recovered_doctor == original_doctor, "retain the owner findings and grants after offline refusal")
     if with_events:
         seed_restore_fixture(login, directory, project)
-    recovery = exercise_upgrade(login, fixture, binary, directory, project, services, check_refusals=not with_events)
+    recovery = exercise_upgrade(login, fixture, binary, directory, project, services, check_refusals=not with_events,
+                                settle_route=settle_public_route)
     doctor = check_installation(login, directory, project, fixture.upgrade_image, with_events=with_events)
     require(doctor == original_doctor, "retain the owner doctor findings and installed grant settings")
     return recovery
@@ -406,10 +414,13 @@ def isolated():
         assert_closed_listener(login)
         require(check_installation(login, guided_directory, guided_project, fixture.image, with_events=False) == doctor,
                 "retain the installed grant settings after the guided encrypted upgrade")
+        exercise_automatic_encrypted_upgrade(login, fixture, upgrade_binary, guided_directory, guided_project)
+        require(check_installation(login, guided_directory, guided_project, fixture.upgrade_image, with_events=False)
+                == doctor, "retain healthy services, HTTPS discovery and grants after the automatic encrypted upgrade")
         # The wizard and direct projects share the fixture's public HTTPS names.
         stop_guided_fixture(login, guided_directory, guided_project)
         remove_project(guided_project)
-        print("Guided local installation and both upgrade paths passed over SSH with headless Chrome.", flush=True)
+        print("Guided local installation and upgrades passed over SSH with headless Chrome.", flush=True)
         doctor = exercise_remote(login, fixture, binary, root)
         remote_backup = upgrade_installed(login, fixture, upgrade_binary, remote, doctor, with_events=True,
                                           failure_binary=failure_binary)
@@ -429,8 +440,7 @@ def isolated():
         require(edge_networks(login, fixture.edge_container) == {fixture.proxy_network, fixture.direct_network},
                 "route the direct project's private MCP address through the fixture edge")
         def verify_direct_route(phase):
-            run_https_probe(login.command("python3", "-I", "-B", Path(__file__), "--verify-direct-public"),
-                            f"{phase}: verify direct HTTPS challenge and OAuth discovery", timeout=45)
+            settle_public_route(login, f"{phase}: verify direct HTTPS challenge and OAuth discovery")
 
         exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_binary, root, verify_direct_route)
         print("Direct adoption, ordinary upgrade and offline restore preserved both fictional mailbox grants.",
@@ -573,7 +583,7 @@ if __name__ == "__main__":
             isolated()
         elif sys.argv[1:] == ["--verify-public"]:
             sys.exit(probe_worker(verify_public))
-        elif sys.argv[1:] == ["--verify-direct-public"]:
+        elif sys.argv[1:] == ["--settle-public"]:
             sys.exit(probe_worker(verify_public, settle=True))
         else:
             main()

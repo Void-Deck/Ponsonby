@@ -143,9 +143,12 @@ def perform(fd, installed, target, observed, notify, route, encrypted=None):
                 save_backup(installed, backup)
                 with _trusted_parent(backup) as parent:
                     os.fsync(parent)
+                receipt = f"Verified the stopped backup in {backup}"
             else:
-                save_encrypted_backup(installed, archive)
-        notify("backedUp", f"Verified the stopped backup in {backup}", backup=str(backup))
+                checksum = save_encrypted_backup(installed, archive)
+                receipt = (f"Verified the encrypted backup in {backup}\n"
+                           f"Backup SHA-256: {checksum}\nSave this checksum separately from the archive.")
+        notify("backedUp", receipt, backup=str(backup))
         stage = "originalEnrollment"
         baseline = installed.owner_checks()
         stage = "targetEnrollment"

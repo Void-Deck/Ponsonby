@@ -127,6 +127,36 @@ downloads require GitHub sign-in and expire after seven days. You can
 download on your computer and copy the files to the server over SSH.
 For older runs or an expired download, [build from trusted source](#build-from-source).
 
+### Run a downloaded installer from your computer
+
+For a guided upgrade, extract the download on your own computer. From
+the folder containing `ponsonby-setup`, run the following command in a
+private terminal. Replace `operator@server`, the checksum from the run
+summary and the installation path. Use an SSH account you already trust
+that manages the project. Your computer needs curl, OpenSSH and Python
+3.9 or newer. The [host requirements](#prepare-the-host) still apply.
+
+```sh
+(setup=$(curl -qfsS https://void-deck.github.io/Ponsonby/install.sh) && [ -n "$setup" ] && sh -c "$setup" sh --ssh operator@server --installer ./ponsonby-setup --sha256 'paste the 64 lowercase digits here' -- upgrade --directory /srv/ponsonby-direct)
+```
+
+The launcher verifies a private copy of the installer before connecting.
+It uses one SSH connection to transfer it and another to check the
+checksum on the server and open the upgrade wizard. You may need to
+authenticate twice. The server needs no GitHub login. Check the target
+image and the [backup choices](#make-an-encrypted-upgrade-backup)
+before approving anything. For a direct installation, check the
+[project settings](#upgrade-an-existing-direct-installation) as well.
+
+The server needs an executable home folder. The launcher prints the temporary
+path before connecting. Setup removes its temporary installer on exit.
+If the connection fails during transfer or between sessions, check the
+printed staging path and remove only that temporary installer and its
+empty folder. Check the installation before trying an interrupted upgrade
+again. Keep your local download for recovery.
+
+### Verify a copy on the server instead
+
 In a new private directory on the Docker host, extract the two files.
 Replace the example value below with the 64 characters from the trusted
 run summary. Verify the binary against that separate copy before starting.
@@ -145,8 +175,10 @@ mailboxes and storage without repeating browser setup.
 
 Use a [verified development installer](#download-the-development-build)
 that lists `--adopt` in `--help` until a stable release includes it.
-The v0.2.1 installer cannot do this. Run it from a separate folder on the
-Docker host as the installation owner. Choose the actual installation path.
+The v0.2.1 installer cannot do this. The guided upgrade starts with a
+read-only check. To inspect the plan separately, run the following command
+from a separate folder on the Docker host as the installation owner.
+Choose the actual installation path.
 
 ```sh
 INSTALL="$HOME/ponsonby-direct"
@@ -245,17 +277,11 @@ wizard installed the project in `$HOME/ponsonby`. For another location, run
 ```
 
 Append `--plain` for simple prompts. If the image already matches, setup
-leaves everything running. Otherwise, choose **Encrypted age archive** or
-**Unencrypted backup folder**. **Cancel** is the default. The unencrypted
-folder contains readable private keys and mailbox access.
-
-For an encrypted archive, prepare age and a separate recovery identity as
-described in [Make an encrypted upgrade backup](#make-an-encrypted-upgrade-backup).
-Enter the new archive's absolute path and the recovery identity file's absolute
-path on the Docker host. Enter only the path to the identity file. Setup hides
-both entries, checks the backup settings and shows the destination and public
-age recipient for review. If the checks fail, correct the settings and start
-a fresh review.
+leaves everything running. Otherwise, choose **Encrypted backup (recommended)**
+to let setup prepare the recovery key and backup location. You can also
+[use your own key](#make-an-encrypted-upgrade-backup). **Cancel** is the
+default. **Unencrypted backup folder** stores readable private keys and
+mailbox access. The installer never falls back to this option automatically.
 
 Review the folder, project, services, installed image, target and backup
 location. **No** cancels. Choose **Upgrade now** during a maintenance window.
@@ -324,7 +350,28 @@ is complete.
 ### Make an encrypted upgrade backup
 
 For guided and agent upgrades, install [age](https://age-encryption.org/)
-and `age-keygen` from a trusted source.
+and `age-keygen` from a trusted source on the Docker host.
+
+**Let setup prepare the backup.** In the development installer, choose
+**Encrypted backup (recommended)**. Setup creates a private folder for
+`before.age` and a new, separate recovery key file in your home folder.
+It shows both paths and the public recipient. Copy the key file to protected
+storage off the server before approving. Never paste the key into a prompt
+or chat. Anyone who has both files can read the backup.
+
+Declining before the upgrade removes the unused key and empty folder if
+they are unchanged. Once you approve, setup keeps the key even if the
+upgrade fails. Keep the verified archive, its displayed SHA-256 checksum
+and the previous image. Store the checksum separately from the archive.
+Check that you can recover the key from its separate storage before
+removing the copy on the server.
+
+**Use your own key.** Choose **Encrypted age archive (use my key)** for
+an existing key or a custom destination. Enter the two absolute file paths
+on the Docker host. The wizard hides both entries and shows the destination
+and public recipient for review. Agent upgrades always use explicit paths
+for encryption.
+
 Use a dedicated native X25519 age identity, separate from the installation key.
 Create it in a private location with `age-keygen -o FILE` on older releases,
 or `age-keygen -pq=false -o FILE` on releases that default to hybrid keys.
@@ -803,7 +850,8 @@ GOOS=linux GOARCH=amd64 python3 -I -B Scripts/build-setup --image "$PIN" --outpu
 ```
 
 On Linux AMD64, run `python3 -I -B tests/check_setup_cli.py ./ponsonby-setup`
-for simulated Docker checks. With age and age-keygen v1.4.0 on your path, run
+for simulated Docker checks. With age and age-keygen v1.4.0 on your path,
+run `go -C setup test -mod=readonly ./...` to check guided backup preparation and
 `python3 -I -B tests/check_upgrade_backup.py ./ponsonby-setup` to test
 offline verification with disposable identities and archives.
 Use `./ponsonby-setup --licenses` for notices.
@@ -822,9 +870,10 @@ agent commands with explicit addresses for a remote mail server.
 The upgrade rehearsal uses distinct local image IDs, checks the private backup
 and inspects the original storage after switching. It exercises both the
 four-service setup and the optional notification service. The first uses
-an ordinary backup folder and then a guided encrypted upgrade. The second
-uses the agent commands to create an encrypted backup. The job decrypts
-both archives independently. It also verifies that
+an ordinary backup folder, then guided encrypted upgrades with an existing
+key and a newly generated key. The second uses the agent commands to
+create an encrypted backup. The job decrypts the archives independently.
+It also verifies that
 changed service settings block the plan and that the original containers
 restart when a target refuses the existing enrollment. It does not pull a
 new release or restore production data.

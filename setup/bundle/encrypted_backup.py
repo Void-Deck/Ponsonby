@@ -3,7 +3,7 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import io
 import os
 from pathlib import Path
@@ -359,7 +359,7 @@ def stage_encrypted_backup(backup: EncryptedBackup):
                 os.fsync(parent)
 
 
-def save_encrypted_backup(stack, archive: StagedArchive):
+def save_encrypted_backup(stack, archive: StagedArchive) -> str:
     backup, parent = archive.backup, archive.parent
     try:
         copied = _encrypt(stack, backup.key, archive.output)
@@ -368,6 +368,9 @@ def save_encrypted_backup(stack, archive: StagedArchive):
             if not _same_file(staged, os.fstat(source.fileno())):
                 raise SetupError(_SAVE_ERROR)
             stored = _decrypt(source, backup.key, compose_inputs(stack))
+            # Hash the same ciphertext we decrypted, before publishing its name.
+            source.seek(0)
+            checksum = file_digest(source, "sha256").hexdigest()
         if stored != copied or stored != _volume_archive(stack):
             raise SetupError(_SAVE_ERROR)
         with _destination_parent(backup.path) as current_parent:
@@ -376,6 +379,7 @@ def save_encrypted_backup(stack, archive: StagedArchive):
                     or not _same_file(staged, current)):
                 raise SetupError(_DESTINATION_ERROR)
             os.link(archive.name, backup.path.name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+        return checksum
     except (SetupError, OSError, ValueError, subprocess.SubprocessError):
         raise SetupError(_SAVE_ERROR) from None
 
