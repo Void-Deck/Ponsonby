@@ -44,10 +44,18 @@ jobs:
           test "$GITHUB_REF" = refs/heads/main
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Test the publisher and build a fresh verified image
+        env:
+          TRIGGER: ${{ github.event.workflow_run.event }}
         run: |
+          bash Scripts/check-build-python
           python3 -I -B tests/check_publish_image.py
           python3 -I -B tests/check_publish_setup.py
-          bash Scripts/build-image --stage "$RUNNER_TEMP/ponsonby"
+          case "$TRIGGER" in
+            push) checks=--publish ;;
+            release) checks=--release ;;
+            *) exit 1 ;;
+          esac
+          bash Scripts/build-image --stage "$RUNNER_TEMP/ponsonby" "$checks"
       - name: Rehearse the mailbox upgrade with the tested image
         run: bash Scripts/check-image-upgrade "$(cat "$RUNNER_TEMP/ponsonby/image-id")"
       - name: Publish and verify both manifest readbacks
@@ -125,7 +133,7 @@ jobs:
       - name: Build and check setup with the verified image
         env:
           IMAGE: ${{ needs.publish.outputs.image }}
-        run: bash Scripts/package-setup
+        run: bash Scripts/package-setup --release
       - name: Publish and verify both anonymous downloads
         env:
           GH_TOKEN: ${{ github.token }}

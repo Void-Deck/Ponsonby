@@ -2,8 +2,16 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Build on the same architecture as the target and run the packaged CLI.
 set -euo pipefail
+mode=setup
+if [[ $# == 1 && $1 == --release ]]; then
+    mode=release-setup
+elif [[ $# != 0 ]]; then
+    echo 'Usage: bash Scripts/package-setup [--release]' >&2
+    exit 2
+fi
+"$BASH" Scripts/check-build-python
+python3 -I -B Scripts/check-build-tools "$mode"
 test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-test "$(uname -sm)" = 'Linux x86_64'
 [[ "$IMAGE" =~ ^ghcr\.io/void-deck/ponsonby-server@sha256:[0-9a-f]{64}$ ]]
 output="$RUNNER_TEMP/setup"
 mkdir -m 700 "$output"

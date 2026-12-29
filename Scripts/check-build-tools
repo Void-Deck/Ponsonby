@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Check the tools used by this build, under the account that will run it."""
+
+import os
+from pathlib import Path
+import re
+import signal
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from publication import Publication
+
+
+MODES = {"image", "stage", "publish", "release-image", "setup", "release-setup"}
+
+
+class BuildChecks(Publication):
+    """Reuse the publisher's bounded command capture and cancellation handling."""
+
+    remedy = "Check the build environment."
+
+    def fail(self, cause):
+        self.stopping = True
+        if cause == "not-found":
+            cause = "missing-command-or-interpreter"
+        raise SystemExit(f"Build prerequisite failed {self.step}{self.observation} cause={cause}. {self.remedy}")
+
+    def probe(self, operation, command, remedy, *, timeout=5):
+        self.remedy = remedy
+        environment = os.environ.copy()
+        for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
+            environment.pop(name, None)
+        if command[0] == "go":
+            environment.update(GOWORK="off", CGO_ENABLED="0")
+        result = self.run("preflight", operation, command, timeout=timeout, limit=65536, env=environment)
+        self.check(result.strip(), "empty-response")
+        return result.strip()
+
+    def tool(self, name):
+        return self.probe(name, [name, "--version"], f"Install a working {name} executable on PATH.")
+
+    def certificate_fixtures(self):
+        self.probe("openssl", ["openssl", "version"], "Install the OpenSSL command for the TLS fixtures.")
+
+    def image(self, mode):
+        platform = self.probe(
+            "docker-server", ["docker", "version", "--format", "{{.Server.Os}}/{{.Server.Arch}}"],
+            "Check access to a running Linux AMD64 Docker engine from this account.",
+        )
+        self.check(platform == b"linux/amd64", "unexpected-server-platform")
+        self.probe("buildx-version", ["docker", "buildx", "version"], "Install Docker Buildx for this account.")
+        builder = self.probe(
+            "buildx-inspect", ["docker", "buildx", "inspect"],
+            "Select an accessible Buildx builder that supports linux/amd64.", timeout=10,
+        )
+        platforms = re.findall(rb"(?mi)^[ \t]*Platforms:[ \t]*([^\r\n]*)", builder)
+        self.check(any(re.search(rb"(?:^|[, \t])linux/amd64(?:\*|/v[0-9]+)?(?:$|[, \t])", line)
+                       for line in platforms), "missing-linux-amd64")
+        # Check metadata and the exact proxy receipt even in an unstaged build.
+        self.tool("jq")
+        self.tool("cmp")
+        self.check(b"GNU coreutils" in self.tool("timeout"), "need-gnu-coreutils")
+        if mode != "image":
+            self.tool("skopeo")
+            self.certificate_fixtures()
+        if mode in {"publish", "release-image"}:
+            self.tool("sha256sum")
+        if mode == "release-image":
+            self.tool("gh")
+
+    def setup(self, mode):
+        go = self.probe("go", ["go", "-C", "setup", "version"],
+                        "Install the Linux AMD64 Go toolchain from setup/go.mod.")
+        self.check(go.endswith(b" linux/amd64"), "unexpected-go-platform")
+        target = self.probe("go-target", ["go", "-C", "setup", "env", "GOOS", "GOARCH"],
+                            "Set GOOS=linux and GOARCH=amd64 for the installer build.")
+        self.check(target == b"linux\namd64", "unexpected-go-target")
+        self.certificate_fixtures()
+        self.tool("sha256sum")
+        if mode == "release-setup":
+            self.tool("gh")
+            self.tool("skopeo")
+            curl = self.probe("curl", ["curl", "--disable", "--version"], "Install curl with HTTPS support.")
+            self.check(any(b"https" in line.split()[1:] for line in curl.splitlines()
+                           if line.startswith(b"Protocols:")), "missing-https")
+
+    def check_host(self, mode):
+        self.begin("preflight", "python3")
+        self.remedy = "Install Python 3.11 or newer."
+        self.check(sys.version_info >= (3, 11), "unsupported-version")
+        host = self.probe("uname", ["uname", "-sm"], "Run this build on a Linux x86_64 host.")
+        self.check(host == b"Linux x86_64", "unexpected-host-platform")
+        self.tool("git")
+        if mode in {"setup", "release-setup"}:
+            self.setup(mode)
+        else:
+            self.image(mode)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2 or sys.argv[1] not in MODES:
+        raise SystemExit("Choose image, stage, publish, release-image, setup or release-setup.")
+    checks = BuildChecks()
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(signum, checks.cancel)
+    checks.check_host(sys.argv[1])
