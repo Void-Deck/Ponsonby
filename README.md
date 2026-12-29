@@ -13,7 +13,7 @@ On a Linux AMD64 server, [prepare Docker Compose, Traefik and the Mailcow networ
 Open an SSH terminal and start the wizard for the **latest stable release**.
 
 ```sh
-curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh
+(setup=$(curl -qfsS https://void-deck.github.io/Ponsonby/install.sh) && [ -n "$setup" ] && sh -c "$setup")
 ```
 
 This runs the [launcher](setup/install.sh) from the project site. It checks

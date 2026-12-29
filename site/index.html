@@ -274,7 +274,7 @@ footer .brand{font-size:24px;color:var(--ink)}
           <summary>How do I install Ponsonby?</summary>
           <p>You’ll need a Linux AMD64 host with Docker Compose, Traefik and a private network to Mailcow. You can run the installer over SSH and finish setup in a browser on your own computer.</p>
           <p>To start the latest stable installer, run this command in your SSH terminal. It runs a <a href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/install.sh">script from this site</a> to verify the installer against <code>SHA256SUMS</code> before running it.</p>
-          <code class="command">curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh</code>
+          <code class="command">(setup=$(curl -qfsS https://void-deck.github.io/Ponsonby/install.sh) &amp;&amp; [ -n "$setup" ] &amp;&amp; sh -c "$setup")</code>
           <p>Want v0.3.0 specifically? Wait until both <code>ponsonby-setup</code> and <code>SHA256SUMS</code> appear under Assets for v0.3.0 on <a href="https://github.com/Void-Deck/Ponsonby/releases">GitHub Releases</a>. Follow the <a href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/README.md#start-with-one-command">installation guide</a> to choose the version or <a href="https://github.com/Void-Deck/Ponsonby/blob/main/deploy/first_install/README.md">build from source</a>.</p>
         </details>
         <details>

@@ -15,9 +15,15 @@ import sys
 import tempfile
 import time
 import unittest
+from html.parser import HTMLParser
 from pathlib import Path
 
-LAUNCHER = Path(__file__).resolve().parents[1] / "setup/install.sh"
+REPOSITORY = Path(__file__).resolve().parents[1]
+LAUNCHER = REPOSITORY / "setup/install.sh"
+BOOTSTRAP_URL = "https://void-deck.github.io/Ponsonby/install.sh"
+BOOTSTRAP_COMMAND = (
+    f'(setup=$(curl -qfsS {BOOTSTRAP_URL}) && [ -n "$setup" ] && sh -c "$setup")'
+)
 API = "https://api.github.com/repos/Void-Deck/Ponsonby/releases"
 DOWNLOAD = "https://github.com/Void-Deck/Ponsonby/releases/download"
 TAG = "v1.2.3"
@@ -49,6 +55,19 @@ arguments = sys.argv[1:]
 fixture = Path(os.environ["INSTALL_TEST_FIXTURE"])
 urls = [argument for argument in arguments if argument.startswith(("https://", "http://"))]
 url = urls[0] if len(urls) == 1 else None
+if url == os.environ["INSTALL_TEST_BOOTSTRAP_URL"]:
+    (fixture / "bootstrap-requests").write_text(json.dumps(arguments))
+    response = os.environ["INSTALL_TEST_BOOTSTRAP_RESPONSE"]
+    if response == "partial":
+        sys.stdout.buffer.write(b"first() { :; }\nsecond() { :; }\n")
+        sys.exit(18)
+    if response == "failed":
+        sys.stdout.buffer.write(b'printf ran > "$INSTALL_TEST_EXECUTION"\n')
+        sys.exit(18)
+    if response == "empty":
+        sys.exit(0)
+    sys.stdout.buffer.write(Path(os.environ["INSTALL_TEST_LAUNCHER"]).read_bytes())
+    sys.exit(0)
 output = None
 for index, argument in enumerate(arguments):
     if argument in ("--output", "-o") and index + 1 < len(arguments):
@@ -80,8 +99,28 @@ import sys
 import termios
 
 fcntl.ioctl(sys.stdout.fileno(), termios.TIOCSCTTY, 0)
-os.execv("/bin/sh", ["sh", "-c", 'cat "$1" | /bin/sh', "sh", sys.argv[1]])
+os.execv("/bin/bash", ["bash", "-c", *sys.argv[1:]])
 """
+
+
+class CodeText(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.blocks = []
+        self.current = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "code":
+            self.current = []
+
+    def handle_data(self, data):
+        if self.current is not None:
+            self.current.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "code" and self.current is not None:
+            self.blocks.append("".join(self.current).strip())
+            self.current = None
 
 
 def asset(name, data):
@@ -125,6 +164,9 @@ class InstallScriptTests(unittest.TestCase):
             "https_proxy": "http://127.0.0.1:1",
             "http_proxy": "http://127.0.0.1:1",
             "INSTALL_TEST_FIXTURE": str(self.fixture),
+            "INSTALL_TEST_BOOTSTRAP_URL": BOOTSTRAP_URL,
+            "INSTALL_TEST_BOOTSTRAP_RESPONSE": "success",
+            "INSTALL_TEST_LAUNCHER": str(LAUNCHER),
             "INSTALL_TEST_EXECUTION": str(self.execution),
             "INSTALL_TEST_PYTHON": sys.executable,
             "INSTALL_TEST_GUIDED": "no",
@@ -244,6 +286,15 @@ class InstallScriptTests(unittest.TestCase):
                 self.assertEqual(json.loads(result.stdout)["argv"], ["inspect"])
                 self.assert_verified_downloads(f"{API}/tags/{TAG}")
                 self.assert_cleanup()
+
+    def test_forwards_an_explicit_empty_first_argument_without_a_tty(self):
+        self.release_fixture()
+        self.environment["INSTALL_TEST_STATUS"] = "29"
+        result = self.run_launcher("--", "")
+        self.assertEqual(result.returncode, 29, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["argv"], [""])
+        self.assert_verified_downloads(f"{API}/latest")
+        self.assert_cleanup()
 
     def test_accepts_an_independently_pinned_installer_digest(self):
         self.release_fixture()
@@ -367,14 +418,54 @@ class InstallScriptTests(unittest.TestCase):
         self.release_fixture()
         self.assert_refused(metadata_requested=False)
 
-    def test_guided_mode_reads_the_actual_controlling_tty_after_a_pipe(self):
+    def test_documented_bootstrap_command_matches_in_all_published_locations(self):
+        for relative_path in ("README.md", "setup/README.md"):
+            with self.subTest(path=relative_path):
+                lines = (REPOSITORY / relative_path).read_text(encoding="utf-8").splitlines()
+                self.assertIn(BOOTSTRAP_COMMAND, [line.strip() for line in lines])
+        parser = CodeText()
+        parser.feed((REPOSITORY / "site/index.html").read_text(encoding="utf-8"))
+        parser.close()
+        self.assertIn(BOOTSTRAP_COMMAND, parser.blocks)
+
+    def test_documented_command_refuses_failed_or_empty_bootstrap_downloads(self):
+        for response in ("partial", "failed", "empty"):
+            with self.subTest(response=response):
+                log = self.fixture / "bootstrap-requests"
+                log.unlink(missing_ok=True)
+                self.environment["INSTALL_TEST_BOOTSTRAP_RESPONSE"] = response
+                result = subprocess.run(
+                    ["/bin/bash", "-c", BOOTSTRAP_COMMAND],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    cwd=self.cwd,
+                    env=self.environment,
+                    start_new_session=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(json.loads(log.read_text()), ["-qfsS", BOOTSTRAP_URL])
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(self.execution.exists())
+                self.assertEqual(self.requests(), [])
+                self.assert_cleanup()
+
+    def test_documented_command_reads_the_actual_controlling_tty(self):
+        self.assert_guided_terminal(BOOTSTRAP_COMMAND)
+        log = self.fixture / "bootstrap-requests"
+        self.assertEqual(json.loads(log.read_text()), ["-qfsS", BOOTSTRAP_URL])
+
+    def test_piped_launcher_reads_the_actual_controlling_tty(self):
+        self.assert_guided_terminal('cat "$1" | sh', "sh", str(LAUNCHER))
+
+    def assert_guided_terminal(self, source, *arguments):
         self.release_fixture()
         (self.fixture / "responses.json").write_text(json.dumps(self.responses))
         self.environment["INSTALL_TEST_GUIDED"] = "yes"
         master, slave = pty.openpty()
         try:
             child = subprocess.Popen(
-                [sys.executable, "-I", "-c", CONTROL_TTY, str(LAUNCHER)],
+                [sys.executable, "-I", "-c", CONTROL_TTY, source, *arguments],
                 stdin=subprocess.DEVNULL,
                 stdout=slave,
                 stderr=slave,

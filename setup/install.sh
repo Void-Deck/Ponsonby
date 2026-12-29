@@ -120,16 +120,18 @@ launch_setup() {
         command -v "$tool" >/dev/null || fail "Install $tool before starting setup."
     done
 
-    # The pipe carries this script. Only the wizard should read the SSH terminal.
-    case "${1-}" in
-        ''|--plain) guided=yes ;;
-        upgrade)
-            case "${2-}" in
-                plan|apply|verify-backup) guided=no ;;
-                *) guided=yes ;;
-            esac ;;
-        *) guided=no ;;
-    esac
+    # Only the wizard reads the SSH terminal, even if the script arrived by pipe.
+    guided=yes
+    if [ "$#" -gt 0 ]; then
+        case "$1" in
+            --plain) ;;
+            upgrade)
+                case "${2-}" in
+                    plan|apply|verify-backup) guided=no ;;
+                esac ;;
+            *) guided=no ;;
+        esac
+    fi
     if [ "$guided" = yes ]; then
         [ -t 1 ] && [ -t 2 ] && (test -t 0 </dev/tty) 2>/dev/null ||
             fail 'Use a private SSH terminal for guided setup, or pass -- inspect.'

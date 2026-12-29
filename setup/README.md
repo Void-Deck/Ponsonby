@@ -33,9 +33,10 @@ account that will manage Ponsonby. It starts the **latest stable release**
 listed by GitHub. It cannot select a development build.
 
 ```sh
-curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh
+(setup=$(curl -qfsS https://void-deck.github.io/Ponsonby/install.sh) && [ -n "$setup" ] && sh -c "$setup")
 ```
 
+The command waits for a successful, nonempty download.
 The [shell script](install.sh) runs with your account’s permissions. Use this
 command only if you trust the project site and GitHub Releases. To review
 the files yourself, use the [manual download](#download-a-release-over-ssh).
@@ -60,26 +61,31 @@ assets are missing, setup stops. Wait for publication or use the manual
 instructions if GitHub limits API requests.
 
 ```sh
-curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh -s -- --release v0.3.0
+(setup=$(curl -qfsS https://void-deck.github.io/Ponsonby/install.sh) && [ -n "$setup" ] && sh -c "$setup" sh --release v0.3.0)
 ```
 
 ### Run an installer command
 
-Put installer arguments after a second `--`. For example, an agent can inspect
-the host without starting the wizard. Supply the exact tag and installer
-checksum from the operator. Run this example in Bash with `pipefail` so a
-failed launcher download also fails the command.
+Use `--` to separate launcher options from installer arguments. For example,
+an agent can inspect the host without starting the wizard. Supply the exact
+tag and installer checksum from the operator. The `sh` after
+`"$setup"` supplies the shell command name so the launcher receives all
+of its arguments.
 
 ```bash
-set -o pipefail
-curl -qfsS https://void-deck.github.io/Ponsonby/install.sh |
-  sh -s -- --release "${VERSION:?Set the release tag}" --sha256 "${EXPECTED_SHA256:?Set the installer checksum}" -- inspect
+(
+  setup=$(curl -qfsS https://void-deck.github.io/Ponsonby/install.sh) &&
+    [ -n "$setup" ] &&
+    sh -c "$setup" sh --release "${VERSION:?Set the release tag}" \
+      --sha256 "${EXPECTED_SHA256:?Set the installer checksum}" -- inspect
+)
 ```
 
 Check the exit status and the expected JSON result. For the next step,
 replace `inspect` with `plan --config settings.json` or
 `upgrade plan --directory "$HOME/ponsonby"`. Use a settings file because
-the pipe carries the launcher. Keep the same tag and checksum for every step.
+the launcher gives agent commands an empty input stream. Keep the same tag
+and checksum for every step.
 [Review the exact plan](#instructions-for-an-installation-agent) before
 applying changes. For offline recovery keep a verified local installer.
 
