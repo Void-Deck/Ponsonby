@@ -5,7 +5,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from hashlib import sha256
 import io
-import json
 import os
 from pathlib import Path
 import re
@@ -20,8 +19,9 @@ from typing import BinaryIO
 
 from backup import (
     _ARCHIVE_TIMEOUT, _TAR_RECORD_SIZE, _archive_padding, _private_file,
-    _verify_archive_members, _volume_archive,
+    _verify_archive_members, _volume_archive, compose_inputs,
 )
+from direct_files import BASE, ENV, EVENTS, EXTRA_FILES, LIMITS, compose_model
 from first_install.stack import SetupError, _STATE_VOLUMES, _trusted_parent
 
 
@@ -31,7 +31,6 @@ _DESTINATION_ERROR = "Choose a new backup file in your own private folder (0700)
 _VERIFY_ERROR = "Could not verify the encrypted backup. Check the file and its separate recovery identity."
 _SAVE_ERROR = "Could not save and verify the encrypted backup. Keep the last verified backup."
 _IDENTITY_LIMIT = 8192
-_COMPOSE_LIMIT = 1024 * 1024
 _CALENDAR_ROLES = ("task-state", "task-anchor")
 _BACKUP_OPTIONS = {"--backup-file", "--recovery-identity"}
 
@@ -173,14 +172,17 @@ class _AgePipe(io.RawIOBase):
 
 
 class _VolumeReadback:
-    def __init__(self, stream):
+    def __init__(self, stream, header):
+        self.header = header
         self.stream = stream
         self.digest = sha256()
         self.size = 0
         self.tail = b""
 
     def read(self, size):
-        block = self.stream.read(size)
+        prefix = self.header[:size]
+        self.header = self.header[len(prefix):]
+        block = prefix + self.stream.read(size - len(prefix))
         self.digest.update(block)
         self.size += len(block)
         self.tail = (self.tail + block)[-(_TAR_RECORD_SIZE + 1024):]
@@ -203,17 +205,16 @@ class _VolumeMember(tarfile.TarInfo):
         return super()._proc_member(archive)
 
 
-def _compose_header(size):
-    entry = tarfile.TarInfo("compose.yaml")
+def _compose_header(name, size):
+    entry = tarfile.TarInfo(name)
     entry.mode = 0o600
     entry.size = size
     return entry.tobuf(format=tarfile.GNU_FORMAT)
 
 
-def _read_compose_member(stream):
-    header = stream.read(tarfile.BLOCKSIZE)
+def _read_compose_member(stream, header, name):
     entry = tarfile.TarInfo.frombuf(header, "utf-8", "strict")
-    if not 0 < entry.size <= _COMPOSE_LIMIT or header != _compose_header(entry.size):
+    if not 0 < entry.size <= LIMITS[name] or header != _compose_header(name, entry.size):
         raise SetupError(_VERIFY_ERROR)
     compose = stream.read(entry.size)
     padding = (-entry.size) % tarfile.BLOCKSIZE
@@ -222,8 +223,21 @@ def _read_compose_member(stream):
     return compose
 
 
+def _read_inputs(stream):
+    header = stream.read(tarfile.BLOCKSIZE)
+    files = {BASE: _read_compose_member(stream, header, BASE)}
+    header = stream.read(tarfile.BLOCKSIZE)
+    for name in EXTRA_FILES:
+        if header.startswith(name.encode() + b"\0"):
+            files[name] = _read_compose_member(stream, header, name)
+            header = stream.read(tarfile.BLOCKSIZE)
+    if (EVENTS in files) != (ENV in files):
+        raise SetupError(_VERIFY_ERROR)
+    return files, header
+
+
 def _durable_roles(compose):
-    volumes = json.loads(compose)["volumes"]
+    volumes = compose_model(compose)["volumes"]
     if not isinstance(volumes, dict) or not all(role in volumes for role in _STATE_VOLUMES):
         raise SetupError(_VERIFY_ERROR)
     calendar = tuple(role for role in _CALENDAR_ROLES if role in volumes)
@@ -243,8 +257,8 @@ def _age_process(command, **options):
                 process.kill()
 
 
-def _decrypt(source, key: RecoveryIdentity, expected_compose: bytes | None = None, *,
-             check_compose=None, visit=None):
+def _decrypt(source, key: RecoveryIdentity, expected_compose: bytes | dict[str, bytes] | None = None, *,
+             check_compose=None, check_project=None, visit=None):
     source_fd = source.fileno()
     command = [key.age, "--decrypt", "--identity", "-", f"/dev/fd/{source_fd}"]
     try:
@@ -252,12 +266,19 @@ def _decrypt(source, key: RecoveryIdentity, expected_compose: bytes | None = Non
             process.stdin.write(key.identity)
             process.stdin.close()
             with _AgePipe(process.stdout, EVENT_READ) as pipe, io.BufferedReader(pipe) as stream:
-                compose = _read_compose_member(stream)
-                if expected_compose is not None and compose != expected_compose:
-                    raise SetupError(_VERIFY_ERROR)
+                files, header = _read_inputs(stream)
+                compose = files[BASE]
+                if expected_compose is not None:
+                    expected = {BASE: expected_compose} if isinstance(expected_compose, bytes) else expected_compose
+                    if files != expected:
+                        raise SetupError(_VERIFY_ERROR)
                 if check_compose is not None:
+                    if files.keys() != {BASE}:
+                        raise SetupError(_VERIFY_ERROR)
                     check_compose(compose)
-                volumes = _VolumeReadback(stream)
+                if check_project is not None:
+                    check_project(files)
+                volumes = _VolumeReadback(stream, header)
                 with tarfile.open(fileobj=volumes, mode="r|", tarinfo=_VolumeMember) as archive:
                     _verify_archive_members(archive, _durable_roles(compose), path_budget=16 * 1024 * 1024, visit=visit)
                     end = archive.offset
@@ -289,10 +310,10 @@ def _encrypt(stack, key, output):
     with _age_process([key.age, "--encrypt", "--recipient", key.recipient],
                       stdin=subprocess.PIPE, stdout=output) as process:
         with _AgePipe(process.stdin, EVENT_WRITE) as pipe:
-            compose = stack._compose_bytes
-            pipe.write(_compose_header(len(compose)))
-            pipe.write(compose)
-            pipe.write(bytes((-len(compose)) % tarfile.BLOCKSIZE))
+            for name, content in compose_inputs(stack).items():
+                pipe.write(_compose_header(name, len(content)))
+                pipe.write(content)
+                pipe.write(bytes((-len(content)) % tarfile.BLOCKSIZE))
             copied = _volume_archive(stack, pipe)
             process.stdin.close()
             if process.wait(timeout=pipe.remaining()) != 0:
@@ -346,7 +367,7 @@ def save_encrypted_backup(stack, archive: StagedArchive):
         with _private_file(parent, archive.name) as source:
             if not _same_file(staged, os.fstat(source.fileno())):
                 raise SetupError(_SAVE_ERROR)
-            stored = _decrypt(source, backup.key, stack._compose_bytes)
+            stored = _decrypt(source, backup.key, compose_inputs(stack))
         if stored != copied or stored != _volume_archive(stack):
             raise SetupError(_SAVE_ERROR)
         with _destination_parent(backup.path) as current_parent:

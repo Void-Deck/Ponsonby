@@ -21,7 +21,7 @@ const usage = `Ponsonby setup · Install, upgrade or recover on a Docker host
   ponsonby-setup apply --config FILE --approve HASH --code-file PATH
   ponsonby-setup upgrade [--directory ABS] [--plain]
   ponsonby-setup upgrade plan --directory ABS
-  ponsonby-setup upgrade apply --directory ABS --approve HASH
+  ponsonby-setup upgrade apply --directory ABS --approve HASH [--adopt]
   ponsonby-setup upgrade verify-backup --backup-file ABS --recovery-identity ABS
   ponsonby-setup restore plan --directory ABS --backup-file ABS --recovery-identity ABS
   ponsonby-setup restore apply --directory ABS --backup-file ABS --recovery-identity ABS --approve HASH
@@ -34,9 +34,11 @@ file inside a private directory for the one-time browser code. Keep the
 installer running while the operator completes setup on their computer.
 Guided upgrades default to $HOME/ponsonby. Review the upgrade plan before
 using its approval hash. Upgrade plans make no changes to Docker.
+For a compatible direct Compose installation, review the direct settings.
+Add --adopt to apply only when the plan requests one-time approval.
 For an encrypted backup, add --backup-file ABS and --recovery-identity ABS
 to both upgrade plan and apply. The identity must be a private age key file.
-Use restore on the original stopped wizard volumes. Use recover on a new
+Use restore on the original stopped volumes. Use recover on a new
 host with an empty installation directory and the separately saved backup
 checksum. Both operations require local root access and leave services off.
 Read the offline recovery guide and review the plan before applying it.

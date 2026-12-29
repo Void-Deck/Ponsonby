@@ -506,13 +506,14 @@ def exercise_offline_failure(login, fixture, binary, directory, project, service
             "keep the original enrollment files after failed verification")
 
 
-def check_encrypted_backup(backup, identity, original_compose, roles, enrollment):
+def check_encrypted_backup(backup, identity, original_compose, roles, enrollment, *, compose_inputs=None):
     metadata = backup.lstat()
     require(stat.S_ISREG(metadata.st_mode) and stat.S_IMODE(metadata.st_mode) == 0o600
             and metadata.st_uid == os.getuid(), "store the age recovery archive as an owner-private file")
     with backup.open("rb") as encrypted:
         require(encrypted.readline(32) == b"age-encryption.org/v1\n", "store a binary age archive")
 
+    compose_inputs = {PurePosixPath(name): contents for name, contents in (compose_inputs or {}).items()}
     names = set()
     archived_roles = set()
     archived_enrollment = {}
@@ -526,6 +527,14 @@ def check_encrypted_backup(backup, identity, original_compose, roles, enrollment
                     and compose.uname == compose.gname == "",
                     "archive the original owner-private Compose file first")
             require(archive.extractfile(compose).read() == original_compose, "match the original Compose bytes")
+            for member_path, expected in compose_inputs.items():
+                member = archive.next()
+                require(member is not None and member.name == str(member_path) and member.isfile()
+                        and member.mode == 0o600 and member.size == len(expected)
+                        and member.uid == member.gid == member.mtime == 0,
+                        "store each original direct Compose input before the durable trees in its defined order")
+                require(archive.extractfile(member).read() == expected, "match the original direct Compose input")
+                names.add(member_path)
             for member in iter(archive.next, None):
                 member_path = PurePosixPath(member.name)
                 require(member_path.parts and not member_path.is_absolute() and ".." not in member_path.parts

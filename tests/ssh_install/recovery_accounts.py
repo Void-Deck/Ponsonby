@@ -200,7 +200,7 @@ def reader_volumes(volumes):
     options = []
     for role, name in volumes.items():
         target = f"{DATA}/{role}"
-        read_only = "" if role == "sessions" else ",readonly"
+        read_only = "" if role == "sessions" or role in OPTIONAL_ROLES else ",readonly"
         options.extend(("--mount", f"type=volume,source={name},target={target},volume-nocopy{read_only}"))
     return options
 
@@ -249,9 +249,9 @@ def probe_container(volumes, project, image, relay, ingress, signin, ca):
         mounted = {mount["Destination"]: mount for mount in row["Mounts"] if mount["Type"] == "volume"}
         require(set(mounted) == {f"{DATA}/{role}" for role in volumes}
                 and all(mounted[f"{DATA}/{role}"]["Name"] == volume
-                        and mounted[f"{DATA}/{role}"]["RW"] == (role == "sessions")
+                        and mounted[f"{DATA}/{role}"]["RW"] == (role == "sessions" or role in OPTIONAL_ROLES)
                         for role, volume in volumes.items()),
-                "give the reader the expected durable volumes with only sessions writable")
+                "give the reader the expected volumes with only its session and task stores writable")
 
         listeners = (ingress / "mcp.sock", signin / "oauth.sock")
         deadline = monotonic() + 15
@@ -433,26 +433,30 @@ def account_stage(stage):
         raise RehearsalError(f"{stage} ({type(error).__name__})") from None
 
 
+def connect_recovery_accounts(volumes, mounts, project, image):
+    upstream_secret = read_private(mounts["reader"] / "mailcow-client-secret").decode("ascii").strip()
+    with offline_reader(volumes, mounts, project, image) as reader:
+        provider = {"ISSUER": ISSUER, "RESOURCE": RESOURCE, "MAILCOW": MAILCOW, "UPSTREAM_ID": MAILCOW_CLIENT_ID}
+        with patch.multiple(mail, **provider), patch.multiple(protocol, **provider, UPSTREAM_SECRET=upstream_secret):
+            clients = []
+            for index, account in enumerate(ACCOUNTS, start=1):
+                with account_stage(f"approve fictional mailbox {index} through the installed OAuth issuer"):
+                    session = reader.connect_mailbox(account, {"listing": "on", "body": "on"},
+                                                     password=account.password)
+                with account_stage(f"list fictional mailbox {index} before taking the backup"):
+                    reference = reader.list_message(session.access, account)
+                clients.append(MailboxClient(session, reference))
+            with account_stage("check the original mailbox references and cross-mailbox denials"):
+                assert_mailbox_access(reader, clients)
+            return clients
+
+
 def seed_recovery_accounts(login, directory, project, image, client_file):
     with account_stage("connect and verify the two original fictional mailboxes"):
         volumes, _ = role_mounts(login, directory, project)
         mounts = volume_mounts(volumes)
-        upstream_secret = read_private(mounts["reader"] / "mailcow-client-secret").decode("ascii").strip()
-        with stopped_wizard_reader(login, directory, project, image), offline_reader(
-            volumes, mounts, project, image,
-        ) as reader:
-            provider = {"ISSUER": ISSUER, "RESOURCE": RESOURCE, "MAILCOW": MAILCOW, "UPSTREAM_ID": MAILCOW_CLIENT_ID}
-            with patch.multiple(mail, **provider), patch.multiple(protocol, **provider, UPSTREAM_SECRET=upstream_secret):
-                clients = []
-                for index, account in enumerate(ACCOUNTS, start=1):
-                    with account_stage(f"approve fictional mailbox {index} through the installed OAuth issuer"):
-                        session = reader.connect_mailbox(account, {"listing": "on", "body": "on"},
-                                                         password=account.password)
-                    with account_stage(f"list fictional mailbox {index} before taking the backup"):
-                        reference = reader.list_message(session.access, account)
-                    clients.append(MailboxClient(session, reference))
-                with account_stage("check the original mailbox references and cross-mailbox denials"):
-                    assert_mailbox_access(reader, clients)
+        with stopped_wizard_reader(login, directory, project, image):
+            clients = connect_recovery_accounts(volumes, mounts, project, image)
         write_clients(client_file, clients)
     print("Verified and retained both fictional mailbox clients before the encrypted wizard backup.", flush=True)
 

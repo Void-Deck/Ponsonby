@@ -22,6 +22,7 @@ from mail_peer import PEER_COUNTS, PEER_EVENTS
 
 
 EDGE_IP = "192.0.0.10"
+DIRECT_MCP_ADDRESS = "10.87.67.3"
 DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
 TRUST_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
 TRUST_BUNDLE_LIMIT = 1024 * 1024
@@ -73,6 +74,9 @@ class Fixture:
     mail_network: str
     event_network: str
     observations: Path
+    direct_network: str
+    edge_container: str
+    edge_configuration: Path
 
 
 def _run(stage, *argv, timeout=20, input_bytes=None):
@@ -308,13 +312,15 @@ def _wait_for_tls(stage, pid, address, hostname, ca):
 
 
 def _start_traefik(directory, image, name, label, proxy_network, user):
-    (directory / "tls.yml").write_text(
+    dynamic = directory / "dynamic"
+    dynamic.mkdir(mode=0o700)
+    (dynamic / "tls.yml").write_text(
         "tls:\n  certificates:\n    - certFile: /fixture/server.pem\n"
         "      keyFile: /fixture/server.key\n",
         encoding="ascii",
     )
     socket = Path("/var/run/docker.sock")
-    _docker(
+    return _docker(
         "fixture Traefik startup", "run", "--detach", "--name", name, "--label", label,
         *CONTAINER_RESTRICTIONS, "--cap-add=NET_BIND_SERVICE", "--user", user,
         "--group-add", str(socket.stat().st_gid), "--network", proxy_network, "--ip", EDGE_IP,
@@ -324,7 +330,7 @@ def _start_traefik(directory, image, name, label, proxy_network, user):
         "--providers.docker.exposedbydefault=false",
         f"--providers.docker.network={proxy_network}",
         "--providers.providersthrottleduration=0s",
-        "--providers.file.filename=/fixture/tls.yml", "--log.level=ERROR",
+        "--providers.file.directory=/fixture/dynamic", "--log.level=ERROR",
     )
 
 
@@ -425,6 +431,7 @@ def environment(root: Path, image: str, traefik: str, peer_image: str):
     failure_tag = f"ponsonby-ssh-fixture:{identifier}-failure"
     proxy_network = f"{prefix}-proxy"
     mail_network = f"{prefix}-mail"
+    direct_network = f"{prefix}-direct-client"
     event_network = f"{prefix}-event"
     event_bridge = f"ps-{identifier[:12]}"
     user = f"{os.getuid()}:{os.getgid()}"
@@ -453,11 +460,19 @@ def environment(root: Path, image: str, traefik: str, peer_image: str):
                 "--opt", f"com.docker.network.bridge.name={event_bridge}",
                 "--opt", "com.docker.network.bridge.enable_ip_masquerade=false", event_network,
             )
+            _docker(
+                "fixture direct MCP bridge creation", "network", "create", "--driver", "bridge",
+                "--internal", "--ipv6=false", "--label", label, "--subnet", "10.87.67.0/29",
+                direct_network,
+            )
             _isolate_event_bridge(firewall, event_bridge, label)
             fixture_image = _install_fixture_ca(directory, ca, image, f"{prefix}-trust", label, tag)
             target_image = _upgrade_image(fixture_image, f"{prefix}-upgrade", label, upgrade_tag)
             failure_image = _failure_image(directory, fixture_image, f"{prefix}-failure", label, failure_tag)
-            _start_traefik(directory / "edge", traefik, f"{prefix}-traefik", label, proxy_network, user)
+            edge = directory / "edge"
+            edge_container = _start_traefik(edge, traefik, f"{prefix}-traefik", label, proxy_network, user)
+            if not re.fullmatch(r"[a-f0-9]{64}", edge_container):
+                raise RuntimeError("fixture Traefik did not report its full container ID")
             # Keep the network namespace alive without mounting any files or sockets.
             holder = f"{prefix}-holder"
             _docker(
@@ -478,7 +493,8 @@ def environment(root: Path, image: str, traefik: str, peer_image: str):
                 require_mail_handshakes(observations, expected=2)
                 yield Fixture(
                     fixture_image, target_image, failure_image, pid, EDGE_IP, ca,
-                    proxy_network, mail_network, event_network, observations,
+                    proxy_network, mail_network, event_network, observations, direct_network, edge_container,
+                    edge / "dynamic",
                 )
                 require_mail_handshakes(observations, expected=4)
             except BaseException:

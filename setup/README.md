@@ -3,7 +3,8 @@
 Use this guide on Linux AMD64. The installer includes
 the exact Docker image address, Compose templates and a private setup page.
 The server needs no browser, Go compiler or source checkout.
-Already running Ponsonby? See [Upgrade a wizard installation](#upgrade-a-wizard-installation).
+Already running Ponsonby? Choose [a wizard installation](#upgrade-a-wizard-installation)
+or [an existing direct installation](#upgrade-an-existing-direct-installation).
 
 ## Prepare the host
 
@@ -136,6 +137,93 @@ printf '%s  ponsonby-setup\n' "$EXPECTED_SHA256" | sha256sum --check - &&
   chmod 700 ponsonby-setup
 ```
 
+## Upgrade an existing direct installation
+
+Already running Ponsonby behind your own HTTPS proxy? Check the running
+installation first. You can keep the project, proxy address, networks,
+mailboxes and storage without repeating browser setup.
+
+Use a [verified development installer](#download-the-development-build)
+that lists `--adopt` in `--help` until a stable release includes it.
+The v0.2.1 installer cannot do this. Run it from a separate folder on the
+Docker host as the installation owner. Choose the actual installation path.
+
+```sh
+INSTALL="$HOME/ponsonby-direct"
+./ponsonby-setup upgrade plan --directory "$INSTALL"
+```
+
+This read-only check compares the saved files with the public Compose
+recipe and the running services. It reads the registered addresses through
+the local MCP proxy. It leaves the image, files and services alone.
+Keep the output private. Check the project, images, service list and the
+`direct` section against your records. It shows the Compose files in order,
+the fixed IP, both public addresses, network names and volume names.
+If the status is `current`, there is nothing to install or approve.
+
+For a compatible project, during a maintenance window run
+
+```sh
+./ponsonby-setup upgrade --directory "$INSTALL"
+```
+
+Choose an [encrypted backup](#make-an-encrypted-upgrade-backup). Review
+the settings and choose **Adopt this installation** once, then **Upgrade now**.
+Both questions default to **No**. Setup rechecks the plan and the public
+routes, stops the services and verifies a backup before switching images.
+It replaces the old layout comments and upgrade receipt with an
+`x-ponsonby-guided` record in `compose.yaml`. This ties future upgrades to
+the same directory, Docker engine, settings, routes, networks and volumes.
+The event image changes with the other images. Other event settings,
+the fixed address and any address override stay in place.
+
+**For an agent**, include the same backup options in both commands.
+Review the exact plan with the operator. Use the approval value from
+that plan only. Add `--adopt` to `upgrade apply` only with separate
+permission when `direct.adoptionRequired` is true.
+
+```sh
+./ponsonby-setup upgrade plan --directory "$INSTALL" \
+  --backup-file "$BACKUP" --recovery-identity "$RECOVERY_IDENTITY"
+# After both approvals, for the first upgrade only
+./ponsonby-setup upgrade apply --directory "$INSTALL" --approve "$APPROVAL" --adopt \
+  --backup-file "$BACKUP" --recovery-identity "$RECOVERY_IDENTITY"
+```
+
+For [later upgrades](#upgrade-with-an-agent), omit `--adopt`. Keep the
+old image and backup. Check both public routes and each mailbox's alerts.
+The [notification storage change](../deploy/notifications.md#upgrading-notification-storage-from-02)
+requires the stopped backup to roll back to 0.2.
+
+### Which direct projects can use the installer?
+
+- Use the generated JSON `compose.yaml` with one pinned public server image
+  for all services. The older two-line Ponsonby header is supported. Keep
+  the private directory at mode `0700` and files at `0600`. An inactive
+  `compose.previous.yaml` can stay beside the active files.
+- Keep the fixed private MCP IPv4 address in the base file or an address-only
+  `compose.override.yaml`. The addresses must agree if both set it.
+  A separate notification service must use the published
+  `compose.direct-events.yaml` and a matching `.env` with only `COMPOSE_FILE`,
+  `PONSONBY_EVENT_IMAGE` and `PONSONBY_EVENT_NETWORK`. List the base file
+  first, any override next and the event file last, separated by colons.
+- Keep the original local named volumes with their Compose project and
+  volume labels. Use Docker Compose with `config --hash` and a local Linux
+  filesystem that supports atomic directory exchange. Setup switches the
+  complete file set together. Run from outside the project and leave the
+  folder and services alone during the upgrade.
+
+For other layouts, including custom key mounts, follow the
+[manual upgrade guide](../rust/packaging/README.md#upgrade-a-direct-rc3-installation).
+Never remove an override or relabel a volume to make the check pass.
+If interrupted, keep any adjacent `.ponsonby-switch-…` folder private.
+Compare the active files, running images and backup before continuing.
+Use [same-host restore](#restore-a-verified-encrypted-backup) only if the
+original volumes and file inventory still match. A new database or a changed
+draft ledger can prevent automatic restore. Keep services offline for
+[manual recovery](#recover-a-stopped-installation) in that case.
+Replacement-host recovery is limited to wizard installations.
+
 ## Upgrade a wizard installation
 
 Use the **new version's installer** on the same host and as the same operator.
@@ -179,7 +267,8 @@ only its original `compose.yaml`. Upgrades need Docker Compose with `config --ha
 to check that each service still matches the saved settings. Restoring an
 earlier file alone does not undo changes to running containers.
 
-For older deployments, overrides, custom restart policies or resource limits,
+For [direct installations](#upgrade-an-existing-direct-installation), check compatibility first.
+For other deployments, custom restart policies or resource limits,
 or when Compose cannot confirm a match, use the
 [manual upgrade guide](../rust/packaging/README.md#upgrade-a-direct-rc3-installation).
 Use that guide if the installation path contains a comma. Compose also uses
@@ -212,7 +301,7 @@ plan. Do not retry automatically. Keep the path from `backedUp` private.
 Report success only on `verified` **and** exit zero. On `error`, missing output
 or a lost SSH connection, inspect the service state before taking further action.
 
-If a running service differs from the wizard, an error can identify the
+If a running service differs from the approved settings, an error can identify the
 `service` and the failed `check`. It omits the service's settings.
 Between `preparing` and `stopping`, a failed check includes `preflight` with
 one of `image`, `existingRoute`, `installation`, `backupDirectory` or
@@ -265,7 +354,8 @@ space for the whole archive. If the encrypted backup preflight fails, check the 
 the age programs and the separate identity before reviewing a fresh plan.
 
 Setup writes an age-encrypted tar without making a readable archive on disk.
-The tar contains the original `compose.yaml` and the durable volume trees
+The tar contains the active Compose files (including any override, separate
+event file and its `.env` for direct projects) and the durable volume trees
 at its root. Setup verifies decryption and compares the archived volumes
 against a second read of the stopped installation before changing the image.
 It saves the new archive with mode `0600` and preserves existing archives.
@@ -410,7 +500,7 @@ a partial replacement.
 
 ### Restore a verified encrypted backup
 
-Use a trusted archive from the original wizard installation. Use its
+Use a trusted archive from the original wizard or supported direct installation. Use its
 independently recorded checksum or obtain it directly from trusted backup
 storage. Anyone with the public age recipient can encrypt an archive for
 that identity. Decryption alone does not establish who made the backup.
@@ -495,7 +585,7 @@ recovery offline.
 
 If the connection drops after setup removes the progress file, you might
 miss the final receipt. Keep services down. If the installation contains
-only `compose.yaml`, run `restore plan` again with the same trusted archive
+only the expected project files, run `restore plan` again with the same trusted archive
 and recovery identity. Verify the original project, directory and
 `backupDigest`. Both image fields must match the archive's expected image,
 and every count in `changes` must be zero. This check confirms the current
@@ -507,15 +597,17 @@ keep the installation offline and investigate before approving another plan.
 
 Keep the previous image and verified backup. The backup contains private keys
 and mailbox access. For an age archive, [verify it before recovery](#make-an-encrypted-upgrade-backup).
-Its decrypted tar includes `compose.yaml` and the volume roles at the root.
+Its decrypted tar includes the active Compose files and the volume roles at the root.
 Handle the decrypted contents only in a trusted offline environment and keep
 them out of shared or ordinary temporary storage.
 
 An unencrypted upgrade backup stores plaintext files in a private folder.
 Restrict access to the entire folder and use encrypted storage for any copies.
 Keep the means to decrypt those copies separately. To check a folder backup,
-run the following inside that folder. Both files must match the complete
-checksum list written by setup.
+run the following inside that folder. Check the list of files against your
+records first. For direct projects include any `compose.override.yaml`,
+`compose.direct-events.yaml` and `.env`, in that order, between `compose.yaml`
+and `state.tar`. Every file must match the complete checksum list written by setup.
 
 ```sh
 actual="$(sha256sum compose.yaml state.tar)" &&
@@ -727,6 +819,12 @@ and restores the encrypted backup to the original volumes. It compares
 the saved files and two fictional draft ledger identities. It also tries
 a damaged archive, a stale approval and a volume with writes blocked.
 The project must stay offline throughout the restore.
+
+The direct project rehearsal uses a fixed address, a separate event file,
+calendar storage and two fictional mailbox connections. It plans with the
+address in the base file, then adds a matching address override. It checks
+cancellation, a refused target, the first approved switch, a second upgrade
+and an offline restore on the same volumes.
 
 With `--recover-after-host-loss`, the SSH rehearsal removes the original
 fixture. It starts two fresh Docker engines in turn on the disposable

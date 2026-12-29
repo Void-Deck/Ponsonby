@@ -1,0 +1,530 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Rehearse direct Compose adoption, subsequent upgrade and offline restore over SSH."""
+
+from copy import deepcopy
+from hashlib import file_digest, sha256
+from http.client import HTTPSConnection
+import json
+import os
+from pathlib import Path
+import secrets
+import ssl
+import stat
+import subprocess
+import sys
+from time import monotonic, sleep, time_ns
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fixtures import DIRECT_MCP_ADDRESS
+from restore import require_no_service_start
+from ssh_session import OUTPUT_LIMIT, RehearsalError, require, run, terminal
+from upgrade import (
+    APPROVAL, BACKUP_CHOICE, check_encrypted_backup, durable_roles, enrollment_hashes, new_encrypted_recovery,
+    project_snapshot, reviewed_plan, upgrade_command,
+)
+
+TEMPLATES = Path(__file__).resolve().parents[2] / "rust" / "packaging"
+COMPOSE = "compose.yaml"
+OVERRIDE = "compose.override.yaml"
+EVENTS = "compose.direct-events.yaml"
+ENV = ".env"
+PREVIOUS = "compose.previous.yaml"
+ACTIVE_FILES = (COMPOSE, OVERRIDE, EVENTS, ENV)
+MCP_HOST = "mcp.example.org"
+SIGN_IN_HOST = "login.example.org"
+DATA = "/var/lib/ponsonby"
+SERVICES = {"ponsonby", "mail-link", "mcp", "sign-in", "event-delivery"}
+DURABLE = {"config", "key", "reader", "grants", "anchor", "sessions", "task-state", "task-anchor"}
+SOCKETS = {
+    "mcp-socket": ("62070:62071", "2750"),
+    "sign-in-socket": ("62070:62072", "2750"),
+    "mail-link-sockets": ("62073:62070", "2750"),
+}
+
+
+def direct_installation(root):
+    return f"ponsonby-direct-{root.name.rsplit('-', 1)[-1].lower()}", root / "home" / "direct-install"
+
+
+def compose_names(directory):
+    return (COMPOSE, OVERRIDE, EVENTS) if (directory / OVERRIDE).is_file() else (COMPOSE, EVENTS)
+
+
+def direct_compose(login, directory, project, *args):
+    return login.command("docker", "compose", "--project-directory", directory, "--project-name", project,
+                         "--env-file", directory / ENV,
+                         *(item for name in compose_names(directory) for item in ("-f", directory / name)), *args)
+
+
+def volume_mount(role, name, destination, *, read_only=False):
+    spec = f"type=volume,src={name},dst={destination}/{role},volume-nocopy"
+    return ("--mount", spec + (",readonly" if read_only else ""))
+
+
+def create_storage(login, project, image, volumes):
+    mounts = []
+    permissions = []
+    for role in sorted(DURABLE | SOCKETS.keys()):
+        run(login.command("docker", "volume", "create", "--driver", "local",
+                          "--label", f"com.docker.compose.project={project}",
+                          "--label", f"com.docker.compose.volume={role}", volumes[role]),
+            "create a direct volume with its standard Compose labels")
+        mounts.extend(volume_mount(role, volumes[role], "/fixture"))
+        owner, mode = SOCKETS.get(role, ("62070:62070", "700"))
+        permissions.append((owner, mode, f"/fixture/{role}"))
+    script = """
+while [ "$#" -gt 0 ]; do
+    chown "$1" "$3"
+    chmod "$2" "$3"
+    test "$(stat -c '%u:%g %a' "$3")" = "$1 $2"
+    shift 3
+done
+"""
+    run(login.command("docker", "run", "--rm", "--pull=never", "--network=none", "--read-only",
+                      "--user", "0:0", "--cap-drop=ALL", "--cap-add=CHOWN", "--cap-add=FOWNER", "--cap-add=FSETID",
+                      "--security-opt=no-new-privileges", "--log-driver=none",
+                      "--label", f"com.docker.compose.project={project}", *mounts,
+                      "--entrypoint", "/bin/sh", image, "-eu", "-c", script, "volume-permissions",
+                      *(item for entry in permissions for item in entry)),
+        "initialize ownership on the direct project's empty volumes")
+
+
+def enroll_direct(login, fixture, directory, project, volumes):
+    from check_enrollment import Host, MailcowRegistration, Registration
+    from first_install.limits import Limits
+
+    class EnrollmentContainer:
+        def run_private(self, script, payload, *, temporary):
+            tmpfs = ("--tmpfs", f"{DATA}:rw,nosuid,nodev,uid=62070,gid=62070,mode=0700")
+            mounts = tuple(item for role in sorted(DURABLE)
+                           for item in volume_mount(role, volumes[role], DATA))
+            return run(login.command(
+                "docker", "run", "--rm", "--interactive", "--pull=never", "--network=none", "--read-only",
+                "--cap-drop=ALL", "--security-opt=no-new-privileges", "--log-driver=none", "--user", "62070:62070",
+                "--label", f"com.docker.compose.project={project}",
+                "--tmpfs", "/work:rw,nosuid,nodev,noexec,uid=62070,gid=62070,mode=0700", "--workdir", "/work",
+                "--mount", f"type=volume,src={volumes['mail-link-sockets']},dst=/run/ponsonby-mail-link,"
+                "volume-nocopy,readonly",
+                *(tmpfs if temporary else mounts),
+                "--entrypoint", "/bin/sh", fixture.image, "-eu", "-c", script,
+            ), "initialize the direct volumes with the packaged enrollment commands", data=payload, timeout=45)
+
+    host = Host(directory=directory, project=project, mcp=MCP_HOST, issuer=SIGN_IN_HOST,
+                mailcow="mail.example.org", proxy_network=fixture.proxy_network, mail_network=fixture.mail_network,
+                imaps="imap.example.org", https="webmail.example.org", resolver="", entrypoint="websecure",
+                image=fixture.image)
+    mailcow = MailcowRegistration(client_id="fictional-mailcow-client", client_secret=secrets.token_urlsafe(32),
+                                  listing=True, body=True, limits=Limits(task_read=True, task_write=True))
+    Registration.generate(host, mailcow).install(EnrollmentContainer())
+
+
+def configure_direct(login, fixture, directory, project):
+    directory.mkdir(mode=0o700)
+    env = {
+        "COMPOSE_PROJECT_NAME": project,
+        "PONSONBY_IMAGE_DIGEST": fixture.image,
+        "PONSONBY_MAILCOW_IMAPS_HOST": "imap.example.org",
+        "PONSONBY_MAILCOW_HTTPS_HOST": "webmail.example.org",
+        "PONSONBY_TRAEFIK_NETWORK": fixture.proxy_network,
+        "PONSONBY_MAILCOW_NETWORK": fixture.mail_network,
+        "PONSONBY_MCP_NETWORK": fixture.direct_network,
+        "PONSONBY_SIGN_IN_HOST": SIGN_IN_HOST,
+    }
+    rendered = json.loads(run(login.command(
+        "env", *(f"{key}={value}" for key, value in env.items()),
+        "docker", "compose", "--project-directory", directory, "--project-name", project,
+        "-f", TEMPLATES / "compose.direct.yaml", "-f", TEMPLATES / "compose.direct-calendar.yaml",
+        "--profile", "owner", "config", "--format", "json",
+    ), "render the public direct Compose templates with the owner profile"))
+    require(set(rendered["services"]) == (SERVICES - {"event-delivery"}) | {"owner"},
+            "render the public base, calendar layout and owner")
+    for service in rendered["services"].values():
+        require(service["image"] in {fixture.image, f"ghcr.io/void-deck/ponsonby@{fixture.image}"},
+                "render every direct service with the same rehearsal pin")
+        service["image"] = fixture.image
+    rendered["services"]["mcp"]["networks"]["mcp-clients"]["ipv4_address"] = DIRECT_MCP_ADDRESS
+    return rendered
+
+
+def save_direct_files(fixture, directory, rendered, *, override):
+    recipe = deepcopy(rendered)
+    recipe["x-ponsonby-upgrade"] = {
+        "resources": sha256(b"historic fixture volume and network inventory").hexdigest(),
+        "previous": sha256(b"historic fixture previous recipe").hexdigest(),
+        "route": sha256(b"historic fixture route").hexdigest(),
+        "override": DIRECT_MCP_ADDRESS if override else None,
+    }
+    body = (json.dumps(recipe, indent=2) + "\n").encode()
+    layout = sha256(b"historic fixture layout").hexdigest()
+    header = f"# Ponsonby layout {layout}\n# Ponsonby compose {sha256(body).hexdigest()}\n".encode()
+    (directory / COMPOSE).write_bytes(header + body)
+    if override:
+        (directory / OVERRIDE).write_text(
+            "services:\n  mcp:\n    networks:\n      mcp-clients:\n"
+            f"        ipv4_address: {DIRECT_MCP_ADDRESS}\n"
+        )
+    else:
+        (directory / EVENTS).write_bytes((TEMPLATES / EVENTS).read_bytes())
+        (directory / PREVIOUS).write_bytes(header + body)
+    (directory / ENV).write_text(f"COMPOSE_FILE={':'.join(compose_names(directory))}\n"
+                                 f"PONSONBY_EVENT_NETWORK={fixture.event_network}\n"
+                                 f"PONSONBY_EVENT_IMAGE={fixture.image}\n")
+    for name in (ENV, PREVIOUS, *compose_names(directory)):
+        (directory / name).chmod(0o600)
+
+
+def effective_direct(login, directory, project):
+    config = json.loads(run(direct_compose(login, directory, project, "--profile", "owner", "config", "--format", "json"),
+                            "render the saved direct base, active overlays and event inputs"))
+    config.pop("x-ponsonby-upgrade", None)
+    config.pop("x-ponsonby-guided", None)
+    return config
+
+
+def direct_files(directory):
+    names = (*ACTIVE_FILES, PREVIOUS)
+    require({path.name for path in directory.iterdir()} == set(names)
+            and all(stat.S_ISREG((directory / name).lstat().st_mode)
+                    and stat.S_IMODE((directory / name).lstat().st_mode) == 0o600 for name in names),
+            "keep only the owner-private active Compose inputs and inert previous copy")
+    return {name: (directory / name).read_bytes() for name in names}
+
+
+def add_fixture_route(path):
+    config = {
+        "http": {
+            "routers": {"direct-mcp": {"rule": f"Host(`{MCP_HOST}`)",
+                                       "entryPoints": ["websecure"], "service": "direct-mcp", "tls": {}}},
+            "services": {"direct-mcp": {"loadBalancer": {"servers": [
+                {"url": f"http://{DIRECT_MCP_ADDRESS}:8080"},
+            ]}}},
+        },
+    }
+    pending = path.with_suffix(".pending")
+    pending.write_text(json.dumps(config))
+    pending.replace(path)
+
+
+def public_mailbox_tools():
+    require(os.environ.get("SSH_CONNECTION"), "read direct grants through the fixture SSH connection")
+    context = ssl.create_default_context(cafile=os.environ["SSL_CERT_FILE"])
+    payload = sys.stdin.buffer.read(OUTPUT_LIMIT + 1)
+    require(len(payload) <= OUTPUT_LIMIT, "read only bounded private mailbox proofs")
+    tokens = json.loads(payload)
+    require(isinstance(tokens, list) and len(tokens) == 2
+            and all(isinstance(token, str) and token.isascii() for token in tokens)
+            and len(set(tokens)) == 2, "check two distinct original mailbox clients")
+    grants = []
+    for token in tokens:
+        connection = HTTPSConnection(MCP_HOST, 443, context=context, timeout=7)
+        try:
+            connection.request("POST", "/mcp", body=json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}),
+                               headers={"Accept": "application/json, text/event-stream",
+                                        "Content-Type": "application/json", "MCP-Protocol-Version": "2025-11-25",
+                                        "Authorization": "Bearer " + token})
+            response = connection.getresponse()
+            body = response.read(OUTPUT_LIMIT + 1)
+            require(response.status == 200 and len(body) <= OUTPUT_LIMIT,
+                    "authorize each original connection on the fixed-address HTTPS route")
+            envelope = json.loads(body)
+            require(envelope.get("id") == 7 and envelope.get("jsonrpc") == "2.0" and "error" not in envelope,
+                    "return the original client's tool list over HTTPS")
+            names = sorted(tool["name"] for tool in envelope["result"]["tools"])
+            require(names, "list nonempty original client permissions")
+            grants.append(names)
+        finally:
+            connection.close()
+    print(json.dumps(grants))
+
+
+def check_direct_runtime(login, directory, project, image, expected, volume_metadata, verify_public, clients):
+    actual = effective_direct(login, directory, project)
+    require(actual == expected, "preserve installed direct settings apart from the reviewed image pins")
+    current = project_snapshot(login, directory, project)
+    require({row.service for row in current.containers.values()} == SERVICES
+            and len(current.containers) == len(SERVICES)
+            and all((row.image, row.state, row.health) == (image, "running", "healthy")
+                    for row in current.containers.values()),
+            "run exactly the original direct services, including healthy event delivery, on the selected image")
+    mcp = next(identity for identity, row in current.containers.items() if row.service == "mcp")
+    networks = json.loads(run(login.command("docker", "inspect", "--format", "{{json .NetworkSettings.Networks}}", mcp),
+                              "read the direct MCP container's actual network address"))
+    network = expected["networks"]["mcp-clients"]["name"]
+    require(set(networks) == {network} and networks[network]["IPAddress"] == DIRECT_MCP_ADDRESS,
+            "keep the actual MCP container on its original bridge and fixed address")
+    require(read_volumes(login, project, expected) == volume_metadata,
+            "keep the original Docker volumes and durable root identities")
+    verify_public()
+    return json.loads(run(login.command(sys.executable, "-I", "-B", Path(__file__)),
+                          "check both original grants through the external HTTPS proxy",
+                          data=json.dumps([client.session.access for client in clients]).encode(), timeout=20))
+
+
+def read_volumes(login, project, recipe):
+    names = {role: fields["name"] for role, fields in recipe["volumes"].items()}
+    output = run(login.command("docker", "volume", "inspect", *sorted(names.values())),
+                 "record exact fixture volume metadata")
+    volumes = {entry["Name"]: entry for entry in json.loads(output)}
+    durable_roots = []
+    for role in sorted(names):
+        name = names[role]
+        entry = volumes[name]
+        root = Path(entry["Mountpoint"])
+        require(entry["Driver"] == "local" and root.is_absolute() and root.name == "_data"
+                and root.parent.name == name and entry["Labels"].get("com.docker.compose.project") == project
+                and entry["Labels"].get("com.docker.compose.volume") == role,
+                "read the exact normally labeled local Compose volumes")
+        if role in DURABLE:
+            durable_roots.append(root)
+    identities = run(login.command("sudo", "-n", "/usr/bin/stat", "--format", "%d:%i", "--", *durable_roots),
+                     "record device and inode for each original durable volume root").splitlines()
+    require(len(identities) == len(durable_roots) == len(set(identities)),
+            "verify distinct durable volume root identities")
+    return volumes, tuple(identities)
+
+
+def adoption_plan(login, binary, directory, project, current, target, recovery, description, *, first=True):
+    plan = reviewed_plan(login, binary, directory, project, current, target, SERVICES, *recovery.options(),
+                         stage="review the direct upgrade on its exact installed project",
+                         private_identities=(recovery.identity,))
+    require(plan.get("direct") == dict(description, adoptionRequired=first)
+            and plan.get("encryptedBackup") == recovery.plan_fields(),
+            "review the exact direct layout, public names, fixed IP, permissions and encrypted recovery target")
+    return plan["approval"]
+
+
+def apply_upgrade(login, binary, directory, approval, recovery, *, adopt, expected, stage):
+    return upgrade_command(login, binary, directory, "apply", "--approve", approval, *recovery.options(),
+                           *(("--adopt",) if adopt else ()), expected=expected, stage=stage, timeout=150,
+                           private_identities=(recovery.identity,))
+
+
+def await_original_services(login, directory, project, before):
+    deadline = monotonic() + 40
+    while True:
+        current = project_snapshot(login, directory, project)
+        require(current.files == before.files and current.volumes == before.volumes,
+                "refuse the target before recording adoption or changing the active files and volumes")
+        if (current.containers.keys() == before.containers.keys()
+                and all((row.state, row.health) == ("running", "healthy")
+                        and (row.image, row.mounts) == (before.containers[identity].image,
+                                                       before.containers[identity].mounts)
+                        for identity, row in current.containers.items())):
+            return
+        require(monotonic() < deadline, "restart the unchanged original direct services after offline refusal")
+        sleep(0.5)
+
+
+def restore_command(login, binary, directory, recovery, operation, *, approval=None):
+    command = ["sudo", "-n", "timeout", "--kill-after=4s", "38s", binary, "restore", operation,
+               "--directory", directory, *recovery.options()]
+    if approval is not None:
+        command.extend(("--approve", approval))
+    try:
+        result = subprocess.run(login.command(*command), stdin=subprocess.DEVNULL, capture_output=True, timeout=45)
+    except (OSError, subprocess.TimeoutExpired):
+        raise RehearsalError("complete the offline direct restore command") from None
+    output = result.stdout + result.stderr
+    require(len(output) <= OUTPUT_LIMIT and os.fsencode(recovery.identity) not in output
+            and b"AGE-SECRET-KEY-" not in output and result.returncode == 0,
+            f"complete the direct restore {operation} without private output (exit {result.returncode})")
+    return json.loads(result.stdout)
+
+
+def archive_hash(recovery):
+    with recovery.backup.open("rb") as source:
+        return file_digest(source, "sha256").hexdigest()
+
+
+def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_binary, root, verify_public):
+    from recovery_accounts import (
+        MailboxClient, account_stage, assert_mailbox_access, connect_recovery_accounts, offline_reader, volume_mounts,
+    )
+
+    project, directory = direct_installation(root)
+    rendered = configure_direct(login, fixture, directory, project)
+    save_direct_files(fixture, directory, rendered, override=False)
+    original = effective_direct(login, directory, project)
+    volumes = {role: fields["name"] for role, fields in original["volumes"].items()}
+    networks = {role: fields["name"] for role, fields in original["networks"].items()}
+    require(durable_roles(original) == DURABLE and set(volumes) == DURABLE | SOCKETS.keys() | {"event-socket"},
+            "select all and only the public calendar and event layout's volumes")
+    require(set(original["services"]) == SERVICES | {"owner"}
+            and {service["image"] for service in original["services"].values()} == {fixture.image}
+            and networks == {"mcp-clients": fixture.direct_network, "mailcow": fixture.mail_network,
+                             "traefik": fixture.proxy_network, "event-egress": fixture.event_network},
+            "bind the direct services and owner to the immutable original image and exact fixture networks")
+    create_storage(login, project, fixture.image, volumes)
+    with account_stage("enroll the direct installation and approve two distinct fictional mailboxes"):
+        enroll_direct(login, fixture, directory, project, volumes)
+        durable_volumes = {role: volumes[role] for role in DURABLE}
+        mounts = volume_mounts(durable_volumes)
+        clients = connect_recovery_accounts(durable_volumes, mounts, project, fixture.image)
+    route = Path(fixture.edge_configuration) / "direct-mcp.json"
+    add_fixture_route(route)
+    try:
+        run(direct_compose(login, directory, project, "up", "--detach", "--wait"),
+            "start the direct Compose layout with calendar and events", timeout=90)
+        backup = new_encrypted_recovery(login, root, "direct-adoption")
+        description = {"files": list(compose_names(directory)), "address": DIRECT_MCP_ADDRESS,
+                       "mcp": f"https://{MCP_HOST}/mcp", "issuer": f"https://{SIGN_IN_HOST}",
+                       "networks": networks, "volumes": volumes}
+        before = project_snapshot(login, directory, project)
+        adoption_plan(login, upgrade_binary, directory, project, fixture.image, fixture.upgrade_image,
+                      backup, description)
+        require(project_snapshot(login, directory, project) == before and not backup.backup.exists(),
+                "plan the historical direct layout using its base address and external events overlay without changes")
+
+        save_direct_files(fixture, directory, rendered, override=True)
+        run(direct_compose(login, directory, project, "up", "--detach", "--wait", "--force-recreate"),
+            "start the direct layout with the same fixed address in both active Compose files", timeout=90)
+        description["files"] = list(compose_names(directory))
+        require(effective_direct(login, directory, project) == original,
+                "render the same services, networks and storage with a matching address-only override")
+        original_files = direct_files(directory)
+        compose_inputs = {name: original_files[name] for name in (OVERRIDE, EVENTS, ENV)}
+        volume_metadata = read_volumes(login, project, original)
+        grants = check_direct_runtime(login, directory, project, fixture.image, original, volume_metadata,
+                                      verify_public, clients)
+        enrollment = enrollment_hashes(login, project, fixture.image, volumes["config"])
+        before = project_snapshot(login, directory, project)
+        approval = adoption_plan(login, upgrade_binary, directory, project, fixture.image, fixture.upgrade_image,
+                                 backup, description)
+        require(project_snapshot(login, directory, project) == before and not backup.backup.exists(),
+                "review the direct installation without downtime or disk changes")
+
+        with terminal(login, upgrade_binary, "upgrade", "--directory", directory,
+                      forbidden_output=("Apply this upgrade?",)) as session:
+            session.expect(BACKUP_CHOICE, "offer a backup before reviewing the direct installation")
+            session.answer("3")
+            session.expect(r"(?s)Review upgrade.*?Use the installer for future upgrades\?"
+                           r".*?1[.)][^\n]*\bNo\b.*?2[.)][^\n]*Adopt this installation"
+                           r".*?Choose a number[^\n]*:\s*$",
+                           "show a separate, default-No choice to adopt the direct installation")
+            session.answer("")
+            session.finish(successful=False)
+        require(project_snapshot(login, directory, project) == before and not backup.backup.exists(),
+                "leave the direct project intact when guided adoption is declined by default")
+
+        extra = directory / "compose.override.yml"
+        extra.write_bytes(b"x-fixture-private: private-override-contents\n")
+        try:
+            changed = project_snapshot(login, directory, project)
+            upgrade_command(login, upgrade_binary, directory, "plan", expected="error",
+                            stage="refuse an additional Compose override")
+            apply_upgrade(login, upgrade_binary, directory, approval, backup, adopt=True, expected="error",
+                          stage="refuse to apply an earlier approval with an extra override")
+            require(project_snapshot(login, directory, project) == changed and not backup.backup.exists(),
+                    "leave all direct services and files untouched when an extra override is present")
+        finally:
+            extra.unlink()
+
+        apply_upgrade(login, upgrade_binary, directory, approval, backup, adopt=False, expected="error",
+                      stage="refuse adoption without the separate explicit switch")
+        require(project_snapshot(login, directory, project) == before and not backup.backup.exists(),
+                "leave the reviewed project untouched when adoption approval is absent")
+
+        override = directory / OVERRIDE
+        override.write_bytes(original_files[OVERRIDE] + b"# changed after review\n")
+        try:
+            changed = project_snapshot(login, directory, project)
+            apply_upgrade(login, upgrade_binary, directory, approval, backup, adopt=True, expected="error",
+                          stage="refuse a stale approval after an address override comment changes")
+            require(project_snapshot(login, directory, project) == changed and not backup.backup.exists(),
+                    "reject stale approval before stopping any service or writing a recovery file")
+        finally:
+            override.write_bytes(original_files[OVERRIDE])
+        before = project_snapshot(login, directory, project)
+
+        failed = new_encrypted_recovery(login, root, "direct-failed-adoption")
+        failed_approval = adoption_plan(login, failure_binary, directory, project, fixture.image,
+                                        fixture.failure_image, failed, description)
+        records = apply_upgrade(login, failure_binary, directory, failed_approval, failed, adopt=True,
+                                expected="error", stage="refuse the failing target after the direct backup")
+        require(records[-1].get("stage") == "targetEnrollment"
+                and records[-1].get("recovery") == "originalVerified"
+                and [item.get("backup") for item in records if item.get("status") == "backedUp"] == [str(failed.backup)]
+                and not any(item.get("status") in {"installed", "verified"} for item in records),
+                "show the stopped backup and failed target check before the direct image switch")
+        await_original_services(login, directory, project, before)
+        check_encrypted_backup(failed.backup, failed.identity, original_files[COMPOSE], DURABLE, enrollment,
+                               compose_inputs=compose_inputs)
+        failed_hash = archive_hash(failed)
+
+        approval = adoption_plan(login, upgrade_binary, directory, project, fixture.image, fixture.upgrade_image,
+                                 backup, description)
+        receipt = apply_upgrade(login, upgrade_binary, directory, approval, backup, adopt=True, expected="verified",
+                                stage="adopt the reviewed direct project and verify its original HTTPS routes")[-1]
+        require(receipt.get("image") == fixture.upgrade_image and receipt.get("backup") == str(backup.backup),
+                "report the verified direct target image and recovery archive")
+        check_encrypted_backup(backup.backup, backup.identity, original_files[COMPOSE], DURABLE, enrollment,
+                               compose_inputs=compose_inputs)
+        verified, = upgrade_command(login, upgrade_binary, None, "verify-backup", *backup.options(),
+                                    expected="verified", stage="verify the adopted project's age archive with the CLI",
+                                    private_identities=(backup.identity,))
+        require(verified.get("backup") == str(backup.backup), "verify the exact encrypted direct recovery archive")
+        adoption_hash = archive_hash(backup)
+        adopted_files = direct_files(directory)
+        adopted_base = json.loads(b"\n".join(
+            line for line in adopted_files[COMPOSE].splitlines() if not line.startswith(b"#")
+        ))
+        require("x-ponsonby-guided" in adopted_base and "x-ponsonby-upgrade" not in adopted_base,
+                "record guided adoption on the base and retire the historical upgrade receipt")
+        require(all(adopted_files[name] == original_files[name] for name in (OVERRIDE, EVENTS, PREVIOUS))
+                and adopted_files[COMPOSE] != original_files[COMPOSE]
+                and adopted_files[ENV] == original_files[ENV].replace(fixture.image.encode(),
+                                                                     fixture.upgrade_image.encode()),
+                "record adoption and update the event pin without rewriting the other Compose files")
+        changed = deepcopy(original)
+        for service in changed["services"].values():
+            service["image"] = fixture.upgrade_image
+        require(check_direct_runtime(login, directory, project, fixture.upgrade_image, changed, volume_metadata,
+                                     verify_public, clients) == grants,
+                "preserve both original client grants across direct adoption")
+
+        next_backup = new_encrypted_recovery(login, root, "direct-ordinary-upgrade")
+        approval = adoption_plan(login, binary, directory, project, fixture.upgrade_image, fixture.image,
+                                 next_backup, description, first=False)
+        apply_upgrade(login, binary, directory, approval, next_backup, adopt=False, expected="verified",
+                      stage="upgrade the adopted direct project without the adoption switch")
+        require(check_direct_runtime(login, directory, project, fixture.image, original, volume_metadata,
+                                     verify_public, clients) == grants,
+                "keep the same direct configuration and grants through an ordinary upgrade")
+        upgraded_files = direct_files(directory)
+        require(archive_hash(failed) == failed_hash and archive_hash(backup) == adoption_hash
+                and all(upgraded_files[name] == original_files[name] for name in (OVERRIDE, EVENTS, ENV, PREVIOUS)),
+                "preserve the earlier recovery copies and restore the event pin on an ordinary upgrade")
+
+        run(direct_compose(login, directory, project, "down"),
+            "stop direct services before restoring the original adoption archive", timeout=90)
+        no_containers = login.command("docker", "ps", "--all", "--quiet",
+                                      "--filter", f"label=com.docker.compose.project={project}")
+        require(not run(no_containers, "verify the direct project is offline before restore").strip(),
+                "start the direct restore after all project containers are gone")
+        started = time_ns()
+        plan = restore_command(login, binary, directory, backup, "plan")
+        require(plan.get("status") == "ready" and plan.get("project") == project
+                and plan.get("directory") == str(directory) and plan.get("image") == fixture.image
+                and plan.get("backupDigest") == adoption_hash and APPROVAL.fullmatch(plan.get("approval", "")),
+                "review the original direct archive and its exact offline restore target")
+        restored = restore_command(login, binary, directory, backup, "apply", approval=plan["approval"])
+        require(restored.get("status") == "restored" and restored.get("project") == project
+                and direct_files(directory) == original_files,
+                "restore the exact original direct Compose files to the same installation")
+        require_no_service_start(login, project, started, time_ns())
+        require(read_volumes(login, project, original) == volume_metadata, "restore into all original named Docker volumes")
+        with account_stage("renew the two original fictional mailbox clients on the offline restored direct volumes"):
+            with offline_reader(durable_volumes, mounts, project, fixture.image) as reader:
+                renewed = [MailboxClient(reader.refresh(client.session), client.reference) for client in clients]
+                assert_mailbox_access(reader, renewed)
+        require(not run(no_containers, "verify all direct containers stay down after offline restore").strip(),
+                "leave the direct Compose project offline after restore and mailbox checks")
+    finally:
+        route.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    try:
+        public_mailbox_tools()
+    except (OSError, ValueError, RehearsalError):
+        sys.exit(1)

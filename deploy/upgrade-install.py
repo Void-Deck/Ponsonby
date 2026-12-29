@@ -28,6 +28,10 @@ def read_mcp_address_override(output):
         data = stream.read(8193)
         if len(data) > 8192:
             raise ValueError
+    return parse_mcp_address_override(data)
+
+
+def parse_mcp_address_override(data):
     source = data.decode("utf-8").replace("\r\n", "\n")
     if re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]", source):
         raise ValueError

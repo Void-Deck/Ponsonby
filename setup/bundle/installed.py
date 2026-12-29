@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Admit only the exact local project produced by first installation."""
+"""Verify an installed project against a known recipe and its live services."""
 
 from contextlib import contextmanager
 from dataclasses import replace
@@ -26,10 +26,10 @@ _CHANGED = "The installation changed. Check its files and services before review
 
 
 class ServiceMismatch(SetupError):
-    """Name only known wizard roles and checks. Never echo a Docker observation."""
+    """Name only known service roles and checks. Never echo a Docker observation."""
 
     def __init__(self, name, check):
-        super().__init__(f"The {name} service did not match the wizard during the {check} check. "
+        super().__init__(f"The {name} service did not match the installation during the {check} check. "
                          "Check service health and use the manual upgrade guide for custom settings.")
         self.outcome = {"service": name, "check": check}
 
@@ -50,7 +50,7 @@ def lock_installation(path):
         try:
             info = os.fstat(fd)
             if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
-                raise SetupError(_LAYOUT)
+                raise SetupError("Use the installation account and a private folder with permissions 0700.")
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -138,6 +138,15 @@ def verify_service_shutdown(container_ids: list[str]) -> None:
 
 
 class WizardProject(Stack):
+    def _service_model(self):
+        return json.loads(self._compose_bytes)["services"]
+
+    def _config_paths(self):
+        return str(self.host.directory / "compose.yaml")
+
+    def _hash_input(self):
+        return self._compose_bytes
+
     def __init__(self, host, run):
         super().__init__(host)
         self._run = run
@@ -170,9 +179,9 @@ class WizardProject(Stack):
     def service_hashes(self):
         # Recompute from admitted bytes, never from a file another process
         # could replace while Compose is reading it. External resources only.
-        error = "Docker Compose could not verify the wizard service settings."
+        error = "Docker Compose could not verify the installed service settings."
         raw = _docker(*self._compose_args(Path("-")), "--project-directory", str(self.host.directory),
-                      "config", "--hash", "*", payload=self._compose_bytes, error=error)
+                      "config", "--hash", "*", payload=self._hash_input(), error=error)
         hashes = {}
         for row in raw.decode("ascii").splitlines():
             service, _, digest = row.partition(" ")
@@ -193,7 +202,7 @@ class WizardProject(Stack):
             raise SetupError("Start all installed services and check their health before upgrading.")
         if self.host.event_network:
             self._event_bridge(ids[_EVENT_SERVICE])
-        services = json.loads(self._compose_bytes)["services"]
+        services = self._service_model()
         hashes = self.service_hashes()
         for service, container in ids.items():
             self._check_container(service, container, services[service], hashes[service])
@@ -229,7 +238,7 @@ class WizardProject(Stack):
                 or (service.get("network_mode") == "none" and host["NetworkMode"] != "none")):
             raise ServiceMismatch(name, "security")
         if (not service["labels"].items() <= labels.items()
-                or labels.get("com.docker.compose.project.config_files") != str(self.host.directory / "compose.yaml")):
+                or labels.get("com.docker.compose.project.config_files") != self._config_paths()):
             raise ServiceMismatch(name, "labels")
         if not expected_env.issubset(item["env"] or ()):
             raise ServiceMismatch(name, "runtime")

@@ -17,6 +17,7 @@ from time import monotonic
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from direct_adoption import direct_installation, exercise_direct_adoption
 from enrollment import enroll_chrome, enroll_http, wait_for_setup
 from host_loss import capture_backup, replacement_host, save_matching_images
 from restore import exercise_restore, seed_restore_fixture
@@ -24,7 +25,7 @@ from ssh_session import (
     OUTPUT_LIMIT, SETUP_URL, SSH_ALIAS, RehearsalError, forward, idle_installation,
     operator, recorded_command, require, run, terminal,
 )
-from upgrade import exercise_guided_encrypted_upgrade, exercise_offline_failure, exercise_upgrade
+from upgrade import compose_command, exercise_guided_encrypted_upgrade, exercise_offline_failure, exercise_upgrade
 
 SERVICES = {"ponsonby", "mail-link", "mcp", "sign-in"}
 MCP = "mcp.example.org"
@@ -87,7 +88,7 @@ def remove_project(project):
 
 @contextmanager
 def admitted_projects(root):
-    projects = rehearsal_projects(root)
+    projects = (*rehearsal_projects(root), direct_installation(root))
     for project, directory in projects:
         require_uninstalled(project, directory)
     try:
@@ -102,7 +103,7 @@ def admitted_projects(root):
                     remove_project(project)
             except RehearsalError:
                 cleaned = False
-        require(cleaned, "clear both rehearsal projects before releasing fixture networks")
+        require(cleaned, "clear the rehearsal projects before releasing fixture networks")
 
 
 def check_installation(login, directory, project, image, with_events):
@@ -348,6 +349,25 @@ def upgrade_installed(login, fixture, binary, installation, original_doctor, *, 
     return recovery
 
 
+def edge_networks(login, container):
+    require(re.fullmatch(r"[a-f0-9]{64}", container), "select the exact fixture Traefik container")
+    output = run(login.command("docker", "inspect", "--format", "{{json .NetworkSettings.Networks}}", container),
+                 "inspect only the fixture edge's attached networks")
+    return set(json.loads(output))
+
+
+def stop_guided_fixture(login, directory, project):
+    containers = project_objects(project)["container"]
+    require(containers, "select the original guided services for shutdown")
+    run(compose_command(login, directory, project, "stop"), "stop the guided wizard services cleanly", timeout=90)
+    states = run(login.command("docker", "inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", *containers),
+                 "verify clean exits for the exact guided containers").decode().splitlines()
+    require(states == ["exited 0"] * len(containers), "confirm each guided service exited successfully")
+    run(compose_command(login, directory, project, "down"),
+        "remove the guided services and their public routes before the next fixture", timeout=90)
+    require(not project_objects(project)["container"], "confirm the guided containers are gone")
+
+
 def isolated():
     disposable_runner()
     require({name for _, name in socket.if_nameindex()} == {"lo"},
@@ -369,6 +389,8 @@ def isolated():
             "use a private fixture directory and distinct immutable images")
     guided, remote = rehearsal_projects(root)
     with operator(root, root / "ssh-holder-net", fixture.edge, Path(fixture.ca)) as login:
+        require(edge_networks(login, fixture.edge_container) == {fixture.proxy_network},
+                "offer the wizard a Traefik proxy attached to exactly its original network")
         doctor = exercise_guided(login, fixture, binary, root, allow_recovery_inbox=recovery_root is not None)
         require_mail_handshakes(Path(fixture.observations), expected=3)
         upgrade_installed(login, fixture, upgrade_binary, guided, doctor, with_events=False,
@@ -385,8 +407,9 @@ def isolated():
         assert_closed_listener(login)
         require(check_installation(login, guided_directory, guided_project, fixture.image, with_events=False) == doctor,
                 "retain the installed grant settings after the guided encrypted upgrade")
-        # The two cases use the same public names. Remove the first router before installing the second.
-        remove_project(guided[0])
+        # The wizard and direct projects share the fixture's public HTTPS names.
+        stop_guided_fixture(login, guided_directory, guided_project)
+        remove_project(guided_project)
         print("Guided local installation and both upgrade paths passed over SSH with headless Chrome.", flush=True)
         doctor = exercise_remote(login, fixture, binary, root)
         remote_backup = upgrade_installed(login, fixture, upgrade_binary, remote, doctor, with_events=True,
@@ -398,6 +421,20 @@ def isolated():
             capture_backup(Path(recovery_root), "drafts", remote_backup, binary, fixture.image, remote[1], remote[0])
         assert_closed_listener(login)
         print("Offline restore kept both fictional mailbox draft ledgers and left all services down.", flush=True)
+        require(not any(project_objects(project)["container"] for project, _ in (guided, remote)),
+                "leave both wizard projects offline before activating the direct proxy route")
+        require(edge_networks(login, fixture.edge_container) == {fixture.proxy_network},
+                "keep a single attached proxy network through the end of wizard verification")
+        run(login.command("docker", "network", "connect", fixture.direct_network, fixture.edge_container),
+            "attach only the fixture edge to the direct project's private MCP bridge")
+        require(edge_networks(login, fixture.edge_container) == {fixture.proxy_network, fixture.direct_network},
+                "route the direct project's private MCP address through the fixture edge")
+        exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_binary, root, lambda: run(
+            login.command("python3", "-I", "-B", Path(__file__), "--verify-public"),
+            "verify direct HTTPS challenge and OAuth discovery through the fixed-address proxy", timeout=30,
+        ))
+        print("Direct adoption, ordinary upgrade and offline restore preserved both fictional mailbox grants.",
+              flush=True)
 
 
 def supervise_client():
@@ -463,6 +500,7 @@ def rehearse_source_host(args, recovery_root):
         with environment(root, args.image, args.traefik, args.peer_image) as fixture:
             input_values = {name: getattr(fixture, name) for name in (
                 "image", "upgrade_image", "failure_image", "edge", "proxy_network", "mail_network", "event_network",
+                "direct_network", "edge_container",
             )}
             for field, filename, image, stage in (
                 ("binary", "ponsonby-setup", fixture.image, "package the installer from the candidate image"),
@@ -473,7 +511,8 @@ def rehearse_source_host(args, recovery_root):
                 run([sys.executable, "-I", "-B", "Scripts/build-setup", "--image", image,
                      "--output", str(binary)], stage, timeout=300)
                 input_values[field] = str(binary)
-            input_values.update(root=str(root), ca=str(fixture.ca), observations=str(fixture.observations))
+            input_values.update(root=str(root), ca=str(fixture.ca), observations=str(fixture.observations),
+                                edge_configuration=str(fixture.edge_configuration))
             input_values["recovery_root"] = str(recovery_root) if recovery_root is not None else None
             clean_env = [
                 f"PATH={os.environ['PATH']}", f"HOME={root}", "TERM=xterm",
@@ -495,7 +534,7 @@ def rehearse_source_host(args, recovery_root):
                 "env", "-i", *clean_env, sys.executable, "-I", "-B", str(Path(__file__)), "--supervise-client",
             ]
             with admitted_projects(root):
-                require(run_isolated_client(command, input_values) == 0, "complete both isolated SSH installations and upgrades")
+                require(run_isolated_client(command, input_values) == 0, "complete the isolated SSH installation, upgrade and adoption rehearsals")
             if recovery_root is not None:
                 save_matching_images(recovery_root, fixture.image, fixture.upgrade_image)
 
