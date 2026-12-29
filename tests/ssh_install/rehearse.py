@@ -140,6 +140,10 @@ def check_installation(login, directory, project, image, with_events):
     return json.loads(doctor)
 
 
+def settle_public_route(login, stage):
+    run_https_probe(login.command("python3", "-I", "-B", Path(__file__), "--settle-public"), stage, timeout=45)
+
+
 def verify_public():
     disposable_runner()
     require(os.environ.get("SSH_CONNECTION"), "run the public check inside the isolated SSH session")
@@ -345,7 +349,8 @@ def upgrade_installed(login, fixture, binary, installation, original_doctor, *, 
         require(recovered_doctor == original_doctor, "retain the owner findings and grants after offline refusal")
     if with_events:
         seed_restore_fixture(login, directory, project)
-    recovery = exercise_upgrade(login, fixture, binary, directory, project, services, check_refusals=not with_events)
+    recovery = exercise_upgrade(login, fixture, binary, directory, project, services, check_refusals=not with_events,
+                                settle_route=settle_public_route)
     doctor = check_installation(login, directory, project, fixture.upgrade_image, with_events=with_events)
     require(doctor == original_doctor, "retain the owner doctor findings and installed grant settings")
     return recovery
@@ -435,8 +440,7 @@ def isolated():
         require(edge_networks(login, fixture.edge_container) == {fixture.proxy_network, fixture.direct_network},
                 "route the direct project's private MCP address through the fixture edge")
         def verify_direct_route(phase):
-            run_https_probe(login.command("python3", "-I", "-B", Path(__file__), "--verify-direct-public"),
-                            f"{phase}: verify direct HTTPS challenge and OAuth discovery", timeout=45)
+            settle_public_route(login, f"{phase}: verify direct HTTPS challenge and OAuth discovery")
 
         exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_binary, root, verify_direct_route)
         print("Direct adoption, ordinary upgrade and offline restore preserved both fictional mailbox grants.",
@@ -579,7 +583,7 @@ if __name__ == "__main__":
             isolated()
         elif sys.argv[1:] == ["--verify-public"]:
             sys.exit(probe_worker(verify_public))
-        elif sys.argv[1:] == ["--verify-direct-public"]:
+        elif sys.argv[1:] == ["--settle-public"]:
             sys.exit(probe_worker(verify_public, settle=True))
         else:
             main()

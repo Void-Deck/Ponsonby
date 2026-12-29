@@ -1023,7 +1023,7 @@ def exercise_automatic_encrypted_upgrade(login, fixture, binary, directory, proj
     check_upgraded_installation(login, directory, project, original, before, enrollment, fixture.upgrade_image)
 
 
-def exercise_upgrade(login, fixture, binary, directory, project, services, *, check_refusals):
+def exercise_upgrade(login, fixture, binary, directory, project, services, *, check_refusals, settle_route):
     layout = "remote event-enabled" if "event-delivery" in services else "guided local"
     root = binary.parent
     compose = directory / "compose.yaml"
@@ -1061,6 +1061,7 @@ def exercise_upgrade(login, fixture, binary, directory, project, services, *, ch
         refuse_changed_installation(login, binary, directory, project, approval, original_compose,
                                     fixture.image, fixture.upgrade_image)
         refuse_recreated_mcp(login, binary, directory, project)
+        settle_route(login, "verify the restored MCP HTTPS challenge and OAuth discovery after recreating MCP")
         approval = review_upgrade(login, binary, directory, project, fixture.image, fixture.upgrade_image, services,
                                   stage="review the guided upgrade after recreating MCP from the original recipe")
 
