@@ -137,7 +137,7 @@ def verify_service_shutdown(container_ids: list[str]) -> None:
         raise SetupError(error)
 
 
-class WizardProject(Stack):
+class InstalledProject(Stack):
     def _service_model(self):
         return json.loads(self._compose_bytes)["services"]
 
@@ -151,15 +151,6 @@ class WizardProject(Stack):
         super().__init__(host)
         self._run = run
         self._entrypoint = None
-
-    def candidate(self, image):
-        target = WizardProject(replace(self.host, image=image), self._run)
-        target.host.validate(system_only=True)
-        model = json.loads(self._compose_bytes)
-        for service in model["services"].values():
-            service["image"] = image
-        target._compose_bytes = (json.dumps(model, indent=2) + "\n").encode()
-        return target
 
     def check_image(self):
         image = self._inspect_image()
@@ -318,3 +309,14 @@ class WizardProject(Stack):
                 or doctor["route"][:2] != [f"https://{self.host.mcp}/mcp", f"https://{self.host.issuer}"]):
             raise SetupError(error)
         return grant, read, doctor
+
+
+class WizardProject(InstalledProject):
+    def candidate(self, image):
+        target = WizardProject(replace(self.host, image=image), self._run)
+        target.host.validate(system_only=True)
+        model = json.loads(self._compose_bytes)
+        for service in model["services"].values():
+            service["image"] = image
+        target._compose_bytes = (json.dumps(model, indent=2) + "\n").encode()
+        return target

@@ -116,7 +116,7 @@ def machine_summary(records):
 
 
 def upgrade_command(login, binary, directory, operation, *options, expected, stage, timeout=30,
-                    private_identities=()):
+                    private_identities=(), private_values=()):
     pid_path = binary.with_suffix(".pid")
     directory_options = ("--directory", directory) if directory is not None else ()
     try:
@@ -130,8 +130,9 @@ def upgrade_command(login, binary, directory, operation, *options, expected, sta
     require(len(stdout) + len(stderr) <= OUTPUT_LIMIT and stdout.strip(),
             f"{stage} (missing or oversized machine output)")
     output = stdout + stderr
-    require(b"private-override-contents" not in output,
-            f"{stage} (configuration content appeared in output)")
+    require(b"private-override-contents" not in output
+            and all(value not in output for value in private_values),
+            f"{stage} (private fixture content appeared in output)")
     require(b"AGE-SECRET-KEY-" not in output and all(os.fsencode(path) not in output for path in private_identities),
             f"{stage} (recovery identity appeared in output)")
     try:
@@ -304,9 +305,9 @@ def refuse_changed_installation(login, binary, directory, project, approval, ori
 
 
 def reviewed_plan(login, binary, directory, project, current_image, target_image, services, *options, stage,
-                  private_identities=()):
+                  private_identities=(), private_values=()):
     plan, = upgrade_command(login, binary, directory, "plan", *options, expected="ready", stage=stage,
-                            private_identities=private_identities)
+                            private_identities=private_identities, private_values=private_values)
     require(APPROVAL.fullmatch(plan.get("approval", "")) and plan.get("project") == project
             and plan.get("directory") == str(directory) and plan.get("currentImage") == current_image
             and plan.get("image") == target_image and plan.get("services") == sorted(services),

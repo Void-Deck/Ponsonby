@@ -32,7 +32,7 @@ def read_file(fd, name, owner):
         info = os.fstat(source)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner or info.st_nlink != 1
                 or stat.S_IMODE(info.st_mode) != 0o600 or not 0 < info.st_size <= LIMITS[name]):
-            raise SetupError(_FILES)
+            raise SetupError(f"Check {name}. Use a regular file owned by the installation account with mode 0600.")
         raw = stream.read(LIMITS[name] + 1)
         if (len(raw) != info.st_size or not os.path.samestat(
                 info, os.stat(name, dir_fd=fd, follow_symlinks=False))):
@@ -50,10 +50,14 @@ def read_project(directory, fd, *, owner=None, ignored=()):
         raise SetupError("Unexpected files or unfinished upgrade in the project. Check overrides and recovery files.")
     if (ENV in names) != (EVENTS in names):
         raise SetupError("Keep the original event delivery file and its .env settings together.")
-    try:
-        return {name: read_file(fd, name, owner) for name in LIMITS if name in names}
-    except OSError:
-        raise SetupError(_FILES) from None
+    files = {}
+    for name in LIMITS:
+        if name in names:
+            try:
+                files[name] = read_file(fd, name, owner)
+            except OSError:
+                raise SetupError(f"Check {name}. Use a private regular file owned by the installation account.") from None
+    return files
 
 
 def compose_model(raw):

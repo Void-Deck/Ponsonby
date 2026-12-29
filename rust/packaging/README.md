@@ -471,7 +471,10 @@ See [draft history and file identity](../../setup/README.md#recover-a-stopped-in
 If the installation uses an external key, follow the
 [external key recovery steps](#recover-an-external-key-installation)
 to verify the original key separately before restarting.
-Restore the old image references. Verify the baseline
+Restore all active Compose files from the same backup, including any
+override and the event file with its matching `.env`. Confirm the old image
+on every service with `docker compose --profile owner config --images`.
+Verify the baseline
 again before reopening access. Reconcile later revocations and approvals first.
 Restoring local state cannot undo changes already made in Mailcow.
 

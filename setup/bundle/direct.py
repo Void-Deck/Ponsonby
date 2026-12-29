@@ -17,14 +17,14 @@ from first_install.stack import (
     _MAILBOX_ONLY_DIGEST, _PROJECT_LABEL, _PUBLIC_PACKAGE, _RECIPE, _RUN_LABEL, _VOLUME_LABEL,
     _docker, _is_dns_name, _json_object,
 )
-from installed import WizardProject, wizard_project
+from installed import InstalledProject, wizard_project
 
 _LAYOUT = "The direct Compose settings differ from the published recipe. Use the manual upgrade guide."
 _ADDRESS = "Keep one fixed private IPv4 address for MCP. An override can only set that same address."
 _EVENTS = "Keep the published event file and its three settings in .env. Check the file order, network and image."
 _ROUTE = "Could not match the running assistant and sign-in addresses. Check the installed HTTPS routes."
 _DRIFT = "The approved direct configuration or storage changed. Check the original network and volume identities."
-_APPROVAL = "x-ponsonby-guided"
+_ADOPTION = "x-ponsonby-guided"
 _RECEIPT = "x-ponsonby-upgrade"
 _DIGEST = re.compile("[a-f0-9]{64}")
 _CALENDAR = _RECIPE.with_name("compose.direct-calendar.yaml")
@@ -120,6 +120,21 @@ def _validate_extensions(model, recipe, address):
             raise SetupError(_LAYOUT)
 
 
+def _require_recipe(model, recipe):
+    if _encoded(model) == _encoded(recipe):
+        return
+    # Diagnose drift using only names from the trusted template. Never
+    # interpolate a setting or an unexpected key from the operator's file.
+    for section in ("services", "networks", "volumes"):
+        if model[section].keys() != recipe[section].keys():
+            raise SetupError(f"Check for missing or extra {section} in the direct Compose file.")
+        for role, expected in recipe[section].items():
+            if _encoded(model[section][role]) != _encoded(expected):
+                raise SetupError(f"Compare {section}.{role} with the published direct Compose recipe. "
+                                 "Use the manual upgrade guide for custom settings.")
+    raise SetupError(_LAYOUT)
+
+
 def installed_project(directory, files):
     model = compose_model(files[BASE])
     if not isinstance(model.get("networks"), dict) or "mcp-clients" not in model["networks"]:
@@ -142,7 +157,7 @@ def _direct_project(directory, files, model):
             or image == _PUBLIC_PACKAGE + _MAILBOX_ONLY_DIGEST
             or any(service["image"] != image for service in services.values())):
         raise SetupError("Use one verified Ponsonby digest on all direct services, including owner.")
-    if (model.keys() - {"name", "services", "volumes", "networks", "x-application", "x-volume", _APPROVAL, _RECEIPT}
+    if (model.keys() - {"name", "services", "volumes", "networks", "x-application", "x-volume", _ADOPTION, _RECEIPT}
             or any(mount.get("type") != "volume" for service in services.values() for mount in service["volumes"])):
         raise SetupError(_LAYOUT)
     settings = _LAYOUT_RULES["_settings"](model)
@@ -163,32 +178,31 @@ def _direct_project(directory, files, model):
             or any(name in ("host", "none", "bridge") for name in (mail, ingress, mcp_network, event))
             or (event and not _DOCKER_NAME.fullmatch(event))):
         raise SetupError("Check the sign-in address and separation of the proxy, mail and notification networks.")
-    approval = model.pop(_APPROVAL, None)
-    if approval is not None and (_RECEIPT in model or not _DIGEST.fullmatch(approval)):
+    if _ADOPTION in model and (_RECEIPT in model or not _DIGEST.fullmatch(model[_ADOPTION])):
         raise SetupError(_DRIFT)
+    adoption_fingerprint = model.pop(_ADOPTION, None)
     recipe = _template(project, settings, tasks, image, events if inline else {})
     _validate_extensions(model, recipe, address)
     if "ipv4_address" in services["mcp"]["networks"]["mcp-clients"]:
         recipe["services"]["mcp"]["networks"]["mcp-clients"]["ipv4_address"] = address
-    if _encoded(model) != _encoded(recipe):
-        raise SetupError(_LAYOUT)
+    _require_recipe(model, recipe)
     host = Host(directory=directory, project=project, image=image, mcp="", issuer=settings["PONSONBY_SIGN_IN_HOST"],
                 mailcow="", proxy_network=ingress, mail_network=mail, event_network=event,
                 imaps=settings["PONSONBY_MAILCOW_IMAPS_HOST"], https=settings["PONSONBY_MAILCOW_HTTPS_HOST"],
                 entrypoint=settings["PONSONBY_TRAEFIK_ENTRYPOINT"], resolver=settings["PONSONBY_TRAEFIK_CERT_RESOLVER"],
                 calendar_storage=tasks)
-    return DirectProject(host, files, model, address, events, approval)
+    return DirectProject(host, files, model, address, events, adoption_fingerprint)
 
 
-class DirectProject(WizardProject):
-    def __init__(self, host, files, model, address, events, approval):
+class DirectProject(InstalledProject):
+    def __init__(self, host, files, model, address, events, adoption_fingerprint):
         super().__init__(host, None)
         self.files = files
         self._compose_bytes = files[BASE]
         self.model = model
         self.address = address
         self.events = events
-        self.approval = approval
+        self.adoption_fingerprint = adoption_fingerprint
         self.paths = [name for name in (BASE, OVERRIDE, EVENTS) if name in files]
         self.effective = self._effective_model()
         self.networks = {key: net["name"] for key, net in self.effective["networks"].items()}
@@ -264,19 +278,19 @@ class DirectProject(WizardProject):
         self._identity(observed["containers"]["mcp"])
         facts = [self.settings_digest(), str(self.host.directory), self.host.mcp,
                  observed["engine"], observed["networks"], observed["volumes"]]
-        self.reviewed = sha256(_encoded(facts)).hexdigest()
-        if self.approval is not None and self.approval != self.reviewed:
+        self.observed_fingerprint = sha256(_encoded(facts)).hexdigest()
+        if self.adoption_fingerprint is not None and self.adoption_fingerprint != self.observed_fingerprint:
             raise SetupError(_DRIFT)
         return {**observed, "files": file_digest(self.files)}
 
     def preview(self):
-        return dict(adoptionRequired=self.approval is None, address=self.address, files=self.paths,
+        return dict(adoptionRequired=self.adoption_fingerprint is None, address=self.address, files=self.paths,
                     networks=self.networks, volumes=self.volumes, mcp=f"https://{self.host.mcp}/mcp",
                     issuer=f"https://{self.host.issuer}")
 
     def candidate(self, image):
         model = deepcopy(self.model)
-        model[_APPROVAL] = self.reviewed
+        model[_ADOPTION] = self.observed_fingerprint
         files = _set_pin(self.files, model, image)
         target = installed_project(self.host.directory, files)
         target.host = replace(target.host, mcp=self.host.mcp)

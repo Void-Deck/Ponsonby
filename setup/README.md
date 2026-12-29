@@ -395,8 +395,9 @@ copy of all persistent volumes. Setup compares the archive with a second read
 of the stopped volumes. Temporary sockets are excluded.
 
 Both images must accept the stopped enrollment and agree on the inbox
-permissions and sign-in addresses. Setup changes only the image for each
-service, including the owner commands and optional event delivery. It checks
+permissions and sign-in addresses. Setup updates the image for each service, including the owner commands
+and optional event delivery. On first adoption it also records the approved
+direct settings. It checks
 service health, storage, the anonymous MCP challenge and both discovery
 documents. This does not sign in to Mailcow or verify delivery to an assistant.
 If the tool catalog changed, [reconnect each mailbox and check its alerts](../deploy/notifications.md#after-an-upgrade-adds-tools).
@@ -604,14 +605,21 @@ them out of shared or ordinary temporary storage.
 An unencrypted upgrade backup stores plaintext files in a private folder.
 Restrict access to the entire folder and use encrypted storage for any copies.
 Keep the means to decrypt those copies separately. To check a folder backup,
-run the following inside that folder. Check the list of files against your
-records first. For direct projects include any `compose.override.yaml`,
-`compose.direct-events.yaml` and `.env`, in that order, between `compose.yaml`
-and `state.tar`. Every file must match the complete checksum list written by setup.
+run this in the private backup directory. Check the active files against
+your original plan first. A separate event file always needs its matching
+`.env`. The check reconstructs the entire checksum list, in order.
 
 ```sh
-actual="$(sha256sum compose.yaml state.tar)" &&
+(
+  set -eu
+  set -- compose.yaml
+  if [ -f compose.override.yaml ]; then set -- "$@" compose.override.yaml; fi
+  if [ -f compose.direct-events.yaml ] || [ -f .env ]; then
+    set -- "$@" compose.direct-events.yaml .env
+  fi
+  actual="$(sha256sum "$@" state.tar)"
   printf '%s\n' "$actual" | cmp - SHA256SUMS
+)
 ```
 
 Stop on any error, including missing files. Never restore an incomplete
@@ -640,8 +648,15 @@ before [offline recovery](../rust/packaging/README.md#upgrade-a-direct-rc3-insta
 With all services stopped, check that the original draft ledgers still exist
 and record their device and inode numbers. If a ledger is missing or has
 been replaced, stop and retain the volumes for recovery. Do not recreate it.
-Restore the original Compose file and the complete contents of each durable
-role to its original volume. Preserve numeric owners and modes. Write ledger
+Restore all active files from the same backup. Keep `compose.yaml`, any
+`compose.override.yaml`, and any `compose.direct-events.yaml` with its
+matching `.env` together. Preserve the original file order, modes and
+ownership. Leave the inactive `compose.previous.yaml` alone. From the
+installation folder, compare `docker compose --profile owner config --images`
+with the original image pin. Stop if any service, including the owner or
+notification service, uses another image.
+
+Restore each durable role's complete contents to its original volume. Preserve numeric owners and modes. Write ledger
 contents into the original files in place. Do not unlink or rename over them.
 Compare device and inode numbers again before restarting. Do not mix old
 and new session or anchor files.

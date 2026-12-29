@@ -7,7 +7,6 @@ from http.client import HTTPSConnection
 import json
 import os
 from pathlib import Path
-import secrets
 import ssl
 import stat
 import subprocess
@@ -15,6 +14,7 @@ import sys
 from time import monotonic, sleep, time_ns
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from enrollment import registration
 from fixtures import DIRECT_MCP_ADDRESS
 from restore import require_no_service_start
 from ssh_session import OUTPUT_LIMIT, RehearsalError, require, run, terminal
@@ -93,8 +93,11 @@ def enroll_direct(login, fixture, directory, project, volumes):
     from check_enrollment import Host, MailcowRegistration, Registration
     from first_install.limits import Limits
 
+    settings = registration()
+
     class EnrollmentContainer:
         def run_private(self, script, payload, *, temporary):
+            require(settings["client_secret"] not in script, "pass the fictional enrollment secret only on stdin")
             tmpfs = ("--tmpfs", f"{DATA}:rw,nosuid,nodev,uid=62070,gid=62070,mode=0700")
             mounts = tuple(item for role in sorted(DURABLE)
                            for item in volume_mount(role, volumes[role], DATA))
@@ -110,12 +113,15 @@ def enroll_direct(login, fixture, directory, project, volumes):
             ), "initialize the direct volumes with the packaged enrollment commands", data=payload, timeout=45)
 
     host = Host(directory=directory, project=project, mcp=MCP_HOST, issuer=SIGN_IN_HOST,
-                mailcow="mail.example.org", proxy_network=fixture.proxy_network, mail_network=fixture.mail_network,
+                mailcow=settings["mailcow"], proxy_network=fixture.proxy_network, mail_network=fixture.mail_network,
                 imaps="imap.example.org", https="webmail.example.org", resolver="", entrypoint="websecure",
                 image=fixture.image)
-    mailcow = MailcowRegistration(client_id="fictional-mailcow-client", client_secret=secrets.token_urlsafe(32),
-                                  listing=True, body=True, limits=Limits(task_read=True, task_write=True))
+    mailcow = MailcowRegistration(client_id=settings["client_id"], client_secret=settings["client_secret"],
+                                  redirect=settings["redirect"], listing=True, body=True,
+                                  limits=Limits(task_read=True, history_unlimited=True))
+    host.validate()
     Registration.generate(host, mailcow).install(EnrollmentContainer())
+    return settings["client_secret"].encode("ascii")
 
 
 def configure_direct(login, fixture, directory, project):
@@ -200,9 +206,19 @@ def add_fixture_route(path):
             ]}}},
         },
     }
+    folder = path.parent.lstat()
+    require(stat.S_ISDIR(folder.st_mode) and folder.st_uid == os.getuid()
+            and stat.S_IMODE(folder.st_mode) == 0o700
+            and os.access(path.parent, os.R_OK | os.W_OK | os.X_OK),
+            "write the direct route inside the owner-accessible fixture Traefik directory")
     pending = path.with_suffix(".pending")
-    pending.write_text(json.dumps(config))
-    pending.replace(path)
+    descriptor = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(descriptor, "w") as stream:
+            json.dump(config, stream)
+        pending.replace(path)
+    finally:
+        pending.unlink(missing_ok=True)
 
 
 def public_mailbox_tools():
@@ -214,7 +230,7 @@ def public_mailbox_tools():
     require(isinstance(tokens, list) and len(tokens) == 2
             and all(isinstance(token, str) and token.isascii() for token in tokens)
             and len(set(tokens)) == 2, "check two distinct original mailbox clients")
-    grants = []
+    expected_grant = ["get_message", "list_messages"]
     for token in tokens:
         connection = HTTPSConnection(MCP_HOST, 443, context=context, timeout=7)
         try:
@@ -230,11 +246,10 @@ def public_mailbox_tools():
             require(envelope.get("id") == 7 and envelope.get("jsonrpc") == "2.0" and "error" not in envelope,
                     "return the original client's tool list over HTTPS")
             names = sorted(tool["name"] for tool in envelope["result"]["tools"])
-            require(names, "list nonempty original client permissions")
-            grants.append(names)
+            require(names == expected_grant, "list only the original mailbox listing and body permissions")
         finally:
             connection.close()
-    print(json.dumps(grants))
+    print(json.dumps([expected_grant, expected_grant]))
 
 
 def check_direct_runtime(login, directory, project, image, expected, volume_metadata, verify_public, clients):
@@ -283,20 +298,21 @@ def read_volumes(login, project, recipe):
     return volumes, tuple(identities)
 
 
-def adoption_plan(login, binary, directory, project, current, target, recovery, description, *, first=True):
+def adoption_plan(login, binary, directory, project, current, target, recovery, description, private_values,
+                  *, first=True):
     plan = reviewed_plan(login, binary, directory, project, current, target, SERVICES, *recovery.options(),
                          stage="review the direct upgrade on its exact installed project",
-                         private_identities=(recovery.identity,))
+                         private_identities=(recovery.identity,), private_values=private_values)
     require(plan.get("direct") == dict(description, adoptionRequired=first)
             and plan.get("encryptedBackup") == recovery.plan_fields(),
             "review the exact direct layout, public names, fixed IP, permissions and encrypted recovery target")
     return plan["approval"]
 
 
-def apply_upgrade(login, binary, directory, approval, recovery, *, adopt, expected, stage):
+def apply_upgrade(login, binary, directory, approval, recovery, private_values, *, adopt, expected, stage):
     return upgrade_command(login, binary, directory, "apply", "--approve", approval, *recovery.options(),
                            *(("--adopt",) if adopt else ()), expected=expected, stage=stage, timeout=150,
-                           private_identities=(recovery.identity,))
+                           private_identities=(recovery.identity,), private_values=private_values)
 
 
 def await_original_services(login, directory, project, before):
@@ -315,7 +331,7 @@ def await_original_services(login, directory, project, before):
         sleep(0.5)
 
 
-def restore_command(login, binary, directory, recovery, operation, *, approval=None):
+def restore_command(login, binary, directory, recovery, operation, private_values, *, approval=None):
     command = ["sudo", "-n", "timeout", "--kill-after=4s", "38s", binary, "restore", operation,
                "--directory", directory, *recovery.options()]
     if approval is not None:
@@ -326,7 +342,8 @@ def restore_command(login, binary, directory, recovery, operation, *, approval=N
         raise RehearsalError("complete the offline direct restore command") from None
     output = result.stdout + result.stderr
     require(len(output) <= OUTPUT_LIMIT and os.fsencode(recovery.identity) not in output
-            and b"AGE-SECRET-KEY-" not in output and result.returncode == 0,
+            and b"AGE-SECRET-KEY-" not in output and all(value not in output for value in private_values)
+            and result.returncode == 0,
             f"complete the direct restore {operation} without private output (exit {result.returncode})")
     return json.loads(result.stdout)
 
@@ -338,7 +355,8 @@ def archive_hash(recovery):
 
 def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_binary, root, verify_public):
     from recovery_accounts import (
-        MailboxClient, account_stage, assert_mailbox_access, connect_recovery_accounts, offline_reader, volume_mounts,
+        ACCOUNTS, MailboxClient, account_stage, assert_mailbox_access, connect_recovery_accounts, offline_reader,
+        volume_mounts,
     )
 
     project, directory = direct_installation(root)
@@ -356,10 +374,14 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
             "bind the direct services and owner to the immutable original image and exact fixture networks")
     create_storage(login, project, fixture.image, volumes)
     with account_stage("enroll the direct installation and approve two distinct fictional mailboxes"):
-        enroll_direct(login, fixture, directory, project, volumes)
+        upstream_secret = enroll_direct(login, fixture, directory, project, volumes)
         durable_volumes = {role: volumes[role] for role in DURABLE}
         mounts = volume_mounts(durable_volumes)
         clients = connect_recovery_accounts(durable_volumes, mounts, project, fixture.image)
+    mailbox_values = [value for account in ACCOUNTS for value in account]
+    client_proofs = [value for client in clients for value in (*client.session, client.reference)]
+    private_values = (upstream_secret, *(value.encode("ascii") for value in mailbox_values + client_proofs))
+    require(all(private_values), "seed nonempty private values for the direct CLI output checks")
     route = Path(fixture.edge_configuration) / "direct-mcp.json"
     add_fixture_route(route)
     try:
@@ -371,7 +393,7 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
                        "networks": networks, "volumes": volumes}
         before = project_snapshot(login, directory, project)
         adoption_plan(login, upgrade_binary, directory, project, fixture.image, fixture.upgrade_image,
-                      backup, description)
+                      backup, description, private_values)
         require(project_snapshot(login, directory, project) == before and not backup.backup.exists(),
                 "plan the historical direct layout using its base address and external events overlay without changes")
 
@@ -389,12 +411,13 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
         enrollment = enrollment_hashes(login, project, fixture.image, volumes["config"])
         before = project_snapshot(login, directory, project)
         approval = adoption_plan(login, upgrade_binary, directory, project, fixture.image, fixture.upgrade_image,
-                                 backup, description)
+                                 backup, description, private_values)
         require(project_snapshot(login, directory, project) == before and not backup.backup.exists(),
                 "review the direct installation without downtime or disk changes")
 
+        guided_private = ("Apply this upgrade?", *(value.decode("ascii") for value in private_values))
         with terminal(login, upgrade_binary, "upgrade", "--directory", directory,
-                      forbidden_output=("Apply this upgrade?",)) as session:
+                      forbidden_output=guided_private) as session:
             session.expect(BACKUP_CHOICE, "offer a backup before reviewing the direct installation")
             session.answer("3")
             session.expect(r"(?s)Review upgrade.*?Use the installer for future upgrades\?"
@@ -411,15 +434,15 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
         try:
             changed = project_snapshot(login, directory, project)
             upgrade_command(login, upgrade_binary, directory, "plan", expected="error",
-                            stage="refuse an additional Compose override")
-            apply_upgrade(login, upgrade_binary, directory, approval, backup, adopt=True, expected="error",
-                          stage="refuse to apply an earlier approval with an extra override")
+                            stage="refuse an additional Compose override", private_values=private_values)
+            apply_upgrade(login, upgrade_binary, directory, approval, backup, private_values, adopt=True,
+                          expected="error", stage="refuse to apply an earlier approval with an extra override")
             require(project_snapshot(login, directory, project) == changed and not backup.backup.exists(),
                     "leave all direct services and files untouched when an extra override is present")
         finally:
             extra.unlink()
 
-        apply_upgrade(login, upgrade_binary, directory, approval, backup, adopt=False, expected="error",
+        apply_upgrade(login, upgrade_binary, directory, approval, backup, private_values, adopt=False, expected="error",
                       stage="refuse adoption without the separate explicit switch")
         require(project_snapshot(login, directory, project) == before and not backup.backup.exists(),
                 "leave the reviewed project untouched when adoption approval is absent")
@@ -428,8 +451,8 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
         override.write_bytes(original_files[OVERRIDE] + b"# changed after review\n")
         try:
             changed = project_snapshot(login, directory, project)
-            apply_upgrade(login, upgrade_binary, directory, approval, backup, adopt=True, expected="error",
-                          stage="refuse a stale approval after an address override comment changes")
+            apply_upgrade(login, upgrade_binary, directory, approval, backup, private_values, adopt=True,
+                          expected="error", stage="refuse a stale approval after an address override comment changes")
             require(project_snapshot(login, directory, project) == changed and not backup.backup.exists(),
                     "reject stale approval before stopping any service or writing a recovery file")
         finally:
@@ -438,8 +461,8 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
 
         failed = new_encrypted_recovery(login, root, "direct-failed-adoption")
         failed_approval = adoption_plan(login, failure_binary, directory, project, fixture.image,
-                                        fixture.failure_image, failed, description)
-        records = apply_upgrade(login, failure_binary, directory, failed_approval, failed, adopt=True,
+                                        fixture.failure_image, failed, description, private_values)
+        records = apply_upgrade(login, failure_binary, directory, failed_approval, failed, private_values, adopt=True,
                                 expected="error", stage="refuse the failing target after the direct backup")
         require(records[-1].get("stage") == "targetEnrollment"
                 and records[-1].get("recovery") == "originalVerified"
@@ -452,16 +475,16 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
         failed_hash = archive_hash(failed)
 
         approval = adoption_plan(login, upgrade_binary, directory, project, fixture.image, fixture.upgrade_image,
-                                 backup, description)
-        receipt = apply_upgrade(login, upgrade_binary, directory, approval, backup, adopt=True, expected="verified",
-                                stage="adopt the reviewed direct project and verify its original HTTPS routes")[-1]
+                                 backup, description, private_values)
+        receipt = apply_upgrade(login, upgrade_binary, directory, approval, backup, private_values,
+                                adopt=True, expected="verified", stage="adopt the reviewed direct project and verify its original HTTPS routes")[-1]
         require(receipt.get("image") == fixture.upgrade_image and receipt.get("backup") == str(backup.backup),
                 "report the verified direct target image and recovery archive")
         check_encrypted_backup(backup.backup, backup.identity, original_files[COMPOSE], DURABLE, enrollment,
                                compose_inputs=compose_inputs)
         verified, = upgrade_command(login, upgrade_binary, None, "verify-backup", *backup.options(),
                                     expected="verified", stage="verify the adopted project's age archive with the CLI",
-                                    private_identities=(backup.identity,))
+                                    private_identities=(backup.identity,), private_values=private_values)
         require(verified.get("backup") == str(backup.backup), "verify the exact encrypted direct recovery archive")
         adoption_hash = archive_hash(backup)
         adopted_files = direct_files(directory)
@@ -484,8 +507,8 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
 
         next_backup = new_encrypted_recovery(login, root, "direct-ordinary-upgrade")
         approval = adoption_plan(login, binary, directory, project, fixture.upgrade_image, fixture.image,
-                                 next_backup, description, first=False)
-        apply_upgrade(login, binary, directory, approval, next_backup, adopt=False, expected="verified",
+                                 next_backup, description, private_values, first=False)
+        apply_upgrade(login, binary, directory, approval, next_backup, private_values, adopt=False, expected="verified",
                       stage="upgrade the adopted direct project without the adoption switch")
         require(check_direct_runtime(login, directory, project, fixture.image, original, volume_metadata,
                                      verify_public, clients) == grants,
@@ -502,12 +525,13 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
         require(not run(no_containers, "verify the direct project is offline before restore").strip(),
                 "start the direct restore after all project containers are gone")
         started = time_ns()
-        plan = restore_command(login, binary, directory, backup, "plan")
+        plan = restore_command(login, binary, directory, backup, "plan", private_values)
         require(plan.get("status") == "ready" and plan.get("project") == project
                 and plan.get("directory") == str(directory) and plan.get("image") == fixture.image
                 and plan.get("backupDigest") == adoption_hash and APPROVAL.fullmatch(plan.get("approval", "")),
                 "review the original direct archive and its exact offline restore target")
-        restored = restore_command(login, binary, directory, backup, "apply", approval=plan["approval"])
+        restored = restore_command(login, binary, directory, backup, "apply", private_values,
+                                   approval=plan["approval"])
         require(restored.get("status") == "restored" and restored.get("project") == project
                 and direct_files(directory) == original_files,
                 "restore the exact original direct Compose files to the same installation")
