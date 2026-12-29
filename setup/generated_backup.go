@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +19,7 @@ import (
 type generatedBackup struct {
 	paths             encryptedBackupPaths
 	home, folder, key os.FileInfo
+	keyDigest         [sha256.Size]byte
 	keep              bool
 }
 
@@ -50,7 +53,7 @@ func backupHome(directory string) (string, error) {
 	return home, nil
 }
 
-func generateRecoveryKey(keygen string, file *os.File) error {
+func generateRecoveryKey(keygen string, output io.Writer) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	// Older age releases only generate native X25519 keys and lack -pq.
@@ -62,11 +65,8 @@ func generateRecoveryKey(keygen string, file *os.File) error {
 	if bytes.Contains(help, []byte("-pq=false")) {
 		command.Args = append(command.Args, "-pq=false")
 	}
-	command.Stdout = file
-	if err := command.Run(); err != nil {
-		return err
-	}
-	return file.Sync()
+	command.Stdout = output
+	return command.Run()
 }
 
 func prepareBackup(directory string) (*generatedBackup, error) {
@@ -106,10 +106,13 @@ func prepareBackup(directory string) (*generatedBackup, error) {
 		backup.discard()
 		return nil, errPrepareBackup
 	}
-	generationErr := generateRecoveryKey(keygen, key)
+	digest := sha256.New()
+	generationErr := generateRecoveryKey(keygen, io.MultiWriter(key, digest))
+	copy(backup.keyDigest[:], digest.Sum(nil))
+	syncErr := key.Sync()
 	backup.key, err = key.Stat()
 	closeErr := key.Close()
-	if generationErr != nil || err != nil || closeErr != nil || parent.Sync() != nil {
+	if generationErr != nil || syncErr != nil || err != nil || closeErr != nil || parent.Sync() != nil {
 		backup.discard()
 		return nil, errors.New("Could not save a recovery key. Check age-keygen and free space in your home folder.")
 	}
@@ -129,6 +132,25 @@ func removeUnchanged(path string, original os.FileInfo) bool {
 		os.Remove(path) == nil
 }
 
+func (b *generatedBackup) discardKey() bool {
+	// The operator may have edited a key in place and restored its timestamp.
+	// Compare it to the bytes generated for this review, keeping no key copy.
+	path := b.paths.recoveryIdentity
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	current, err := file.Stat()
+	if err != nil || !sameOwnerAndMode(current, b.key) || current.Size() != b.key.Size() {
+		return false
+	}
+	digest := sha256.New()
+	n, err := io.CopyN(digest, file, b.key.Size())
+	return err == nil && n == b.key.Size() && bytes.Equal(digest.Sum(nil), b.keyDigest[:]) &&
+		removeUnchanged(path, b.key)
+}
+
 func (b *generatedBackup) discard() bool {
 	// Never recurse or unlink a replacement. A nonempty directory might
 	// contain an archive, so preserve its key if removing that directory fails.
@@ -136,7 +158,7 @@ func (b *generatedBackup) discard() bool {
 	if err != nil || !sameOwnerAndMode(home, b.home) || !removeUnchanged(filepath.Dir(b.paths.archive), b.folder) {
 		return false
 	}
-	return b.key == nil || removeUnchanged(b.paths.recoveryIdentity, b.key)
+	return b.key == nil || b.discardKey()
 }
 
 func (b *generatedBackup) finish(prompt setupPrompt) {

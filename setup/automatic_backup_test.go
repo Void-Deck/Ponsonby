@@ -86,8 +86,8 @@ func TestAutomaticBackupPreparesAndDiscardsPrivatePaths(t *testing.T) {
 func TestAutomaticBackupDiscardPreservesChangedObjects(t *testing.T) {
 	automaticBackupAgeTools(t)
 	for _, scenario := range []string{
-		"modified key", "substituted key", "occupied backup folder", "key permission change",
-		"key folder permission change", "backup folder permission change",
+		"modified key", "modified key with original size and time", "substituted key", "occupied backup folder",
+		"key permission change", "key folder permission change", "backup folder permission change",
 	} {
 		t.Run(scenario, func(t *testing.T) {
 			_, installation := automaticBackupHome(t)
@@ -107,6 +107,27 @@ func TestAutomaticBackupDiscardPreservesChangedObjects(t *testing.T) {
 				modified := append(contents, []byte("\n# a comment added by the operator\n")...)
 				if err := os.WriteFile(key, modified, 0o600); err != nil {
 					t.Fatal("modify the original key file in place")
+				}
+				preserve[key] = modified
+			case "modified key with original size and time":
+				original, err := os.Lstat(key)
+				if err != nil || len(contents) == 0 {
+					t.Fatal("record the original key identity, size and modification time")
+				}
+				modified := bytes.Clone(contents)
+				modified[0] ^= 1
+				if err := os.WriteFile(key, modified, 0o600); err != nil {
+					t.Fatal("replace one byte without changing the key file size")
+				}
+				if err := os.Chtimes(key, original.ModTime(), original.ModTime()); err != nil {
+					t.Fatal("restore the original modification time on the edited key")
+				}
+				info, statErr := os.Lstat(key)
+				actual, readErr := os.ReadFile(key)
+				if statErr != nil || !os.SameFile(original, info) || info.Size() != original.Size() ||
+					info.Mode() != original.Mode() || !info.ModTime().Equal(original.ModTime()) ||
+					readErr != nil || bytes.Equal(actual, contents) || !bytes.Equal(actual, modified) {
+					t.Fatal("verify that the in-place edit changed bytes while preserving inode, size, mode and mtime")
 				}
 				preserve[key] = modified
 			case "substituted key":
@@ -218,5 +239,35 @@ func TestAutomaticBackupRefusesIneligibleHome(t *testing.T) {
 	entries, readErr := os.ReadDir(home)
 	if readErr != nil || len(entries) != 1 || entries[0].Name() != filepath.Base(installation) {
 		t.Fatal("leave the ineligible home unchanged")
+	}
+}
+
+func TestAutomaticBackupPrequeuedSignalStopsHostLaunch(t *testing.T) {
+	commands := t.TempDir()
+	marker := filepath.Join(commands, "python-started")
+	python := []byte("#!/bin/sh\nprintf '%s\\n' started > \"$PONSONBY_TEST_SIGNAL_HELPER_MARKER\"\nexit 42\n")
+	if err := os.WriteFile(filepath.Join(commands, "python3"), python, 0o700); err != nil {
+		t.Fatal("prepare the disposable host command double")
+	}
+	t.Setenv("PATH", commands)
+	t.Setenv("PONSONBY_TEST_SIGNAL_HELPER_MARKER", marker)
+	args := []string{"upgrade-interactive"}
+	stop := make(chan os.Signal, 1)
+	if err := runHostWithSignals(args, nil, nil, stop); err == nil {
+		t.Fatal("propagate the command double failure without a queued signal")
+	}
+	if started, err := os.ReadFile(marker); err != nil || string(started) != "started\n" {
+		t.Fatal("verify the host launch reaches the command double without a queued signal")
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal("clear the control launch marker")
+	}
+
+	stop <- os.Interrupt
+	if err := runHostWithSignals(args, nil, nil, stop); err == nil {
+		t.Fatal("refuse the host operation when cancellation is queued")
+	}
+	if _, err := os.Lstat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("leave the host command unstarted when cancellation is already queued")
 	}
 }

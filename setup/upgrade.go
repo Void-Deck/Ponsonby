@@ -202,12 +202,16 @@ func guidedUpgrade(directory string, prompt setupPrompt) error {
 
 	var backup *encryptedBackupPaths
 	var generated *generatedBackup
+	var applySignals chan os.Signal
 	switch choice {
 	case "cancel":
 		return errUpgradeCanceled
 	case "automatic":
 		// Keep cleanup active from key generation through both approvals.
-		// During apply, runHost handles signals for the upgrade transaction.
+		// Arm forwarding now so a signal between approval and the host
+		// command starting is either a cancellation or forwarded to it.
+		applySignals = hostSignals()
+		defer signal.Stop(applySignals)
 		ctx, stop := signal.NotifyContext(prompt.ctx, os.Interrupt, syscall.SIGHUP, syscall.SIGTERM)
 		defer stop()
 		prompt.ctx = ctx
@@ -305,11 +309,14 @@ func guidedUpgrade(directory string, prompt setupPrompt) error {
 		args = append(args, backup.hostOptions()...)
 	}
 	if generated != nil {
-		if prompt.ctx.Err() != nil {
+		select {
+		case <-applySignals:
 			return errUpgradeCanceled
+		default:
 		}
 		// An interrupted apply may have saved a backup even without a receipt.
 		generated.keep = true
+		return runHostWithSignals(args, nil, nil, applySignals)
 	}
 	return runHost(args, nil, nil)
 }
