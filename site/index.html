@@ -77,6 +77,7 @@ h3{font-size:32px;letter-spacing:-1.2px;margin:18px 0 14px}
 #faq{padding:73px 0 82px;border-top:1px solid var(--rule);display:grid;grid-template-columns:.85fr 1.25fr;gap:8%}
 details{border-bottom:1px solid #b9c7bc}
 details p{padding:0 18px 24px 0}
+.command{display:block;overflow-wrap:anywhere;user-select:all;color:var(--ink);background:#e8efe3;border-radius:8px;padding:14px 16px;margin-bottom:20px;font:15px/1.6 monospace}
 summary{display:flex;align-items:center;justify-content:space-between;gap:15px;cursor:pointer;list-style:none;font-size:18px;font-weight:600;padding:19px 0;line-height:1.4}
 summary::-webkit-details-marker{display:none}
 summary:after{content:"+";font:normal 26px var(--sans);color:var(--red)}
@@ -272,7 +273,9 @@ footer .brand{font-size:24px;color:var(--ink)}
         <details>
           <summary>How do I install Ponsonby?</summary>
           <p>You’ll need a Linux AMD64 host with Docker Compose, Traefik and a private network to Mailcow. You can run the installer over SSH and finish setup in a browser on your own computer.</p>
-          <p>Open <a href="https://github.com/Void-Deck/Ponsonby/releases">GitHub Releases</a>. Wait until both <code>ponsonby-setup</code> and <code>SHA256SUMS</code> appear under Assets for v0.3.0. Follow the <a href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/README.md">installation guide</a> to verify the installer against <code>SHA256SUMS</code> before you run it. You can also <a href="https://github.com/Void-Deck/Ponsonby/blob/main/deploy/first_install/README.md">build from source</a>.</p>
+          <p>To start the latest stable installer, run this command in your SSH terminal. It runs a <a href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/install.sh">script from this site</a> to verify the installer against <code>SHA256SUMS</code> before running it.</p>
+          <code class="command">curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh</code>
+          <p>Want v0.3.0 specifically? Wait until both <code>ponsonby-setup</code> and <code>SHA256SUMS</code> appear under Assets for v0.3.0 on <a href="https://github.com/Void-Deck/Ponsonby/releases">GitHub Releases</a>. Follow the <a href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/README.md#start-with-one-command">installation guide</a> to choose the version or <a href="https://github.com/Void-Deck/Ponsonby/blob/main/deploy/first_install/README.md">build from source</a>.</p>
         </details>
         <details>
           <summary>How do I upgrade an existing server?</summary>

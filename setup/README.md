@@ -26,6 +26,63 @@ Compose plugin with `up --wait`. Anyone with Docker access can read installed se
 Setup leaves your existing networks, Traefik and Mailcow configuration in place.
 You will need access to register a sign-in client in Mailcow.
 
+## Start with one command
+
+In a private SSH terminal on the prepared host, run this command as the
+account that will manage Ponsonby. It starts the **latest stable release**
+listed by GitHub. It cannot select a development build.
+
+```sh
+curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh
+```
+
+The [shell script](install.sh) runs with your account’s permissions. Use this
+command only if you trust the project site and GitHub Releases. To review
+the files yourself, use the [manual download](#download-a-release-over-ssh).
+The script requires curl and Python 3.11 or newer. It checks for Linux AMD64,
+uses a private temporary folder and removes the downloads when setup exits.
+If the host blocks execution in `/tmp`, choose an executable directory you
+control with `export TMPDIR="$HOME"` before starting.
+
+The launcher prints the selected version and checks the sizes and SHA-256
+digests of both release files against GitHub. It also compares the installer
+with `SHA256SUMS`. These checks detect mismatched files. Both files and the
+metadata come from GitHub. For an independent comparison, pass
+`--sha256` with the installer digest you already trust.
+
+[Finish setup in your own browser](#finish-in-your-own-browser) or choose
+**Upgrade existing installation** for a [wizard project](#upgrade-a-wizard-installation)
+at `$HOME/ponsonby`. Check the version before approving an upgrade.
+Customized Compose projects still require the [manual upgrade procedure](../rust/packaging/README.md#upgrade-a-direct-rc3-installation).
+
+To request **only v0.3.0**, use the following command. If the release or its
+assets are missing, setup stops. Wait for publication or use the manual
+instructions if GitHub limits API requests.
+
+```sh
+curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh -s -- --release v0.3.0
+```
+
+### Run an installer command
+
+Put installer arguments after a second `--`. For example, an agent can inspect
+the host without starting the wizard. Supply the exact tag and installer
+checksum from the operator. Run this example in Bash with `pipefail` so a
+failed launcher download also fails the command.
+
+```bash
+set -o pipefail
+curl -qfsS https://void-deck.github.io/Ponsonby/install.sh |
+  sh -s -- --release "${VERSION:?Set the release tag}" --sha256 "${EXPECTED_SHA256:?Set the installer checksum}" -- inspect
+```
+
+Check the exit status and the expected JSON result. For the next step,
+replace `inspect` with `plan --config settings.json` or
+`upgrade plan --directory "$HOME/ponsonby"`. Use a settings file because
+the pipe carries the launcher. Keep the same tag and checksum for every step.
+[Review the exact plan](#instructions-for-an-installation-agent) before
+applying changes. For offline recovery keep a verified local installer.
+
 ## Download a release over SSH
 
 Find `v0.3.0` in [GitHub Releases](https://github.com/Void-Deck/Ponsonby/releases).
