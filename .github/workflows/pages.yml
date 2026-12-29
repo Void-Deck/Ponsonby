@@ -4,6 +4,8 @@ on:
   pull_request:
     branches: [main]
     paths:
+      - README.md
+      - setup/README.md
       - site/**
       - setup/install.sh
       - tests/check_install_script.py

@@ -35,7 +35,10 @@ GitHub-hosted Linux. It stages only `index.html` and the
 [SSH launcher](../setup/install.sh) as `install.sh`. The HTML never loads or
 executes the launcher. The local HTML preview serves the page alone.
 [Launcher tests](../tests/check_install_script.py) use offline releases and
-a disposable terminal. Pull requests do not upload an artifact or deploy the site.
+a disposable terminal. The same check runs on pull requests that change
+the root or setup README. It compares the command in both guides with
+the command visitors can copy from the page. Pull requests do not upload
+an artifact or deploy the site.
 
 Before the first deployment, a maintainer must select **GitHub Actions**
 in **Settings → Pages** and restrict the `github-pages` environment to
