@@ -12,8 +12,8 @@ REPOSITORY = "https://github.com/Void-Deck/Ponsonby"
 GUIDED_INSTALL = "setup/README.md"
 SOURCE_GUIDE = "deploy/first_install/README.md"
 NOTIFICATIONS_GUIDE = "deploy/notifications.md"
-CURRENT_RELEASE = r"\bv0\.2\.1\b(?![.-]\w)"
-PREVIOUS_STABLE = r"\bv?0\.2\.0\b(?![.-]\w)"
+CURRENT_RELEASE = r"\bv0\.3\.0\b(?![.-]\w)"
+PREVIOUS_STABLE = r"\bv?0\.2\.[01]\b(?![.-]\w)"
 OLD_RELEASE = r"\b(?:v?0\.1\.0-)?rc\.3\b"
 VOID_TAGS = set("area base br col embed hr img input link meta param source track wbr".split())
 FORBIDDEN_TAGS = set("base script form iframe frame frameset fencedframe embed object portal".split())
@@ -152,6 +152,7 @@ def check_install_disclosure(sentences):
     wait = r"\b(?:wait|until|only after|only when|once|when|after)\b"
     publication = r"\b(?:appear\w*|publish\w*|available|listed|posted|uploaded)\b"
     both_files = r"\bboth (?:release )?(?:files|assets)\b"
+    matching_version = r"\b(?:(?:the )?same (?:release|version)|matching (?:release|version))\b"
     use = r"\b(?:before|then)\b[^.!?]*\b(?:run|use|install|execute)\w*\b"
     available_now = (
         r"\b(?:(?:now|already|currently) available|available (?:now|today)|"
@@ -186,17 +187,19 @@ def check_install_disclosure(sentences):
         require(not (concerns_verification and re.search(verification_waiver, sentence)),
                 "page waives installer checksum verification")
 
-        if mentions_release_files and re.search(wait, sentence) and re.search(publication, sentence):
+        matches_release = re.search(CURRENT_RELEASE, sentence) or re.search(matching_version, sentence)
+        if (mentions_release_files and matches_release
+                and re.search(wait, sentence) and re.search(publication, sentence)):
             waits_for_files = True
         if re.search(checksums, sentence) and re.search(verify, sentence) and re.search(use, sentence):
             verifies_before_use = True
 
-    require(waits_for_files, "missing instructions to wait for both v0.2.1 installer files")
+    require(waits_for_files, "missing instructions to wait for both v0.3.0 installer files")
     require(verifies_before_use, "missing instructions to verify the installer with SHA256SUMS before use")
 
 
 def check_release(body, links):
-    require(re.search(CURRENT_RELEASE, body), "missing visible v0.2.1 version")
+    require(re.search(CURRENT_RELEASE, body), "missing visible v0.3.0 version")
     require(not re.search(r"\bsource[\s-]+preview\b", body), "page still presents a source preview")
     sentences = re.split(r"(?<=[.!?])\s+", body)
     check_install_disclosure(sentences)
@@ -206,21 +209,24 @@ def check_release(body, links):
     for sentence in sentences:
         if re.search(historical, sentence):
             continue
-        require(not re.search(PREVIOUS_STABLE, sentence), "page presents v0.2.0 without historical context")
+        require(not re.search(PREVIOUS_STABLE, sentence),
+                "page presents v0.2.0 or v0.2.1 without historical context")
         if re.search(OLD_RELEASE, sentence):
             require(not re.search(install_direction, sentence), "page still directs readers to rc.3")
 
     # The site can ship before the release tag and its assets become available.
-    versioned_release = re.compile(r"/releases/(?:tag|download)/v?0\.2\.1(?=/|\?|#|$)")
-    previous_stable_release = re.compile(r"/releases/(?:tag|download)/v?0\.2\.0(?=/|\?|#|$)")
+    pending_release = re.compile(r"/releases/(?:tag|download)/v?0\.3\.0(?=/|\?|#|$)")
+    latest_download = re.compile(r"/releases/latest/download(?:/|\?|#|$)")
+    previous_stable_release = re.compile(r"/releases/(?:tag|download)/v?0\.2\.[01](?=/|\?|#|$)")
     stale_release = re.compile(rf"/releases/(?:tag|download)/{OLD_RELEASE}(?=/|\?|#|$)")
     for url, label, hidden in links:
         destination = unquote(url.lower())
-        require(not versioned_release.search(destination), "link requires the v0.2.1 tag or release assets")
+        require(not (pending_release.search(destination) or latest_download.search(destination)),
+                "link requires the pending v0.3.0 release or direct download")
         if not hidden and previous_stable_release.search(destination):
             link_text = " ".join(label).lower()
             require(re.search(historical, link_text) and not re.search(install_direction, link_text),
-                    "link still directs readers to v0.2.0")
+                    "link still directs readers to v0.2.0 or v0.2.1")
         if not hidden and stale_release.search(destination):
             require(not re.search(install_direction, " ".join(label).lower()),
                     "install link still points to rc.3")

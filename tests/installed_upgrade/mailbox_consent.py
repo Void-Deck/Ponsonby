@@ -47,8 +47,9 @@ BODY = {"body": "on"}
 FIELD_SEARCH = {"mail-INBOX": "search"}
 FULL_SEARCH = {"mail-INBOX": "full"}
 READ_STATE = {"inboxReadState": "on"}
-CURRENT_VERSION = "0.2.1"
+CURRENT_VERSION = "0.3.0"
 PREVIOUS_DRAFT_HISTORY_VERSION = "0.2.0"
+MIGRATED_DRAFT_HISTORY_VERSION = "0.2.1"
 
 
 class MailConsent(Consent):
@@ -861,7 +862,7 @@ def exercise_draft_history_upgrade(previous, candidate, work):
             require(draft_destination_bytes(destination) == legacy,
                     "v0.2.0 destination changed before its authorized use")
             require_overlapping_draft_reads(reader, alice, lookup, expected)
-            require_server_version(reader, alice, CURRENT_VERSION)
+            require_server_version(reader, alice, MIGRATED_DRAFT_HISTORY_VERSION)
             reader.private_body(alice, ALICE_PROJECT, private_reference)
 
         require(draft_destinations(runtime) == destinations and draft_destination_bytes(destination) != legacy,

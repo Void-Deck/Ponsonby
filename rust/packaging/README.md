@@ -439,9 +439,9 @@ later. Keep the existing layout in either case.
    digest on all installed services and the owner profile. Stop on any unexpected
    change to mounts, permissions or identities. Run `docker compose up -d --wait`.
 4. Verify the anonymous MCP HTTP 401 challenge and both OAuth discovery
-   documents. This build adds `get_notification_status` to the rc.3 tool
-   list. Old connections must ask for a new sign-in. Reconnect each mailbox,
-   review the new tool on **Allow access** and refresh discovery. Check
+   documents. For an upgrade from rc.3, reconnect each mailbox, review
+   `get_notification_status` on **Allow access** and refresh discovery.
+   An upgrade from v0.2.1 adds no tools. Check
    [alert subscriptions](../../deploy/notifications.md#after-an-upgrade-adds-tools)
    in the intended conversation. Test each mailbox’s choices with fictional
    records. Compare the offers to the saved limits. INBOX
@@ -455,7 +455,10 @@ later. Keep the existing layout in either case.
    the private watch, then repeat a permitted read after ten minutes
    without signing in again. Confirm a rotation occurred.
 
-**Rollback requires the stopped backup.** A larger approval can upgrade the
+**Rollback requires the stopped backup.** If you are upgrading from 0.2,
+the first [notification save](../../deploy/notifications.md#upgrading-notification-storage-from-02)
+converts the store to SQLite. Changing the image back leaves the converted
+store unreadable by the older reader. A larger approval can upgrade the
 session database beyond what rc.3 can read. Earlier builds can also reject
 saved permission suggestions or sessions with an inactivity deadline even
 when the database schema version stays the same. Stop the services, isolate
