@@ -1,6 +1,6 @@
 # Permissions for each mailbox
 
-These instructions apply to Ponsonby 0.2.1. The
+These instructions apply to Ponsonby 0.3.0. The
 [setup wizard](README.md) sets limits for the installation. Signing in
 through Mailcow selects one mailbox. A token carries only the choices that
 holder approved for that connection. A second mailbox needs its own sign-in,

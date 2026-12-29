@@ -9,16 +9,31 @@ mail, task and calendar permissions without connecting an account.
 
 ## Set up a server
 
-**[Install Ponsonby 0.2.1 over SSH](setup/README.md)** on a Linux AMD64 host
+**[Install Ponsonby 0.3.0 over SSH](setup/README.md)** on a Linux AMD64 host
 with Docker Compose, Traefik and a private network to Mailcow.
 
-1. Find `v0.2.1` in [GitHub Releases](https://github.com/Void-Deck/Ponsonby/releases).
+1. Find `v0.3.0` in [GitHub Releases](https://github.com/Void-Deck/Ponsonby/releases).
    Wait until both `ponsonby-setup` and `SHA256SUMS` appear under **Assets**.
 2. Follow the [download and checksum instructions](setup/README.md#download-a-release-over-ssh)
    on the server. Run `./ponsonby-setup` to configure Docker Compose.
 3. [Finish setup in your own browser](setup/README.md#finish-in-your-own-browser).
    The server needs no browser. You can also [delegate the host setup to an agent](setup/README.md#instructions-for-an-installation-agent)
    and enter credentials yourself.
+
+### Upgrading from 0.2
+
+Keep the previous image, a verified backup of the stopped installation
+and the keys needed to restore it. Keep any external key separate from the backup.
+The first notification save [converts the store to SQLite](deploy/notifications.md#upgrading-notification-storage-from-02).
+An older reader needs the matching backup to resume delivery.
+
+- **Wizard installations** can [encrypt the upgrade backup with age](setup/README.md#make-an-encrypted-upgrade-backup).
+  Keep the recovery identity separately. You can [restore on the original host](setup/README.md#restore-a-verified-encrypted-backup).
+  [Recovery on a replacement host](setup/README.md#recover-after-losing-the-original-host)
+  requires an empty Docker host and an archive without draft ledgers,
+  selection databases or their related SQLite files.
+- **External installation keys** use a [manual procedure](rust/packaging/README.md#adopt-an-external-key-for-an-existing-installation).
+  Upgrade and verify the new version with the existing key before changing where you keep it.
 
 ### Other ways to get started
 
@@ -72,7 +87,7 @@ Linux AMD64 image separately, run this command once the release files are
 available. No GitHub sign-in is required.
 
 ```sh
-docker pull --platform linux/amd64 ghcr.io/void-deck/ponsonby-server:v0.2.1
+docker pull --platform linux/amd64 ghcr.io/void-deck/ponsonby-server:v0.3.0
 ```
 
 For [development builds and rollback](rust/packaging/README.md#development-images),
@@ -102,12 +117,14 @@ Mailcow keeps the messages, draft versions, tasks and appointments.
 Ponsonby keeps local records so it can check permissions, find the right
 item after a restart and resume a delivery. These include mailbox and
 folder identifiers, consent choices, revision fingerprints and delivery
-progress. Version 0.2.1 encrypts [saved draft destinations for each
-account](setup/README.md#keep-access-to-existing-drafts) on first use.
+progress. Ponsonby encrypts [saved draft destinations](setup/README.md#keep-access-to-existing-drafts)
+on first use. It also encrypts each notification subscription in SQLite.
+Someone who can read the database can still see opaque subscription IDs,
+row counts, sizes and which rows changed between copies.
 Protect the data volumes and their backups like the server.
 
 See [what the installed privacy checks cover](tests/installed_upgrade/README.md#inspect-private-data-on-a-disposable-installation)
-and [how to protect an upgrade backup](setup/README.md#recover-a-stopped-installation).
+and [how to protect an upgrade backup](setup/README.md#make-an-encrypted-upgrade-backup).
 
 See the [contribution guide](CONTRIBUTING.md) and
 [private reporting instructions](SECURITY.md).

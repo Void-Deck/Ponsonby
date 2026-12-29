@@ -28,7 +28,7 @@ You will need access to register a sign-in client in Mailcow.
 
 ## Download a release over SSH
 
-Find `v0.2.1` in [GitHub Releases](https://github.com/Void-Deck/Ponsonby/releases).
+Find `v0.3.0` in [GitHub Releases](https://github.com/Void-Deck/Ponsonby/releases).
 Wait until **Assets** lists both `ponsonby-setup` and `SHA256SUMS`. The
 installer uses the verified Docker image for that release. You do not need
 a GitHub login or Go. Releases through `v0.1.0-rc.3` have no installer.
@@ -38,7 +38,7 @@ change `VERSION` to its exact tag first. The commands download both files
 into a private directory and verify the checksum. Stop if any command fails.
 
 ```sh
-VERSION='v0.2.1'
+VERSION='v0.3.0'
 URL="https://github.com/Void-Deck/Ponsonby/releases/download/$VERSION"
 mkdir -m 700 ponsonby-download &&
   cd ponsonby-download &&
@@ -80,6 +80,11 @@ Verify the [release download](#download-a-release-over-ssh) or
 [development build](#download-the-development-build) in a separate private
 folder. Keep the previous image on the host. Choose a newer build deliberately.
 The installer targets the image in that download. It does not check version order.
+
+**Upgrading from 0.2 with notifications?** The [first notification save](../deploy/notifications.md#upgrading-notification-storage-from-02)
+converts the store to SQLite. To roll back after conversion, restore the
+matching stopped backup with its keys. Keep the backup even if the new
+reader starts successfully.
 
 Run `./ponsonby-setup` and select **Upgrade existing installation** if the
 wizard installed the project in `$HOME/ponsonby`. For another location, run
