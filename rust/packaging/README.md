@@ -181,6 +181,46 @@ the result before proceeding. Never send either file to an agent.
    receipt before running `docker compose up -d --wait`. Check both
    existing mailbox connections and any configured event delivery.
 
+### Upgrade an installation that already uses an external key
+
+Use the same project, Compose files, environment and overrides throughout.
+Change the application image separately from switching key storage. If
+you are starting on v0.2.1, upgrade to a version with the external key
+commands while still using the managed key. Verify that version first,
+then [adopt the original key](#adopt-an-external-key-for-an-existing-installation).
+
+1. Pull the new Linux AMD64 image by its verified digest. Keep the old
+   image available. Record the original image, project and volume names,
+   mailbox permissions and active notifications. Keep these records private.
+2. Block new connections. Stop the services cleanly. Check for a forced
+   shutdown or unfinished calendar operations before proceeding. Keep
+   the volumes in place. [Back up the stopped project](#recover-an-external-key-installation)
+   and check the backup contents against the active Compose configuration.
+   A retired key volume may still have the project label. Enumerate the
+   active durable volumes explicitly. Exclude bind mounts, transient
+   sockets and every copy of the installation key.
+3. Update the image for every service, including the owner command and
+   event delivery if enabled. Keep the external key path and read-only
+   mounts unchanged. Before starting, run the following commands.
+
+   ```sh
+   docker compose run --rm --no-deps owner verify-upgrade
+   docker compose run --rm --no-deps owner inbox-access --status
+   docker compose run --rm --no-deps owner doctor-local
+   ```
+
+4. Require successful checks and the original permissions. Run
+   `docker compose up -d --wait`. Check both existing connections before
+   reconnecting. Reopen a saved draft with its holder and compare
+   `get_notification_status` with the previous registrations.
+   Repeat the checks after recreating the services. If a tool change
+   requires new consent, review the change with the holder.
+5. If a check fails, keep the application offline. Before reverting the
+   image, account for any storage migrations, revocations and pending
+   deliveries. Keep the original draft ledger files in place. A copy has
+   a different file identity. Rolling back a key source is a separate
+   operation from reverting an image or restoring saved state.
+
 ### Recover an external key installation
 
 Back up the stopped project's Compose settings and durable volumes

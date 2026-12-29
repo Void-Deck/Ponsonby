@@ -541,3 +541,27 @@ To run only the controls, use Python 3.12.
 ```sh
 python3 -I -B tests/installed_upgrade/test_local_privacy.py
 ```
+
+## Upgrade across images with an external installation key
+
+On a disposable Linux AMD64 host, use a non-root account with access to
+the local rootful Docker daemon. Disable user namespace remapping in this
+isolated test environment. From a clean checkout, run the build and
+external-key upgrade steps in
+[First installation](../../.github/workflows/verify.yml). For a local run,
+set `GITHUB_SHA` to the full output of `git rev-parse HEAD`. Both previous
+images must be available by the exact public digest in the workflow.
+
+The test creates two fictional connections on v0.2.1. It reopens drafts
+and checks inbox delivery as the installed reader moves to a pinned
+development image. That version adopts a separate read-only copy of
+the original key. The test takes a stopped backup of the active data
+without the key. It then changes the image while the key stays external,
+restarts the reader and switches back to the retained managed key.
+Each mailbox receives a separate message while the other stays unchanged.
+Local peers stand in for the mail server and event receiver.
+
+The test compares image identities and source revisions. Two builds
+can contain the same reader code when only the installer or tests
+changed. A switch back to managed storage keeps the candidate image.
+This rehearsal does not roll back the notification database to v0.2.1.
