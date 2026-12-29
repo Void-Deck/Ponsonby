@@ -52,6 +52,7 @@ mailbox holder signs in through Mailcow and chooses access to their own
 mailbox within the configured limits. The published v0.1.0-rc.1 image predates this setup.
 
 For an unchanged wizard installation, [use the new version's installer](../../setup/README.md#upgrade-a-wizard-installation).
+For a generated direct project, [check whether setup can upgrade it](../../setup/README.md#upgrade-an-existing-direct-installation).
 The older private launcher expects a digest from the private package. A local image ID is not a registry manifest digest.
 
 ## Check a separately stored installation key
@@ -236,8 +237,7 @@ then [adopt the original key](#adopt-an-external-key-for-an-existing-installatio
 Back up the stopped project's Compose settings and durable volumes
 without the external key or any retired managed key volume. Keep the
 key and its verified recovery copy separately. Use the manual upgrade
-and recovery procedures for this layout. Guided upgrades accept only
-unchanged wizard projects and refuse custom key mounts.
+and recovery procedures for this layout. Guided upgrades refuse custom key mounts.
 
 When the key is missing, unreadable, malformed or does not authenticate
 the existing stores, the reader refuses to start. Put the exact original
@@ -407,7 +407,9 @@ For a new installation, check out the same commit and follow
 ### Upgrade a direct rc.3 installation
 
 For unchanged wizard installations, use [guided or agent upgrades](../../setup/README.md#upgrade-a-wizard-installation).
-Use the following procedure for older or customized projects.
+For a generated direct project, [check compatibility](../../setup/README.md#upgrade-an-existing-direct-installation)
+with a development installer that supports adoption. Use the following procedure
+for other layouts or when the check cannot verify your installation.
 
 The [upgrade rehearsals](../../tests/installed_upgrade/README.md) cover both
 ways to reach rc.3. A server configured for several mailboxes from the start
@@ -469,7 +471,10 @@ See [draft history and file identity](../../setup/README.md#recover-a-stopped-in
 If the installation uses an external key, follow the
 [external key recovery steps](#recover-an-external-key-installation)
 to verify the original key separately before restarting.
-Restore the old image references. Verify the baseline
+Restore all active Compose files from the same backup, including any
+override and the event file with its matching `.env`. Confirm the old image
+on every service with `docker compose --profile owner config --images`.
+Verify the baseline
 again before reopening access. Reconcile later revocations and approvals first.
 Restoring local state cannot undo changes already made in Mailcow.
 

@@ -17,7 +17,9 @@ from encrypted_backup import (
 )
 from first_install.handoff import report_status
 from first_install.stack import SetupError, _trusted_parent
-from installed import lock_installation, read_compose, wizard_project
+from direct import DirectProject, installed_project
+from direct_files import check_exchange, exchange_project, read_project
+from installed import lock_installation, read_compose
 
 
 class UpgradeFailure(SetupError):
@@ -51,6 +53,8 @@ def review(installed, target, observed, encrypted=None):
                 backupParent=str(host.directory.parent), services=sorted(observed["containers"]),
                 currentImage=host.image, image=target.host.image, downtime=True,
                 warnings=["A new tool can require fresh approval and alert subscriptions for each mailbox."])
+    if isinstance(installed, DirectProject):
+        plan["direct"] = installed.preview()
     if encrypted is not None:
         plan.update(backupParent=str(encrypted.path.parent), encryptedBackup=encrypted.review())
     if host.image == target.host.image:
@@ -90,8 +94,11 @@ def _interrupted(_signal, _frame):
 def perform(fd, installed, target, observed, notify, route, encrypted=None):
     directory = installed.host.directory
 
-    def unchanged():
-        if read_compose(directory, fd) != installed._compose_bytes:
+    def unchanged(project=installed):
+        if isinstance(project, DirectProject):
+            if read_project(directory, fd) != project.files:
+                raise SetupError("The direct Compose files changed during the upgrade.")
+        elif read_compose(directory, fd) != project._compose_bytes:
             raise SetupError("The installation files changed during the upgrade.")
 
     notify("preparing", "Checking the new image before stopping services.")
@@ -100,6 +107,8 @@ def perform(fd, installed, target, observed, notify, route, encrypted=None):
         target.check_image()
     with preflight("installation"):
         unchanged()
+        if isinstance(installed, DirectProject):
+            check_exchange(directory, fd)
     with preflight("existingRoute"):
         if not route(installed.host):
             raise SetupError("The existing public addresses failed verification. Check DNS, certificates and Traefik.")
@@ -146,7 +155,10 @@ def perform(fd, installed, target, observed, notify, route, encrypted=None):
         installed.check_stopped(observed)
         unchanged()
         try:
-            write_compose(fd, target._compose_bytes)
+            if isinstance(installed, DirectProject):
+                exchange_project(directory, fd, installed.files, target.files)
+            else:
+                write_compose(fd, target._compose_bytes)
         except OSError:
             raise SetupError("Could not save the new Compose file. Check disk space and permissions.") from None
     except (SetupError, OSError, ValueError, KeyError, TypeError) as failure:
@@ -178,8 +190,8 @@ def perform(fd, installed, target, observed, notify, route, encrypted=None):
                                   error="The upgraded services did not become healthy.")
         stage = "health"
         live = target.observe()
-        if (any(live[key] != observed[key] for key in ("engine", "networks", "volumes"))
-                or read_compose(directory, fd) != target._compose_bytes):
+        unchanged(target)
+        if any(live[key] != observed[key] for key in ("engine", "networks", "volumes")):
             raise SetupError("The installation changed during startup.")
         stage = "discovery"
         if not route(target.host):
@@ -218,6 +230,9 @@ def run_upgrade(command, options, image, route):
         return 0
 
     required = {"--directory"} if plan_only else {"--directory", "--approve"}
+    adopt = options.pop("--adopt", None)
+    if adopt is not None and (plan_only or adopt != "yes"):
+        raise SetupError("Confirm adoption only when applying the reviewed direct upgrade.")
     with_encryption = options.keys() == required | _BACKUP_OPTIONS
     if options.keys() != required and not with_encryption:
         raise SetupError("Check the required upgrade options with --help.")
@@ -234,11 +249,11 @@ def run_upgrade(command, options, image, route):
                 raise
 
     with lock_installation(options["--directory"]) as (directory, fd):
-        raw = read_compose(directory, fd)
+        files = read_project(directory, fd)
         prerequisites()
-        installed = wizard_project(directory, raw)
-        target = installed.candidate(image)
+        installed = installed_project(directory, files)
         observed = installed.observe()
+        target = installed.candidate(image)
         with preflight("encryptedBackup"):
             encrypted = review_encrypted_backup(options, directory, fd) if with_encryption else None
         plan = review(installed, target, observed, encrypted)
@@ -247,5 +262,8 @@ def run_upgrade(command, options, image, route):
             return 0
         if options["--approve"] != plan.get("approval"):
             raise SetupError("The installation or target differs from the approved plan. Review a new upgrade plan.")
+        needs_adoption = plan.get("direct", {}).get("adoptionRequired", False)
+        if needs_adoption != (adopt == "yes"):
+            raise SetupError("Review the direct settings. Use --adopt only to approve the first upgrade.")
         perform(fd, installed, target, observed, notify, route, encrypted)
         return 0

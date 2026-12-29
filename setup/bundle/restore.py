@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Restore an authenticated archive to the stopped original wizard volumes."""
+"""Restore an authenticated archive to the stopped original volumes."""
 
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -19,7 +19,10 @@ from discovery import docker_engine_id, prerequisites
 from encrypted_backup import _BACKUP_OPTIONS, _absolute_file, _decrypt, _read_identity, _same_file
 from first_install.handoff import report_status
 from first_install.stack import SetupError, _DIRECTORY_FLAGS, _STATE, _docker, _json_object, _trusted_parent
-from installed import wizard_project
+from direct import DirectProject, installed_project
+from direct_files import (
+    BASE, LIMITS, PREVIOUS, UnexpectedProjectFiles, check_exchange, exchange_project, file_digest, project_file_names,
+)
 from plan import unique_settings
 import restore_journal as journal
 
@@ -94,19 +97,23 @@ def _installation(value, owner, *, layout_error=_LAYOUT):
 
 
 def _read_compose(directory, fd, owner, preparation=None):
-    names = set(os.listdir(fd))
-    allowed = {"compose.yaml", journal.MARKER, _COMPOSE_STAGE} if journal.MARKER in names else {"compose.yaml"}
-    if preparation and journal.MARKER not in names:
-        allowed.add(preparation)
-    if not os.path.samestat(os.fstat(fd), directory.lstat()) or "compose.yaml" not in names or names - allowed:
-        raise SetupError(_LAYOUT)
-    with _private_file(fd, "compose.yaml", owner=owner) as source:
-        info = os.fstat(source.fileno())
-        compose = source.read(_BLOCK + 1)
-        if (not 0 < len(compose) <= _BLOCK
-                or not _same_file(info, os.stat("compose.yaml", dir_fd=fd, follow_symlinks=False))):
-            raise SetupError(_CHANGED)
-        return compose, (_identity(info), info.st_gid)
+    ignored = []
+    if journal.MARKER in os.listdir(fd):
+        ignored = [journal.MARKER, _COMPOSE_STAGE]
+    elif preparation:
+        ignored = [preparation]
+    files = {}
+    identities = {}
+    for name in project_file_names(directory, fd, ignored):
+        with _private_file(fd, name, owner=owner) as source:
+            info = os.fstat(source.fileno())
+            content = source.read(LIMITS[name] + 1)
+            if (not 0 < len(content) <= LIMITS[name]
+                    or not _same_file(info, os.stat(name, dir_fd=fd, follow_symlinks=False))):
+                raise SetupError(_CHANGED)
+            files[name] = content
+            identities[name] = (_identity(info), info.st_gid)
+    return files, identities[BASE]
 
 
 @contextmanager
@@ -351,7 +358,7 @@ def _enrollment_identity(config):
             return ids
     except (KeyError, AttributeError, TypeError, ValueError, RecursionError):
         pass
-    raise SetupError("Restore needs the original local wizard enrollment and installation key.")
+    raise SetupError("Restore needs the original local enrollment and installation key.")
 
 
 def _enrollment(roots, entries):
@@ -365,7 +372,7 @@ def _enrollment(roots, entries):
         return _enrollment_identity(source.read(_BLOCK + 1))
 
 
-def _archive_entries(archive, key, entries, enrollment, check_compose):
+def _archive_entries(archive, key, entries, enrollment, check_project):
     archived = {}
 
     def record(tar, member):
@@ -383,7 +390,7 @@ def _archive_entries(archive, key, entries, enrollment, check_compose):
                         raise SetupError(_LAYOUT)
                     digest = sha256(config).hexdigest()
                     if digest != entry.digest:
-                        raise SetupError("The original wizard configuration differs from the backup.")
+                        raise SetupError("The original configuration differs from the backup.")
                 else:
                     digest = _digest_contents(source, member.size)
         if _ledger(member.name) and (entry.directory or digest != entry.digest):
@@ -393,7 +400,7 @@ def _archive_entries(archive, key, entries, enrollment, check_compose):
         archived[member.name] = digest
 
     archive.seek(0)
-    _decrypt(archive, key, check_compose=check_compose, visit=record)
+    _decrypt(archive, key, check_project=check_project, visit=record)
     if archived.keys() != entries.keys():
         if any(_ledger(name) for name in entries.keys() - archived.keys()):
             raise SetupError(_LEDGER)
@@ -475,6 +482,12 @@ class RestoreChecks:
     stage: str = "installation"
 
     def failure(self, error):
+        if isinstance(error, UnexpectedProjectFiles):
+            # The base determines whether an overlay is allowed. Preserve
+            # the original layout diagnosis even when this is learned later.
+            if self.stage == "settings":
+                self.stage = "installation"
+            error = SetupError(_LAYOUT)
         if isinstance(error, SetupError):
             failure = error
             reason = {
@@ -511,7 +524,7 @@ def _restore(command, options, checks):
         preparation = None if plan_only or pending else journal.preparation_name(options["--approve"])
         current, compose_identity = _read_compose(directory, fd, owner, preparation)
         checks.stage = "settings"
-        project = wizard_project(directory, current)
+        project = installed_project(directory, current)
         checks.stage = "tools"
         tools = _recovery_program("age"), _recovery_program("age-keygen")
         checks.stage = "identity"
@@ -543,8 +556,11 @@ def _restore(command, options, checks):
         def check_compose(compose):
             nonlocal archived_compose, target
             checks.stage = "archivedSettings"
-            target = wizard_project(directory, compose)
-            if project.candidate(target.host.image)._compose_bytes != compose:
+            target = installed_project(directory, compose)
+            if isinstance(project, DirectProject):
+                if not isinstance(target, DirectProject) or project.settings_digest() != target.settings_digest():
+                    raise SetupError(_LAYOUT)
+            elif isinstance(target, DirectProject) or project.candidate(target.host.image)._compose_bytes != compose[BASE]:
                 raise SetupError(_LAYOUT)
             checks.stage = "archivedImage"
             target.check_image()
@@ -554,7 +570,15 @@ def _restore(command, options, checks):
         checks.stage = "archive"
         archived = _archive_entries(source, key, entries, enrollment, check_compose)
         checks.stage = "approval"
-        before, after = sha256(current).hexdigest(), sha256(archived_compose).hexdigest()
+        replacement = archived_compose.copy()
+        if PREVIOUS in current:
+            replacement[PREVIOUS] = current[PREVIOUS]
+        direct = isinstance(project, DirectProject)
+        if direct:
+            before, after = file_digest(current), file_digest(replacement)
+        else:
+            # Keep interrupted wizard restores resumable with the original journal.
+            before, after = sha256(current[BASE]).hexdigest(), sha256(replacement[BASE]).hexdigest()
         counts = dict.fromkeys(roots, 0)
         for name, entry in entries.items():
             if entry.digest != archived[name]:
@@ -581,6 +605,8 @@ def _restore(command, options, checks):
                 or _inspect_stopped_storage(project) != storage
                 or _inventory(roots, resuming=pending is not None) != entries):
             raise SetupError(_CHANGED)
+        if direct:
+            check_exchange(directory, fd)
         checks.stage = "progress"
         try:
             if pending is None:
@@ -597,11 +623,15 @@ def _restore(command, options, checks):
             ) or _inspect_stopped_storage(project) != storage
                     or _read_compose(directory, fd, owner) != (current, compose_identity)):
                 raise SetupError(_CHANGED)
-            if current != archived_compose or _COMPOSE_STAGE in os.listdir(fd):
-                _restore_compose(fd, archived_compose, owner, compose_identity[1])
-            if _read_compose(directory, fd, owner)[0] != archived_compose:
-                raise SetupError(_CHANGED)
-            os.unlink(journal.MARKER, dir_fd=fd)
+            if direct:
+                # The directory exchange also retires the completed journal.
+                exchange_project(directory, fd, current, replacement, completed_journal=journal.MARKER)
+            else:
+                if current != replacement or _COMPOSE_STAGE in os.listdir(fd):
+                    _restore_compose(fd, replacement[BASE], owner, compose_identity[1])
+                if _read_compose(directory, fd, owner)[0] != replacement:
+                    raise SetupError(_CHANGED)
+                os.unlink(journal.MARKER, dir_fd=fd)
             os.fsync(fd)
         except (SetupError, KeyboardInterrupt, OSError):
             raise SetupError(journal.RECOVERY) from None

@@ -6,13 +6,22 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"unicode/utf8"
 )
 
 var errUpgradeCanceled = errors.New("Upgrade canceled before any changes.")
 
+type directPreview struct {
+	AdoptionRequired     bool
+	Files                []string
+	Address, MCP, Issuer string
+	Networks, Volumes    map[string]string
+}
+
 type upgradePreview struct {
+	Direct          *directPreview
 	EncryptedBackup *encryptedBackupPreview `json:"encryptedBackup"`
 	Status          string                  `json:"status"`
 	Project         string                  `json:"project"`
@@ -61,11 +70,16 @@ func runUpgrade(args []string, machine bool) error {
 	}
 
 	var directory, approval, backupFile, recoveryIdentity string
-	var plain bool
+	var plain, adopt bool
 	for len(args) > 0 {
 		option := args[0]
 		args = args[1:]
 		switch option {
+		case "--adopt":
+			if command != "apply" || adopt {
+				return errors.New("Use --adopt once, only when applying a reviewed direct upgrade.")
+			}
+			adopt = true
 		case "--plain":
 			if machine || plain {
 				return errors.New("Use --plain once for a guided upgrade. See --help.")
@@ -111,6 +125,9 @@ func runUpgrade(args []string, machine bool) error {
 		hostArgs = append(hostArgs, "--directory", directory)
 		if command == "apply" {
 			hostArgs = append(hostArgs, "--approve", approval)
+			if adopt {
+				hostArgs = append(hostArgs, "--adopt", "yes")
+			}
 		}
 		return runHost(hostArgs, nil, nil)
 	}
@@ -145,6 +162,15 @@ func readUpgradePreview(directory string, backup *encryptedBackupPaths) (upgrade
 }
 
 const currentImageNotice = "This installation already uses the image in this installer."
+
+func directResources(roles map[string]string) string {
+	names := make([]string, 0, len(roles))
+	for role, name := range roles {
+		names = append(names, role+" → "+name)
+	}
+	sort.Strings(names)
+	return strings.Join(names, ", ")
+}
 
 func guidedUpgrade(directory string, prompt setupPrompt) error {
 	prompt.line("Checking the installation and the upgrade image…")
@@ -198,6 +224,14 @@ func guidedUpgrade(directory string, prompt setupPrompt) error {
 	prompt.row("Compose project", preview.Project)
 	prompt.row("Install directory", preview.Directory)
 	prompt.row("Services", strings.Join(preview.Services, ", "))
+	if direct := preview.Direct; direct != nil {
+		prompt.row("Compose files", strings.Join(direct.Files, ", "))
+		prompt.row("Assistant address", direct.MCP)
+		prompt.row("Sign-in address", direct.Issuer)
+		prompt.row("Fixed proxy IP", direct.Address)
+		prompt.row("Networks", directResources(direct.Networks))
+		prompt.row("Volumes", directResources(direct.Volumes))
+	}
 	prompt.row("Current image", preview.CurrentImage)
 	prompt.row("Upgrade image", preview.Image)
 	if encrypted := preview.EncryptedBackup; encrypted != nil {
@@ -209,7 +243,20 @@ func guidedUpgrade(directory string, prompt setupPrompt) error {
 		prompt.line("Setup will make and verify an unencrypted backup folder beside the install directory before changing the image. The private folder contains readable private keys and mailbox access.")
 	}
 	prompt.line("Ponsonby will be temporarily unavailable during the upgrade.")
-	prompt.line("The Compose file will retain your existing settings and change only the Ponsonby image.")
+	adopt := preview.Direct != nil && preview.Direct.AdoptionRequired
+	if adopt {
+		prompt.line("Setup will record these settings in compose.yaml and change the image. Your routing, storage and mailbox access stay in place.")
+		choice, err = prompt.choose("Use the installer for future upgrades?", "You still need to approve this upgrade separately.", "no",
+			[]setupChoice{{"No", "no"}, {"Adopt this installation", "yes"}})
+		if errors.Is(err, errSetupCanceled) || (err == nil && choice != "yes") {
+			return errUpgradeCanceled
+		}
+		if err != nil {
+			return err
+		}
+	} else {
+		prompt.line("The Compose file will retain your existing settings and change only the Ponsonby image.")
+	}
 	prompt.line("If the available tools change, mailbox holders may need to review consent again and resubscribe to alerts.")
 	choice, err = prompt.choose("Apply this upgrade?", "", "no", []setupChoice{{"No", "no"}, {"Upgrade now", "yes"}})
 	if errors.Is(err, errSetupCanceled) {
@@ -222,6 +269,9 @@ func guidedUpgrade(directory string, prompt setupPrompt) error {
 		return errUpgradeCanceled
 	}
 	args := []string{"upgrade-interactive", "--directory", directory, "--approve", preview.Approval}
+	if adopt {
+		args = append(args, "--adopt", "yes")
+	}
 	if backup != nil {
 		args = append(args, backup.hostOptions()...)
 	}

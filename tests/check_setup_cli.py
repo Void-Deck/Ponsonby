@@ -178,6 +178,125 @@ def docker_observations():
     }
 
 
+DIRECT_PROJECT = "direct-fixture"
+DIRECT_ADDRESS = "10.77.0.40"
+DIRECT_IMAGE = "ghcr.io/void-deck/ponsonby-server@sha256:" + "a" * 64
+
+
+def direct_compose_fixture():
+    """Resolved values for the public compose.direct.yaml recipe."""
+    application = {
+        "platform": "linux/amd64", "image": DIRECT_IMAGE, "pull_policy": "never",
+        "init": True, "read_only": True, "cap_drop": ["ALL"],
+        "security_opt": ["no-new-privileges:true"],
+        "labels": {"traefik.enable": "false"},
+    }
+    durable_roles = ("config", "key", "reader", "grants", "anchor", "sessions")
+    socket_paths = {
+        "mcp-socket": "/run/ponsonby-ingress",
+        "sign-in-socket": "/run/ponsonby-sign-in",
+        "mail-link-sockets": "/run/ponsonby-mail-link",
+    }
+
+    def mount(role, *, read_only=None, path=None):
+        volume = {
+            "type": "volume", "source": role, "target": path or f"/var/lib/ponsonby/{role}",
+            "volume": {"nocopy": True},
+        }
+        if read_only is not None:
+            volume["read_only"] = read_only
+        return volume
+
+    def healthcheck(test, timeout="3s"):
+        return {"test": test, "interval": "5s", "timeout": timeout, "retries": 5}
+
+    sign_in_router = f"traefik.http.routers.{DIRECT_PROJECT}-sign-in"
+    services = {
+        "owner": application | {
+            "profiles": ["owner"], "user": "62070:62070", "network_mode": "none",
+            "logging": {"driver": "none"}, "command": ["doctor-local"],
+            "entrypoint": ["/opt/ponsonby/ponsonby-stage", "owner-installed", "/var/lib/ponsonby"],
+            "volumes": [mount(role, read_only=True) for role in durable_roles],
+        },
+        "ponsonby": application | {
+            "restart": "unless-stopped", "user": "62070:62070", "network_mode": "none",
+            "stop_grace_period": "35s",
+            "command": [
+                "serve-installed", "/var/lib/ponsonby", "/etc/ssl/certs/ca-certificates.crt",
+                "/run/ponsonby-ingress/mcp.sock", "/run/ponsonby-sign-in/oauth.sock", "/run/ponsonby-mail-link",
+            ],
+            "volumes": [mount(role, read_only=role != "sessions") for role in durable_roles] + [
+                mount(role, read_only=True if role == "mail-link-sockets" else None, path=path)
+                for role, path in socket_paths.items()
+            ],
+            "depends_on": {"mail-link": {"condition": "service_healthy"}},
+            "healthcheck": healthcheck([
+                "CMD-SHELL", "/opt/ponsonby/probe-http mcp --socket /run/ponsonby-ingress/mcp.sock && "
+                "/opt/ponsonby/probe-http sign-in --socket /run/ponsonby-sign-in/oauth.sock",
+            ], "5s"),
+        },
+        "mail-link": application | {
+            "restart": "unless-stopped", "user": "62073:62073",
+            "command": ["mail-link", "/run/ponsonby-mail-link"],
+            "environment": {
+                "PONSONBY_MAILCOW_IMAPS_HOST": "dovecot-mailcow",
+                "PONSONBY_MAILCOW_IMAPS_PORT": "993",
+                "PONSONBY_MAILCOW_HTTPS_HOST": "nginx-mailcow",
+                "PONSONBY_MAILCOW_HTTPS_PORT": "443",
+            },
+            "volumes": [mount("mail-link-sockets", read_only=False, path="/run/ponsonby-mail-link")],
+            "networks": ["mailcow"],
+            "healthcheck": healthcheck([
+                "CMD-SHELL", "test -S /run/ponsonby-mail-link/imaps.sock && "
+                "test -S /run/ponsonby-mail-link/https.sock",
+            ]),
+        },
+        "mcp": application | {
+            "restart": "unless-stopped", "user": "62074:62071", "entrypoint": ["/opt/ponsonby/socket-proxy"],
+            "command": ["/run/ponsonby-ingress/mcp.sock"],
+            "volumes": [mount("mcp-socket", read_only=True, path="/run/ponsonby-ingress")],
+            "networks": {"mcp-clients": {"aliases": [f"{DIRECT_PROJECT}-mcp"]}},
+            "depends_on": {"ponsonby": {"condition": "service_healthy"}},
+            "healthcheck": healthcheck(["CMD", "/opt/ponsonby/probe-http", "mcp", "--proxy"]),
+        },
+        "sign-in": application | {
+            "restart": "unless-stopped", "user": "62072:62072", "entrypoint": ["/opt/ponsonby/socket-proxy"],
+            "command": ["/run/ponsonby-sign-in/oauth.sock"],
+            "volumes": [mount("sign-in-socket", read_only=True, path="/run/ponsonby-sign-in")],
+            "networks": ["traefik"],
+            "labels": {
+                "traefik.enable": "true", "traefik.docker.network": "ingress-client",
+                f"{sign_in_router}.rule": (
+                    "Host(`login.example.invalid`) && (Path(`/.well-known/oauth-authorization-server`) || "
+                    "(Method(`GET`) && Path(`/.well-known/oauth-protected-resource`)) || Path(`/authorize`) || "
+                    "Path(`/callback`) || Path(`/token`) || Path(`/revoke`))"
+                ),
+                f"{sign_in_router}.entrypoints": "websecure", f"{sign_in_router}.tls": "true",
+                f"{sign_in_router}.tls.certresolver": "", f"{sign_in_router}.observability.accesslogs": "false",
+                f"{sign_in_router}.observability.tracing": "false", f"{sign_in_router}.service": f"{DIRECT_PROJECT}-sign-in",
+                f"traefik.http.services.{DIRECT_PROJECT}-sign-in.loadbalancer.server.port": "8080",
+            },
+            "depends_on": {"ponsonby": {"condition": "service_healthy"}},
+            "healthcheck": healthcheck(["CMD", "/opt/ponsonby/probe-http", "sign-in", "--proxy"]),
+        },
+    }
+    return {
+        "name": DIRECT_PROJECT,
+        "services": services,
+        "volumes": {
+            role: {"external": True, "name": f"{DIRECT_PROJECT}_{role}"} for role in (*durable_roles, *socket_paths)
+        },
+        "networks": {
+            role: {"external": True, "name": name}
+            for role, name in {"traefik": "ingress-client", "mailcow": "mail-client", "mcp-clients": "direct-clients"}.items()
+        },
+    }
+
+
+def direct_address_override(address=DIRECT_ADDRESS):
+    return {"services": {"mcp": {"networks": {"mcp-clients": {"ipv4_address": address}}}}}
+
+
 def first_line(pipe, timeout):
     deadline = time.monotonic() + timeout
     content = bytearray()
@@ -515,6 +634,84 @@ class SetupCLI(unittest.TestCase):
                 self.assertEqual(json.loads(result.stdout.splitlines()[-1]).get("status"), "error")
                 self.assertFalse(self.installation.exists())
                 self.assertFalse((self.root / "relative-installation").exists())
+
+    def direct_files(self, base, override, *, override_name="compose.override.yaml"):
+        self.installation.mkdir(mode=0o700, exist_ok=True)
+        for name, definition in (("compose.yaml", base), (override_name, override)):
+            path = self.installation / name
+            content = definition if isinstance(definition, bytes) else (json.dumps(definition) + "\n").encode()
+            path.write_bytes(content)
+            path.chmod(0o600)
+
+    def direct_files_snapshot(self):
+        return {
+            path.name: (path.read_bytes(), path.stat().st_ino, path.stat().st_mtime_ns)
+            for path in self.installation.iterdir()
+        }
+
+    def assert_direct_plan_refused(self, *, private_value=None):
+        before = self.direct_files_snapshot()
+        result = self.command("upgrade", "plan", "--directory", str(self.installation))
+        response = self.machine_response(result, error=True)
+        self.assertNotIn("approval", response, "A refused plan offered an approval hash")
+        self.assertEqual(self.direct_files_snapshot(), before)
+        if private_value is not None:
+            self.assertFalse(private_value.encode() in result.stdout + result.stderr, "A value from Compose was exposed")
+
+    def test_direct_plan_refuses_untrusted_base_before_compose_reads_it(self):
+        unknown_value = "PRIVATE-DIRECT-FIXTURE-VALUE"
+        base = direct_compose_fixture()
+        incomplete_json = (json.dumps(base)[:-1] + f', "{unknown_value}":').encode()
+        base_with_include = base | {"include": [f"{unknown_value}.yaml"]}
+        mixed_images = direct_compose_fixture()
+        mixed_images["services"]["owner"]["image"] = "sha256:" + "b" * 64
+        mutable_images = direct_compose_fixture()
+        for service in mutable_images["services"].values():
+            service["image"] = f"ghcr.io/void-deck/ponsonby-server:{unknown_value}"
+        unexpected_mount = direct_compose_fixture()
+        unexpected_mount["services"]["mail-link"]["volumes"].append({
+            "type": "bind", "source": f"/{unknown_value}", "target": "/fixture", "read_only": True,
+        })
+        for case, definition in (
+            ("truncated JSON", incomplete_json), ("include", base_with_include),
+            ("mixed immutable images", mixed_images), ("mutable images", mutable_images),
+            ("unexpected mount", unexpected_mount),
+        ):
+            with self.subTest(case=case):
+                self.direct_files(definition, direct_address_override())
+                self.assert_direct_plan_refused(private_value=unknown_value)
+
+    def test_direct_plan_refuses_unsupported_overrides_before_compose_reads_them(self):
+        base = direct_compose_fixture()
+        base_with_address = direct_compose_fixture()
+        base_with_address["services"]["mcp"]["networks"]["mcp-clients"]["ipv4_address"] = DIRECT_ADDRESS
+        extra_settings = direct_address_override()
+        extra_settings["services"]["mcp"]["user"] = "62075:62075"
+        wrong_network = {"services": {"mcp": {"networks": {"traefik": {"ipv4_address": DIRECT_ADDRESS}}}}}
+        for case, definition, override in (
+            ("different addresses", base_with_address, direct_address_override("10.77.0.41")),
+            ("settings besides the address", base, extra_settings),
+            ("address on a different network", base, wrong_network),
+            ("nonprivate address", base, direct_address_override("192.0.2.10")),
+        ):
+            with self.subTest(case=case):
+                self.direct_files(definition, override)
+                self.assert_direct_plan_refused()
+
+    def test_direct_plan_refuses_an_alternate_override_filename(self):
+        base = direct_compose_fixture()
+        base["services"]["mcp"]["networks"]["mcp-clients"]["ipv4_address"] = DIRECT_ADDRESS
+        self.direct_files(base, direct_address_override(), override_name="compose.override.yml")
+        self.assert_direct_plan_refused()
+
+    def test_upgrade_adopt_option_cannot_authorize_plan_or_replace_apply_approval(self):
+        self.direct_files(direct_compose_fixture(), direct_address_override())
+        before = self.direct_files_snapshot()
+        for arguments in (("plan", "--adopt"), ("apply", "--adopt")):
+            with self.subTest(arguments=arguments):
+                result = self.command("upgrade", *arguments, "--directory", str(self.installation))
+                self.machine_response(result, error=True)
+                self.assertEqual(self.direct_files_snapshot(), before)
 
     def test_inspect_suggests_only_unambiguous_local_settings(self):
         result = self.command("inspect")

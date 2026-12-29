@@ -116,7 +116,7 @@ def machine_summary(records):
 
 
 def upgrade_command(login, binary, directory, operation, *options, expected, stage, timeout=30,
-                    private_identities=()):
+                    private_identities=(), private_values=()):
     pid_path = binary.with_suffix(".pid")
     directory_options = ("--directory", directory) if directory is not None else ()
     try:
@@ -130,8 +130,9 @@ def upgrade_command(login, binary, directory, operation, *options, expected, sta
     require(len(stdout) + len(stderr) <= OUTPUT_LIMIT and stdout.strip(),
             f"{stage} (missing or oversized machine output)")
     output = stdout + stderr
-    require(b"private-override-contents" not in output,
-            f"{stage} (configuration content appeared in output)")
+    require(b"private-override-contents" not in output
+            and all(value not in output for value in private_values),
+            f"{stage} (private fixture content appeared in output)")
     require(b"AGE-SECRET-KEY-" not in output and all(os.fsencode(path) not in output for path in private_identities),
             f"{stage} (recovery identity appeared in output)")
     try:
@@ -304,9 +305,9 @@ def refuse_changed_installation(login, binary, directory, project, approval, ori
 
 
 def reviewed_plan(login, binary, directory, project, current_image, target_image, services, *options, stage,
-                  private_identities=()):
+                  private_identities=(), private_values=()):
     plan, = upgrade_command(login, binary, directory, "plan", *options, expected="ready", stage=stage,
-                            private_identities=private_identities)
+                            private_identities=private_identities, private_values=private_values)
     require(APPROVAL.fullmatch(plan.get("approval", "")) and plan.get("project") == project
             and plan.get("directory") == str(directory) and plan.get("currentImage") == current_image
             and plan.get("image") == target_image and plan.get("services") == sorted(services),
@@ -506,13 +507,14 @@ def exercise_offline_failure(login, fixture, binary, directory, project, service
             "keep the original enrollment files after failed verification")
 
 
-def check_encrypted_backup(backup, identity, original_compose, roles, enrollment):
+def check_encrypted_backup(backup, identity, original_compose, roles, enrollment, *, compose_inputs=None):
     metadata = backup.lstat()
     require(stat.S_ISREG(metadata.st_mode) and stat.S_IMODE(metadata.st_mode) == 0o600
             and metadata.st_uid == os.getuid(), "store the age recovery archive as an owner-private file")
     with backup.open("rb") as encrypted:
         require(encrypted.readline(32) == b"age-encryption.org/v1\n", "store a binary age archive")
 
+    compose_inputs = {PurePosixPath(name): contents for name, contents in (compose_inputs or {}).items()}
     names = set()
     archived_roles = set()
     archived_enrollment = {}
@@ -526,6 +528,14 @@ def check_encrypted_backup(backup, identity, original_compose, roles, enrollment
                     and compose.uname == compose.gname == "",
                     "archive the original owner-private Compose file first")
             require(archive.extractfile(compose).read() == original_compose, "match the original Compose bytes")
+            for member_path, expected in compose_inputs.items():
+                member = archive.next()
+                require(member is not None and member.name == str(member_path) and member.isfile()
+                        and member.mode == 0o600 and member.size == len(expected)
+                        and member.uid == member.gid == member.mtime == 0,
+                        "store each original direct Compose input before the durable trees in its defined order")
+                require(archive.extractfile(member).read() == expected, "match the original direct Compose input")
+                names.add(member_path)
             for member in iter(archive.next, None):
                 member_path = PurePosixPath(member.name)
                 require(member_path.parts and not member_path.is_absolute() and ".." not in member_path.parts

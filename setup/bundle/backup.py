@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Save and verify a stopped wizard installation's private recovery copy."""
+"""Save and verify a stopped installation's private recovery copy."""
 
 from hashlib import file_digest, sha256
 import os
@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 import time
 from typing import BinaryIO, Callable
 
+from direct_files import BASE, EXTRA_FILES
 from first_install.stack import (
     Stack, SetupError, _DIRECTORY_FLAGS, _HELPER_LABEL, _ID, _PLATFORM,
     _container_ids, _docker, _mount, _trusted_parent,
@@ -179,6 +180,11 @@ def _write_checked(directory: int, name: str, data: bytes) -> None:
             raise SetupError(_BACKUP_ERROR)
 
 
+def compose_inputs(stack):
+    files = getattr(stack, "files", {})
+    return {BASE: stack._compose_bytes, **{name: files[name] for name in EXTRA_FILES if name in files}}
+
+
 def save_backup(stack: Stack, directory: Path) -> None:
     """Populate the caller's private staging directory while services stay stopped."""
     try:
@@ -188,7 +194,9 @@ def save_backup(stack: Stack, directory: Path) -> None:
                 info = os.fstat(fd)
                 if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700 or os.listdir(fd):
                     raise SetupError(_BACKUP_ERROR)
-                _write_checked(fd, "compose.yaml", stack._compose_bytes)
+                inputs = compose_inputs(stack)
+                for name, content in inputs.items():
+                    _write_checked(fd, name, content)
                 with _private_file(fd, "state.tar", create=True) as stream:
                     copied = _volume_archive(stack, stream)
                     stream.flush()
@@ -200,7 +208,8 @@ def save_backup(stack: Stack, directory: Path) -> None:
                 # Both complete trees must agree, including every file's content and metadata.
                 if stored != copied or stored != _volume_archive(stack):
                     raise SetupError(_ARCHIVE_ERROR)
-                manifest = f"{sha256(stack._compose_bytes).hexdigest()}  compose.yaml\n{stored}  state.tar\n"
+                manifest = "".join(f"{sha256(data).hexdigest()}  {name}\n" for name, data in inputs.items())
+                manifest += f"{stored}  state.tar\n"
                 _write_checked(fd, "SHA256SUMS", manifest.encode("ascii"))
                 os.fsync(fd)
             finally:

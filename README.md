@@ -33,10 +33,10 @@ and the keys needed to restore it. Keep any external key separate from the backu
 The first notification save [converts the store to SQLite](deploy/notifications.md#upgrading-notification-storage-from-02).
 An older reader needs the matching backup to resume delivery.
 
-- **Wizard installations** can [encrypt the upgrade backup with age](setup/README.md#make-an-encrypted-upgrade-backup).
+- **Wizard and supported direct installations** can [encrypt the upgrade backup with age](setup/README.md#make-an-encrypted-upgrade-backup).
   Keep the recovery identity separately. You can [restore on the original host](setup/README.md#restore-a-verified-encrypted-backup).
   [Recovery on a replacement host](setup/README.md#recover-after-losing-the-original-host)
-  requires an empty Docker host and an archive without draft ledgers,
+  requires a wizard installation, an empty Docker host and an archive without draft ledgers,
   selection databases or their related SQLite files.
 - **External installation keys** use a [manual procedure](rust/packaging/README.md#adopt-an-external-key-for-an-existing-installation).
   Upgrade and verify the new version with the existing key before changing where you keep it.
@@ -45,7 +45,10 @@ An older reader needs the matching backup to resume delivery.
 
 - **Existing installation** — [Upgrade a wizard installation](setup/README.md#upgrade-a-wizard-installation)
   over SSH or [review a plan with an agent](setup/README.md#upgrade-with-an-agent).
-  For older or customized deployments, review [the manual upgrade and rollback steps](rust/packaging/README.md#upgrade-a-direct-rc3-installation)
+  If you already use the public direct Compose files, [check your running
+  installation](setup/README.md#upgrade-an-existing-direct-installation) with
+  a development installer before changing anything.
+  For other deployments, review [the manual upgrade and rollback steps](rust/packaging/README.md#upgrade-a-direct-rc3-installation)
   before changing the image. An [rc.1 installation](rust/packaging/README.md#enable-more-mailboxes-on-an-rc1-installation)
   needs a one-time activation to accept other mailboxes.
 - **Build from source** — [Set up a server from a checkout](deploy/first_install/README.md).

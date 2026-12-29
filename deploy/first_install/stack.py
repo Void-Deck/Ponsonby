@@ -457,13 +457,16 @@ class Stack:
         self._image_id = image_id
         return image
 
+    def _volume_labels_match(self, name: str, labels: dict) -> bool:
+        return labels.get(_RUN_LABEL) == self._run
+
     def _verify_volume(self, name: str) -> str:
         error = "A Docker project volume is missing or belongs to another installation."
         raw = _docker("volume", "inspect", "--format", "{{json .}}", name, error=error)
         item = _json_object(raw, error)
         labels = item.get("Labels")
         if (item.get("Name") != name or item.get("Driver") != "local" or item.get("Scope") != "local"
-                or not isinstance(labels, dict) or labels.get(_RUN_LABEL) != self._run
+                or not isinstance(labels, dict) or not self._volume_labels_match(name, labels)
                 or labels.get(_PROJECT_LABEL) != self.host.project):
             raise SetupError(error)
         options = item.get("Options")
@@ -560,20 +563,30 @@ class Stack:
             raise SetupError(diagnostic) from None
         _docker(*self._compose_args(file), *arguments, error=error, timeout=timeout)
 
+    def _matches_project(self, labels: dict) -> bool:
+        return labels.get(_RUN_LABEL) == self._run and labels.get(_PROJECT_LABEL) == self.host.project
+
+    def _check_endpoint(self, service: str, endpoint: dict) -> None:
+        if endpoint.get("NetworkID") != self._network_ids[self._service_bridges()[service]]:
+            raise SetupError("A service joined an unexpected Docker network. Check the installation.")
+
+    def _service_bridges(self) -> dict[str, str]:
+        return {"mail-link": self.host.mail_network, "mcp": self.host.proxy_network,
+                "sign-in": self.host.proxy_network, _EVENT_SERVICE: self.host.event_network}
+
     def _owned_project(self) -> dict[str, str]:
         error = "The Docker project has an unexpected container."
         services = {}
         view = ('{"labels":{{json .Config.Labels}},"image":{{json .Image}},'
                 '"networks":{{json .NetworkSettings.Networks}},"running":{{json .State.Running}}}')
-        bridges = {"mail-link": self.host.mail_network, "mcp": self.host.proxy_network,
-                   "sign-in": self.host.proxy_network, _EVENT_SERVICE: self.host.event_network}
+        bridges = self._service_bridges()
         for container in self._containers():
             item = _json_object(_docker("container", "inspect", "--format", view, container, error=error), error)
             labels = item.get("labels")
             if not isinstance(labels, dict):
                 raise SetupError(error)
             service = labels.get("com.docker.compose.service")
-            if (labels.get(_RUN_LABEL) != self._run or labels.get(_PROJECT_LABEL) != self.host.project
+            if (not self._matches_project(labels)
                     or item.get("image") != self._image_id or item.get("running") is not True
                     or not isinstance(service, str)
                     or service not in self._services or service in services):
@@ -582,9 +595,9 @@ class Stack:
                 name = bridges[service]
                 networks = item.get("networks")
                 if (not isinstance(networks, dict) or networks.keys() != {name}
-                        or not isinstance(networks[name], dict) or name not in self._network_ids
-                        or networks[name].get("NetworkID") != self._network_ids[name]):
+                        or not isinstance(networks[name], dict) or name not in self._network_ids):
                     raise SetupError("A service joined an unexpected Docker network. Check the installation.")
+                self._check_endpoint(service, networks[name])
             services[service] = container
         return services
 
@@ -705,15 +718,18 @@ class Stack:
             time.sleep(1)
         raise SetupError(error)
 
+    def _connection_candidates(self) -> list[str]:
+        return _container_ids(f"{_RUN_LABEL}={self._run}")
+
     def _stop_connections(self, allowed: set[str]) -> None:
         # Check the attempt, project and service before stopping exact IDs.
         error = "Could not establish ownership of the temporary network services."
         selected = {}
-        for container in _container_ids(f"{_RUN_LABEL}={self._run}"):
+        for container in self._connection_candidates():
             raw = _docker("container", "inspect", "--format", "{{json .Config.Labels}}", container, error=error)
             labels = _json_object(raw, error)
             service = labels.get("com.docker.compose.service")
-            if (labels.get(_RUN_LABEL) != self._run or labels.get(_PROJECT_LABEL) != self.host.project
+            if (not self._matches_project(labels)
                     or not isinstance(service, str) or service not in self._services):
                 raise SetupError(error)
             if service in allowed:

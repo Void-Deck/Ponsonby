@@ -3,6 +3,8 @@
 
 import argparse
 from contextlib import ExitStack
+import ctypes
+import fcntl
 from importlib import import_module
 import io
 import json
@@ -14,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -65,6 +68,154 @@ def bundle_modules(*names):
     module_paths = [str(checkout / "setup" / "bundle"), str(checkout / "deploy")]
     with patch.object(sys, "path", module_paths + sys.path):
         return tuple(import_module(name) for name in names)
+
+
+RESTORE_JOURNAL = ".ponsonby-restoring"
+JOURNAL_BYTES = b'{"status":"completed-volume-writes"}\n'
+BACKUP_BYTES = b"synthetic matching stopped backup\n"
+RENAME_EXCHANGE = 2
+
+
+def direct_project_generations():
+    retained = {
+        "compose.direct-events.yaml": b"services:\n  event-delivery:\n    image: ${PONSONBY_EVENT_IMAGE}\n",
+        "compose.override.yaml": b"services:\n  mcp:\n    networks:\n      mcp-clients:\n        ipv4_address: 10.77.0.40\n",
+        "compose.previous.yaml": b"# Inert recovery copy retained from an earlier upgrade.\n",
+    }
+
+    def generation(digit):
+        pin = "ghcr.io/void-deck/ponsonby-server@sha256:" + digit * 64
+        compose = {"name": "direct-fixture", "services": {"ponsonby": {"image": pin}}}
+        return retained | {
+            "compose.yaml": (json.dumps(compose) + "\n").encode("ascii"),
+            ".env": f"PONSONBY_EVENT_IMAGE={pin}\n".encode("ascii"),
+        }
+
+    return generation("a"), generation("b")
+
+
+def simulate_directory_exchange(source_fd, source, target_fd, target, _flags):
+    # Darwin covers interruption at the API boundary, without testing Linux atomicity.
+    scratch = b".test-exchange-scratch"
+    if os.path.isabs(source):
+        scratch = os.path.join(os.path.dirname(source), scratch)
+        source_fd = None
+    if os.path.isabs(target):
+        target_fd = None
+    os.rename(source, scratch, src_dir_fd=source_fd, dst_dir_fd=source_fd)
+    os.rename(target, source, src_dir_fd=target_fd, dst_dir_fd=source_fd)
+    os.rename(scratch, target, src_dir_fd=source_fd, dst_dir_fd=target_fd)
+    return 0
+
+
+def direct_exchange_worker(directory, timing, journal):
+    platform_exchange = "native-linux" if sys.platform == "linux" else "simulated-darwin"
+    if sys.platform == "linux":
+        exchange = ctypes.CDLL(None, use_errno=True).renameat2
+        exchange.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        exchange.restype = ctypes.c_int
+    else:
+        exchange = simulate_directory_exchange
+
+    def interrupt():
+        os.write(1, f"{platform_exchange} {timing}\n".encode("ascii"))
+        os.kill(os.getpid(), signal.SIGKILL)
+
+    def observed_exchange(source_fd, source, target_fd, target, flags):
+        if flags != RENAME_EXCHANGE:
+            raise AssertionError("The directory operation must use RENAME_EXCHANGE")
+        if timing == "before":
+            interrupt()
+        result = exchange(source_fd, source, target_fd, target, flags)
+        if result == 0 and timing == "after":
+            interrupt()
+        return result
+
+    lookup = ctypes.CDLL.__getitem__
+
+    def observed_lookup(library, name):
+        if name == "renameat2":
+            return observed_exchange
+        return lookup(library, name)
+
+    directory = Path(directory)
+    original, replacement = direct_project_generations()
+    with ExitStack() as cleanup:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        cleanup.callback(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        cleanup.enter_context(patch.object(ctypes.CDLL, "__getitem__", observed_lookup))
+        (direct_files,) = bundle_modules("direct_files")
+        direct_files.exchange_project(directory, fd, original, replacement, completed_journal=journal or None)
+    raise AssertionError("The worker returned without reaching the requested exchange boundary")
+
+
+class DirectSwitchInterruption(unittest.TestCase):
+    def assert_interruption(self, timing):
+        if sys.platform not in ("linux", "darwin"):
+            self.skipTest("The directory exchange fixture supports Linux and Darwin")
+        platform_exchange = "native-linux" if sys.platform == "linux" else "simulated-darwin"
+        worker = (
+            "import runpy, sys\n"
+            "suite = runpy.run_path(sys.argv[1])\n"
+            "suite['direct_exchange_worker'](*sys.argv[2:])\n"
+        )
+        for journal in ("", RESTORE_JOURNAL):
+            with self.subTest(exchange=platform_exchange, completed_journal=bool(journal)):
+                with tempfile.TemporaryDirectory(prefix="ponsonby-direct-switch-") as folder:
+                    root = Path(folder).resolve()
+                    directory = root / "direct-fixture"
+                    directory.mkdir(mode=0o700)
+                    original, replacement = direct_project_generations()
+                    original_on_disk = original | ({journal: JOURNAL_BYTES} if journal else {})
+                    for name, contents in original_on_disk.items():
+                        self.write_private(directory / name, contents)
+                    backup = root / "stopped-backup.age"
+                    self.write_private(backup, BACKUP_BYTES)
+                    backup_before = backup.stat()
+
+                    result = subprocess.run(
+                        [sys.executable, "-I", "-B", "-c", worker, str(Path(__file__).resolve()),
+                         str(directory), timing, journal],
+                        capture_output=True, cwd=root, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr.decode(errors="replace"))
+                    self.assertEqual(result.stdout, f"{platform_exchange} {timing}\n".encode("ascii"))
+
+                    expected = original_on_disk if timing == "before" else replacement
+                    self.assert_project_generation(directory, expected)
+                    for sibling in root.iterdir():
+                        if sibling not in (directory, backup):
+                            sibling_mode = sibling.lstat().st_mode
+                            self.assertTrue(stat.S_ISDIR(sibling_mode))
+                            self.assertEqual(stat.S_IMODE(sibling_mode), 0o700)
+                    backup_after = backup.stat()
+                    self.assertEqual(
+                        (backup_after.st_ino, backup_after.st_mode, backup_after.st_mtime_ns),
+                        (backup_before.st_ino, backup_before.st_mode, backup_before.st_mtime_ns),
+                    )
+                    self.assertEqual(backup.read_bytes(), BACKUP_BYTES)
+
+    def assert_project_generation(self, directory, expected):
+        self.assertTrue(stat.S_ISDIR(directory.lstat().st_mode))
+        self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+        self.assertEqual({path.name for path in directory.iterdir()}, set(expected))
+        for name, contents in expected.items():
+            path = directory / name
+            status = path.lstat()
+            self.assertTrue(stat.S_ISREG(status.st_mode), name)
+            self.assertEqual(stat.S_IMODE(status.st_mode), 0o600, name)
+            self.assertEqual(path.read_bytes(), contents, name)
+
+    def write_private(self, path, contents):
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+            stream.write(contents)
+
+    def test_worker_death_before_exchange_keeps_the_original_generation(self):
+        self.assert_interruption("before")
+
+    def test_worker_death_after_exchange_keeps_the_replacement_generation(self):
+        self.assert_interruption("after")
 
 
 class UpgradeBackupCLI(unittest.TestCase):
@@ -339,6 +490,92 @@ class UpgradeBackupCLI(unittest.TestCase):
                 self.assertEqual(before, set(self.host.root.rglob("*")), "Refusal left extra files")
                 self.assertTrue(self.backup.read_bytes() == original, "Refusal modified the backup")
                 self.assertTrue(self.identity.read_bytes() == identity, "Refusal modified the recovery identity")
+
+
+class WizardRestoreLayout(unittest.TestCase):
+    def setUp(self):
+        self.host = fixture.SetupCLI()
+        self.addCleanup(self.host.doCleanups)
+        self.host.setUp()
+        self.directory = self.host.installation
+        self.directory.mkdir(mode=0o700)
+        self.compose = self.directory / "compose.yaml"
+
+        with tarfile.open(fileobj=io.BytesIO(archive_bytes())) as archive:
+            with archive.extractfile("compose.yaml") as member:
+                self.compose_bytes = member.read()
+
+        self.backup = self.host.private / "wizard-backup.age"
+        self.identity = self.host.private / "offline-recovery-identity"
+        self.write_file(self.backup, BACKUP_BYTES)
+        self.write_file(self.identity, b"fixture identity bytes\n")
+
+    def write_file(self, path, contents, *, mode=0o600):
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+            stream.write(contents)
+        path.chmod(mode)
+
+    def assert_layout_refusal(self, reason, *, extra_files=()):
+        restore, stack = bundle_modules("restore", "first_install.stack")
+        files = (self.backup, self.identity, *self.directory.iterdir(), *extra_files)
+
+        def file_snapshot():
+            metadata = {path: path.stat() for path in files}
+            return {
+                path: (status.st_ino, status.st_mode, status.st_mtime_ns, status.st_nlink, path.read_bytes())
+                for path, status in metadata.items()
+            }
+
+        before = file_snapshot()
+        paths_before = set(self.host.root.rglob("*"))
+        options = {
+            "--directory": str(self.directory),
+            "--backup-file": str(self.backup),
+            "--recovery-identity": str(self.identity),
+        }
+        previous_approval = "d" * 64
+        for command, approval in (("restore-plan", {}), ("restore-apply", {"--approve": previous_approval})):
+            with self.subTest(command=command), ExitStack() as cleanup:
+                for kind in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+                    cleanup.callback(signal.signal, kind, signal.getsignal(kind))
+                cleanup.enter_context(patch.dict(os.environ, self.host.env, clear=True))
+                cleanup.enter_context(patch.object(restore, "_operator", return_value=os.geteuid()))
+
+                with self.assertRaises(stack.SetupError) as refusal:
+                    restore.run_restore(command, options | approval)
+
+                self.assertEqual(refusal.exception.outcome["stage"], "installation")
+                self.assertEqual(refusal.exception.outcome["reason"], reason)
+                self.assertFalse((self.host.root / "docker.calls").exists(), "Refusal touched Docker")
+                self.assertEqual(set(self.host.root.rglob("*")), paths_before)
+                for path, after in file_snapshot().items():
+                    self.assertTrue(after == before[path], f"Restore refusal changed {path.name}")
+
+    def test_existing_wizard_override_refuses_plan_and_apply_before_host_access(self):
+        self.write_file(self.compose, self.compose_bytes)
+        self.write_file(self.directory / "compose.override.yaml", b"services: {}\n")
+        self.assert_layout_refusal("layout")
+
+    def test_missing_compose_refuses_plan_and_apply(self):
+        self.assert_layout_refusal("layout")
+
+    def test_compose_readable_by_other_users_refuses_plan_and_apply(self):
+        self.write_file(self.compose, self.compose_bytes, mode=0o644)
+        self.assert_layout_refusal("private")
+
+    def test_hardlinked_compose_refuses_plan_and_apply(self):
+        self.write_file(self.compose, self.compose_bytes)
+        alias = self.host.private / "compose-alias.yaml"
+        os.link(self.compose, alias)
+        self.assert_layout_refusal("private", extra_files=(alias,))
+
+    def test_empty_compose_refuses_plan_and_apply(self):
+        self.write_file(self.compose, b"")
+        self.assert_layout_refusal("changed")
+
+    def test_compose_over_one_mib_refuses_plan_and_apply(self):
+        self.write_file(self.compose, self.compose_bytes.ljust((1 << 20) + 1, b" "))
+        self.assert_layout_refusal("changed")
 
 
 class RecoverCLI(unittest.TestCase):

@@ -279,7 +279,9 @@ footer .brand{font-size:24px;color:var(--ink)}
         </details>
         <details>
           <summary>How do I upgrade an existing server?</summary>
-          <p>If you used the setup wizard, run the new installer on the same host and choose <a href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/README.md#upgrade-a-wizard-installation">Upgrade existing installation</a>. Choose an encrypted backup and keep the recovery key separately. For an older or customized Compose installation, follow the <a href="https://github.com/Void-Deck/Ponsonby/blob/main/rust/packaging/README.md#upgrade-a-direct-rc3-installation">manual upgrade and rollback guide</a>.</p>
+          <p>If you used the setup wizard, run the new installer on the same server and choose <a href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/README.md#upgrade-a-wizard-installation">Upgrade existing installation</a>. Choose an encrypted backup and keep the recovery key separately.</p>
+          <p>Already using the direct Docker Compose files? The <a href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/README.md#upgrade-an-existing-direct-installation">development installer can check your setup</a> while Ponsonby keeps running. If it matches, you can keep your proxy address, mailboxes and storage. You approve the switch once and confirm each upgrade.</p>
+          <p>For custom setups, follow the <a href="https://github.com/Void-Deck/Ponsonby/blob/main/rust/packaging/README.md#upgrade-a-direct-rc3-installation">manual upgrade and rollback guide</a>.</p>
           <p>Upgrading from 0.2 with notifications enabled? Keep the backup made while Ponsonby was stopped. After the first notification save, the old version needs that backup and its keys to resume delivery.</p>
         </details>
         <details>
