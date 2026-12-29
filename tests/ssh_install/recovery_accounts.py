@@ -8,8 +8,9 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from time import monotonic, sleep
 from unittest.mock import patch
 from uuid import uuid4
@@ -21,7 +22,7 @@ import mailbox_consent as mail
 from mailbox_peers import ALICE, BOB, MailboxPeers
 import protocol
 from restore import role_mounts
-from ssh_session import RehearsalError, require, run
+from ssh_session import OUTPUT_LIMIT, RehearsalError, require, run
 from upgrade import compose_command
 
 ACCOUNTS = (ALICE, BOB)
@@ -32,6 +33,8 @@ STAGE = "/opt/ponsonby/ponsonby-stage"
 LIMIT = 16 * 1024
 READER_LABEL = "org.void-deck.ponsonby.recovery-account-probe"
 PROJECT_LABEL = "com.docker.compose.project"
+SERVICE_LABEL = "com.docker.compose.service"
+WORKING_DIR_LABEL = "com.docker.compose.project.working_dir"
 REQUIRED_ROLES = {"config", "reader", "key", "grants", "anchor", "sessions"}
 OPTIONAL_ROLES = {"task-state", "task-anchor"}
 ISSUER = "https://login.example.org"
@@ -103,7 +106,47 @@ def recovery_account_canaries(client_file):
 
 
 def docker(*arguments, stage, timeout=30):
-    return run([*DOCKER, *arguments], stage, timeout=timeout)
+    with TemporaryFile() as output, TemporaryFile() as diagnostics:
+        try:
+            result = subprocess.run([*DOCKER, *arguments], stdin=subprocess.DEVNULL, stdout=output,
+                                    stderr=diagnostics, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise RehearsalError(f"{stage} (Docker deadline reached)") from None
+        except OSError:
+            raise RehearsalError(f"{stage} (Docker client could not launch)") from None
+        if result.returncode:
+            size = diagnostics.seek(0, os.SEEK_END)
+            diagnostics.seek(max(0, size - 4096))
+            tail = diagnostics.read(4096).lower()
+            cases = (
+                (b"unknown flag", "unsupported option"),
+                (b"no such container", "container unavailable"),
+                (b"permission denied", "access denied"),
+                (b"oci runtime", "runtime error"),
+                (b"conflict", "resource conflict"),
+            )
+            cause = next((label for marker, label in cases if marker in tail), "cause unavailable")
+            outcome = f"exit {result.returncode}" if result.returncode > 0 else f"signal {-result.returncode}"
+            raise RehearsalError(f"{stage} (Docker {outcome}, {cause})")
+        output.seek(0)
+        data = output.read(OUTPUT_LIMIT + 1)
+        require(len(data) <= OUTPUT_LIMIT, f"{stage} (Docker output exceeded the fixture bound)")
+        return data
+
+
+@contextmanager
+def preserve_failure(cleanup):
+    try:
+        yield
+    except BaseException:
+        try:
+            cleanup()
+        except Exception as secondary:
+            detail = str(secondary) if isinstance(secondary, RehearsalError) else type(secondary).__name__
+            print(f"SSH recovery fixture cleanup also failed at {detail}.", file=sys.stderr, flush=True)
+        raise
+    else:
+        cleanup()
 
 
 def root_command(*arguments, stage):
@@ -143,7 +186,8 @@ def reader_registration(mounts):
 
 
 def container_state(identifier):
-    rows = json.loads(docker("container", "inspect", identifier, stage="inspect the isolated mailbox reader"))
+    rows = json.loads(docker("container", "inspect", identifier, stage="inspect the selected mailbox reader",
+                            timeout=5))
     require(len(rows) == 1 and rows[0]["Id"] == identifier, "read one exact reader container identity")
     return rows[0]
 
@@ -172,7 +216,21 @@ def probe_container(volumes, project, image, relay, ingress, signin, ca):
         bind(ca, "/run/ponsonby-recovery-ca.pem", read_only=True),
     ]
     options = [item for mount in mounts for item in ("--mount", mount)]
-    try:
+
+    def cleanup():
+        retained = docker("container", "ls", "--all", "--quiet", "--no-trunc", "--filter", f"label={label}",
+                          stage="find only the disposable mailbox reader, if it remains").decode().splitlines()
+        require(len(retained) <= 1, "find at most one disposable mailbox reader to clean up")
+        if retained:
+            owned = container_state(retained[0])
+            require(owned["Name"] == "/" + name and owned["Config"]["Labels"][READER_LABEL] == name,
+                    "confirm disposable reader ownership before cleanup")
+            docker("container", "rm", "--force", retained[0], stage="remove the disposable mailbox reader")
+        require(not docker("container", "ls", "--all", "--quiet", "--filter", f"label={label}",
+                           stage="verify disposable mailbox reader cleanup").strip(),
+                "leave no disposable mailbox reader containers behind")
+
+    with preserve_failure(cleanup):
         identifier = docker("run", "--detach", "--pull=never", "--platform=linux/amd64",
                             "--name", name, "--label", label, "--label", f"{PROJECT_LABEL}={project}",
                             "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
@@ -199,7 +257,8 @@ def probe_container(volumes, project, image, relay, ingress, signin, ca):
         deadline = monotonic() + 15
         while monotonic() < deadline:
             state = container_state(identifier)["State"]
-            require(state["Running"], "archived image exited before opening the isolated mailbox listeners")
+            require(state["Running"], f"archived image exited before opening isolated mailbox listeners "
+                                      f"({reader_status(state)})")
             if all(listener.is_socket() for listener in listeners):
                 for listener in listeners:
                     info = listener.lstat()
@@ -215,18 +274,6 @@ def probe_container(volumes, project, image, relay, ingress, signin, ca):
         docker("container", "stop", "--timeout", "10", identifier, stage="stop the disposable mailbox reader")
         state = container_state(identifier)["State"]
         require(not state["Running"] and state["ExitCode"] == 0, "confirm the mailbox reader stopped cleanly")
-    finally:
-        retained = docker("container", "ls", "--all", "--quiet", "--no-trunc", "--filter", f"label={label}",
-                          stage="find only the disposable mailbox reader, if it remains").decode().splitlines()
-        require(len(retained) <= 1, "find at most one disposable mailbox reader to clean up")
-        if retained:
-            owned = container_state(retained[0])
-            require(owned["Name"] == "/" + name and owned["Config"]["Labels"][READER_LABEL] == name,
-                    "confirm disposable reader ownership before cleanup")
-            docker("container", "rm", "--force", retained[0], stage="remove the disposable mailbox reader")
-        require(not docker("container", "ls", "--all", "--quiet", "--filter", f"label={label}",
-                           stage="verify disposable mailbox reader cleanup").strip(),
-                "leave no disposable mailbox reader containers behind")
 
 
 @contextmanager
@@ -235,8 +282,9 @@ def offline_reader(volumes, mounts, project, image):
 
     registration, secret = reader_registration(mounts)
     require(re.fullmatch(r"sha256:[0-9a-f]{64}", image), "use the matching immutable archived image ID")
-    with TemporaryDirectory(prefix="ponsonby-recovery-accounts-", dir="/tmp") as folder:
-        work = Path(folder)
+    private = TemporaryDirectory(prefix="ponsonby-recovery-accounts-", dir="/tmp")
+    with preserve_failure(private.cleanup):
+        work = Path(private.name)
         authority = work / "ca.pem"
         context = tls_context(work / "tls", authority, "mail.example.org", create_authority=True)
         authority.with_suffix(".key").unlink()
@@ -246,7 +294,11 @@ def offline_reader(volumes, mounts, project, image):
         for path in (relay, ingress, signin):
             path.mkdir(mode=0o700)
         host_identity = f"{os.getuid()}:{os.getgid()}"
-        try:
+        def cleanup():
+            root_command("/usr/bin/chown", host_identity, "--", relay, ingress, signin,
+                         stage="restore ownership of the disposable socket directories for cleanup")
+
+        with preserve_failure(cleanup):
             root_command("/usr/bin/chown", f"{os.getuid()}:{READER_UID}", "--", relay,
                          stage="give the reader access to the synthetic provider sockets")
             root_command("/usr/bin/chmod", "2750", "--", relay,
@@ -265,33 +317,85 @@ def offline_reader(volumes, mounts, project, image):
                 with probe_container(volumes, project, image, relay, ingress, signin, authority) as (mcp, oauth):
                     require_discovery(mcp, oauth)
                     yield mail.ConsentReader(mcp, oauth, registration["clientId"], secret, peers)
-        finally:
-            root_command("/usr/bin/chown", host_identity, "--", relay, ingress, signin,
-                         stage="restore ownership of the disposable socket directories for cleanup")
+
+
+def reader_status(state):
+    statuses = ("created", "running", "paused", "restarting", "removing", "exited", "dead")
+    status = state.get("Status")
+    health = (state.get("Health") or {}).get("Status")
+    fields = [status if status in statuses else "state unavailable",
+              health if health in {"starting", "healthy", "unhealthy"} else "health unavailable"]
+    code = state.get("ExitCode")
+    if status in {"exited", "dead", "restarting"} and type(code) is int:
+        fields.append(f"exit {code}")
+    return ", ".join(fields)
 
 
 @contextmanager
 def stopped_wizard_reader(login, directory, project, image):
-    identity = run(compose_command(login, directory, project, "ps", "--quiet", "--no-trunc", "ponsonby"),
-                   "find the wizard-installed reader before seeding accounts").decode().strip()
-    require(re.fullmatch(r"[a-f0-9]{64}", identity), "find one wizard-installed reader before seeding accounts")
-    initial = container_state(identity)
-    require(initial["Image"] == image and initial["State"]["Running"],
-            "use the exact running wizard image to seed the archive")
-    try:
-        run(compose_command(login, directory, project, "stop", "--timeout", "10", "ponsonby"),
-            "stop the original reader before opening the probe's writable sessions")
-        state = container_state(identity)["State"]
-        require(not state["Running"] and state["ExitCode"] == 0,
-                "start the account probe only after the original reader exits cleanly")
-        yield
-    finally:
+    compose_file = directory / "compose.yaml"
+    compose_before = compose_file.read_bytes()
+
+    def selected_reader():
+        identity = run(compose_command(login, directory, project, "ps", "--all", "--quiet", "--no-trunc", "ponsonby"),
+                       "find the wizard-installed reader through its original Compose settings").decode().strip()
+        require(re.fullmatch(r"[a-f0-9]{64}", identity), "find one exact wizard-installed reader")
+        return identity
+
+    identity = selected_reader()
+
+    def matching_reader():
+        row = container_state(identity)
+        labels = row["Config"]["Labels"]
+        require(row["Image"] == image
+                and (labels.get(PROJECT_LABEL), labels.get(SERVICE_LABEL), labels.get(WORKING_DIR_LABEL))
+                == (project, "ponsonby", str(directory)),
+                "confirm the wizard reader's installed image, project, service and working directory")
+        return row
+
+    initial = matching_reader()
+    before = initial["State"]
+    require(before["Running"] and (before.get("Health") or {}).get("Status") == "healthy",
+            "confirm the wizard reader is healthy before seeding the archive")
+    mounts = sorted(initial["Mounts"], key=lambda mount: mount["Destination"])
+    stopped = False
+
+    def restore():
         remaining = docker("container", "ls", "--all", "--quiet", "--filter", f"label={READER_LABEL}",
                            "--filter", f"label={PROJECT_LABEL}={project}", stage="check probe isolation before restart")
         require(not remaining.strip(), "keep the wizard reader stopped while its probe may still hold sessions")
-        run(compose_command(login, directory, project, "start", "--wait", "--wait-timeout", "25", "ponsonby"),
-            "restart the unchanged wizard reader before taking the encrypted backup", timeout=35)
-        require(container_state(identity)["State"]["Running"], "restart the same original wizard reader")
+        require(compose_file.read_bytes() == compose_before and selected_reader() == identity,
+                "restart only the unchanged original wizard reader")
+        current = matching_reader()
+        require(sorted(current["Mounts"], key=lambda mount: mount["Destination"]) == mounts,
+                "restart the original wizard reader with its existing mounts")
+        if current["State"]["Running"]:
+            require(not stopped, "the wizard reader started before the isolated account probe completed")
+            return
+
+        docker("container", "start", identity, stage="restart the unchanged wizard reader", timeout=20)
+        deadline = monotonic() + 35
+        while True:
+            current = matching_reader()
+            state = current["State"]
+            if state["Running"] and (state.get("Health") or {}).get("Status") == "healthy":
+                require(state["StartedAt"] != before["StartedAt"]
+                        and sorted(current["Mounts"], key=lambda mount: mount["Destination"]) == mounts
+                        and compose_file.read_bytes() == compose_before and selected_reader() == identity,
+                        "confirm the same wizard reader restarted healthy with the same mounts and settings")
+                return
+            require(state["Running"] and monotonic() < deadline,
+                    f"wait for the original wizard reader to restart healthy ({reader_status(state)})")
+            sleep(0.2)
+
+    with preserve_failure(restore):
+        docker("container", "stop", "--timeout", "10", identity,
+               stage="stop the original wizard reader", timeout=20)
+        state = matching_reader()["State"]
+        require(not state["Running"] and state["ExitCode"] == 0,
+                f"start the account probe only after the original reader exits cleanly ({reader_status(state)})")
+        stopped = True
+        yield
 
 
 def require_discovery(mcp, oauth):
@@ -319,8 +423,12 @@ def account_stage(stage):
         yield
     except RehearsalError:
         raise
-    except protocol.RehearsalError:
-        raise RehearsalError(stage) from None
+    except protocol.PeerRehearsalError as error:
+        raise RehearsalError(f"{stage} ({error.peer_failure.safe_diagnostic()})") from None
+    except protocol.RehearsalError as error:
+        status = re.search(r"\bHTTP ([1-5][0-9]{2})\b", str(error))
+        detail = f"HTTP {status[1]}" if status else "OAuth or MCP fixture contract refused"
+        raise RehearsalError(f"{stage} ({detail})") from None
     except Exception as error:
         raise RehearsalError(f"{stage} ({type(error).__name__})") from None
 
@@ -336,11 +444,15 @@ def seed_recovery_accounts(login, directory, project, image, client_file):
             provider = {"ISSUER": ISSUER, "RESOURCE": RESOURCE, "MAILCOW": MAILCOW, "UPSTREAM_ID": MAILCOW_CLIENT_ID}
             with patch.multiple(mail, **provider), patch.multiple(protocol, **provider, UPSTREAM_SECRET=upstream_secret):
                 clients = []
-                for account in ACCOUNTS:
-                    session = reader.connect_mailbox(account, {"listing": "on", "body": "on"}, password=account.password)
-                    reference = reader.list_message(session.access, account)
+                for index, account in enumerate(ACCOUNTS, start=1):
+                    with account_stage(f"approve fictional mailbox {index} through the installed OAuth issuer"):
+                        session = reader.connect_mailbox(account, {"listing": "on", "body": "on"},
+                                                         password=account.password)
+                    with account_stage(f"list fictional mailbox {index} before taking the backup"):
+                        reference = reader.list_message(session.access, account)
                     clients.append(MailboxClient(session, reference))
-                assert_mailbox_access(reader, clients)
+                with account_stage("check the original mailbox references and cross-mailbox denials"):
+                    assert_mailbox_access(reader, clients)
         write_clients(client_file, clients)
     print("Verified and retained both fictional mailbox clients before the encrypted wizard backup.", flush=True)
 
@@ -352,8 +464,12 @@ def verify_recovered_accounts(directory, project, image, volumes, client_file):
         originals = read_clients(client_file)
         mounts = volume_mounts(volumes)
         with offline_reader(volumes, mounts, project, image) as reader:
-            clients = [MailboxClient(reader.refresh(client.session), client.reference) for client in originals]
-            assert_mailbox_access(reader, clients)
+            clients = []
+            for index, client in enumerate(originals, start=1):
+                with account_stage(f"renew original fictional mailbox {index} on the recovered reader"):
+                    clients.append(MailboxClient(reader.refresh(client.session), client.reference))
+            with account_stage("verify original mailbox references and cross-mailbox denials after recovery"):
+                assert_mailbox_access(reader, clients)
             require(not any(verb.startswith("upstream-") for verb, _ in reader.peers.checked_events(0)),
                     "recovered sessions must not require a fresh upstream sign-in")
     print("Both original fictional mailbox clients renewed on the recovered installation and stayed isolated.",

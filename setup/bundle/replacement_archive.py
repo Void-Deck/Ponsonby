@@ -47,6 +47,17 @@ def _check_draft_identity(name):
             raise SetupError(DRAFT_IDENTITY)
 
 
+def require_compatible_image(archived_image: str, installer_image: str) -> None:
+    """Admit a public digest pair or one exact local image for a rehearsal."""
+    if (isinstance(archived_image, str) and isinstance(installer_image, str)
+            and archived_image == installer_image and _IMAGE_ID.fullmatch(archived_image)):
+        return
+    for image in (archived_image, installer_image):
+        if (not isinstance(image, str) or not image.startswith(_PUBLIC_PACKAGE)
+                or not _IMAGE_ID.fullmatch(image.removeprefix(_PUBLIC_PACKAGE))):
+            raise SetupError("Use a verified public installer or the exact local image saved in the backup.")
+
+
 def review_archive(source, recovery_key, directory, installer_image):
     project = None
     entries = {}
@@ -55,14 +66,9 @@ def review_archive(source, recovery_key, directory, installer_image):
     def check_compose(compose):
         nonlocal project
         project = wizard_project(directory, compose)
-        archived_image = project.host.image
         # Upgrade-created archives pin the release being replaced. The trusted
         # backup digest admits its image, and the daemon must already have it.
-        archived_is_public = archived_image.startswith(_PUBLIC_PACKAGE)
-        installer_is_public = (installer_image.startswith(_PUBLIC_PACKAGE)
-                               and _IMAGE_ID.fullmatch(installer_image.removeprefix(_PUBLIC_PACKAGE)))
-        if archived_image != installer_image and not (archived_is_public and installer_is_public):
-            raise SetupError("Use a verified public installer or the exact local image saved in the backup.")
+        require_compatible_image(project.host.image, installer_image)
 
     def record(tar, member):
         nonlocal remaining

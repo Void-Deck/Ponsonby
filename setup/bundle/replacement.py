@@ -133,7 +133,8 @@ def _recover(command, options, installer_image, checks):
         raise SetupError(_BAD_DIGEST)
     backup = _absolute_file(options["--backup-file"], "Choose the absolute path to the private encrypted backup.")
     identity = _absolute_file(options["--recovery-identity"], "Choose the absolute path to the private recovery identity.")
-    with _installation(options["--directory"], owner) as (directory, fd), ExitStack() as resources:
+    installation = _installation(options["--directory"], owner, layout_error=_DIRECTORY)
+    with installation as (directory, fd), ExitStack() as resources:
         if _MARKER in os.listdir(fd):
             checks.quarantined = True
             raise SetupError(_QUARANTINE)

@@ -96,7 +96,7 @@ func run(args []string, machine bool) error {
 	}
 	if machine {
 		if args[0] != "inspect" && args[0] != "plan" && args[0] != "apply" {
-			return errors.New("Choose inspect, plan, apply, upgrade or restore. See --help.")
+			return errors.New("Choose inspect, plan, apply, upgrade, restore or recover. See --help.")
 		}
 		for i := 1; i+1 < len(args); i += 2 {
 			if args[i] == "--config" && args[i+1] == "-" && term.IsTerminal(0) {

@@ -74,16 +74,16 @@ def _recovery_program(name):
 
 
 @contextmanager
-def _installation(value, owner):
-    directory = _absolute_file(value, _LAYOUT)
+def _installation(value, owner, *, layout_error=_LAYOUT):
+    directory = _absolute_file(value, layout_error)
     if "," in value:
-        raise SetupError(_LAYOUT)
+        raise SetupError(layout_error)
     with _trusted_parent(directory, owner=owner) as parent:
         fd = os.open(directory.name, _DIRECTORY_FLAGS, dir_fd=parent)
         try:
             info = os.fstat(fd)
             if info.st_uid != owner or stat.S_IMODE(info.st_mode) != 0o700:
-                raise SetupError(_LAYOUT)
+                raise SetupError(layout_error)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:

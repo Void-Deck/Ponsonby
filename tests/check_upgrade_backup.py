@@ -60,6 +60,13 @@ def archive_bytes(*, compose_mode=0o600, compose_mtime=0, compose_first=True, ro
     return state_tar[:tarfile.BLOCKSIZE] + compose_tar + state_tar[tarfile.BLOCKSIZE:]
 
 
+def bundle_modules(*names):
+    checkout = Path(__file__).resolve().parents[1]
+    module_paths = [str(checkout / "setup" / "bundle"), str(checkout / "deploy")]
+    with patch.object(sys, "path", module_paths + sys.path):
+        return tuple(import_module(name) for name in names)
+
+
 class UpgradeBackupCLI(unittest.TestCase):
     def setUp(self):
         self.host = fixture.SetupCLI()
@@ -131,14 +138,8 @@ class UpgradeBackupCLI(unittest.TestCase):
         self.assertEqual(set(self.host.root.rglob("*")), entries, "Verification left extra files")
 
     def upgrade_modules(self):
-        checkout = Path(__file__).resolve().parents[1]
-        module_paths = [str(checkout / "setup" / "bundle"), str(checkout / "deploy")]
-        with patch.object(sys, "path", module_paths + sys.path):
-            return (
-                import_module("encrypted_backup"),
-                import_module("upgrade"),
-                import_module("first_install.stack").SetupError,
-            )
+        encrypted, upgrade, stack = bundle_modules("encrypted_backup", "upgrade", "first_install.stack")
+        return encrypted, upgrade, stack.SetupError
 
     def reviewed_destination(self, encrypted, directory, directory_fd):
         return encrypted.review_encrypted_backup(
@@ -341,6 +342,41 @@ class UpgradeBackupCLI(unittest.TestCase):
 
 
 class RecoverCLI(unittest.TestCase):
+    def test_recovery_admits_only_compatible_wizard_images(self):
+        archive, stack = bundle_modules("replacement_archive", "first_install.stack")
+        local = "sha256:" + "0123456789abcdef" * 4
+        other_local = "sha256:" + "fedcba9876543210" * 4
+        package = "ghcr.io/void-deck/ponsonby-server"
+        published = f"{package}@{local}"
+        other_published = f"{package}@{other_local}"
+        wrong_package = f"ghcr.io/void-deck/unrelated-server@{local}"
+
+        for label, archived, installer in (
+            ("same local image ID", local, local),
+            ("same published digest", published, published),
+            ("different digests of the public package", published, other_published),
+        ):
+            with self.subTest(label=label):
+                self.assertIsNone(archive.require_compatible_image(archived, installer))
+
+        for label, archived, installer in (
+            ("different local image IDs", local, other_local),
+            ("local archive with a public installer", local, published),
+            ("public archive with a local installer", published, local),
+            ("unrelated archived package", wrong_package, published),
+            ("unrelated installer package", published, wrong_package),
+            ("identical unrelated packages", wrong_package, wrong_package),
+            ("identical tags", f"{package}:latest", f"{package}:latest"),
+            ("identical invalid strings", "invalid-image", "invalid-image"),
+            ("truncated archived digest", published[:-1], published),
+            ("nonhex installer digest", published, other_published[:-1] + "g"),
+            ("uppercase local digest", "sha256:" + "AB" * 32, local),
+            ("published digest with trailing newline", published + "\n", published),
+        ):
+            with self.subTest(label=label):
+                with self.assertRaises(stack.SetupError):
+                    archive.require_compatible_image(archived, installer)
+
     def test_refuses_invalid_recovery_options_before_host_access(self):
         host = fixture.SetupCLI()
         self.addCleanup(host.doCleanups)

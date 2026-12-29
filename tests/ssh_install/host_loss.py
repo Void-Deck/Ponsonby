@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Rehearse offline recovery after losing the original Docker engine and directory."""
 
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -16,10 +17,22 @@ from time import monotonic, sleep, time_ns
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from restore import archive_snapshot
+from recovery_interruption import PLUGIN, volume_creation_gate
 from ssh_session import OUTPUT_LIMIT, RehearsalError, require, run, running
 
 DOCKER = ["docker", "--host", "unix:///var/run/docker.sock"]
 SHA256 = re.compile(r"[a-f0-9]{64}")
+ATTEMPT = re.compile(r"[a-f0-9]{32}")
+VOLUME_OWNER_LABEL = "io.void-deck.ponsonby.replacement"
+RECOVERY_STAGES = frozenset({
+    "installation", "settings", "tools", "identity", "prerequisites", "images", "storage", "volumes",
+    "inventory", "enrollment", "ciphertext", "archive", "archivedSettings", "archivedImage", "members",
+    "approval", "progress", "applying", "completion", "engine", "target", "reservation", "files", "compose",
+})
+RECOVERY_REASONS = frozenset({
+    "access", "missing", "invalid", "unavailable", "changed", "layout", "ledger", "key", "interrupted",
+    "private", "directory", "quarantined", "checksum", "refused", "unknown",
+})
 SOCKET_VOLUME_OWNERS = {
     "mcp-socket": (62070, 62071),
     "sign-in-socket": (62070, 62072),
@@ -95,44 +108,65 @@ def objects(kind):
                       "read the replacement engine inventory").splitlines())
 
 
-def recovery_command(operator, saved, target, operation, stage, *, status, digest=None, identity=None, approval=None):
-    from recovery_accounts import recovery_account_canaries
-
+def recovery_arguments(operator, saved, target, operation, *, digest=None, identity=None, approval=None, backup=None):
     expected = json.loads((saved / "expected.json").read_bytes())
     identity = identity or saved / "offline-key" / "identity"
     argv = [*operator, "sudo", "-n", saved / "ponsonby-setup", "recover", operation, "--directory", target,
-            "--backup-file", saved / "backup.age", "--recovery-identity", identity,
+            "--backup-file", backup or saved / "backup.age", "--recovery-identity", identity,
             "--backup-sha256", digest or expected["digest"]]
     if approval is not None:
         argv.extend(["--approve", approval])
-    result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            timeout=150)
-    output = result.stdout + result.stderr
+    return argv, expected, identity
+
+
+def require_private_output(saved, identity, output):
+    from recovery_accounts import recovery_account_canaries
+
     require(len(output) <= OUTPUT_LIMIT, "bound the recovery command output")
     secrets = (b"AGE-SECRET-KEY-", os.fsencode(identity),
                *recovery_account_canaries(saved.parent / "mailbox-clients.json"))
     require(all(secret not in output for secret in secrets), "keep recovery keys and private data out of output")
-    require(result.returncode > 0 if status == "error" else result.returncode == 0,
-            f"{stage} (exit {result.returncode})")
+
+
+def recovery_failure(record):
+    if not isinstance(record, dict) or record.get("status") != "error":
+        return "unclassified receipt"
+    stage, reason = record.get("stage"), record.get("reason")
+    safe_stage = stage if isinstance(stage, str) and stage in RECOVERY_STAGES else "unknown"
+    safe_reason = reason if isinstance(reason, str) and reason in RECOVERY_REASONS else "unknown"
+    return f"{safe_stage}/{safe_reason}"
+
+
+def recovery_command(operator, saved, target, operation, stage, *, status, digest=None, identity=None, approval=None,
+                     backup=None):
+    argv, expected, identity = recovery_arguments(operator, saved, target, operation, digest=digest, identity=identity,
+                                                 approval=approval, backup=backup)
+    try:
+        result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                timeout=150)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise RehearsalError(f"{stage} ({type(error).__name__})") from None
+    require_private_output(saved, identity, result.stdout + result.stderr)
     try:
         record = json.loads(result.stdout)
     except (UnicodeError, ValueError):
-        raise RehearsalError(f"{stage} (invalid recovery machine receipt)") from None
+        raise RehearsalError(f"{stage} (exit {result.returncode}, invalid recovery machine receipt)") from None
+    outcome = f"{stage} (exit {result.returncode}, {recovery_failure(record)})"
     if status == "error":
-        require(isinstance(record, dict) and record.get("status") == "error", stage)
+        require(result.returncode > 0 and isinstance(record, dict) and record.get("status") == "error", outcome)
         return record
-    require(isinstance(record, dict) and record.get("status") == status
+    require(result.returncode == 0 and isinstance(record, dict) and record.get("status") == status
             and record.get("directory") == str(target) and record.get("project") == expected["project"]
-            and record.get("image") == expected["image"] and record.get("backupDigest") == expected["digest"], stage)
+            and record.get("image") == expected["image"] and record.get("backupDigest") == expected["digest"], outcome)
     return record
 
 
-def prepare_case(root, case):
+def prepare_case(root, case, *, destination="installation"):
     saved = root / case
     expected = json.loads((saved / "expected.json").read_bytes())
     require(not Path(expected["directory"]).exists(), "remove the original installation directory before recovery")
     require(checksum(saved / "backup.age") == expected["digest"], "match the separately recorded archive checksum")
-    target = saved / "installation"
+    target = saved / destination
     compose, archived = archive_snapshot(saved / "backup.age", saved / "offline-key" / "identity")
     recipe = json.loads(docker(
         ["compose", "--project-directory", target.parent, "--project-name", expected["project"],
@@ -140,10 +174,7 @@ def prepare_case(root, case):
         "read the archived Compose settings", data=compose))
     require({service["image"] for service in recipe["services"].values()} == {expected["image"]},
             "find only the trusted image in the original Compose recipe")
-    external_names = {network["name"] for network in recipe["networks"].values() if network.get("external")}
-    present = docker(["network", "ls", "--format", "{{.Name}}"], "list replacement networks").decode().splitlines()
-    for name in sorted(external_names - set(present)):
-        docker(["network", "create", "--internal", name], "prepare a required isolated external network")
+    prepare_networks(recipe)
     roles = {path for path in archived if "/" not in path}
     require(roles and roles <= recipe["volumes"].keys(), "identify all archived durable roles in the original recipe")
     volumes = {role: settings["name"] for role, settings in recipe["volumes"].items()}
@@ -151,6 +182,26 @@ def prepare_case(root, case):
     target.mkdir(mode=0o700)
     os.chown(target, root.stat().st_uid, root.stat().st_gid)
     return saved, target, compose, archived, volumes
+
+
+def prepare_networks(recipe):
+    event_networks = set(recipe["services"].get("event-delivery", {}).get("networks", {}))
+    present = docker(["network", "ls", "--format", "{{.Name}}"], "list replacement networks").decode().splitlines()
+    for role, network in sorted(recipe["networks"].items()):
+        if not network.get("external"):
+            continue
+        name = network["name"]
+        internal = role not in event_networks
+        if name not in present:
+            options = ["--internal"] if internal else ["--opt", "com.docker.network.bridge.enable_ip_masquerade=false"]
+            docker(["network", "create", "--driver", "bridge", *options, name], "prepare a replacement bridge")
+        [record] = json.loads(docker(["network", "inspect", name], "inspect the replacement bridge"))
+        require(record["Name"] == name and record["Driver"] == "bridge" and record["Scope"] == "local"
+                and record["Internal"] is internal and not record["Containers"],
+                "match the required local bridge type and keep it empty before recovery")
+    for family in ("-4", "-6"):
+        routes = run(["ip", family, "route", "show", "default"], "check routes in the isolated replacement host")
+        require(not routes.strip(), "keep the replacement host isolated from external networks")
 
 
 def require_empty_target(target, expected_volumes=()):
@@ -184,6 +235,45 @@ def verify_restored_volumes(engine, volumes, archived):
     require(observed == archived, "match all archived durable paths, permissions, ownership and file bytes")
 
 
+def verify_rejected_inputs(operator, saved, target, trusted_digest):
+    recovery_command(operator, saved, target, "plan", "refuse recovery without the identity file", status="error",
+                     identity=saved / "offline-key" / "missing-identity")
+    require_empty_target(target)
+    target.chmod(0o755)
+    try:
+        failure = recovery_command(operator, saved, target, "plan", "refuse a target with public access", status="error")
+        require(failure.get("stage") == "installation" and failure.get("reason") == "directory",
+                "classify the refusal of a nonprivate target directory")
+        require_empty_target(target)
+        require(stat.S_IMODE(target.stat().st_mode) == 0o755, "leave the rejected directory mode unchanged")
+    finally:
+        target.chmod(0o700)
+    archive = saved / "backup.age"
+    protected_ciphertext = archive.read_bytes()
+    require(len(protected_ciphertext) > 1, "use a real nonempty encrypted upgrade backup")
+    damaged = protected_ciphertext[:-1] + bytes([protected_ciphertext[-1] ^ 1])
+    for name, contents in (("damaged.age", damaged), ("truncated.age", protected_ciphertext[:-1])):
+        candidate = saved / name
+        with candidate.open("xb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            os.fchown(stream.fileno(), target.stat().st_uid, target.stat().st_gid)
+            stream.write(contents)
+        try:
+            failure = recovery_command(operator, saved, target, "plan", "check changed ciphertext against its saved checksum",
+                                       status="error", backup=candidate, digest=trusted_digest)
+            require(failure.get("stage") == "ciphertext" and failure.get("reason") == "checksum",
+                    "classify actual changed ciphertext as a checksum mismatch")
+            require_empty_target(target)
+            damaged_digest = hashlib.sha256(contents).hexdigest()
+            recovery_command(operator, saved, target, "plan", "reject malformed ciphertext even with its own exact checksum",
+                             status="error", backup=candidate, digest=damaged_digest)
+            require_empty_target(target)
+            require(checksum(candidate) == damaged_digest and checksum(archive) == trusted_digest,
+                    "preserve the original and changed ciphertext inputs")
+        finally:
+            candidate.unlink()
+
+
 def verify_recovery(root, engine, operator):
     from recovery_accounts import verify_recovered_accounts
 
@@ -211,6 +301,7 @@ def verify_recovery(root, engine, operator):
     recovery_command(operator, saved, target, "plan", "refuse to plan with the wrong recovery key",
                      status="error", identity=wrong_key)
     trusted_digest = json.loads((saved / "expected.json").read_bytes())["digest"]
+    verify_rejected_inputs(operator, saved, target, trusted_digest)
     wrong_digest = ("0" if trusted_digest[0] != "0" else "1") + trusted_digest[1:]
     recovery_command(operator, saved, target, "plan", "refuse to plan with the wrong trusted digest",
                      status="error", digest=wrong_digest)
@@ -285,6 +376,70 @@ def verify_recovery(root, engine, operator):
             "leave the recovered services stopped and remove the isolated mailbox probe")
 
 
+def file_identity(path):
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "inspect a private regular recovery receipt or input")
+    return info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid, checksum(path)
+
+
+def interrupted_installation(target, engine, volume):
+    require(not objects("container") and objects("volume") == {volume.encode()},
+            "observe exactly the first written volume and no service containers after interruption")
+    entries = set(target.iterdir())
+    marker = target / ".ponsonby-recovering"
+    require(marker in entries and target / "compose.yaml" not in entries, "retain quarantine without publishing Compose")
+    marker_identity = file_identity(marker)
+    require(stat.S_IMODE(marker_identity[2]) == 0o600 and marker_identity[3] in {0, target.stat().st_uid},
+            "retain a private recovery marker under its expected owner")
+    record = json.loads(marker.read_bytes())
+    attempt = record.get("attempt") if isinstance(record, dict) else None
+    require(isinstance(attempt, str) and ATTEMPT.fullmatch(attempt), "identify the interrupted recovery attempt")
+    [inspected] = json.loads(docker(["volume", "inspect", volume], "inspect the interrupted recovery volume"))
+    mount = engine / "volumes" / volume / "_data"
+    require(inspected.get("Name") == volume and inspected.get("Driver") == "local"
+            and inspected.get("Mountpoint") == str(mount) and inspected.get("Labels", {}).get(VOLUME_OWNER_LABEL) == attempt,
+            "bind the witnessed volume to the exact interrupted attempt")
+    locations = [(info.st_dev, info.st_ino) for info in (mount.parent.lstat(), mount.lstat())]
+    volume_contents = run([sys.executable, "-I", "-B", "-c", READ_VOLUME_FILES, json.dumps({"volume": str(mount)})],
+                          "read only hashes and metadata from the interrupted volume")
+    return entries, marker_identity, inspected, locations, volume_contents
+
+
+def verify_interruption(root, engine, operator, gate):
+    saved, target, _, _, volumes = prepare_case(root, "clean", destination="installation-interrupted")
+    docker(["image", "load", "--input", root / "images.tar"], "preload the matching trusted image", timeout=150)
+    plan = recovery_command(operator, saved, target, "plan", "review recovery before the interruption", status="ready")
+    approval = plan.get("approval")
+    require(isinstance(approval, str) and SHA256.fullmatch(approval), "obtain an approval for the interruption fixture")
+    require_empty_target(target)
+    argv, _, identity = recovery_arguments(operator, saved, target, "apply", approval=approval)
+    inputs = (identity, saved / "backup.age", saved / "expected.json", saved / "ponsonby-setup")
+    input_identities = [file_identity(path) for path in inputs]
+    gate.names = frozenset(volumes.values())
+    command = ["/usr/bin/unshare", "--pid", "--fork", "--kill-child=SIGKILL", "--mount-proc", *argv]
+    with running(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+        try:
+            require(gate.reached.wait(timeout=60) and process.poll() is None,
+                    "hold the recovery process after the daemon committed its first owned volume")
+            before = interrupted_installation(target, engine, gate.name)
+            process.kill()
+            stdout, stderr = process.communicate(timeout=20)
+            require(process.returncode < 0, "interrupt the isolated recovery process with a signal")
+            require_private_output(saved, identity, stdout + stderr)
+        finally:
+            gate.release.set()
+    require(interrupted_installation(target, engine, gate.name) == before,
+            "retain the exact volume identity, data and marker after the interruption")
+    for operation in ("plan", "apply"):
+        failure = recovery_command(operator, saved, target, operation, "refuse to reopen interrupted recovery",
+                                   status="error", approval=approval if operation == "apply" else None)
+        require(failure.get("stage") == "installation" and failure.get("reason") == "quarantined",
+                "report quarantine when recovery is repeated against partial state")
+        require(interrupted_installation(target, engine, gate.name) == before,
+                "leave quarantined volume identity, data and marker unchanged after refusing another command")
+    require([file_identity(path) for path in inputs] == input_identities, "preserve all original recovery inputs")
+
+
 def read_engine_directory(engine):
     require(engine.parent == Path("/var/lib") and re.fullmatch(r"ponsonby-host-loss\.[A-Za-z0-9]{8}", engine.name),
             "scope the replacement daemon to the assigned data directory")
@@ -299,13 +454,14 @@ def engine_startup_failure(log, status):
     tail = os.pread(log.fileno(), OUTPUT_LIMIT, start).lower()
     for marker, issue in ((b"failed to mount overlay", "overlay storage"), (b"failed to setup cgroup", "cgroup setup"),
                           (b"failed to start containerd", "containerd startup"),
+                          (b"authorization plugin", "authorization plugin startup"),
                           (b"error initializing network", "network setup")):
         if marker in tail:
             return RehearsalError(f"start the replacement Docker daemon ({status}, {issue})")
     return RehearsalError(f"start the replacement Docker daemon ({status})")
 
 
-def run_replacement_daemon(root, engine):
+def run_replacement_daemon(root, engine, case):
     require(os.getpid() == 1 and os.geteuid() == 0 and {name for _, name in socket.if_nameindex()} == {"lo"},
             "run the replacement engine only in private PID and network namespaces")
     require(root.parent == Path("/tmp") and root.name.startswith("ponsonby-replacement-")
@@ -316,6 +472,9 @@ def run_replacement_daemon(root, engine):
     # Mask the original socket and containerd control socket before starting the second daemon.
     run(["mount", "-t", "tmpfs", "-o", "mode=0755,nosuid,nodev", "tmpfs", "/run"], "isolate Docker runtime sockets")
     run(["ip", "link", "set", "lo", "up"], "enable only loopback before starting the replacement engine")
+    home = Path("/run/ponsonby-home")
+    home.mkdir(mode=0o700)
+    os.environ["HOME"] = str(home)
     config = Path("/run/ponsonby-engine.json")
     config.write_text("{}")
     command = [
@@ -324,10 +483,15 @@ def run_replacement_daemon(root, engine):
         "--bridge", "none", "--iptables=false", "--ip6tables=false", "--ip-masq=false",
         "--exec-opt", "native.cgroupdriver=cgroupfs",
     ]
+    require(case in {"interruption", "success"}, "select a named recovery rehearsal case")
+    plugin = nullcontext()
+    if case == "interruption":
+        plugin = volume_creation_gate()
+        command.extend(["--authorization-plugin", PLUGIN])
     owner = root.stat()
     operator = ["setpriv", "--reuid", str(owner.st_uid), "--regid", str(owner.st_gid), "--init-groups",
                 "env", f"HOME={root}"]
-    with Path("/run/ponsonby-engine.log").open("x+b") as log:
+    with plugin as gate, Path("/run/ponsonby-engine.log").open("x+b") as log:
         os.fchmod(log.fileno(), 0o600)
         with running(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log) as daemon:
             deadline = monotonic() + 45
@@ -349,25 +513,38 @@ def run_replacement_daemon(root, engine):
             require(docker_root.strip() == os.fsencode(engine) and not objects("image")
                     and not objects("volume") and not objects("container"),
                     "start with an empty independent Docker data root")
-            verify_recovery(root, engine, operator)
+            docker(["compose", "version"], "resolve the system Compose plugin inside the replacement host")
+            elevated = run([*operator, "sudo", "-n", "/usr/bin/id", "-u"],
+                           "verify sudo for the fixture operator inside the replacement host")
+            require(elevated.strip() == b"0", "run installer recovery with the operator's sudo identity")
+            if gate is None:
+                verify_recovery(root, engine, operator)
+            else:
+                verify_interruption(root, engine, operator, gate)
 
 
-def replacement_host(root):
+def run_replacement_case(root, case):
     engine = Path(os.fsdecode(run(["/usr/bin/sudo", "-n", "/usr/bin/mktemp", "-d", "/var/lib/ponsonby-host-loss.XXXXXXXX"],
                                   "allocate a root-owned replacement Docker data directory").strip()))
     read_engine_directory(engine)
     command = [
         "/usr/bin/sudo", "-n", "/usr/bin/unshare", "--mount", "--propagation", "private", "--net", "--pid", "--fork",
         "--kill-child=SIGKILL", "--mount-proc", "/usr/bin/env", "-i", "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
-        "/usr/bin/python3", "-I", "-B", str(Path(__file__).resolve()), str(root), str(engine),
+        "/usr/bin/python3", "-I", "-B", str(Path(__file__).resolve()), str(root), str(engine), case,
     ]
     try:
         with running(command, stdin=subprocess.DEVNULL, start_new_session=True) as process:
-            require(process.wait(timeout=420) == 0, "complete the separate replacement-host recovery")
+            require(process.wait(timeout=420) == 0, f"complete the separate replacement-host {case} case")
     finally:
         run(["/usr/bin/sudo", "-n", "/usr/bin/rm", "--recursive", "--force", "--one-file-system", "--", engine],
             "remove only the assigned disposable Docker data root", timeout=60)
         require(not engine.exists(), "confirm cleanup of the isolated Docker engine files")
+
+
+def replacement_host(root):
+    run_replacement_case(root, "interruption")
+    print("Interrupted recovery retained quarantine and refused both follow-up commands.", flush=True)
+    run_replacement_case(root, "success")
     print("Recovered both fictional mailboxes on a fresh Docker engine and left services stopped.", flush=True)
 
 
@@ -379,7 +556,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
     try:
-        run_replacement_daemon(Path(sys.argv[1]), Path(sys.argv[2]))
+        run_replacement_daemon(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3])
     except RehearsalError as error:
         print(f"Replacement-host rehearsal failed at {error}.", file=sys.stderr)
         sys.exit(1)

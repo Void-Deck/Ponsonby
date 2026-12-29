@@ -267,8 +267,11 @@ and backups private.
 Use `recover` for an unchanged wizard installation on a **new, empty
 Docker host**. If the original volumes are still available, use
 [restore on the original host](#restore-a-verified-encrypted-backup).
-An external key mount or a customized Compose project requires its own
-[manual recovery procedure](../rust/packaging/README.md#recover-an-external-key-installation).
+If you mounted an external installation key, follow the
+[external key recovery procedure](../rust/packaging/README.md#recover-an-external-key-installation).
+For other customized Compose installations, prepare and test a separate
+recovery plan that covers all storage, settings and keys. Keep a protected
+copy of the managed installation key if your installation uses one.
 
 **Check the draft history constraint before relying on this path.**
 An archive with a draft ledger, selection database or related SQLite
