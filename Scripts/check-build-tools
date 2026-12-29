@@ -57,15 +57,15 @@ class BuildChecks(Publication):
         platforms = re.findall(rb"(?mi)^[ \t]*Platforms:[ \t]*([^\r\n]*)", builder)
         self.check(any(re.search(rb"(?:^|[, \t])linux/amd64(?:\*|/v[0-9]+)?(?:$|[, \t])", line)
                        for line in platforms), "missing-linux-amd64")
-        # The installed-image smoke test also uses jq for an unstaged build.
+        # Check metadata and the exact proxy receipt even in an unstaged build.
         self.tool("jq")
+        self.tool("cmp")
         self.check(b"GNU coreutils" in self.tool("timeout"), "need-gnu-coreutils")
         if mode != "image":
             self.tool("skopeo")
             self.certificate_fixtures()
         if mode in {"publish", "release-image"}:
             self.tool("sha256sum")
-            self.tool("cmp")
         if mode == "release-image":
             self.tool("gh")
 

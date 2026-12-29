@@ -51,9 +51,9 @@ PROBE_OUTPUT = {
     CURL: CURL_VERSION + "Protocols: http https\n",
     CURL_WITHOUT_CONFIG: CURL_VERSION + "Protocols: http https\n",
 }
-IMAGE_TOOLS = {"uname", "git", "docker", "jq", "timeout"}
+IMAGE_TOOLS = {"uname", "git", "docker", "jq", "timeout", "cmp"}
 STAGE_TOOLS = IMAGE_TOOLS | {"openssl", "skopeo"}
-PUBLISH_IMAGE_TOOLS = STAGE_TOOLS | {"cmp", "sha256sum"}
+PUBLISH_IMAGE_TOOLS = STAGE_TOOLS | {"sha256sum"}
 SETUP_TOOLS = {"uname", "git", "go", "openssl", "sha256sum"}
 TOOLS_BY_MODE = {
     "image": IMAGE_TOOLS,
@@ -150,17 +150,35 @@ class BuildToolChecks(unittest.TestCase):
                 path.chmod(0o700)
         if shell:
             python = self.commands / "python3"
+            python.unlink(missing_ok=True)
             python.symlink_to(sys.executable)
             for tool in ("basename", "cat", "dirname", "mkdir", "mktemp", "readlink", "realpath", "rm"):
                 path = shutil.which(tool, path="/usr/bin:/bin")
                 if path:
-                    (self.commands / tool).symlink_to(path)
+                    command = self.commands / tool
+                    command.unlink(missing_ok=True)
+                    command.symlink_to(path)
 
-    def configure_python_startup(self):
-        self.configure({"timeout"}, shell=True)
-        (self.commands / "python3").unlink()
+    def configure_python_startup(self, available=(), *, overrides=None):
+        self.configure(set(available) | {"timeout"}, overrides=overrides, shell=True)
+        for receipt in ("timed-python", "python-calls"):
+            (self.commands / receipt).unlink(missing_ok=True)
         timeout = self.commands / "timeout"
         timeout.write_text(f"#!{sys.executable}\n{PYTHON_TIMEOUT_DOUBLE}", encoding="utf-8")
+
+    def install_noisy_python(self):
+        interpreter = self.commands / "python3"
+        interpreter.unlink()
+        interpreter.write_text(
+            "#!/bin/sh\n"
+            'directory=${0%/*}\n'
+            'if [ -f "$directory/timed-python" ]; then call=timed; else call=untimed; fi\n'
+            'printf "%s\\n" "$call" >> "$directory/python-calls"\n'
+            f"printf '%s\\n' '::error::{PRIVATE_MARKER}'\n"
+            f"printf '%s\\n' '::error::{PRIVATE_MARKER}' >&2\nexit 17\n",
+            encoding="utf-8",
+        )
+        interpreter.chmod(0o700)
 
     def start(self, *arguments):
         environment = {
@@ -352,37 +370,54 @@ class BuildToolChecks(unittest.TestCase):
         self.assertFalse(stage_directory.exists())
 
     def test_setup_entry_stops_before_packaging(self):
-        self.configure(SETUP_TOOLS, overrides={GO_VERSION: {"exit": 17}}, shell=True)
+        self.configure_python_startup(SETUP_TOOLS, overrides={GO_VERSION: {"exit": 17}})
         result = self.invoke("/bin/bash", "Scripts/package-setup")
         calls = self.assert_failure(result, r"\bgo\b", r"(exit|status|code)[^\n]*\b17\b")
         self.assertIn(GO_VERSION, calls)
+        self.assertTrue((self.commands / "timed-python").exists())
 
     def test_release_setup_entry_refuses_missing_gh_without_blocking_local_setup(self):
-        self.configure(TOOLS_BY_MODE["release-setup"] - {"gh"}, shell=True)
+        self.configure_python_startup(TOOLS_BY_MODE["release-setup"] - {"gh"})
         result = self.invoke("/bin/bash", "Scripts/package-setup", "--release")
         self.assert_failure(result, r"\bgh\b", r"missing|not found|unavailable")
+        self.assertTrue((self.commands / "timed-python").exists())
         local = self.check("setup")
         self.assertEqual((local.returncode, local.stdout, local.stderr), (0, b"", b""))
         self.assert_probe_calls()
 
     def test_python_startup_reports_missing_interpreter(self):
         self.configure_python_startup()
+        (self.commands / "python3").unlink()
         result = self.invoke("/bin/bash", "Scripts/check-build-python")
         self.assert_failure(result, "python3?", r"missing|not found|unavailable|required")
         self.assertFalse((self.commands / "timed-python").exists())
 
     def test_python_startup_reports_exit_without_raw_output(self):
         self.configure_python_startup()
-        interpreter = self.commands / "python3"
-        interpreter.write_text(
-            f"#!/bin/sh\nprintf '%s\\n' '::error::{PRIVATE_MARKER}'\n"
-            f"printf '%s\\n' '::error::{PRIVATE_MARKER}' >&2\nexit 17\n",
-            encoding="utf-8",
-        )
-        interpreter.chmod(0o700)
+        self.install_noisy_python()
         result = self.invoke("/bin/bash", "Scripts/check-build-python")
-        self.assertTrue((self.commands / "timed-python").exists(), "Python ran without the startup deadline")
         self.assert_failure(result, "python3?", r"(exit|status|code)[^\n]*\b17\b")
+        self.assertEqual((self.commands / "python-calls").read_text(encoding="utf-8"), "timed\n")
+
+    def test_setup_entries_refuse_missing_python_before_checking_other_tools(self):
+        for mode, arguments in (("setup", ()), ("release-setup", ("--release",))):
+            with self.subTest(mode=mode):
+                self.configure_python_startup(TOOLS_BY_MODE[mode])
+                (self.commands / "python3").unlink()
+                result = self.invoke("/bin/bash", "Scripts/package-setup", *arguments)
+                calls = self.assert_failure(result, "python3?", r"missing|not found|unavailable|required")
+                self.assertEqual(calls, [])
+                self.assertFalse((self.commands / "timed-python").exists())
+
+    def test_setup_entries_stop_after_one_bounded_python_failure(self):
+        for mode, arguments in (("setup", ()), ("release-setup", ("--release",))):
+            with self.subTest(mode=mode):
+                self.configure_python_startup(TOOLS_BY_MODE[mode])
+                self.install_noisy_python()
+                result = self.invoke("/bin/bash", "Scripts/package-setup", *arguments)
+                calls = self.assert_failure(result, "python3?", r"(exit|status|code)[^\n]*\b17\b")
+                self.assertEqual(calls, [])
+                self.assertEqual((self.commands / "python-calls").read_text(encoding="utf-8"), "timed\n")
 
 
 if __name__ == "__main__":

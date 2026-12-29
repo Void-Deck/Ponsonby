@@ -9,7 +9,7 @@ elif [[ $# != 0 ]]; then
     echo 'Usage: bash Scripts/package-setup [--release]' >&2
     exit 2
 fi
-command -v python3 >/dev/null || { echo 'Installer checks require Python 3.11+ on PATH.' >&2; exit 1; }
+"$BASH" Scripts/check-build-python
 python3 -I -B Scripts/check-build-tools "$mode"
 test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 [[ "$IMAGE" =~ ^ghcr\.io/void-deck/ponsonby-server@sha256:[0-9a-f]{64}$ ]]
