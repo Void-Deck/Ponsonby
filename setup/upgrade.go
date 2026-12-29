@@ -5,9 +5,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 )
 
@@ -204,11 +206,19 @@ func guidedUpgrade(directory string, prompt setupPrompt) error {
 	case "cancel":
 		return errUpgradeCanceled
 	case "automatic":
+		// Keep cleanup active from key generation through both approvals.
+		// During apply, runHost handles signals for the upgrade transaction.
+		ctx, stop := signal.NotifyContext(prompt.ctx, os.Interrupt, syscall.SIGHUP, syscall.SIGTERM)
+		defer stop()
+		prompt.ctx = ctx
 		generated, err = prepareBackup(directory)
 		if err != nil {
 			return err
 		}
 		defer generated.finish(prompt)
+		if ctx.Err() != nil {
+			return errUpgradeCanceled
+		}
 		backup = &generated.paths
 	case "encrypted":
 		paths, err := prompt.encryptedBackupPaths()
@@ -295,6 +305,9 @@ func guidedUpgrade(directory string, prompt setupPrompt) error {
 		args = append(args, backup.hostOptions()...)
 	}
 	if generated != nil {
+		if prompt.ctx.Err() != nil {
+			return errUpgradeCanceled
+		}
 		// An interrupted apply may have saved a backup even without a receipt.
 		generated.keep = true
 	}

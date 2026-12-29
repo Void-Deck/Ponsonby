@@ -15,9 +15,9 @@ import (
 
 // Only the interactive wizard owns these files. Operator-supplied paths are never removed.
 type generatedBackup struct {
-	paths       encryptedBackupPaths
-	folder, key os.FileInfo
-	keep        bool
+	paths             encryptedBackupPaths
+	home, folder, key os.FileInfo
+	keep              bool
 }
 
 var errPrepareBackup = errors.New("Could not prepare private backup files. Check your home folder and available space, or choose an existing age key.")
@@ -84,10 +84,14 @@ func prepareBackup(directory string) (*generatedBackup, error) {
 		return nil, errPrepareBackup
 	}
 	defer parent.Close()
+	homeInfo, err := parent.Stat()
+	if err != nil {
+		return nil, errPrepareBackup
+	}
 	id := rand.Text()[:16]
 	folder := filepath.Join(home, "ponsonby-backup-"+id)
 	keyPath := filepath.Join(home, "ponsonby-recovery-"+id+".agekey")
-	backup := &generatedBackup{paths: encryptedBackupPaths{
+	backup := &generatedBackup{home: homeInfo, paths: encryptedBackupPaths{
 		archive: filepath.Join(folder, "before.age"), recoveryIdentity: keyPath,
 	}}
 	if err := os.Mkdir(folder, 0o700); err != nil {
@@ -112,20 +116,27 @@ func prepareBackup(directory string) (*generatedBackup, error) {
 	return backup, nil
 }
 
+func sameOwnerAndMode(current, original os.FileInfo) bool {
+	before, after := original.Sys().(*syscall.Stat_t), current.Sys().(*syscall.Stat_t)
+	return os.SameFile(current, original) && current.Mode() == original.Mode() &&
+		before.Uid == after.Uid && before.Gid == after.Gid
+}
+
+func removeUnchanged(path string, original os.FileInfo) bool {
+	current, err := os.Lstat(path)
+	return err == nil && sameOwnerAndMode(current, original) &&
+		current.Size() == original.Size() && current.ModTime().Equal(original.ModTime()) &&
+		os.Remove(path) == nil
+}
+
 func (b *generatedBackup) discard() bool {
 	// Never recurse or unlink a replacement. A nonempty directory might
 	// contain an archive, so preserve its key if removing that directory fails.
-	folder := filepath.Dir(b.paths.archive)
-	current, err := os.Lstat(folder)
-	if err != nil || !os.SameFile(current, b.folder) || os.Remove(folder) != nil {
+	home, err := os.Lstat(filepath.Dir(b.paths.recoveryIdentity))
+	if err != nil || !sameOwnerAndMode(home, b.home) || !removeUnchanged(filepath.Dir(b.paths.archive), b.folder) {
 		return false
 	}
-	if b.key == nil {
-		return true
-	}
-	current, err = os.Lstat(b.paths.recoveryIdentity)
-	return err == nil && os.SameFile(current, b.key) && current.Size() == b.key.Size() &&
-		current.ModTime().Equal(b.key.ModTime()) && os.Remove(b.paths.recoveryIdentity) == nil
+	return b.key == nil || removeUnchanged(b.paths.recoveryIdentity, b.key)
 }
 
 func (b *generatedBackup) finish(prompt setupPrompt) {

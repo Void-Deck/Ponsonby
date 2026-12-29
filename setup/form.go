@@ -3,6 +3,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -18,6 +19,7 @@ import (
 var errSetupCanceled = errors.New("setup canceled before opening the setup page")
 
 type setupPrompt struct {
+	ctx              context.Context
 	plain            bool
 	width            int
 	height           int
@@ -41,6 +43,7 @@ type setupInput struct {
 func newSetupPrompt(plain bool) setupPrompt {
 	width, height, _ := term.GetSize(int(os.Stdout.Fd()))
 	prompt := setupPrompt{
+		ctx:    context.Background(),
 		plain:  plain || (height > 0 && height < 14) || (width > 0 && width < 36),
 		width:  min(width, 76),
 		height: height,
@@ -463,9 +466,9 @@ func (p setupPrompt) choose(title, description, initial string, choices []setupC
 
 func (p setupPrompt) run(form *huh.Form) error {
 	p.styleForm(form.WithInput(os.Stdin).WithOutput(os.Stdout))
-	err := form.Run()
+	err := form.RunWithContext(p.ctx)
 	switch {
-	case errors.Is(err, huh.ErrUserAborted):
+	case p.ctx.Err() != nil || errors.Is(err, huh.ErrUserAborted):
 		return errSetupCanceled
 	case err != nil:
 		return errors.New("setup could not read the terminal")
@@ -476,6 +479,30 @@ func (p setupPrompt) run(form *huh.Form) error {
 
 func (p setupPrompt) readLine(label string) (string, error) {
 	fmt.Fprint(os.Stdout, label)
+	if p.ctx.Done() == nil {
+		return p.readAnswer()
+	}
+	// A terminal read can stay blocked after Ctrl+C. On interruption this
+	// command exits after cleanup, without reading from the terminal again.
+	answer := make(chan string, 1)
+	go func() {
+		defer close(answer)
+		if line, err := p.readAnswer(); err == nil {
+			answer <- line
+		}
+	}()
+	select {
+	case <-p.ctx.Done():
+		return "", errSetupCanceled
+	case line, ok := <-answer:
+		if !ok {
+			return "", errSetupCanceled
+		}
+		return line, nil
+	}
+}
+
+func (p setupPrompt) readAnswer() (string, error) {
 	line, err := p.input.ReadString('\n')
 	if err != nil {
 		return "", errSetupCanceled

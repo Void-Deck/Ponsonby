@@ -106,6 +106,9 @@ home = fixture / "remote home"
 remote_tmp = fixture / "remote tmp"
 options = arguments[:-2]
 terminal = "-t" in options or "-tt" in options
+lose_response = not terminal and os.environ.get("INSTALL_TEST_SSH_LOSE_RESPONSE") == "yes"
+if lose_response:
+    print("Fixture SSH transfer started.", file=sys.stderr, flush=True)
 request = {
     "destination": arguments[-2],
     "terminal": terminal,
@@ -120,10 +123,14 @@ environment = dict(os.environ, HOME=str(home), TMPDIR=str(remote_tmp), INSTALL_T
 result = subprocess.run(
     ["/bin/sh", "-c", arguments[-1]],
     input=payload,
+    stdout=subprocess.DEVNULL if lose_response else None,
     cwd=home,
     env=environment,
     check=False,
 )
+if lose_response and result.returncode == 0:
+    (fixture / "ssh-response-lost").touch()
+    sys.exit(255)
 if payload is not None and os.environ["INSTALL_TEST_SSH_TAMPER"] == "yes" and result.returncode == 0:
     staged = [
         entry
@@ -567,6 +574,38 @@ class InstallScriptTests(unittest.TestCase):
         self.assertTrue((self.fixture / "ssh-tampered").exists(), self.ssh_requests())
         self.assertFalse(self.execution.exists())
         self.assert_ssh_cleanup()
+
+    def test_ssh_reports_staged_path_if_upload_response_is_lost(self):
+        self.prepare_ssh()
+        self.environment["INSTALL_TEST_SSH_LOSE_RESPONSE"] = "yes"
+        destination = "operator@server.example.org"
+        args = [*self.ssh_arguments(destination), "--", "upgrade", "--directory", "/srv/ponsonby"]
+        transcript = self.run_ssh_terminal(*args, status=None)
+        diagnostic, start, _ = transcript.partition(b"Fixture SSH transfer started.")
+        self.assertTrue(start, transcript)
+
+        self.assertTrue((self.fixture / "ssh-response-lost").exists(), diagnostic)
+        staged = [
+            entry.resolve(strict=True)
+            for root in (self.ssh_home, self.ssh_tmp)
+            for entry in root.rglob("*")
+            if entry.is_file() and entry.read_bytes() == SSH_INSTALLER
+        ]
+        self.assertEqual(len(staged), 1, diagnostic)
+        path_hints = [os.fsencode(staged[0])]
+        if staged[0].is_relative_to(self.ssh_home):
+            relative = os.fsencode(staged[0].relative_to(self.ssh_home))
+            path_hints.extend([b"$HOME/" + relative, b"~/" + relative])
+        self.assertTrue(any(hint in diagnostic for hint in path_hints), diagnostic)
+        self.assertEqual(self.ssh_requests(), [{
+            "destination": destination, "terminal": False, "stdin_tty": False,
+            "sha256": self.ssh_digest,
+        }])
+        self.assertFalse(self.execution.exists())
+        self.assertEqual(self.ssh_keep.read_text(), "unrelated server file")
+        self.assertEqual(self.requests(), [])
+        self.assertEqual(self.ssh_installer.read_bytes(), SSH_INSTALLER)
+        self.assert_cleanup()
 
     def test_ssh_refuses_invalid_request_before_contacting_the_server(self):
         self.prepare_ssh()

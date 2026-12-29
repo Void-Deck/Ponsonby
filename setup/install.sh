@@ -258,11 +258,13 @@ try:
         if digest.hexdigest() != expected:
             stop("Local installer SHA-256 does not match. Upgrade did not start.")
         snapshot.seek(0)
+        # The upload may complete even if its SSH acknowledgement never arrives.
+        print(f"Ponsonby: Temporary installer on the SSH host: $HOME/{stage_name}/ponsonby-setup",
+              file=sys.stderr, flush=True)
         run_ssh(host, "-T", receive, [stage_name], snapshot)
 except OSError:
     stop("Could not read a regular installer or prepare its private copy. Check the file and temporary space.")
 
-print(f"Ponsonby: Staged on the SSH host at $HOME/{stage_name}/ponsonby-setup.", file=sys.stderr)
 run_ssh(host, "-t", launch, [stage_name, expected, *upgrade], 3)
 PY
 }

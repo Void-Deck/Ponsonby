@@ -837,6 +837,18 @@ def exercise_guided_refusals(login, binary, directory, project, before, current,
     require(project_snapshot(login, directory, project) == before,
             "keep the installation and services intact after the terminal UI backup default")
 
+    with terminal(login, binary, "upgrade", "--directory", directory,
+                  forbidden_output=("AGE-SECRET-KEY-", "Recovery identity file")) as session:
+        session.expect(BACKUP_CHOICE, "offer automatic recovery before interrupting the plain upgrade")
+        session.answer("2")
+        review = session.expect(r"(?s)\bReview upgrade\b(.*?)" + APPLY_CHOICE,
+                                "reach the plain upgrade confirmation before sending Ctrl+C")
+        reviewed_automatic_recovery(login, directory, review[1], before)
+        session.send_keys(b"\x03")
+        session.finish(successful=False)
+    require(project_snapshot(login, directory, project) == before,
+            "remove unused automatic recovery paths and leave the current project running after Ctrl+C")
+
     recovery = new_encrypted_recovery(login, binary.parent, "guided-refusals")
     root_entries = set(binary.parent.iterdir())
     private_output = recovery.private_output()

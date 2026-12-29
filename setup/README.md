@@ -148,8 +148,9 @@ image and the [backup choices](#make-an-encrypted-upgrade-backup)
 before approving anything. For a direct installation, check the
 [project settings](#upgrade-an-existing-direct-installation) as well.
 
-The server needs an executable home folder. Setup removes its temporary
-installer on exit. If the connection fails between sessions, check the
+The server needs an executable home folder. The launcher prints the temporary
+path before connecting. Setup removes its temporary installer on exit.
+If the connection fails during transfer or between sessions, check the
 printed staging path and remove only that temporary installer and its
 empty folder. Check the installation before trying an interrupted upgrade
 again. Keep your local download for recovery.

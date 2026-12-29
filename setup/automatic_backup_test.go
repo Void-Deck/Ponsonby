@@ -85,7 +85,10 @@ func TestAutomaticBackupPreparesAndDiscardsPrivatePaths(t *testing.T) {
 
 func TestAutomaticBackupDiscardPreservesChangedObjects(t *testing.T) {
 	automaticBackupAgeTools(t)
-	for _, scenario := range []string{"modified key", "substituted key", "occupied backup folder"} {
+	for _, scenario := range []string{
+		"modified key", "substituted key", "occupied backup folder", "key permission change",
+		"key folder permission change", "backup folder permission change",
+	} {
 		t.Run(scenario, func(t *testing.T) {
 			_, installation := automaticBackupHome(t)
 			generated, err := prepareBackup(installation)
@@ -98,6 +101,7 @@ func TestAutomaticBackupDiscardPreservesChangedObjects(t *testing.T) {
 				t.Fatal("read the generated key for the cancellation fixture")
 			}
 			preserve := map[string][]byte{key: contents}
+			var permissionChange string
 			switch scenario {
 			case "modified key":
 				modified := append(contents, []byte("\n# a comment added by the operator\n")...)
@@ -120,6 +124,24 @@ func TestAutomaticBackupDiscardPreservesChangedObjects(t *testing.T) {
 					t.Fatal("place an existing archive in the recovery folder")
 				}
 				preserve[archive] = fixture
+			case "key permission change":
+				permissionChange = key
+			case "key folder permission change":
+				permissionChange = filepath.Dir(key)
+			case "backup folder permission change":
+				permissionChange = filepath.Dir(generated.paths.archive)
+			}
+			var changedInfo os.FileInfo
+			var changedMode os.FileMode
+			if permissionChange != "" {
+				changedInfo, err = os.Lstat(permissionChange)
+				if err != nil {
+					t.Fatal("identify the generated object before changing permissions")
+				}
+				changedMode = changedInfo.Mode().Perm() ^ 0o040
+				if err := os.Chmod(permissionChange, changedMode); err != nil {
+					t.Fatal("change only the permissions on the generated object")
+				}
 			}
 			observed := make(map[string]os.FileInfo, len(preserve))
 			for path := range preserve {
@@ -130,6 +152,12 @@ func TestAutomaticBackupDiscardPreservesChangedObjects(t *testing.T) {
 				observed[path] = info
 			}
 			generated.discard()
+			if permissionChange != "" {
+				info, err := os.Lstat(permissionChange)
+				if err != nil || !os.SameFile(changedInfo, info) || info.Mode().Perm() != changedMode {
+					t.Fatal("preserve the object and its changed permissions after cleanup")
+				}
+			}
 			for path, expected := range preserve {
 				info, statErr := os.Lstat(path)
 				actual, readErr := os.ReadFile(path)
