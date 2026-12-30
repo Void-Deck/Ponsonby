@@ -28,6 +28,10 @@ and enter credentials yourself.
 
 ### Upgrading from 0.2
 
+To try the [latest development build](setup/README.md#download-the-development-build),
+run one command on the Docker host. The launcher checks the download before
+opening the upgrade wizard. You don't need a GitHub account on the server.
+
 Keep the previous image, a verified backup of the stopped installation
 and the keys needed to restore it. Keep any external key separate from the backup.
 The first notification save [converts the store to SQLite](deploy/notifications.md#upgrading-notification-storage-from-02).

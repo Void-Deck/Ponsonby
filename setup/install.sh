@@ -10,11 +10,16 @@ fail() {
 download_setup() {
     python3 -I -B - "$@" <<'PY'
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
+import resource
+import stat
 import subprocess
 import sys
+import zipfile
+import zlib
 
 
 def stop(message):
@@ -23,6 +28,7 @@ def stop(message):
 
 def download(url, filename, limit):
     destination = directory / filename
+    destination.unlink(missing_ok=True)
     result = subprocess.run([
         "curl", "-q", "--fail", "--silent", "--location",
         "--proto", "=https", "--proto-redir", "=https",
@@ -31,40 +37,160 @@ def download(url, filename, limit):
     ], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if result.returncode:
         stop(f"Could not download {filename} (curl {result.returncode}). "
-             "Check GitHub Releases or use the manual download guide.")
+             "Check the download service or use the manual download guide.")
     if not 0 < destination.stat().st_size <= limit:
-        stop(f"Unexpected size for {filename}. Check the release files.")
+        stop(f"Unexpected size for {filename}. Setup did not start.")
     return destination.read_bytes()
 
 
-def required_asset(name, limit):
-    matches = [item for item in release["assets"] if item["name"] == name]
-    if len(matches) != 1 or matches[0]["state"] != "uploaded":
-        stop(f"Expected one published {name}. Check that both release files are ready.")
-    asset = matches[0]
-    size = asset["size"]
+def check_download(name, size, digest, limit):
     if type(size) is not int or not 0 < size <= limit:
-        stop(f"Invalid release size for {name}.")
-    if not re.fullmatch(r"sha256:[0-9a-f]{64}", asset["digest"]):
-        stop(f"Missing or invalid release digest for {name}.")
-    return asset
+        stop(f"Invalid download size for {name}.")
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        stop(f"Missing or invalid download digest for {name}.")
 
 
-def verified_asset(asset):
-    name = asset["name"]
-    content = download(f"https://github.com/{repository}/releases/download/{tag}/{name}",
-                       name, asset["size"])
-    digest = hashlib.sha256(content).hexdigest()
-    if asset["size"] != len(content) or asset["digest"] != "sha256:" + digest:
-        stop(f"{name} does not match the release. Setup did not start.")
+def verified_download(url, name, size, digest):
+    content = download(url, name, size)
+    if len(content) != size or "sha256:" + hashlib.sha256(content).hexdigest() != digest:
+        stop(f"{name} does not match GitHub's record. Setup did not start.")
     return content
+
+
+def release_files():
+    selector = "tags/" + requested if requested else "latest"
+    release = json.loads(download(f"{api}/releases/{selector}", "release.json", 1024 * 1024))
+    tag = release["tag_name"]
+    if (not stable.fullmatch(tag) or (requested and requested != tag)
+            or release["draft"] is not False or release["prerelease"] is not False):
+        stop("GitHub did not return the requested stable release.")
+    print(f"Checking Ponsonby {tag} for Linux AMD64…", file=sys.stderr)
+
+    def asset(name, limit):
+        matches = [item for item in release["assets"] if item["name"] == name]
+        if len(matches) != 1 or matches[0]["state"] != "uploaded":
+            stop(f"Expected one published {name}. Check that both release files are ready.")
+        item = matches[0]
+        check_download(name, item["size"], item["digest"], limit)
+        return item
+
+    sums = asset("SHA256SUMS", 1024)
+    installer = asset("ponsonby-setup", installer_limit)
+    base = f"https://github.com/{repository}/releases/download/{tag}/"
+    checksums = verified_download(base + "SHA256SUMS", "SHA256SUMS", sums["size"], sums["digest"])
+    binary = verified_download(base + "ponsonby-setup", "ponsonby-setup", installer["size"],
+                               installer["digest"])
+    return checksums, binary
+
+
+def action_records(endpoint, field, page_size=None):
+    response = json.loads(download(f"{api}/actions/{endpoint}", "actions.json", 1024 * 1024))
+    records = response[field]
+    count = response["total_count"]
+    if type(count) is not int or count < 0 or not isinstance(records, list):
+        stop("Invalid GitHub Actions listing.")
+    if len(records) != (min(count, page_size) if page_size else count):
+        stop("Incomplete GitHub Actions listing. Check the publication run.")
+    return records
+
+
+def positive_number(value):
+    if type(value) is not int or value <= 0:
+        stop("Invalid GitHub Actions identifier.")
+    return value
+
+
+def development_run():
+    runs = action_records("workflows/publish-image.yml/runs?branch=main&event=workflow_run"
+                          "&status=success&per_page=10", "workflow_runs", 10)
+    numbers = {positive_number(run["run_number"]) for run in runs}
+    if len(numbers) != len(runs):
+        stop("Ambiguous publication order. Check the GitHub Actions runs.")
+    for run in sorted(runs, key=lambda record: record["run_number"], reverse=True):
+        run_id = positive_number(run["id"])
+        attempt = positive_number(run["run_attempt"])
+        trusted_source = (positive_number(run["repository"]["id"]) == repository_id
+                          and positive_number(run["head_repository"]["id"]) == repository_id
+                          and run["head_branch"] == "main" and re.fullmatch("[0-9a-f]{40}", run["head_sha"]))
+        publisher = (positive_number(run["workflow_id"]) == 464723409
+                     and run["path"] == ".github/workflows/publish-image.yml"
+                     and run["event"] == "workflow_run")
+        succeeded = run["status"] == "completed" and run["conclusion"] == "success"
+        if not (trusted_source and publisher and succeeded):
+            stop("Could not verify the main publication run on GitHub.")
+
+        # The same workflow also publishes stable releases, which have no development ZIP.
+        jobs = action_records(f"runs/{run_id}/attempts/{attempt}/jobs", "jobs")
+        outcomes = {}
+        for job in jobs:
+            same_attempt = (positive_number(job["run_id"]) == run_id
+                            and positive_number(job["run_attempt"]) == attempt)
+            same_source = job["head_sha"] == run["head_sha"] and job["head_branch"] == "main"
+            if not same_attempt or not same_source or job["status"] != "completed" or job["name"] in outcomes:
+                stop("Could not verify the installer job for this build.")
+            outcomes[job["name"]] = job["conclusion"]
+        development = outcomes.get("Package the development installer")
+        versioned = outcomes.get("Publish the versioned installer")
+        if development == "success" and versioned in (None, "skipped"):
+            return run
+        if development != "skipped" or versioned != "success":
+            stop("Could not identify a completed installer job. Check the publication run.")
+    stop("No development installer found in the last ten successful publications.")
+
+
+def development_archive(run):
+    run_id, attempt, source = run["id"], run["run_attempt"], run["head_sha"]
+    suite = positive_number(run["check_suite_id"])
+    records = action_records(f"runs/{run_id}/artifacts", "artifacts")
+    name = f"ponsonby-setup-linux-amd64-{source}-{attempt}"
+    matches = [item for item in records if item["name"] == name]
+    if len(matches) != 1 or matches[0]["expired"] is not False:
+        stop("The development installer is missing, expired or ambiguous. Check the publication run.")
+    artifact = matches[0]
+    owner = artifact["workflow_run"]
+    same_repository = (positive_number(owner["repository_id"]) == repository_id
+                       and positive_number(owner["head_repository_id"]) == repository_id)
+    same_source = owner["head_branch"] == "main" and owner["head_sha"] == source
+    if positive_number(owner["id"]) != run_id or not same_repository or not same_source:
+        stop("The development installer belongs to a different build.")
+    artifact_id = positive_number(artifact["id"])
+    check_download("installer.zip", artifact["size_in_bytes"], artifact["digest"], installer_limit + 1024 * 1024)
+    print(f"Checking development build {source} (run {run_id}, attempt {attempt}) via nightly.link…",
+          file=sys.stderr)
+    # GitHub authenticates the bytes. The public download relay supplies no trusted metadata.
+    url = f"https://nightly.link/{repository}/suites/{suite}/artifacts/{artifact_id}"
+    # Older curl versions only enforce --max-filesize when the server supplies a length.
+    # Limit this download process and its children, leaving the wizard unaffected.
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    limit = max(artifact["size_in_bytes"], installer_limit)
+    if soft == resource.RLIM_INFINITY or soft > limit:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, hard))
+    return verified_download(url, "installer.zip", artifact["size_in_bytes"], artifact["digest"])
+
+
+def development_files():
+    archive = development_archive(development_run())
+    with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
+        limits = {"SHA256SUMS": 1024, "ponsonby-setup": installer_limit}
+        entries = bundle.infolist()
+        if sorted(item.orig_filename for item in entries) != sorted(limits):
+            stop("Expected only the installer and its checksum in the development download.")
+        for item in entries:
+            regular = stat.S_IFMT(item.external_attr >> 16) in (0, stat.S_IFREG)
+            supported = item.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+            if not regular or not supported or not 0 < item.file_size <= limits[item.filename]:
+                stop("Invalid file in the development download.")
+        return bundle.read("SHA256SUMS"), bundle.read("ponsonby-setup")
 
 
 if sys.version_info < (3, 11):
     stop("Install Python 3.11 or newer as python3.")
 directory = Path(sys.argv[1])
-requested, expected = sys.argv[2:]
+requested, expected, channel = sys.argv[2:]
 repository = "Void-Deck/Ponsonby"
+repository_id = 1507871327
+api = f"https://api.github.com/repos/{repository}"
+installer_limit = 64 * 1024 * 1024
 stable = re.compile(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
 if requested and not stable.fullmatch(requested):
     stop("Choose a stable release tag such as v0.3.0.")
@@ -72,25 +198,16 @@ if expected and not re.fullmatch(r"[0-9a-f]{64}", expected):
     stop("Use the 64 lowercase hexadecimal digits of the installer SHA-256.")
 
 try:
-    selector = "tags/" + requested if requested else "latest"
-    metadata = download(f"https://api.github.com/repos/{repository}/releases/{selector}",
-                        "release.json", 1024 * 1024)
-    release = json.loads(metadata)
-    tag = release["tag_name"]
-    if (not stable.fullmatch(tag) or (requested and requested != tag)
-            or release["draft"] is not False or release["prerelease"] is not False):
-        stop("GitHub did not return the requested stable release.")
-    print(f"Checking Ponsonby {tag} for Linux AMD64…", file=sys.stderr)
-    sums = required_asset("SHA256SUMS", 1024)
-    installer = required_asset("ponsonby-setup", 64 * 1024 * 1024)
-    checksums = verified_asset(sums)
-    verified_asset(installer)
-    digest = installer["digest"].removeprefix("sha256:")
+    checksums, binary = development_files() if channel == "development" else release_files()
+    digest = hashlib.sha256(binary).hexdigest()
     if checksums != f"{digest}  ponsonby-setup\n".encode() or (expected and expected != digest):
         stop("Installer checksum mismatch. Setup did not start.")
+    if channel == "development":
+        (directory / "ponsonby-setup").write_bytes(binary)
+        print(f"Verified installer SHA-256 {digest}", file=sys.stderr)
     (directory / "ponsonby-setup").chmod(0o700)
-except (KeyError, TypeError, ValueError, RecursionError):
-    stop("Incomplete GitHub release details. Check both files on GitHub Releases.")
+except (KeyError, TypeError, ValueError, RuntimeError, zipfile.BadZipFile, zlib.error, EOFError):
+    stop("Invalid GitHub metadata or installer archive. Check the selected build.")
 except OSError:
     stop("Could not prepare the installer. Check curl, free space and temporary file access.")
 PY
@@ -276,19 +393,23 @@ launch_setup() {
         upgrade_over_ssh "$@"
         return
     fi
-    release='' checksum=''
+    channel=stable release='' checksum=''
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --release)
-                [ -z "$release" ] || fail 'Choose only one release.'
+                [ "$channel" = stable ] && [ -z "$release" ] || fail 'Choose only one release or --development.'
                 release=${2:?Supply a release tag}
                 shift 2 ;;
+            --development)
+                [ "$channel" = stable ] && [ -z "$release" ] || fail 'Choose only one release or --development.'
+                channel=development
+                shift ;;
             --sha256)
                 [ -z "$checksum" ] || fail 'Supply only one installer SHA-256.'
                 checksum=${2:?Supply an installer SHA-256}
                 shift 2 ;;
             --) shift; break ;;
-            *) fail 'Use [--release vX.Y.Z] [--sha256 HASH] [-- INSTALLER_ARGUMENTS].' ;;
+            *) fail 'Use [--development | --release vX.Y.Z] [--sha256 HASH] [-- INSTALLER_ARGUMENTS].' ;;
         esac
     done
 
@@ -318,11 +439,11 @@ launch_setup() {
     umask 077
     directory=$(mktemp -d "${TMPDIR:-/tmp}/ponsonby.XXXXXXXX") ||
         fail 'Could not create a private download folder. Check TMPDIR.'
-    trap 'rm -f -- "$directory/release.json" "$directory/SHA256SUMS" "$directory/ponsonby-setup" && rmdir -- "$directory"' EXIT
+    trap 'rm -f -- "$directory/release.json" "$directory/actions.json" "$directory/installer.zip" "$directory/SHA256SUMS" "$directory/ponsonby-setup" && rmdir -- "$directory"' EXIT
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    download_setup "$directory" "$release" "$checksum"
+    download_setup "$directory" "$release" "$checksum" "$channel"
     if [ "$guided" = yes ]; then
         "$directory/ponsonby-setup" "$@" </dev/tty
     else

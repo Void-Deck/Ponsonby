@@ -31,13 +31,14 @@ You will need access to register a sign-in client in Mailcow.
 
 In a private SSH terminal on the prepared host, run this command as the
 account that will manage Ponsonby. It starts the **latest stable release**
-listed by GitHub. It cannot select a development build.
+listed by GitHub. Development builds require an explicit `--development` option.
 
 ```sh
 (setup=$(curl -qfsS https://void-deck.github.io/Ponsonby/install.sh) && [ -n "$setup" ] && sh -c "$setup")
 ```
 
-The command waits for a successful, nonempty download.
+The command waits for a successful, nonempty download. To try changes
+before a stable release, [choose a development build](#download-the-development-build).
 The [shell script](install.sh) runs with your account’s permissions. Use this
 command only if you trust the project site and GitHub Releases. To review
 the files yourself, use the [manual download](#download-a-release-over-ssh).
@@ -119,11 +120,44 @@ directory and [finish in your own browser](#finish-in-your-own-browser).
 
 ## Download the development build
 
+### Upgrade directly on the server
+
+To try the latest successful development build, open a private terminal
+on the Linux AMD64 Docker host as the installation owner. Run this from
+outside the installation and replace `/srv/ponsonby-direct` with its absolute path.
+
+```sh
+(setup=$(curl -qfsS https://void-deck.github.io/Ponsonby/install.sh) && [ -n "$setup" ] && sh -c "$setup" sh --development -- upgrade --directory /srv/ponsonby-direct)
+```
+
+The launcher prints the source commit and installer checksum. The wizard
+checks the installation before asking about the backup. For a compatible
+[direct installation](#upgrade-an-existing-direct-installation), review the
+settings and approve adoption once. Save the [recovery key](#make-an-encrypted-upgrade-backup)
+off the server before approving the upgrade. Check the target image each
+time. Setup does not prevent a downgrade.
+
+No GitHub sign-in, browser, or second computer is required for the download.
+With `--development`, the launcher looks at the ten most recent successful
+publications on `main` and skips release-only runs. A newer commit may still
+be building. GitHub provides the build identity, ZIP size and SHA-256.
+The server contacts [nightly.link](https://nightly.link/) for that public
+ZIP. This third-party service sees the download request and the server’s IP.
+The launcher verifies the bytes against GitHub before opening the ZIP,
+then checks the installer against `SHA256SUMS`. To restrict the installer
+to a checksum you already trust, add `--sha256 HASH` before `--`.
+
+If the selected download has expired or verification fails, setup stops
+without trying another build. The default command still uses stable releases.
+Use the manual option below to keep a copy for recovery or avoid the relay.
+
+### Download from GitHub yourself
+
 Choose a successful [Publish Docker image run](https://github.com/Void-Deck/Ponsonby/actions/workflows/publish-image.yml)
 for the intended main commit. Use the **Package the development installer**
 summary to get the installer checksum. Download that run’s matching
-`ponsonby-setup-linux-amd64-<commit>-<attempt>` archive. These development
-downloads require GitHub sign-in and expire after seven days. You can
+`ponsonby-setup-linux-amd64-<commit>-<attempt>` archive. GitHub’s download
+page requires sign-in. Development archives expire after seven days. You can
 download on your computer and copy the files to the server over SSH.
 For older runs or an expired download, [build from trusted source](#build-from-source).
 
@@ -173,7 +207,8 @@ Already running Ponsonby behind your own HTTPS proxy? Check the running
 installation first. You can keep the project, proxy address, networks,
 mailboxes and storage without repeating browser setup.
 
-Use a [verified development installer](#download-the-development-build)
+Use the [one-command development upgrade](#upgrade-directly-on-the-server)
+or a [downloaded installer](#download-from-github-yourself)
 that lists `--adopt` in `--help` until a stable release includes it.
 The v0.2.1 installer cannot do this. The guided upgrade starts with a
 read-only check. To inspect the plan separately, run the following command
@@ -193,7 +228,7 @@ Keep the output private. Check the project, images, service list and the
 the fixed IP, both public addresses, network names and volume names.
 If the status is `current`, there is nothing to install or approve.
 
-For a compatible project, during a maintenance window run
+If you downloaded the installer yourself, start the same wizard during a maintenance window.
 
 ```sh
 ./ponsonby-setup upgrade --directory "$INSTALL"
@@ -259,9 +294,10 @@ Replacement-host recovery is limited to wizard installations.
 ## Upgrade a wizard installation
 
 Use the **new version's installer** on the same host and as the same operator.
-Verify the [release download](#download-a-release-over-ssh) or
-[development build](#download-the-development-build) in a separate private
-folder. Keep the previous image on the host. Choose a newer build deliberately.
+For development builds you can [start the upgrade directly](#upgrade-directly-on-the-server).
+For a manual download, verify the [release](#download-a-release-over-ssh) or
+[development build](#download-from-github-yourself) in a separate private folder.
+Keep the previous image on the host. Choose a newer build deliberately.
 The installer targets the image in that download. It does not check version order.
 
 **Upgrading from 0.2 with notifications?** The [first notification save](../deploy/notifications.md#upgrading-notification-storage-from-02)

@@ -3,6 +3,7 @@
 import copy
 import errno
 import hashlib
+import io
 import json
 import math
 import os
@@ -10,11 +11,13 @@ import pty
 import select
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import zipfile
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -24,7 +27,16 @@ BOOTSTRAP_URL = "https://void-deck.github.io/Ponsonby/install.sh"
 BOOTSTRAP_COMMAND = (
     f'(setup=$(curl -qfsS {BOOTSTRAP_URL}) && [ -n "$setup" ] && sh -c "$setup")'
 )
-API = "https://api.github.com/repos/Void-Deck/Ponsonby/releases"
+REPOSITORY_API = "https://api.github.com/repos/Void-Deck/Ponsonby"
+API = f"{REPOSITORY_API}/releases"
+DEVELOPMENT_WORKFLOW_PATH = ".github/workflows/publish-image.yml"
+DEVELOPMENT_RUNS = (
+    f"{REPOSITORY_API}/actions/workflows/publish-image.yml/runs"
+    "?branch=main&event=workflow_run&status=success&per_page=10"
+)
+DEVELOPMENT_PACKAGE_JOB = "Package the development installer"
+VERSIONED_INSTALLER_JOB = "Publish the versioned installer"
+REPOSITORY_ID = 1507871327
 DOWNLOAD = "https://github.com/Void-Deck/Ponsonby/releases/download"
 TAG = "v1.2.3"
 INSTALLER = rb"""#!/bin/sh
@@ -210,6 +222,79 @@ def asset(name, data):
     }
 
 
+def development_run(number, attempt=1):
+    return {
+        "id": 8000 + number,
+        "run_number": number,
+        "run_attempt": attempt,
+        "check_suite_id": 12000 + number,
+        "workflow_id": 464723409,
+        "repository": {"id": REPOSITORY_ID},
+        "head_repository": {"id": REPOSITORY_ID},
+        "path": DEVELOPMENT_WORKFLOW_PATH,
+        "event": "workflow_run",
+        "head_branch": "main",
+        "head_sha": hashlib.sha256(str(number).encode()).hexdigest()[:40],
+        "status": "completed",
+        "conclusion": "success",
+    }
+
+
+def development_jobs(run, *, versioned=False):
+    jobs = [
+        ("Publish the tested image to GHCR", "success"),
+        (DEVELOPMENT_PACKAGE_JOB, "skipped" if versioned else "success"),
+        (VERSIONED_INSTALLER_JOB, "success" if versioned else "skipped"),
+    ]
+    return [
+        {
+            "id": run["id"] * 10 + index,
+            "name": name,
+            "status": "completed",
+            "conclusion": conclusion,
+            "run_id": run["id"],
+            "run_attempt": run["run_attempt"],
+            "head_branch": run["head_branch"],
+            "head_sha": run["head_sha"],
+        }
+        for index, (name, conclusion) in enumerate(jobs)
+    ]
+
+
+def development_artifact(run, archive, *, artifact_id=None):
+    return {
+        "id": artifact_id if artifact_id is not None else 16000 + run["run_number"],
+        "name": f"ponsonby-setup-linux-amd64-{run['head_sha']}-{run['run_attempt']}",
+        "expired": False,
+        "size_in_bytes": len(archive),
+        "digest": "sha256:" + hashlib.sha256(archive).hexdigest(),
+        "archive_download_url": "https://example.invalid/unused-authenticated-download",
+        "workflow_run": {
+            "id": run["id"],
+            "head_sha": run["head_sha"],
+            "head_branch": run["head_branch"],
+            "repository_id": REPOSITORY_ID,
+            "head_repository_id": REPOSITORY_ID,
+        },
+    }
+
+
+def development_archive(entries=None):
+    if entries is None:
+        entries = [("ponsonby-setup", INSTALLER), ("SHA256SUMS", CHECKSUMS)]
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as archive:
+        for name, contents in entries:
+            if isinstance(name, str):
+                entry = zipfile.ZipInfo(name)
+                entry.create_system = 3
+                entry.external_attr = (stat.S_IFREG | 0o644) << 16
+            else:
+                entry = name
+            archive.writestr(entry, contents, compress_type=zipfile.ZIP_DEFLATED)
+    return data.getvalue()
+
+
 def curl_option(arguments, *names):
     for index, argument in enumerate(arguments):
         if argument in names and index + 1 < len(arguments):
@@ -313,6 +398,9 @@ class InstallScriptTests(unittest.TestCase):
             [request["url"] for request in requests[1:]],
             [f"{DOWNLOAD}/{TAG}/ponsonby-setup", f"{DOWNLOAD}/{TAG}/SHA256SUMS"],
         )
+        self.assert_private_https_requests(requests)
+
+    def assert_private_https_requests(self, requests):
         for request in requests:
             arguments = request["argv"]
             self.assertEqual(arguments[0], "-q")
@@ -494,6 +582,214 @@ class InstallScriptTests(unittest.TestCase):
     def test_rejects_guided_mode_without_a_controlling_tty(self):
         self.release_fixture()
         self.assert_refused(metadata_requested=False)
+
+    def write_development_response(self, url, contents):
+        name = "response-" + hashlib.sha256(url.encode()).hexdigest()
+        (self.fixture / name).write_bytes(contents)
+        self.responses[url] = {"file": name, "status": 0}
+
+    def write_development_list(self, url, key, entries):
+        self.write_development_response(
+            url, json.dumps({"total_count": len(entries), key: entries}).encode(),
+        )
+
+    def prepare_development_run(self, run, *, versioned=False):
+        run_url = f"{REPOSITORY_API}/actions/runs/{run['id']}"
+        jobs_url = f"{run_url}/attempts/{run['run_attempt']}/jobs"
+        artifacts_url = run_url + "/artifacts"
+        archive = development_archive()
+        artifact = development_artifact(run, archive)
+        download_url = (
+            f"https://nightly.link/Void-Deck/Ponsonby/suites/{run['check_suite_id']}"
+            f"/artifacts/{artifact['id']}"
+        )
+        self.write_development_list(jobs_url, "jobs", development_jobs(run, versioned=versioned))
+        if not versioned:
+            self.write_development_list(artifacts_url, "artifacts", [artifact])
+            self.write_development_response(download_url, archive)
+        return jobs_url, artifacts_url, download_url
+
+    def assert_development_refused(self, urls, *options):
+        self.assert_refused("--development", *options, "--", "inspect")
+        self.assertEqual([request["url"] for request in self.requests()], urls)
+
+    def test_development_selects_latest_package_and_current_attempt(self):
+        older, selected, versioned = development_run(51), development_run(53, 2), development_run(54)
+        older_jobs_url, _, _ = self.prepare_development_run(older)
+        jobs_url, artifacts_url, download_url = self.prepare_development_run(selected)
+        versioned_jobs_url, _, _ = self.prepare_development_run(versioned, versioned=True)
+        self.write_development_list(DEVELOPMENT_RUNS, "workflow_runs", [older, versioned, selected])
+        archive = development_archive()
+        previous_attempt = selected | {"run_attempt": 1}
+        self.write_development_list(artifacts_url, "artifacts", [
+            development_artifact(previous_attempt, archive, artifact_id=15100),
+            development_artifact(selected, archive),
+        ])
+        self.environment["INSTALL_TEST_STATUS"] = "29"
+        self.environment["GH_TOKEN"] = "fixture-gh-token-unused"
+        self.environment["GITHUB_TOKEN"] = "fixture-github-token-unused"
+        arguments = ["upgrade", "plan", "--directory", "/srv/a path", "", "$(false)", "*"]
+        result = self.run_launcher(
+            "--development", "--sha256", hashlib.sha256(INSTALLER).hexdigest(), "--", *arguments,
+        )
+        self.assertEqual(result.returncode, 29, result.stderr)
+        self.assertEqual(
+            result.stdout,
+            (json.dumps({"argv": arguments, "cwd": str(self.cwd)}) + "\n").encode(),
+        )
+        self.assertTrue(self.execution.is_file())
+        requests = self.requests()
+        self.assertEqual(requests[0]["url"], DEVELOPMENT_RUNS)
+        self.assertCountEqual(
+            [request["url"] for request in requests if request["url"] != older_jobs_url],
+            [DEVELOPMENT_RUNS, versioned_jobs_url, jobs_url, artifacts_url, download_url],
+        )
+        self.assert_private_https_requests(requests)
+        for request in requests:
+            curl_arguments = "\n".join(request["argv"])
+            for secret in (self.environment["GH_TOKEN"], self.environment["GITHUB_TOKEN"]):
+                self.assertNotIn(secret, curl_arguments)
+        self.assert_cleanup()
+
+    def test_development_bootstrap_reads_the_actual_controlling_tty(self):
+        run = development_run(51)
+        urls = self.prepare_development_run(run)
+        self.write_development_list(DEVELOPMENT_RUNS, "workflow_runs", [run])
+        (self.fixture / "responses.json").write_text(json.dumps(self.responses))
+        self.environment["INSTALL_TEST_GUIDED"] = "yes"
+        command = (
+            BOOTSTRAP_COMMAND.removesuffix(")")
+            + " sh --development -- upgrade --directory /srv/ponsonby-direct)"
+        )
+        transcript = self.run_terminal(command)
+        self.assertIn(b"Fixture received <fictional answer>", transcript)
+        log = self.fixture / "bootstrap-requests"
+        self.assertEqual(json.loads(log.read_text()), ["-qfsS", BOOTSTRAP_URL])
+        self.assertEqual([request["url"] for request in self.requests()], [DEVELOPMENT_RUNS, *urls])
+        self.assert_cleanup()
+
+    def test_development_has_no_stable_fallback_when_only_versioned_runs_succeeded(self):
+        run = development_run(51)
+        jobs_url, _, _ = self.prepare_development_run(run, versioned=True)
+        self.write_development_list(DEVELOPMENT_RUNS, "workflow_runs", [run])
+        self.release_fixture()
+        self.assert_development_refused([DEVELOPMENT_RUNS, jobs_url])
+
+    def test_development_rejects_invalid_selector_before_download(self):
+        for options in (
+            ("--development", "--development"),
+            ("--development", "--release", TAG),
+            ("--release", TAG, "--development"),
+        ):
+            with self.subTest(options=options):
+                self.assert_refused(*options, "--", "inspect", metadata_requested=False)
+                self.assertEqual(self.requests(), [])
+
+    def test_development_refuses_untrusted_run_identity_without_fallback(self):
+        older, newest = development_run(51), development_run(52)
+        self.prepare_development_run(older)
+        self.prepare_development_run(newest)
+        self.release_fixture()
+        for field, value in (
+            ("workflow_id", 464723410),
+            ("head_repository", {"id": REPOSITORY_ID + 1}),
+            ("head_sha", newest["head_sha"].upper()),
+            ("run_attempt", True),
+            ("event", "workflow_dispatch"),
+        ):
+            with self.subTest(field=field):
+                self.write_development_list(DEVELOPMENT_RUNS, "workflow_runs", [newest | {field: value}, older])
+                self.assert_development_refused([DEVELOPMENT_RUNS])
+
+    def test_development_refuses_unproven_versioned_or_ambiguous_jobs(self):
+        older, newest = development_run(51), development_run(52, 2)
+        self.prepare_development_run(older)
+        jobs_url, _, _ = self.prepare_development_run(newest)
+        self.write_development_list(DEVELOPMENT_RUNS, "workflow_runs", [newest, older])
+        image, package, versioned = development_jobs(newest)
+        cases = [
+            ("wrong attempt", [image, package | {"run_attempt": 1}, versioned]),
+            ("unknown skipped package", [image, package | {"conclusion": "skipped"}, versioned]),
+            ("ambiguous package", [image, package, versioned, package | {"id": 30001}]),
+        ]
+        for label, jobs in cases:
+            with self.subTest(label=label):
+                self.write_development_list(jobs_url, "jobs", jobs)
+                self.assert_development_refused([DEVELOPMENT_RUNS, jobs_url])
+
+    def test_development_requires_one_available_artifact_bound_to_the_selected_run(self):
+        older, selected = development_run(51), development_run(52, 2)
+        self.prepare_development_run(older)
+        jobs_url, artifacts_url, _ = self.prepare_development_run(selected)
+        self.write_development_list(DEVELOPMENT_RUNS, "workflow_runs", [selected, older])
+        archive = development_archive()
+        artifact = development_artifact(selected, archive)
+        prior_artifact = development_artifact(selected | {"run_attempt": 1}, archive, artifact_id=15100)
+        wrong_repository = artifact["workflow_run"] | {"repository_id": REPOSITORY_ID + 1}
+        wrong_run = artifact["workflow_run"] | {"id": older["id"]}
+        cases = [
+            ("prior attempt only", [prior_artifact]),
+            ("current attempt expired", [prior_artifact, artifact | {"expired": True}]),
+            ("wrong repository", [artifact | {"workflow_run": wrong_repository}]),
+            ("wrong run", [artifact | {"workflow_run": wrong_run}]),
+            ("invalid digest", [artifact | {"digest": "sha256:" + "A" * 64}]),
+            ("duplicate current attempt", [artifact, artifact | {"id": 30001}]),
+        ]
+        for label, artifacts in cases:
+            with self.subTest(label=label):
+                self.write_development_list(artifacts_url, "artifacts", artifacts)
+                self.assert_development_refused([DEVELOPMENT_RUNS, jobs_url, artifacts_url])
+        with self.subTest(label="incomplete listing"):
+            self.write_development_response(
+                artifacts_url, json.dumps({"total_count": 2, "artifacts": [artifact]}).encode(),
+            )
+            self.assert_development_refused([DEVELOPMENT_RUNS, jobs_url, artifacts_url])
+
+    def test_development_refuses_unverified_archive_transfer_without_fallback(self):
+        older, selected = development_run(51), development_run(52, 2)
+        self.prepare_development_run(older)
+        jobs_url, artifacts_url, download_url = self.prepare_development_run(selected)
+        self.write_development_list(DEVELOPMENT_RUNS, "workflow_runs", [selected, older])
+        archive = development_archive()
+        artifact = development_artifact(selected, archive)
+        cases = [
+            ("wrong size", {"size_in_bytes": len(archive) + 1}, 0),
+            ("wrong digest", {"digest": "sha256:" + "0" * 64}, 0),
+            ("failed transfer with complete bytes", {}, 18),
+        ]
+        for label, override, curl_status in cases:
+            with self.subTest(label=label):
+                self.write_development_list(artifacts_url, "artifacts", [artifact | override])
+                self.responses[download_url]["status"] = curl_status
+                self.assert_development_refused([DEVELOPMENT_RUNS, jobs_url, artifacts_url, download_url])
+
+    def test_development_refuses_malformed_archives_with_valid_transfer_metadata(self):
+        selected = development_run(52)
+        jobs_url, artifacts_url, download_url = self.prepare_development_run(selected)
+        self.write_development_list(DEVELOPMENT_RUNS, "workflow_runs", [selected])
+        installer = ("ponsonby-setup", INSTALLER)
+        checksums = ("SHA256SUMS", CHECKSUMS)
+        linked_installer = zipfile.ZipInfo("ponsonby-setup")
+        linked_installer.create_system = 3
+        linked_installer.external_attr = (stat.S_IFLNK | 0o777) << 16
+        cases = [
+            ("malformed ZIP", b"not an archive"),
+            ("extra path", development_archive([installer, checksums, ("inner/extra", b"extra")])),
+            ("linked installer", development_archive([(linked_installer, INSTALLER), checksums])),
+            ("checksum mismatch", development_archive([installer, ("SHA256SUMS", b"0" * 64 + CHECKSUMS[64:])])),
+            ("extra checksum line", development_archive([installer, ("SHA256SUMS", CHECKSUMS + b"\n")])),
+        ]
+        for label, archive in cases:
+            with self.subTest(label=label):
+                self.write_development_list(artifacts_url, "artifacts", [development_artifact(selected, archive)])
+                self.write_development_response(download_url, archive)
+                self.assert_development_refused([DEVELOPMENT_RUNS, jobs_url, artifacts_url, download_url])
+
+    def test_development_rejects_a_mismatched_independent_digest_pin(self):
+        run = development_run(51)
+        urls = self.prepare_development_run(run)
+        self.write_development_list(DEVELOPMENT_RUNS, "workflow_runs", [run])
+        self.assert_development_refused([DEVELOPMENT_RUNS, *urls], "--sha256", "0" * 64)
 
     def prepare_ssh(self):
         self.ssh_home = self.fixture / "remote home"
