@@ -20,12 +20,12 @@ and Python 3.11 or newer. In a private SSH terminal, start the wizard for
 the **latest stable release**.
 
 ```sh
-(setup=$(curl -qfsS https://void-deck.github.io/Ponsonby/install.sh) && [ -n "$setup" ] && sh -c "$setup")
+curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh
 ```
 
-This runs the [launcher](setup/install.sh) from the project site. It checks
-the installer against the release checksums before opening it. To choose a
-version or inspect the download first, see the [setup guide](setup/README.md#start-with-one-command).
+This runs the [launcher](setup/install.sh) from the project site with your
+account’s permissions. It checks the installer against the release checksums
+before opening it. For scripts, use the [checked download](setup/README.md#check-the-launcher-download).
 For v0.3.0, wait for both `ponsonby-setup` and `SHA256SUMS` on
 [GitHub Releases](https://github.com/Void-Deck/Ponsonby/releases).
 
@@ -42,7 +42,7 @@ while services are running. From outside the project, replace
 `/srv/ponsonby` with your installation’s absolute path.
 
 ```sh
-(setup=$(curl -qfsS https://void-deck.github.io/Ponsonby/install.sh) && [ -n "$setup" ] && sh -c "$setup" sh --release v0.3.0 -- upgrade --directory /srv/ponsonby)
+curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh -s -- --release v0.3.0 -- upgrade --directory /srv/ponsonby
 ```
 
 1. Choose [an encrypted backup](setup/README.md#make-an-encrypted-upgrade-backup).

@@ -24,6 +24,10 @@ from pathlib import Path
 REPOSITORY = Path(__file__).resolve().parents[1]
 LAUNCHER = REPOSITORY / "setup/install.sh"
 BOOTSTRAP_URL = "https://void-deck.github.io/Ponsonby/install.sh"
+SHORT_INSTALL_COMMAND = f"curl -qfsS {BOOTSTRAP_URL} | sh"
+DOCUMENTED_RELEASE = "v0.3.0"
+PINNED_INSTALL_COMMAND = f"{SHORT_INSTALL_COMMAND} -s -- --release {DOCUMENTED_RELEASE}"
+PINNED_UPGRADE_COMMAND = f"{PINNED_INSTALL_COMMAND} -- upgrade --directory /srv/ponsonby"
 BOOTSTRAP_COMMAND = (
     f'(setup=$(curl -qfsS {BOOTSTRAP_URL}) && [ -n "$setup" ] && sh -c "$setup")'
 )
@@ -45,14 +49,13 @@ if [ "$INSTALL_TEST_GUIDED" = yes ]; then
     printf 'Fixture question? '
     IFS= read -r answer || exit 73
     printf 'Fixture received <%s>\n' "$answer"
-else
-    exec "$INSTALL_TEST_PYTHON" -c '
+fi
+exec "$INSTALL_TEST_PYTHON" -c '
 import json, os, sys
 json.dump({"argv": sys.argv[1:], "cwd": os.getcwd()}, sys.stdout)
 sys.stdout.write("\n")
 sys.exit(int(os.environ["INSTALL_TEST_STATUS"]))
 ' "$@"
-fi
 """
 CHECKSUMS = hashlib.sha256(INSTALLER).hexdigest().encode() + b"  ponsonby-setup\n"
 
@@ -78,6 +81,10 @@ if url == os.environ["INSTALL_TEST_BOOTSTRAP_URL"]:
         sys.exit(18)
     if response == "empty":
         sys.exit(0)
+    if response == "truncated":
+        launcher = Path(os.environ["INSTALL_TEST_LAUNCHER"]).read_bytes()
+        sys.stdout.buffer.write(launcher.rstrip()[:-1])
+        sys.exit(18)
     sys.stdout.buffer.write(Path(os.environ["INSTALL_TEST_LAUNCHER"]).read_bytes())
     sys.exit(0)
 output = None
@@ -390,13 +397,13 @@ class InstallScriptTests(unittest.TestCase):
         self.assertEqual(list(self.tmp.iterdir()), [self.existing])
         self.assertEqual(self.existing.read_text(), "leave this alone\n")
 
-    def assert_verified_downloads(self, metadata_url):
+    def assert_verified_downloads(self, metadata_url, *, tag=TAG):
         requests = self.requests()
         self.assertTrue(requests)
         self.assertEqual(requests[0]["url"], metadata_url)
         self.assertCountEqual(
             [request["url"] for request in requests[1:]],
-            [f"{DOWNLOAD}/{TAG}/ponsonby-setup", f"{DOWNLOAD}/{TAG}/SHA256SUMS"],
+            [f"{DOWNLOAD}/{tag}/ponsonby-setup", f"{DOWNLOAD}/{tag}/SHA256SUMS"],
         )
         self.assert_private_https_requests(requests)
 
@@ -953,15 +960,34 @@ class InstallScriptTests(unittest.TestCase):
         self.assertFalse(self.execution.exists())
         self.assert_ssh_cleanup()
 
-    def test_documented_bootstrap_command_matches_in_all_published_locations(self):
-        for relative_path in ("README.md", "setup/README.md"):
-            with self.subTest(path=relative_path):
-                lines = (REPOSITORY / relative_path).read_text(encoding="utf-8").splitlines()
-                self.assertIn(BOOTSTRAP_COMMAND, [line.strip() for line in lines])
-        parser = CodeText()
-        parser.feed((REPOSITORY / "site/index.html").read_text(encoding="utf-8"))
-        parser.close()
-        self.assertIn(BOOTSTRAP_COMMAND, parser.blocks)
+    def test_short_install_is_first_in_all_published_locations(self):
+        site = CodeText()
+        site.feed((REPOSITORY / "site/index.html").read_text(encoding="utf-8"))
+        site.close()
+        published = {
+            "README.md": (REPOSITORY / "README.md").read_text(encoding="utf-8").splitlines(),
+            "setup/README.md": (REPOSITORY / "setup/README.md").read_text(encoding="utf-8").splitlines(),
+            "site/index.html": site.blocks,
+        }
+        for location, lines in published.items():
+            with self.subTest(location=location):
+                commands = [
+                    line.strip()
+                    for line in lines
+                    if "curl " in line and BOOTSTRAP_URL in line
+                ]
+                self.assertTrue(commands, "no launcher commands found")
+                self.assertEqual(commands[0], SHORT_INSTALL_COMMAND)
+
+    def test_guides_show_pinned_upgrade_and_keep_the_guarded_alternative(self):
+        for location in ("README.md", "setup/README.md"):
+            with self.subTest(location=location):
+                readme = (REPOSITORY / location).read_text(encoding="utf-8")
+                commands = [line.strip() for line in readme.splitlines()]
+                self.assertIn(PINNED_UPGRADE_COMMAND, commands)
+                if location == "setup/README.md":
+                    self.assertIn(PINNED_INSTALL_COMMAND, commands)
+                    self.assertIn(BOOTSTRAP_COMMAND, commands)
 
     def test_documented_command_refuses_failed_or_empty_bootstrap_downloads(self):
         for response in ("partial", "failed", "empty"):
@@ -985,21 +1011,60 @@ class InstallScriptTests(unittest.TestCase):
                 self.assertEqual(self.requests(), [])
                 self.assert_cleanup()
 
-    def test_documented_command_reads_the_actual_controlling_tty(self):
+    def test_guarded_install_reads_the_actual_controlling_tty(self):
         self.assert_guided_terminal(BOOTSTRAP_COMMAND)
+        self.assert_bootstrap_request()
+
+    def test_short_install_reads_the_actual_controlling_tty(self):
+        self.assert_guided_terminal(SHORT_INSTALL_COMMAND)
+        self.assert_bootstrap_request()
+
+    def test_short_install_does_not_start_a_release_after_a_truncated_launcher_download(self):
+        self.release_fixture()
+        (self.fixture / "responses.json").write_text(json.dumps(self.responses))
+        self.environment["INSTALL_TEST_BOOTSTRAP_RESPONSE"] = "truncated"
+        self.run_terminal(SHORT_INSTALL_COMMAND, status=None, check_status=False)
+        self.assert_bootstrap_request()
+        self.assertEqual(self.requests(), [])
+        self.assertFalse(self.execution.exists())
+        self.assert_cleanup()
+
+    def test_pinned_upgrade_selects_the_release_and_forwards_terminal_arguments(self):
+        self.release["tag_name"] = DOCUMENTED_RELEASE
+        self.responses.update({
+            f"{API}/tags/{DOCUMENTED_RELEASE}": {"file": "release.json", "status": 0},
+            f"{DOWNLOAD}/{DOCUMENTED_RELEASE}/ponsonby-setup": {"file": "installer", "status": 0},
+            f"{DOWNLOAD}/{DOCUMENTED_RELEASE}/SHA256SUMS": {"file": "checksums", "status": 0},
+        })
+        self.assert_guided_terminal(
+            PINNED_UPGRADE_COMMAND,
+            release=DOCUMENTED_RELEASE,
+            installer_arguments=("upgrade", "--directory", "/srv/ponsonby"),
+        )
+        self.assert_bootstrap_request()
+
+    def assert_bootstrap_request(self):
         log = self.fixture / "bootstrap-requests"
         self.assertEqual(json.loads(log.read_text()), ["-qfsS", BOOTSTRAP_URL])
 
     def test_piped_launcher_reads_the_actual_controlling_tty(self):
         self.assert_guided_terminal('cat "$1" | sh', "sh", str(LAUNCHER))
 
-    def assert_guided_terminal(self, source, *arguments):
+    def assert_guided_terminal(
+        self, source, *arguments, release=None, installer_arguments=None,
+    ):
         self.release_fixture()
         (self.fixture / "responses.json").write_text(json.dumps(self.responses))
         self.environment["INSTALL_TEST_GUIDED"] = "yes"
         transcript = self.run_terminal(source, *arguments)
         self.assertIn(b"Fixture received <fictional answer>", transcript)
-        self.assert_verified_downloads(f"{API}/latest")
+        if installer_arguments is not None:
+            invocation = {"argv": installer_arguments, "cwd": str(self.cwd)}
+            self.assertIn(json.dumps(invocation).encode(), transcript.splitlines())
+        if release is None:
+            self.assert_verified_downloads(f"{API}/latest")
+        else:
+            self.assert_verified_downloads(f"{API}/tags/{release}", tag=release)
         self.assert_cleanup()
 
     def run_ssh_terminal(self, *arguments, status):
@@ -1007,7 +1072,7 @@ class InstallScriptTests(unittest.TestCase):
             'exec sh "$@"', "sh", str(LAUNCHER), *arguments, status=status, attach_stdin=True,
         )
 
-    def run_terminal(self, source, *arguments, status=0, attach_stdin=False):
+    def run_terminal(self, source, *arguments, status=0, attach_stdin=False, check_status=True):
         master, slave = pty.openpty()
         try:
             child = subprocess.Popen(
@@ -1046,11 +1111,12 @@ class InstallScriptTests(unittest.TestCase):
                     os.write(master, b"fictional answer\n")
                     answered = True
             completed = child.wait(timeout=2)
-            if status is None:
-                self.assertNotEqual(completed, 0, bytes(transcript))
-            else:
-                self.assertTrue(answered, bytes(transcript))
-                self.assertEqual(completed, status, bytes(transcript))
+            if check_status:
+                if status is None:
+                    self.assertNotEqual(completed, 0, bytes(transcript))
+                else:
+                    self.assertTrue(answered, bytes(transcript))
+                    self.assertEqual(completed, status, bytes(transcript))
         finally:
             os.close(master)
             if child.poll() is None:

@@ -59,14 +59,14 @@ account that will manage Ponsonby. It starts the **latest stable release**
 listed by GitHub. Development builds require an explicit `--development` option.
 
 ```sh
-(setup=$(curl -qfsS https://void-deck.github.io/Ponsonby/install.sh) && [ -n "$setup" ] && sh -c "$setup")
+curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh
 ```
 
-The command waits for a successful, nonempty download. To try changes
-before a stable release, [choose a development build](#download-the-development-build).
-The [shell script](install.sh) runs with your account’s permissions. Use this
-command only if you trust the project site and GitHub Releases. To review
-the files yourself, use the [manual download](#download-a-release-over-ssh).
+Answer the prompts in the same terminal. The [launcher](install.sh) runs
+with your account’s permissions. Use this command only if you trust the
+project site and GitHub Releases. You can also [review the files first](#download-a-release-over-ssh)
+or [check the launcher download in a script](#check-the-launcher-download).
+
 The script requires curl and Python 3.11 or newer. It checks for Linux AMD64,
 uses a private temporary folder and removes the downloads when setup exits.
 If the host blocks execution in `/tmp`, choose an executable directory you
@@ -87,7 +87,7 @@ assets are missing, setup stops. Wait for publication or use the manual
 instructions if GitHub limits API requests.
 
 ```sh
-(setup=$(curl -qfsS https://void-deck.github.io/Ponsonby/install.sh) && [ -n "$setup" ] && sh -c "$setup" sh --release v0.3.0)
+curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh -s -- --release v0.3.0
 ```
 
 ### Upgrade to v0.3.0 over SSH
@@ -97,7 +97,7 @@ owner. Replace `/srv/ponsonby` with the absolute path to the directory that
 contains your active Compose file.
 
 ```sh
-(setup=$(curl -qfsS https://void-deck.github.io/Ponsonby/install.sh) && [ -n "$setup" ] && sh -c "$setup" sh --release v0.3.0 -- upgrade --directory /srv/ponsonby)
+curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh -s -- --release v0.3.0 -- upgrade --directory /srv/ponsonby
 ```
 
 Check the target image before approving. The wizard can install an older
@@ -105,6 +105,19 @@ image if you request it. Review the instructions for your
 [wizard project](#upgrade-a-wizard-installation) or
 [direct Compose project](#upgrade-an-existing-direct-installation).
 For customized layouts, use the [manual upgrade procedure](../rust/packaging/README.md#upgrade-a-direct-rc3-installation).
+
+### Check the launcher download
+
+The short command pipes the launcher straight to the shell. If curl fails
+or returns an empty file, the shell can still report success. To start the
+wizard only after a successful, nonempty download, use this form.
+
+```sh
+(setup=$(curl -qfsS https://void-deck.github.io/Ponsonby/install.sh) && [ -n "$setup" ] && sh -c "$setup")
+```
+
+For automation, [pin the version and installer checksum](#run-an-installer-command).
+To try an unreleased change, [choose a development build](#download-the-development-build).
 
 ### Run an installer command
 
