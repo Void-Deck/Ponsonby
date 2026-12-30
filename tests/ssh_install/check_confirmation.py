@@ -3,6 +3,8 @@
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 from dataclasses import dataclass
+from http import HTTPStatus
+from http.client import HTTPResponse
 import io
 import json
 import math
@@ -28,6 +30,8 @@ PRIVATE_HTML = "<p>fixture-private-html</p>"
 PRIVATE_INPUT = "fixture-private-input"
 PRIVATE_URL = "http://127.0.0.1:9876/install?code=fixture-private-code"
 PRIVATE_TIMEOUT = "/session/fixture-session/element/fixture-element"
+PRIVATE_RESPONSE_HEADER = b"X-Fixture: fixture-private-header\r\n"
+SUCCESSFUL_MUTATION = b'{"value":null}'
 
 
 @dataclass(frozen=True)
@@ -469,6 +473,33 @@ def driver_error(category):
     return {"error": category, "message": PRIVATE_DRIVER_DETAIL, "stacktrace": PRIVATE_TIMEOUT}
 
 
+@dataclass(frozen=True)
+class ReplyFraming:
+    headers_and_body: bytes
+
+    @classmethod
+    def fixed_length(cls, payload, *, declared_length=None):
+        size = len(payload) if declared_length is None else declared_length
+        content_length = f"Content-Length: {size}\r\n".encode("ascii")
+        return cls(content_length + PRIVATE_RESPONSE_HEADER + b"\r\n" + payload)
+
+    @classmethod
+    def chunked(cls, chunks):
+        encoded = b"".join(
+            f"{len(chunk):X}\r\n".encode("ascii") + chunk + b"\r\n" for chunk in chunks
+        )
+        headers = b"Transfer-Encoding: chunked\r\n" + PRIVATE_RESPONSE_HEADER
+        return cls(headers + b"\r\n" + encoded + b"0\r\n\r\n")
+
+
+@dataclass(frozen=True)
+class ReplySocket:
+    wire: bytes
+
+    def makefile(self, mode):
+        return io.BytesIO(self.wire)
+
+
 class EnrollmentDriver:
     """Answer WebDriver requests for the unlock and registration documents."""
 
@@ -482,6 +513,7 @@ class EnrollmentDriver:
         failure=None,
         failure_status=400,
         stays_unchecked=None,
+        framed_replies=None,
     ):
         self.clock = Clock()
         self.page = unlock_page() if page is None else page
@@ -492,6 +524,7 @@ class EnrollmentDriver:
         self.failure = failure
         self.failure_status = failure_status
         self.stays_unchecked = stays_unchecked
+        self.framed_replies = {} if framed_replies is None else framed_replies
         self.continued_at = None
         self.continue_clicks = 0
         self.session_closes = 0
@@ -513,13 +546,15 @@ class EnrollmentDriver:
         def request(method, url, body=None, headers=None, *, encode_chunked=False):
             data = json.loads(body) if body else {}
             status, value = self.reply(method, url, data, timeout)
-            encoded = value if isinstance(value, bytes) else json.dumps({"value": value}).encode()
-            payload = io.BytesIO(encoded)
-
-            def read(amt=None):
-                return payload.read(-1 if amt is None else amt)
-
-            connection.getresponse.return_value = Mock(status=status, read=Mock(side_effect=read))
+            if isinstance(value, ReplyFraming):
+                framing = value
+            else:
+                payload = value if isinstance(value, bytes) else json.dumps({"value": value}).encode()
+                framing = ReplyFraming.fixed_length(payload)
+            status_line = f"HTTP/1.1 {status} {HTTPStatus(status).phrase}\r\n".encode("ascii")
+            response = HTTPResponse(ReplySocket(status_line + framing.headers_and_body), method=method)
+            response.begin()
+            connection.getresponse.return_value = response
 
         connection.request.side_effect = request
         return connection
@@ -592,7 +627,7 @@ class EnrollmentDriver:
     def interaction_reply(self, operation, result):
         if operation == self.failed_operation:
             return self.failure_status, self.failure
-        return 200, result
+        return 200, self.framed_replies.get(operation, result)
 
 
 class EnrollmentTests(unittest.TestCase):
@@ -626,6 +661,8 @@ class EnrollmentTests(unittest.TestCase):
         assert_redacted(self, diagnostics)
         self.assertNotIn("http://", diagnostics)
         self.assertNotIn("::error::", diagnostics)
+        self.assertNotIn("fixture-private-header", diagnostics)
+        self.assertNotIn(SUCCESSFUL_MUTATION.decode("ascii"), diagnostics)
         self.assertLess(len(message), 512)
         self.assertEqual(driver.continue_clicks, expected_continue_clicks)
         self.assertEqual(driver.session_closes, 1)
@@ -784,6 +821,34 @@ class EnrollmentTests(unittest.TestCase):
                     else:
                         self.assertEqual(driver.operations[-1], failed_command)
                         self.assertEqual(driver.operations.count(failed_command), 1)
+
+    def test_short_http_response_cannot_succeed_with_a_complete_json_prefix(self):
+        operation = ("clear", "mailcow")
+        reply = ReplyFraming.fixed_length(
+            SUCCESSFUL_MUTATION, declared_length=len(SUCCESSFUL_MUTATION) + 16
+        )
+        driver = EnrollmentDriver(framed_replies={operation: reply})
+        message = self.assert_enrollment_fails(driver)
+        self.assertIn("clear", message)
+        self.assertIn("mailcow", message)
+        self.assertRegex(message, r"incomplete|truncat|short|premature|ended before|content.length")
+        self.assertEqual(driver.operations[-1], operation)
+        self.assertEqual(driver.operations.count(operation), 1)
+
+    def test_complete_fixed_length_and_chunked_replies_preserve_install(self):
+        operation = ("clear", "mailcow")
+        replies = (
+            ("fixed length", ReplyFraming.fixed_length(SUCCESSFUL_MUTATION)),
+            ("chunked", ReplyFraming.chunked((b'{"val', b'ue":null}'))),
+        )
+        for framing, reply in replies:
+            with self.subTest(framing=framing):
+                driver = EnrollmentDriver(framed_replies={operation: reply})
+                self.enroll(driver)
+                self.assertEqual(driver.operations.count(operation), 1)
+                self.assertEqual(driver.continue_clicks, 1)
+                self.assertEqual(driver.session_closes, 1)
+                self.assertEqual(driver.install_steps, ["before install", "submit"])
 
     def test_checkbox_driver_failures_identify_operation_and_choice(self):
         examples = (

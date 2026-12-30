@@ -2,7 +2,7 @@
 
 from contextlib import contextmanager, nullcontext, suppress
 from html.parser import HTMLParser
-from http.client import HTTPConnection, HTTPException
+from http.client import HTTPConnection, HTTPException, IncompleteRead
 import json
 from math import isfinite
 import re
@@ -320,7 +320,16 @@ class Chrome:
 
 
 def _webdriver_value(response):
-    body = response.read(WEBDRIVER_RESPONSE_LIMIT + 1)
+    # A bounded HTTPResponse.read can return early EOF without raising IncompleteRead.
+    declared_length = getattr(response, "length", None)
+    if declared_length is not None and declared_length > WEBDRIVER_RESPONSE_LIMIT:
+        raise _WebDriverFailure("oversized WebDriver response")
+    try:
+        body = response.read(WEBDRIVER_RESPONSE_LIMIT + 1)
+    except IncompleteRead:
+        raise _WebDriverFailure("incomplete WebDriver response") from None
+    if declared_length is not None and len(body) != declared_length:
+        raise _WebDriverFailure("incomplete WebDriver response")
     if not body:
         raise _WebDriverFailure("empty WebDriver response")
     if len(body) > WEBDRIVER_RESPONSE_LIMIT:
