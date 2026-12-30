@@ -21,7 +21,7 @@ from direct_adoption import direct_installation, exercise_direct_adoption
 from enrollment import enroll_chrome, enroll_http, wait_for_setup
 from host_loss import capture_backup, replacement_host, save_matching_images
 from public_probe import (
-    ProbeFailure, https_connection, json_body, probe_context, probe_worker, response_body, run_https_probe,
+    ProbeFailure, https_response, json_body, probe_context, probe_worker, response_body, run_https_probe,
 )
 from restore import exercise_restore, seed_restore_fixture
 from ssh_session import (
@@ -149,39 +149,38 @@ def verify_public():
     require(os.environ.get("SSH_CONNECTION"), "run the public check inside the isolated SSH session")
     context = probe_context()
 
-    def https(check, host, method, path, expected, body=None):
-        with https_connection(check, host, context) as connection:
-            headers = {"Accept": "application/json, text/event-stream"}
-            if body is not None:
-                headers["Content-Type"] = "application/json"
-            connection.request(method, path, body=body, headers=headers)
-            response = connection.getresponse()
-            contents = response_body(response, check, expected)
-            return response.getheader("WWW-Authenticate", ""), contents
-
     initialize = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
         "protocolVersion": "2025-03-26", "capabilities": {},
         "clientInfo": {"name": "ssh-install-rehearsal", "version": "1"},
     }})
+    headers = {"Accept": "application/json, text/event-stream"}
     metadata_path = "/.well-known/oauth-protected-resource/mcp"
-    challenge, _ = https("mcp-challenge", MCP, "POST", "/mcp", 401, initialize)
-    if not (challenge.startswith("Bearer ") and f"https://{MCP}{metadata_path}" in challenge):
-        raise ProbeFailure("mcp-challenge", "invalid-challenge", 401)
 
-    _, body = https("resource-metadata", MCP, "GET", metadata_path, 200)
-    metadata = json_body(body, "resource-metadata", 200)
-    if (metadata.get("resource") != f"https://{MCP}/mcp"
-            or metadata.get("authorization_servers") != [f"https://{ISSUER}"]):
-        raise ProbeFailure("resource-metadata", "invalid-metadata", 200)
+    check = "mcp-challenge"
+    with https_response(check, MCP, context, "POST", "/mcp", body=initialize,
+                        headers={**headers, "Content-Type": "application/json"}) as response:
+        response_body(response, check, 401)
+        challenge = response.getheader("WWW-Authenticate", "")
+        if not (challenge.startswith("Bearer ") and f"https://{MCP}{metadata_path}" in challenge):
+            raise ProbeFailure(check, "invalid-challenge", 401)
 
-    _, body = https("issuer-metadata", ISSUER, "GET", "/.well-known/oauth-authorization-server", 200)
-    issuer = json_body(body, "issuer-metadata", 200)
-    pkce = issuer.get("code_challenge_methods_supported")
-    if (issuer.get("issuer") != f"https://{ISSUER}"
-            or issuer.get("authorization_endpoint") != f"https://{ISSUER}/authorize"
-            or issuer.get("token_endpoint") != f"https://{ISSUER}/token"
-            or not isinstance(pkce, list) or "S256" not in pkce):
-        raise ProbeFailure("issuer-metadata", "invalid-metadata", 200)
+    check = "resource-metadata"
+    with https_response(check, MCP, context, "GET", metadata_path, headers=headers) as response:
+        metadata = json_body(response_body(response, check, 200), check, 200)
+        if (metadata.get("resource") != f"https://{MCP}/mcp"
+                or metadata.get("authorization_servers") != [f"https://{ISSUER}"]):
+            raise ProbeFailure(check, "invalid-metadata", 200)
+
+    check = "issuer-metadata"
+    with https_response(check, ISSUER, context, "GET", "/.well-known/oauth-authorization-server",
+                        headers=headers) as response:
+        issuer = json_body(response_body(response, check, 200), check, 200)
+        pkce = issuer.get("code_challenge_methods_supported")
+        if (issuer.get("issuer") != f"https://{ISSUER}"
+                or issuer.get("authorization_endpoint") != f"https://{ISSUER}/authorize"
+                or issuer.get("token_endpoint") != f"https://{ISSUER}/token"
+                or not isinstance(pkce, list) or "S256" not in pkce):
+            raise ProbeFailure(check, "invalid-metadata", 200)
 
 
 def assert_private_listener(login, fixture):
@@ -574,6 +573,10 @@ def interrupted(_signal, _frame):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] in (["--verify-public"], ["--settle-public"]):
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        sys.exit(probe_worker(verify_public, settle=sys.argv[1:] == ["--settle-public"]))
+
     signal.signal(signal.SIGINT, interrupted)
     signal.signal(signal.SIGTERM, interrupted)
     try:
@@ -581,10 +584,6 @@ if __name__ == "__main__":
             sys.exit(supervise_client())
         elif sys.argv[1:] == ["--isolated"]:
             isolated()
-        elif sys.argv[1:] == ["--verify-public"]:
-            sys.exit(probe_worker(verify_public))
-        elif sys.argv[1:] == ["--settle-public"]:
-            sys.exit(probe_worker(verify_public, settle=True))
         else:
             main()
     except (RehearsalError, RuntimeError) as error:

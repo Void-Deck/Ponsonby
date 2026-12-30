@@ -6,6 +6,7 @@ from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
+import signal
 import stat
 import subprocess
 import sys
@@ -15,7 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from enrollment import registration
 from fixtures import DIRECT_MCP_ADDRESS
 from public_probe import (
-    ProbeFailure, https_connection, json_body, probe_context, probe_worker, response_body, run_https_probe,
+    DIRECT_GRANT_PROOF, MAILBOX_TOOLS, ProbeFailure, https_response, json_body, probe_context, probe_worker,
+    response_body, run_https_probe,
 )
 from restore import classified_restore_error, require_no_service_start
 from ssh_session import OUTPUT_LIMIT, RehearsalError, require, run, terminal
@@ -33,7 +35,6 @@ PREVIOUS = "compose.previous.yaml"
 ACTIVE_FILES = (COMPOSE, OVERRIDE, EVENTS, ENV)
 MCP_HOST = "mcp.example.org"
 SIGN_IN_HOST = "login.example.org"
-MAILBOX_TOOLS = ["get_message", "list_messages"]
 DATA = "/var/lib/ponsonby"
 SERVICES = {"ponsonby", "mail-link", "mcp", "sign-in", "event-delivery"}
 DURABLE = {"config", "key", "reader", "grants", "anchor", "sessions", "task-state", "task-anchor"}
@@ -237,12 +238,10 @@ def public_mailbox_tools():
             and len(set(tokens)) == 2, "check two distinct original mailbox clients")
     for number, token in enumerate(tokens, start=1):
         check = f"mailbox-{number}-tools"
-        with https_connection(check, MCP_HOST, context) as connection:
-            connection.request("POST", "/mcp", body=json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}),
-                               headers={"Accept": "application/json, text/event-stream",
-                                        "Content-Type": "application/json", "MCP-Protocol-Version": "2025-11-25",
-                                        "Authorization": "Bearer " + token})
-            response = connection.getresponse()
+        headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json",
+                   "MCP-Protocol-Version": "2025-11-25", "Authorization": "Bearer " + token}
+        request = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/list"})
+        with https_response(check, MCP_HOST, context, "POST", "/mcp", body=request, headers=headers) as response:
             envelope = json_body(response_body(response, check, 200), check, 200)
             result = envelope.get("result")
             tools = result.get("tools") if isinstance(result, dict) else None
@@ -251,7 +250,7 @@ def public_mailbox_tools():
                     or not all(isinstance(tool, dict) and isinstance(tool.get("name"), str) for tool in tools)
                     or sorted(tool["name"] for tool in tools) != MAILBOX_TOOLS):
                 raise ProbeFailure(check, "invalid-grant", 200)
-    print(json.dumps([MAILBOX_TOOLS, MAILBOX_TOOLS]))
+    return DIRECT_GRANT_PROOF
 
 
 def check_direct_runtime(login, directory, project, image, expected, volume_metadata, verify_public, clients, phase):
@@ -272,12 +271,10 @@ def check_direct_runtime(login, directory, project, image, expected, volume_meta
     require(read_volumes(login, project, expected) == volume_metadata,
             f"{phase}: keep the original Docker volumes and durable root identities")
     verify_public(phase)
-    checked = run_https_probe(login.command(sys.executable, "-I", "-B", Path(__file__)),
-                              f"{phase}: check both original grants through the external HTTPS proxy",
-                              data=json.dumps([client.session.access for client in clients]).encode(), timeout=20)
-    expected_receipt = (json.dumps([MAILBOX_TOOLS, MAILBOX_TOOLS]) + "\n").encode("ascii")
-    require(checked == expected_receipt, f"{phase}: read the expected two-grant HTTPS probe receipt")
-    return checked
+    return run_https_probe(login.command(sys.executable, "-I", "-B", Path(__file__)),
+                           f"{phase}: check both original grants through the external HTTPS proxy",
+                           data=json.dumps([client.session.access for client in clients]).encode(), timeout=20,
+                           expected_proof=DIRECT_GRANT_PROOF)
 
 
 def read_volumes(login, project, recipe):
@@ -596,4 +593,5 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
     sys.exit(probe_worker(public_mailbox_tools))

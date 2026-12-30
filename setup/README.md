@@ -1014,7 +1014,18 @@ root on Linux or macOS. The check simulates WebDriver responses and
 navigation timing and uses a local server for slow replies. It needs
 neither Docker nor a browser.
 
-The test runs real Docker Compose services behind Traefik. Temporary HTTPS
+After enrollment, the rehearsal checks the anonymous MCP challenge and
+both OAuth discovery documents over HTTPS. Each probe sends its result
+on standard output so SSH warnings cannot obscure it. A failed check
+reports the operation, a short reason and the HTTP status when available.
+If the result is missing or invalid, the report says so. It omits raw
+SSH output, response bodies and credentials.
+
+Run `python3 -I -B tests/ssh_install/check_public_probe.py` from the
+repository root to exercise these failures with fictional responses.
+This check runs without Docker or an SSH server.
+
+The full rehearsal runs Docker Compose services behind Traefik. Temporary HTTPS
 and IMAP servers stand in for Mailcow. A copy of the candidate image trusts
 the temporary test certificate authority. The original image and runner
 trust store stay unchanged. For each installation, the job checks both
