@@ -9,8 +9,33 @@ or [an existing direct installation](#upgrade-an-existing-direct-installation).
 ## Prepare the host
 
 Use a trusted account with access to local Docker at `/var/run/docker.sock`.
-Install Python 3.11 or newer as `python3`, OpenSSL and the system-wide Docker
-Compose plugin with `up --wait`. Anyone with Docker access can read installed secrets.
+Install the system-wide Docker Compose plugin with `up --wait`. Both the
+launcher and setup require Python 3.11 or newer as `python3`. The launcher
+also needs curl. Setup uses OpenSSL.
+Anyone with Docker access can read installed secrets.
+
+The development wizard checks for missing tools before asking for settings.
+On Debian and Ubuntu it can install OpenSSL. A downloaded installer can
+also offer the system Python package on Debian 12 or later and Ubuntu
+24.04 or later. If your server offers a version older than 3.11, choose
+**No** and install a supported version first.
+The wizard also checks the encryption tools when
+you [choose an upgrade backup](#make-an-encrypted-upgrade-backup).
+
+**Install packages** lets APT refresh the server’s package lists and
+install the named packages and required dependencies. The default is **No**.
+Your server’s package settings can cause services to restart. If downtime
+would be a problem, choose **No** and install the tools during maintenance.
+You need root access or permission to run those commands with `sudo -n`.
+If your account needs a password, authenticate with `sudo -v` in the same
+terminal before starting, or ask an administrator to install the tools.
+The wizard checks again and continues under your account. Packages stay
+installed if you cancel later. Setup never installs Docker or Compose.
+If setup times out or you interrupt it, check whether any package commands
+are still running and verify the package state before you try again.
+
+On other systems, install the tools first. Agent commands and offline
+recovery never offer or install packages.
 
 1. Point two separate public names at Traefik, one for the assistant and one for
    sign-in. The installer checks both names from the Docker host. They must
@@ -385,8 +410,14 @@ is complete.
 
 ### Make an encrypted upgrade backup
 
-For guided and agent upgrades, install [age](https://age-encryption.org/)
-and `age-keygen` from a trusted source on the Docker host.
+Both encrypted options need [age](https://age-encryption.org/) and
+`age-keygen` on the Docker host. The development wizard shows missing tools
+before you choose a backup. On [supported hosts](#prepare-the-host), select
+either encrypted option and choose **Install packages** to get both tools
+from the `age` package. This does not approve the upgrade. If you decline,
+installation fails or either tool is still missing, setup stops before
+preparing keys or applying the upgrade. For agent upgrades, install both tools
+from a trusted source first.
 
 **Let setup prepare the backup.** In the development installer, choose
 **Encrypted backup (recommended)**. Setup creates a private folder for
@@ -887,7 +918,7 @@ GOOS=linux GOARCH=amd64 python3 -I -B Scripts/build-setup --image "$PIN" --outpu
 
 On Linux AMD64, run `python3 -I -B tests/check_setup_cli.py ./ponsonby-setup`
 for simulated Docker checks. With age and age-keygen v1.4.0 on your path,
-run `go -C setup test -mod=readonly ./...` to check guided backup preparation and
+run `go -C setup test -mod=readonly ./...` to check package approval, guided backup preparation and
 `python3 -I -B tests/check_upgrade_backup.py ./ponsonby-setup` to test
 offline verification with disposable identities and archives.
 Use `./ponsonby-setup --licenses` for notices.

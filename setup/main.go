@@ -32,6 +32,8 @@ Use - for a JSON configuration on stdin. Inspect and plan make no changes
 to Docker. Review the plan before using its approval hash. Choose a new
 file inside a private directory for the one-time browser code. Keep the
 installer running while the operator completes setup on their computer.
+Guided setup can offer missing packages on Debian and Ubuntu. Only an
+explicit choice starts APT. Agent and recovery commands never install tools.
 Guided upgrades default to $HOME/ponsonby. Choose Encrypted backup to let
 setup prepare a recovery key and archive location with age and age-keygen.
 Review the upgrade plan before using its approval hash. Upgrade plans make
@@ -128,6 +130,9 @@ func run(args []string, machine bool) error {
 		if choice == "upgrade" {
 			return guidedUpgrade(directory, prompt)
 		}
+	}
+	if err := localPackages().checkSetupTools(newSetupPrompt(plain)); err != nil {
+		return err
 	}
 	var inventory Inventory
 	if err := runHost([]string{"inspect"}, nil, &inventory); err != nil {

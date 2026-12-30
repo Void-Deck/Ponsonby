@@ -11,6 +11,7 @@ from importlib import import_module
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import selectors
 import shlex
@@ -136,6 +137,28 @@ else:
     # Keep child invocations through sys.executable on the same fixture.
     sys.argv = entry
     runpy.run_path(entry[0], run_name="__main__")
+'''
+
+
+UPGRADE_PLAN_FIXTURE = r'''
+import json
+import os
+from pathlib import Path
+import sys
+
+root = Path(__file__).resolve().parent.parent
+arguments = sys.argv[1:]
+if arguments[:2] == ["-I", "-B"] and len(arguments) >= 4 and arguments[3].startswith("upgrade-"):
+    command = arguments[3:]
+    with (root / "upgrade.calls").open("a", encoding="utf-8") as log:
+        print(json.dumps(command), file=log)
+    expected = ["upgrade-plan", "--directory", str(root / "backups" / "fixture")]
+    if command != expected:
+        sys.exit("Upgrade call outside the read-only fixture contract")
+    print((root / "upgrade.json").read_text(encoding="utf-8"))
+else:
+    dns_fixture = Path(__file__).with_name("fixture_dns.py")
+    os.execv(sys.executable, [sys.executable, "-I", "-B", str(dns_fixture), *arguments])
 '''
 
 
@@ -437,7 +460,7 @@ def plain_setup_prompt(terminal, title, *, option=None):
 
 
 def choose_setup_option(terminal, screen, option):
-    row = re.search(rf"(?m)^[ \t]*(\d+)[.)]\s+{re.escape(option)}\b", screen)
+    row = re.search(rf"(?m)^[ \t]*(\d+)[.)]\s+{re.escape(option)}(?=\s|$)", screen)
     if row is None:
         raise AssertionError(f"Terminal did not offer {option}")
     os.write(terminal, row[1].encode() + b"\r")
@@ -621,6 +644,108 @@ class SetupCLI(unittest.TestCase):
         default_result = self.command()
         self.assertNotEqual(default_result.returncode, 0)
         self.assertTrue((default_result.stdout + default_result.stderr).strip())
+
+    def simulated_upgrade(self, *, status="ready"):
+        tools = self.root / "bin"
+        fixture = tools / "upgrade_plan.py"
+        fixture.write_text(UPGRADE_PLAN_FIXTURE, encoding="utf-8")
+        (tools / "python3").write_text(
+            f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -I -B {shlex.quote(str(fixture))} "$@"\n',
+            encoding="utf-8",
+        )
+        self.installation = self.root / "backups" / "fixture"
+        self.installation.mkdir(mode=0o700, parents=True, exist_ok=True)
+        original_compose = self.installation / "compose.yaml"
+        original_compose.write_text("name: fixture\n", encoding="utf-8")
+        original_compose.chmod(0o600)
+        plan = {"status": status}
+        if status == "ready":
+            plan |= {
+                "project": "fixture", "directory": str(self.installation),
+                "currentImage": DIRECT_IMAGE, "image": DIRECT_IMAGE[:-64] + "b" * 64,
+                "services": ["reader"], "backupParent": str(self.installation.parent),
+                "downtime": True, "warnings": [], "approval": "c" * 64,
+            }
+        (self.root / "upgrade.json").write_text(json.dumps(plan), encoding="utf-8")
+        (self.root / "upgrade.calls").write_text("", encoding="utf-8")
+
+    def assert_upgrade_has_only_planned(self):
+        calls = (self.root / "upgrade.calls").read_text(encoding="utf-8").splitlines()
+        self.assertEqual([json.loads(line) for line in calls], [
+            ["upgrade-plan", "--directory", str(self.installation)],
+        ])
+        self.assertEqual(list(self.installation.parent.iterdir()), [self.installation])
+        compose = self.installation / "compose.yaml"
+        self.assertEqual(list(self.installation.iterdir()), [compose])
+        self.assertEqual(compose.read_text(encoding="utf-8"), "name: fixture\n")
+        self.assertEqual(list((self.root / "home").iterdir()), [])
+        self.assert_docker_calls_read_only()
+
+    def upgrade_backup_prompt(self, terminal):
+        screen = plain_setup_prompt(terminal, "Encrypted backup (recommended)", option="Unencrypted backup folder")
+        notice = "\n".join(line for line in screen.splitlines() if not re.match(r"\s*\d+[.)]", line))
+        self.assertRegex(notice, r"\bage\b(?!-keygen)")
+        self.assertRegex(notice, r"\bage-keygen\b")
+        return screen
+
+    def test_guided_encryption_stops_before_paths_or_keys_when_packages_are_unavailable_or_declined(self):
+        try:
+            distro = platform.freedesktop_os_release().get("ID") if sys.platform.startswith("linux") else None
+        except OSError:
+            distro = None
+        can_offer_apt = (
+            distro in {"debian", "ubuntu"} and os.access("/usr/bin/apt-get", os.X_OK)
+            and (os.geteuid() == 0 or os.access("/usr/bin/sudo", os.X_OK))
+        )
+        for choice in ("Encrypted backup (recommended)", "Encrypted age archive (use my key)"):
+            with self.subTest(choice=choice):
+                self.simulated_upgrade()
+                with self.start_interactive("upgrade", "--directory", str(self.installation), "--plain") as (
+                    terminal, process,
+                ):
+                    screen = self.upgrade_backup_prompt(terminal)
+                    self.assertNotIn("Install packages", screen)
+                    choose_setup_option(terminal, screen, choice)
+                    if can_offer_apt:
+                        offer = plain_setup_prompt(terminal, "Install packages", option="No")
+                        self.assertRegex(offer, r"(?i)\bapt(?:-get)?\b")
+                        self.assertRegex(offer, r"(?i)\b(?:refresh|update)\b")
+                        self.assert_upgrade_has_only_planned()
+                        # Select the named refusal even if a regression changes the default.
+                        choose_setup_option(terminal, offer, "No")
+                    outcome = terminal_text(read_terminal(terminal))
+                    self.assertNotEqual(process.wait(timeout=5), 0)
+                if not can_offer_apt:
+                    self.assertRegex(outcome, r"(?i)\binstall\b")
+                    self.assertIn("age-keygen", outcome)
+                self.assertNotRegex(outcome, r"(?im)^.*(?:identity|archive|backup).*path[^\r\n]*:\s*$")
+                self.assert_upgrade_has_only_planned()
+
+    def test_guided_upgrade_cancel_does_not_offer_packages(self):
+        self.simulated_upgrade()
+        with self.start_interactive("upgrade", "--directory", str(self.installation), "--plain") as (terminal, process):
+            screen = self.upgrade_backup_prompt(terminal)
+            choose_setup_option(terminal, screen, "Cancel")
+            outcome = terminal_text(read_terminal(terminal))
+            self.assertNotEqual(process.wait(timeout=5), 0)
+        self.assertNotIn("Install packages", screen + outcome)
+        self.assert_upgrade_has_only_planned()
+
+    def test_current_and_agent_upgrade_leave_package_installation_out_of_the_flow(self):
+        self.simulated_upgrade(status="current")
+        with self.start_interactive("upgrade", "--directory", str(self.installation), "--plain") as (terminal, process):
+            outcome = terminal_text(read_terminal(terminal))
+            self.assertEqual(process.wait(timeout=5), 0)
+        self.assertRegex(outcome, r"(?i)\b(?:current|up.to.date|already)\b")
+        self.assertNotIn("age-keygen", outcome)
+        self.assertNotIn("Install packages", outcome)
+        self.assert_upgrade_has_only_planned()
+
+        self.simulated_upgrade()
+        result = self.command("upgrade", "plan", "--directory", str(self.installation))
+        self.assertEqual(self.machine_response(result)["status"], "ready")
+        self.assertNotIn(b"Install packages", result.stderr)
+        self.assert_upgrade_has_only_planned()
 
     def test_upgrade_refuses_invalid_requests_without_creating_an_installation(self):
         for arguments in (

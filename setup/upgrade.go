@@ -13,7 +13,7 @@ import (
 	"unicode/utf8"
 )
 
-var errUpgradeCanceled = errors.New("Upgrade canceled before any changes.")
+var errUpgradeCanceled = errors.New("Upgrade canceled. Ponsonby was not changed.")
 
 type directPreview struct {
 	AdoptionRequired     bool
@@ -175,6 +175,10 @@ func directResources(roles map[string]string) string {
 }
 
 func guidedUpgrade(directory string, prompt setupPrompt) error {
+	tools := localPackages()
+	if err := tools.checkSetupTools(prompt); err != nil {
+		return err
+	}
 	prompt.line("Checking the installation and the upgrade image…")
 	preview, err := readUpgradePreview(directory, nil)
 	if err != nil {
@@ -185,8 +189,12 @@ func guidedUpgrade(directory string, prompt setupPrompt) error {
 		return nil
 	}
 
-	choice, err := prompt.choose("Choose a backup for this upgrade",
-		"Let setup create a recovery key, supply your own age key, or keep a folder with readable private data.",
+	description := "Let setup create a recovery key, supply your own age key, or keep a folder with readable private data."
+	if missing := tools.missing("age", "age-keygen"); len(missing) != 0 {
+		description = "Missing for encrypted backups: " + strings.Join(missing, ", ") +
+			". Choose encryption for setup help. An unencrypted folder leaves keys readable."
+	}
+	choice, err := prompt.choose("Choose a backup for this upgrade", description,
 		"cancel", []setupChoice{
 			{"Cancel", "cancel"},
 			{"Encrypted backup (recommended)", "automatic"},
@@ -200,6 +208,11 @@ func guidedUpgrade(directory string, prompt setupPrompt) error {
 		return err
 	}
 
+	if choice == "automatic" || choice == "encrypted" {
+		if err := tools.ensure(prompt, "age", "age-keygen"); err != nil {
+			return err
+		}
+	}
 	var backup *encryptedBackupPaths
 	var generated *generatedBackup
 	var applySignals chan os.Signal
