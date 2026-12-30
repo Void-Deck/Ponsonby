@@ -7,7 +7,7 @@ use crate::{
     inbox_grants::{InboxGrants, InboxReads, ListField, SearchField},
     session_ledger::{
         ConnectionChoices, NotificationChoices, OFFLINE,
-        accounts::CalendarDeletionHistory,
+        accounts::{CalendarDeletionHistory, ConnectionCounts},
         calendar_consent::CalendarPermissions,
         connection::{CalendarSetupReview, DraftOffer, Review},
         mail_consent::{CalendarReview, MailReview, inbox_search_choices},
@@ -961,17 +961,70 @@ impl ConsentPage<'_> {
 {duration}
 {allow}
 <button type="submit" name="decision" value="deny" formnovalidate>Deny</button>
-</form></main></body></html>"#
+</form>
+<p><a href="/authorize?view=connections" target="_blank" rel="noopener noreferrer">Check your existing connections</a> in a new tab. Sign in with Mailcow to see your sessions.</p>
+</main></body></html>"#
         );
-        let hash = BASE64_STANDARD.encode(digest(&SHA256, STYLE.as_bytes()));
-        Response::builder()
-        .header(header::SET_COOKIE, set_cookie(state, self.cookie, self.remaining))
+        browser_page(
+            document,
+            &set_cookie(state, self.cookie, self.remaining),
+            200,
+        )
+    }
+}
+
+pub(super) fn connections(
+    mailbox: &str,
+    counts: ConnectionCounts,
+    clear_cookie: &str,
+) -> Result<Reply, Failure> {
+    let mailbox = text(mailbox);
+    let ConnectionCounts {
+        unexpired,
+        renewable,
+    } = counts;
+    let detail = if unexpired == 0 {
+        "There are no unexpired sessions for this mailbox. To connect, start from your assistant."
+    } else {
+        "One app can have several sessions. Sessions with renewal let the app request more time without asking you to sign in again. Your permissions and notification settings can still limit access."
+    };
+    let document = format!(
+        r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Your connections · Ponsonby</title><style>{STYLE}</style></head><body>
+<main><header>Ponsonby</header><h1>Your connections</h1>
+<p>Assistant sessions for <strong><bdi>{mailbox}</bdi></strong> when you signed in.</p>
+<dl><dt>Unexpired sessions</dt><dd>{unexpired}</dd><dt>With renewal</dt><dd>{renewable}</dd></dl>
+<p>{detail}</p>
+<p>To change permissions, reconnect from your assistant. Viewing this page leaves your access unchanged.</p>
+<p>Close this tab when you finish. On a shared device, also sign out of Mailcow.</p>
+</main></body></html>"#
+    );
+    browser_page(document, clear_cookie, 200)
+}
+
+pub(super) fn connections_error(clear_cookie: &str, status: u16) -> Result<Reply, Failure> {
+    let document = format!(
+        r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in again · Ponsonby</title><style>{STYLE}</style></head><body>
+<main><header>Ponsonby</header><h1>Couldn’t check connections</h1>
+<p>Ponsonby couldn’t verify this sign-in. <a href="/authorize?view=connections">Start again with Mailcow</a>.</p>
+</main></body></html>"#
+    );
+    browser_page(document, clear_cookie, status)
+}
+
+fn browser_page(document: String, cookie: &str, status: u16) -> Result<Reply, Failure> {
+    let hash = BASE64_STANDARD.encode(digest(&SHA256, STYLE.as_bytes()));
+    Response::builder()
+        .status(status)
+        .header(header::SET_COOKIE, cookie)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::REFERRER_POLICY, "strict-origin")
         .header(header::CONTENT_SECURITY_POLICY,format!("default-src 'none'; frame-ancestors 'none'; base-uri 'none'; style-src 'sha256-{hash}'"))
         .body(Full::from(document)).map_err(|_|Failure::Unavailable)
-    }
 }
 
 pub(super) fn login_unavailable() -> Result<Reply, Failure> {

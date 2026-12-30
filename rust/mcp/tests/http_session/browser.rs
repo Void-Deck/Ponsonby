@@ -290,12 +290,43 @@ async fn callback_with_scope(
 ) -> ProviderCallback {
     let verifier = URL_SAFE_NO_PAD.encode([proof_byte; 32]);
     let pending = begin(fixture.issuer, &verifier, scope).await;
-    let presented_challenge = pending.challenge.clone();
     let upstream_code = format!("fictional-upstream-code-{proof_byte}");
-    let expected_code = upstream_code.clone();
     let upstream_token = format!("fictional-provider-access-token-{proof_byte}");
-    let issued_token = upstream_token.clone();
-    let peer = fixture.mailcow.serve(move |listener| {
+    let peer = serve_provider_profile(
+        fixture,
+        &pending.challenge,
+        &upstream_code,
+        &upstream_token,
+        move || provider_json(&principal),
+    );
+    let query = form(&[("state", &pending.state), ("code", &upstream_code)]);
+    let reply = get(
+        fixture.issuer,
+        &format!("/callback?{query}"),
+        &[("Cookie", &pending.cookie)],
+    )
+    .await;
+    fixture.mailcow.finish(peer).await;
+    ProviderCallback {
+        reply,
+        pending,
+        verifier,
+        upstream_code,
+        upstream_token,
+    }
+}
+
+pub(super) fn serve_provider_profile(
+    fixture: &BrowserFixture,
+    presented_challenge: &str,
+    expected_code: &str,
+    issued_token: &str,
+    profile_reply: impl FnOnce() -> Vec<u8> + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    let presented_challenge = presented_challenge.to_owned();
+    let expected_code = expected_code.to_owned();
+    let issued_token = issued_token.to_owned();
+    fixture.mailcow.serve(move |listener| {
         let token = Exchange::accept(&listener, tls::SERVER_NAME);
         assert_eq!(token.request.method, "POST");
         assert_eq!(token.request.path, "/oauth/token");
@@ -331,23 +362,8 @@ async fn callback_with_scope(
                 == Some(format!("Bearer {issued_token}").as_str())
         );
         assert!(profile.request.body.is_empty());
-        profile.reply(&provider_json(&principal));
-    });
-    let query = form(&[("state", &pending.state), ("code", &upstream_code)]);
-    let reply = get(
-        fixture.issuer,
-        &format!("/callback?{query}"),
-        &[("Cookie", &pending.cookie)],
-    )
-    .await;
-    fixture.mailcow.finish(peer).await;
-    ProviderCallback {
-        reply,
-        pending,
-        verifier,
-        upstream_code,
-        upstream_token,
-    }
+        profile.reply(&profile_reply());
+    })
 }
 
 pub(super) async fn verified_profile(
@@ -592,7 +608,7 @@ fn field(document: &Html, name: &str) -> String {
     value.to_owned()
 }
 
-fn browser_cookie(reply: &Response) -> String {
+pub(super) fn browser_cookie(reply: &Response) -> String {
     let mut active = reply.headers("set-cookie").filter(|cookie| {
         !cookie
             .split(';')
@@ -631,13 +647,13 @@ fn challenge(verifier: &str) -> String {
     ))
 }
 
-fn form(fields: &[(&str, &str)]) -> String {
+pub(super) fn form(fields: &[(&str, &str)]) -> String {
     form_urlencoded::Serializer::new(String::new())
         .extend_pairs(fields)
         .finish()
 }
 
-async fn get(port: u16, path: &str, headers: &[(&str, &str)]) -> Response {
+pub(super) async fn get(port: u16, path: &str, headers: &[(&str, &str)]) -> Response {
     receive(send(port, "GET", path, headers, &[]).await).await
 }
 
@@ -650,7 +666,7 @@ pub(super) async fn post(
     receive(send(port, "POST", path, headers, form(fields).as_bytes()).await).await
 }
 
-fn provider_json(value: &Value) -> Vec<u8> {
+pub(super) fn provider_json(value: &Value) -> Vec<u8> {
     let body = value.to_string();
     format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",

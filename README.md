@@ -84,6 +84,9 @@ within the operator’s limits. Search mail, update read status, save drafts,
 manage tasks and appointments, or [subscribe to notifications](#receive-notifications).
 Sending mail stays disabled.
 
+**In development.** [Check your existing connections](deploy/first_install/permissions.md#check-your-existing-connections)
+to see how many sessions your mailbox has and how many can renew.
+
 ## Build and test
 
 On Linux x86-64, install rustup, a C compiler, a linker, Git, the OpenSSL

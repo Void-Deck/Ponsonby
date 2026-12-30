@@ -7,6 +7,26 @@ holder approved for that connection. A second mailbox needs its own sign-in,
 app password and approval. A client with both connections can use both.
 Choose the connection carefully when giving instructions.
 
+## Check your existing connections
+
+This view is in development. It is unavailable in v0.3.0.
+
+On **Allow access**, choose **Check your existing connections** to open a
+new tab. You can also visit `/authorize?view=connections` on your
+installation’s HTTPS sign-in host. Bookmark that address before signing in.
+Keep the address you see after sign-in private.
+
+Sign in through Mailcow and check the mailbox shown on **Your connections**.
+The page counts unexpired assistant sessions for that mailbox. **With
+renewal** counts those sessions that still have an unused refresh token.
+One app can have several sessions. The counts alone cannot tell you whether
+a particular tool works or a notification subscription is active.
+
+Viewing the counts leaves your permissions unchanged. To review or change
+permissions, reconnect from your assistant. To see updated counts, start again
+from the sign-in address. Close the tab when you finish. On a shared device,
+also sign out of Mailcow.
+
 ## Connect a mailbox
 
 1. Check the account on **Allow access**. Choose **Open Mailcow app

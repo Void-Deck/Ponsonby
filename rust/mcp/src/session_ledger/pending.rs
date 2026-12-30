@@ -21,6 +21,9 @@ use serde_json::json;
 
 const LIFETIME: i64 = 300;
 const MAX_PENDING: i64 = 256;
+// Reserve the rest of the shared queue for assistant sign-ins. The overview
+// has a public starting link and must not fill the pending table on its own.
+const OVERVIEW_ADMISSION_LIMIT: i64 = 32;
 const MAX_REQUEST: usize = 8192;
 // Bounded encrypted discovery metadata for an interactive account only.
 // The limits for untrusted form fields and other pending requests are unchanged.
@@ -208,9 +211,42 @@ impl SessionLedger {
         request: &AuthorizationRequest<'_>,
         now: impl FnOnce() -> i64,
     ) -> Result<i64, LedgerUnavailable> {
+        let record = proof.seal(&self.holder, request, None)?;
+        self.save_login(proof, record, MAX_PENDING, now)
+    }
+
+    pub(crate) fn begin_connections(
+        &self,
+        proof: &BrowserProof<'_>,
+        issuer: &str,
+        origin: &str,
+        client_id: &str,
+        now: impl FnOnce() -> i64,
+    ) -> Result<i64, LedgerUnavailable> {
+        // The four fields cannot be mistaken for an assistant's six-field
+        // authorization request. Only the sealed record selects this view.
+        let record = proof.seal_fields(
+            &self.holder,
+            "authorization",
+            vec![
+                json!("connections-v1"),
+                json!(issuer),
+                json!(origin),
+                json!(client_id),
+            ],
+        )?;
+        self.save_login(proof, record, OVERVIEW_ADMISSION_LIMIT, now)
+    }
+
+    fn save_login(
+        &self,
+        proof: &BrowserProof<'_>,
+        record: Vec<u8>,
+        admission_limit: i64,
+        now: impl FnOnce() -> i64,
+    ) -> Result<i64, LedgerUnavailable> {
         let state = hash_fields(&[&self.holder, "state", proof.state])?;
         let browser = sha256_hex(proof.token.as_bytes())?;
-        let record = proof.seal(&self.holder, request, None)?;
         self.file.write_request(&self.holder, |db| {
             let now = now();
             purge_expired(db, now)?;
@@ -219,7 +255,7 @@ impl SessionLedger {
                 db.query_row("SELECT count(*) FROM browser_authorization", [], |row| {
                     row.get(0)
                 })?;
-            if count >= MAX_PENDING {
+            if count >= admission_limit {
                 return Err(LedgerUnavailable);
             }
             super::storage::require_active_request()?;

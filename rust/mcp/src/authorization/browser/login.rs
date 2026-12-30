@@ -3,7 +3,7 @@
 //! Keep the browser's cookie and the downstream OAuth state off both redirects.
 //! Use the same trusted holder ledger and registration for the entire flow.
 
-use super::{AuthorizationRequest, BrowserClient, is_canonical_32_byte_base64url};
+use super::{AuthorizationRequest, BrowserClient, Issuer, is_canonical_32_byte_base64url};
 use crate::{
     MAX_BODY_BYTES,
     authorization::{canonical_scope, fresh_id, issuer_request::parameters},
@@ -27,8 +27,15 @@ pub struct LoginStart {
     pub set_cookie: String,
 }
 
-pub struct LoginCallback<'a> {
-    pub request: AuthorizationRequest<'a>,
+pub type LoginCallback<'a> = LoginResult<AuthorizationRequest<'a>>;
+
+pub(crate) enum LoginPurpose<'a> {
+    Authorize(AuthorizationRequest<'a>),
+    Connections,
+}
+
+pub struct LoginResult<T> {
+    pub request: T,
     pub set_cookie: String,
     pub state: String,
     pub expires_at: i64,
@@ -78,26 +85,32 @@ impl AuthorizationRequest<'_> {
         mailcow_client_id: &str,
         now: impl FnOnce() -> i64,
     ) -> Result<LoginStart, LoginError> {
-        let state = fresh_id().ok_or(LoginError::Unavailable)?;
-        let token = fresh_id().ok_or(LoginError::Unavailable)?;
-        let proof = BrowserProof {
-            state: &state,
-            token: &token,
-        };
-        let location = self
-            .mailcow_url(
-                mailcow_origin,
-                mailcow_client_id,
-                &state,
-                &proof.verifier()?,
-            )
-            .ok_or(LoginError::Unavailable)?;
-        let lifetime = ledger.begin_login(&proof, &self, now)?;
-        Ok(LoginStart {
-            location,
-            set_cookie: set_cookie(&state, &token, lifetime),
+        start_login(self.client, mailcow_origin, mailcow_client_id, |proof| {
+            ledger.begin_login(proof, &self, now)
         })
     }
+}
+
+fn start_login(
+    issuer: &Issuer<'_>,
+    origin: &str,
+    client_id: &str,
+    save: impl FnOnce(&BrowserProof<'_>) -> Result<i64, LedgerUnavailable>,
+) -> Result<LoginStart, LoginError> {
+    let state = fresh_id().ok_or(LoginError::Unavailable)?;
+    let token = fresh_id().ok_or(LoginError::Unavailable)?;
+    let proof = BrowserProof {
+        state: &state,
+        token: &token,
+    };
+    let location = issuer
+        .mailcow_url(origin, client_id, &state, &proof.verifier()?)
+        .ok_or(LoginError::Unavailable)?;
+    let lifetime = save(&proof)?;
+    Ok(LoginStart {
+        location,
+        set_cookie: set_cookie(&state, &token, lifetime),
+    })
 }
 
 impl<'a> BrowserClient<'a> {
@@ -111,6 +124,51 @@ impl<'a> BrowserClient<'a> {
         cookies: &[&str],
         now: impl FnOnce() -> i64,
     ) -> Result<LoginCallback<'a>, LoginError> {
+        Self::consume(ledger, target, cookies, now, |data| self.restore(data))
+    }
+
+    pub(crate) fn begin_connections(
+        &self,
+        ledger: &SessionLedger,
+        origin: &str,
+        client_id: &str,
+        now: impl FnOnce() -> i64,
+    ) -> Result<LoginStart, LoginError> {
+        start_login(self.issuer, origin, client_id, |proof| {
+            ledger.begin_connections(proof, self.issuer.issuer, origin, client_id, now)
+        })
+    }
+
+    pub(crate) fn browser_callback(
+        &self,
+        ledger: &SessionLedger,
+        target: &str,
+        cookies: &[&str],
+        origin: &str,
+        client_id: &str,
+        now: impl FnOnce() -> i64,
+    ) -> Result<LoginResult<LoginPurpose<'a>>, LoginError> {
+        Self::consume(ledger, target, cookies, now, |data| {
+            if let Ok([view, issuer, upstream, client]) =
+                serde_json::from_slice::<[String; 4]>(data)
+            {
+                let same_registration = view == "connections-v1"
+                    && issuer == self.issuer.issuer
+                    && upstream == origin
+                    && client == client_id;
+                return Ok(same_registration.then_some(LoginPurpose::Connections));
+            }
+            Ok(self.restore(data)?.map(LoginPurpose::Authorize))
+        })
+    }
+
+    fn consume<T>(
+        ledger: &SessionLedger,
+        target: &str,
+        cookies: &[&str],
+        now: impl FnOnce() -> i64,
+        restore: impl FnOnce(&[u8]) -> Result<Option<T>, LedgerUnavailable>,
+    ) -> Result<LoginResult<T>, LoginError> {
         use LoginError::Invalid;
         if target.len() > MAX_BODY_BYTES || target.contains('#') {
             return Err(Invalid);
@@ -145,10 +203,8 @@ impl<'a> BrowserClient<'a> {
             }
             _ => return Err(Invalid),
         };
-        let (request, expires_at) = ledger
-            .consume_login(&proof, now, |data| self.restore(data))?
-            .ok_or(Invalid)?;
-        Ok(LoginCallback {
+        let (request, expires_at) = ledger.consume_login(&proof, now, restore)?.ok_or(Invalid)?;
+        Ok(LoginResult {
             request,
             set_cookie: set_cookie(state, "", 0),
             state: state.to_string(),
