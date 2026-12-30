@@ -81,6 +81,10 @@ if url == os.environ["INSTALL_TEST_BOOTSTRAP_URL"]:
         sys.exit(18)
     if response == "empty":
         sys.exit(0)
+    if response == "truncated":
+        launcher = Path(os.environ["INSTALL_TEST_LAUNCHER"]).read_bytes()
+        sys.stdout.buffer.write(launcher.rstrip()[:-1])
+        sys.exit(18)
     sys.stdout.buffer.write(Path(os.environ["INSTALL_TEST_LAUNCHER"]).read_bytes())
     sys.exit(0)
 output = None
@@ -1015,6 +1019,16 @@ class InstallScriptTests(unittest.TestCase):
         self.assert_guided_terminal(SHORT_INSTALL_COMMAND)
         self.assert_bootstrap_request()
 
+    def test_short_install_does_not_start_a_release_after_a_truncated_launcher_download(self):
+        self.release_fixture()
+        (self.fixture / "responses.json").write_text(json.dumps(self.responses))
+        self.environment["INSTALL_TEST_BOOTSTRAP_RESPONSE"] = "truncated"
+        self.run_terminal(SHORT_INSTALL_COMMAND, status=None, check_status=False)
+        self.assert_bootstrap_request()
+        self.assertEqual(self.requests(), [])
+        self.assertFalse(self.execution.exists())
+        self.assert_cleanup()
+
     def test_pinned_upgrade_selects_the_release_and_forwards_terminal_arguments(self):
         self.release["tag_name"] = DOCUMENTED_RELEASE
         self.responses.update({
@@ -1058,7 +1072,7 @@ class InstallScriptTests(unittest.TestCase):
             'exec sh "$@"', "sh", str(LAUNCHER), *arguments, status=status, attach_stdin=True,
         )
 
-    def run_terminal(self, source, *arguments, status=0, attach_stdin=False):
+    def run_terminal(self, source, *arguments, status=0, attach_stdin=False, check_status=True):
         master, slave = pty.openpty()
         try:
             child = subprocess.Popen(
@@ -1097,11 +1111,12 @@ class InstallScriptTests(unittest.TestCase):
                     os.write(master, b"fictional answer\n")
                     answered = True
             completed = child.wait(timeout=2)
-            if status is None:
-                self.assertNotEqual(completed, 0, bytes(transcript))
-            else:
-                self.assertTrue(answered, bytes(transcript))
-                self.assertEqual(completed, status, bytes(transcript))
+            if check_status:
+                if status is None:
+                    self.assertNotEqual(completed, 0, bytes(transcript))
+                else:
+                    self.assertTrue(answered, bytes(transcript))
+                    self.assertEqual(completed, status, bytes(transcript))
         finally:
             os.close(master)
             if child.poll() is None:
