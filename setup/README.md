@@ -37,6 +37,9 @@ are still running and verify the package state before you try again.
 On other systems, install the tools first. Agent commands and offline
 recovery never offer or install packages.
 
+For a new installation, [review the HTTPS options](#review-https-options)
+before preparing the Traefik route.
+
 1. Point two separate public names at Traefik, one for the assistant and one for
    sign-in. The installer checks both names from the Docker host. They must
    resolve only to public addresses, including when you use separate internal DNS.
@@ -51,6 +54,44 @@ recovery never offer or install packages.
 
 Setup leaves your existing networks, Traefik and Mailcow configuration in place.
 You will need access to register a sign-in client in Mailcow.
+
+## Review HTTPS options
+
+Run `./ponsonby-setup inspect` on the Docker host. The interactive setup
+also reviews the observations before opening the browser. The check reads
+local addresses and TCP listeners with `ip` and `ss` when those tools are
+available. It also checks running Docker services and their published ports.
+Docker and host networking stay as they were.
+
+In the JSON, `ingress.addresses` lists observed non-loopback addresses.
+`ingress.listeners` lists TCP 80 and 443 bindings by address and port.
+`0.0.0.0` and `::` are wildcard addresses for their respective families.
+`*` is a wildcard for which the observation gives no address family.
+`addressStatus` and `listenerStatus` can be `unavailable`. A known Docker
+binding can still appear when the host listener check is unavailable.
+Proxy names and listener owners are hints. Confirm the actual routes,
+address availability and firewall policy with the host operator.
+
+If Mailcow or another service already uses either port, leave that service
+in place. Check which address is bound. A separate address may be usable
+if the binding leaves it free. Treat wildcard bindings as potential
+conflicts until the host operator confirms the intended address is free.
+Ask whether an existing proxy can serve both names.
+
+`ingress.recommendation` may suggest Traefik, reusing another proxy,
+standalone HTTPS or checking the host further. The installer supports
+Traefik only, as shown in `ingress.supportedModes`. Proceed when you
+have a Traefik route for both names. Otherwise pause setup. Keep the
+one-time setup page on loopback.
+
+[Planned work](https://github.com/Void-Deck/Ponsonby/issues/75) will add
+private upstreams and route examples for Caddy and Nginx, including OAuth
+log controls. Standalone HTTPS will need trusted certificate issuance and
+renewal, durable certificate state, and checks for address conflicts and
+failed issuance. Before those choices can be used, verify public OAuth and
+MCP behavior and upgrades that preserve the chosen mode, addresses and
+installation state. Use the standard HTTPS port until a hosted client and
+its OAuth flow have been verified with another port.
 
 ## Start with one command
 
@@ -881,9 +922,11 @@ data out of chat. Use a trusted account. The agent needs Docker access.
      chmod 700 ponsonby-setup
    ```
 
-2. Run `./ponsonby-setup inspect`. Read its JSON locally. Save only the
-   `config` object in `settings.json`, fill in `missing` values, and review
-   warnings. Confirm the chosen network safety with the operator. Never
+2. Run `./ponsonby-setup inspect`. Read its JSON locally. Discuss the
+   [HTTPS observations and recommendation](#review-https-options) with
+   the operator. Continue only with a configured Traefik route. Save
+   the `config` object in `settings.json`, fill in `missing` values, and
+   review warnings. Confirm the chosen network safety with the operator. Never
    infer those answers. Only use the fields in `config`. Example after confirmation
    for a local Mailcow server with notifications off follows.
 

@@ -13,6 +13,10 @@ use a source checkout instead. Both paths share the private browser workflow.
 
 ## Before you start
 
+The [guided installer’s HTTPS discovery](../../setup/README.md#review-https-options)
+can help identify existing port bindings and proxy software on the host.
+The source walkthrough uses a Traefik route.
+
 - Use a trusted checkout of the public repository containing `Scripts/install`.
   The image alone does not include the host launcher. You need Python 3.11
   or newer, OpenSSL, access to the local Docker socket at
