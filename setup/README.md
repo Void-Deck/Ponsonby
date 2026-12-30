@@ -1000,12 +1000,19 @@ It renews the two fictional clients established before backup. Each
 can reopen its own message and must be denied the other's reference.
 Local TLS peers stand in for Mailcow.
 
-The browser submits the form once. A click can finish before the next
-page loads, so the rehearsal waits for the confirmation within the same
-155-second limit. Run `python3 -I -B tests/ssh_install/check_confirmation.py`
-from the repository root on Linux or macOS. The check uses a simulated
-clock for navigation and a local server for slow replies. It needs neither
-Docker nor a browser.
+The browser submits the setup code once. Before it enters registration
+details, the rehearsal waits up to 12 seconds for the protected form on
+the local unlock page. It checks the response status, form destination
+and hidden token. If setup stops, the report distinguishes a refused
+unlock, an unexpected page and a failed field or checkbox operation.
+It omits field values, page contents, URLs and raw browser errors.
+
+The browser submits the installation once and waits for confirmation
+within the same 155-second limit. Run
+`python3 -I -B tests/ssh_install/check_confirmation.py` from the repository
+root on Linux or macOS. The check simulates WebDriver responses and
+navigation timing and uses a local server for slow replies. It needs
+neither Docker nor a browser.
 
 The test runs real Docker Compose services behind Traefik. Temporary HTTPS
 and IMAP servers stand in for Mailcow. A copy of the candidate image trusts

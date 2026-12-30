@@ -1,6 +1,6 @@
 """Drive the real enrollment form through a loopback SSH forward."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext, suppress
 from html.parser import HTMLParser
 from http.client import HTTPConnection, HTTPException
 import json
@@ -19,11 +19,19 @@ from ssh_session import RehearsalError, SETUP_URL, require, running
 FORM_ORIGIN = SETUP_URL.rstrip("/")
 UNLOCK_URL = f"{FORM_ORIGIN}/unlock"
 INSTALL_URL = f"{FORM_ORIGIN}/install"
+BROWSER_CALL_TIMEOUT = 12
 INSTALL_TIMEOUT = 155
 CONFIRMATION_POLL_INTERVAL = 0.2
 OAUTH_CALLBACK = "https://chatgpt.com/connector_platform_oauth_redirect"
 ELEMENT_KEY = "element-6066-11e4-a52e-4f735466cecf"
 CONTROL_TYPES = {"text", "password", "url", "email", "checkbox", "radio", "hidden", "select-one"}
+WEBDRIVER_RESPONSE_LIMIT = 256 * 1024
+WEBDRIVER_TRANSPORT_FAILURE = "browser transport failure"
+WEBDRIVER_ERRORS = {
+    "no such element", "stale element reference", "element click intercepted",
+    "element not interactable", "invalid element state", "no such window",
+    "invalid session id", "javascript error",
+}
 
 
 class Form(HTMLParser):
@@ -195,6 +203,10 @@ def _time_left(deadline):
     return seconds
 
 
+class _WebDriverFailure(RehearsalError):
+    """A WebDriver failure with a fixed public cause."""
+
+
 @contextmanager
 def _browser_timeout(stage):
     try:
@@ -209,10 +221,14 @@ def _browser_transport_failure(stage):
         yield
     except TimeoutError:
         raise
+    except _WebDriverFailure as error:
+        raise RehearsalError(f"{stage} ({error})") from None
+    except (OSError, HTTPException):
+        raise RehearsalError(f"{stage} ({WEBDRIVER_TRANSPORT_FAILURE})") from None
     except Exception as error:
         if type(error) is RehearsalError and error.args == ("rehearsal interrupted",):
             raise
-        raise RehearsalError(stage) from None
+        raise RehearsalError(f"{stage} (unknown browser failure)") from None
 
 
 @contextmanager
@@ -250,39 +266,75 @@ class Chrome:
         self.port = port
         self.session = None
 
-    def call(self, method, path, data=None, *, timeout=12):
-        with _chrome_call_deadline(timeout):
-            connection = HTTPConnection("127.0.0.1", self.port, timeout=timeout)
-            path = f"/session/{self.session}{path}" if self.session else path
-            try:
-                body = json.dumps(data).encode() if data is not None else None
-                connection.request(method, path, body, {"Content-Type": "application/json"})
-                response = connection.getresponse()
-                output = json.loads(response.read(256 * 1024))["value"]
-                if (response.status != 200 and isinstance(output, dict)
-                        and output.get("error") in ("timeout", "script timeout")):
-                    raise TimeoutError
-                require(response.status == 200, "operate the headless browser")
-                return output
-            finally:
+    def call(self, method, path, data=None, *, timeout=BROWSER_CALL_TIMEOUT):
+        try:
+            with _chrome_call_deadline(timeout):
+                connection = HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+                path = f"/session/{self.session}{path}" if self.session else path
+                try:
+                    body = json.dumps(data).encode() if data is not None else None
+                    connection.request(method, path, body, {"Content-Type": "application/json"})
+                    response = connection.getresponse()
+                    output = _webdriver_value(response)
+                except BaseException:
+                    with suppress(Exception):
+                        connection.close()
+                    raise
                 connection.close()
+                return output
+        except TimeoutError:
+            raise TimeoutError from None
+        except (OSError, HTTPException):
+            raise _WebDriverFailure(WEBDRIVER_TRANSPORT_FAILURE) from None
 
-    def element(self, selector, using="css selector", *, timeout=12):
-        return self.call("POST", "/element", {"using": using, "value": selector},
-                         timeout=timeout)[ELEMENT_KEY]
+    def element(self, selector, using="css selector", *, timeout=BROWSER_CALL_TIMEOUT):
+        result = self.call("POST", "/element", {"using": using, "value": selector}, timeout=timeout)
+        element = result.get(ELEMENT_KEY) if isinstance(result, dict) else None
+        if not isinstance(element, str) or not element:
+            raise _WebDriverFailure("invalid WebDriver element response")
+        return element
 
     def fill(self, name, value):
-        element = self.element(f'input[name="{name}"]')
-        self.call("POST", f"/element/{element}/clear", {})
-        self.call("POST", f"/element/{element}/value", {"text": value})
+        field = name if name in {"code", "mailcow", "client_id", "client_secret", "redirect"} else "registration"
+        with _browser_operation(f"look up the browser {field} field"):
+            element = self.element(f'input[name="{name}"]')
+        with _browser_operation(f"clear the browser {field} field"):
+            self.call("POST", f"/element/{element}/clear", {})
+        with _browser_operation(f"type in the browser {field} field"):
+            self.call("POST", f"/element/{element}/value", {"text": value})
 
-    def click(self, selector, *, using="css selector", timeout=12):
+    def click(self, selector, *, using="css selector", timeout=BROWSER_CALL_TIMEOUT, label=None):
         deadline = monotonic() + timeout
-        element = self.element(selector, using, timeout=min(12, _time_left(deadline)))
-        self.call("POST", f"/element/{element}/click", {}, timeout=_time_left(deadline))
+        with _browser_operation(f"look up the browser {label}") if label else nullcontext():
+            element = self.element(selector, using, timeout=min(BROWSER_CALL_TIMEOUT, _time_left(deadline)))
+        with _browser_operation(f"click the browser {label}") if label else nullcontext():
+            self.call("POST", f"/element/{element}/click", {}, timeout=_time_left(deadline))
 
-    def evaluate(self, script, *, timeout=12):
+    def evaluate(self, script, *, timeout=BROWSER_CALL_TIMEOUT):
         return self.call("POST", "/execute/sync", {"script": script, "args": []}, timeout=timeout)
+
+
+def _webdriver_value(response):
+    body = response.read(WEBDRIVER_RESPONSE_LIMIT + 1)
+    if not body:
+        raise _WebDriverFailure("empty WebDriver response")
+    if len(body) > WEBDRIVER_RESPONSE_LIMIT:
+        raise _WebDriverFailure("oversized WebDriver response")
+    try:
+        envelope = json.loads(body)
+    except (ValueError, RecursionError):
+        raise _WebDriverFailure("malformed WebDriver response") from None
+    if not isinstance(envelope, dict) or "value" not in envelope:
+        raise _WebDriverFailure("malformed WebDriver response")
+    value = envelope["value"]
+    if response.status == 200:
+        return value
+    category = value.get("error") if isinstance(value, dict) else None
+    if category in ("timeout", "script timeout"):
+        raise TimeoutError
+    if isinstance(category, str) and category in WEBDRIVER_ERRORS:
+        raise _WebDriverFailure(category)
+    raise _WebDriverFailure("unknown WebDriver error")
 
 
 @contextmanager
@@ -324,6 +376,9 @@ def chrome(profile):
                     status = browser.call("GET", "/status", timeout=1)
                 except OSError:
                     pass
+                except _WebDriverFailure as error:
+                    if error.args != (WEBDRIVER_TRANSPORT_FAILURE,):
+                        raise
                 else:
                     require(isinstance(status, dict) and isinstance(status.get("ready"), bool), stage)
                     if status["ready"]:
@@ -363,37 +418,79 @@ def enroll_chrome(profile: Path, code, before_install, *, allow_recovery_inbox=F
     with chrome(profile) as browser:
         with _browser_operation("open the browser setup page"):
             browser.call("POST", "/url", {"url": SETUP_URL})
-        with _browser_operation("unlock the browser setup form"):
-            browser.fill("code", code)
+        browser.fill("code", code)
+        with _browser_operation("submit the browser unlock form"):
             browser.click('form[action="/unlock"] button[type="submit"], '
                           'form[action="/unlock"] button:not([type]), '
                           'form[action="/unlock"] input[type="submit"]')
-            url = browser.call("GET", "/url")
-        require(isinstance(url, str) and url.startswith(SETUP_URL),
-                "keep unlocked enrollment on the loopback origin")
-        details = registration()
-        stage = "fill the browser enrollment form"
-        with _browser_operation(stage):
-            for name, value in details.items():
-                browser.fill(name, value)
-            saved = 'input[name="saved"]'
-            script = "return document.querySelector('input[name=saved]').checked;"
-            checked = browser.evaluate(script)
-            require(isinstance(checked, bool), stage)
-            if not checked:
-                browser.click(saved)
-            checked = browser.evaluate(script)
-        require(checked is True, "confirm the fictional assistant registration was saved")
+        _wait_for_browser_unlock(browser)
+        for name, value in registration().items():
+            browser.fill(name, value)
+        _select_enrollment_checkbox(browser, "saved")
         if allow_recovery_inbox:
-            with _browser_operation("approve inbox listing and message text for the recovery fixture"):
-                for option in ("listing", "body"):
-                    selector = f'input[type="checkbox"][name="{option}"]'
-                    read_checked = f"return document.querySelector({json.dumps(selector)})?.checked;"
-                    require(browser.evaluate(read_checked) is False, "confirm the inbox options start unchecked")
-                    browser.click(selector)
-                    require(browser.evaluate(read_checked) is True, "confirm the fixture inbox option was selected")
+            for option in ("listing", "body"):
+                _select_enrollment_checkbox(browser, option, must_start_unchecked=True)
         before_install()
         submit_install(browser)
+
+
+def _read_browser_unlock(browser, *, timeout):
+    return browser.evaluate("""
+        const form = document.querySelector('form[action="/install"]');
+        const token = form?.querySelector('input[type="hidden"][name="token"]:enabled');
+        const protectedForm = form?.method === 'post' && form.action === location.origin + '/install'
+          && token?.form === form && Boolean(token.value.trim());
+        const status = performance.getEntriesByType('navigation')[0]?.responseStatus;
+        return {url: location.href, ready: document.readyState === 'complete',
+          status: Number.isInteger(status) && status >= 100 && status <= 599 ? status : null,
+          form: protectedForm};
+    """, timeout=timeout)
+
+
+def _wait_for_browser_unlock(browser):
+    deadline = monotonic() + BROWSER_CALL_TIMEOUT
+    with _browser_timeout("wait for the protected browser enrollment form after unlock"):
+        while True:
+            with _browser_transport_failure("read the browser unlock document"):
+                observation = _read_browser_unlock(browser, timeout=_time_left(deadline))
+            _time_left(deadline)
+            unexpected = "unexpected browser unlock document"
+            fields = {"url": str, "ready": bool, "form": bool}
+            require(isinstance(observation, dict) and all(
+                isinstance(observation.get(name), kind) for name, kind in fields.items()
+            ) and "status" in observation, f"{unexpected} (invalid observation)")
+            status = observation["status"]
+            require(status is None or (type(status) is int and 100 <= status <= 599),
+                    f"{unexpected} (invalid HTTP response status)")
+            url = observation["url"]
+            require(url in (SETUP_URL, UNLOCK_URL), f"{unexpected} (unexpected location)")
+            if status is not None and status != 200:
+                raise RehearsalError(f"browser unlock refused (HTTP {status})")
+            if url == UNLOCK_URL and observation["ready"]:
+                require(status == 200, f"{unexpected} (HTTP response status unavailable)")
+                require(observation["form"], f"{unexpected} (missing protected install form)")
+                return
+            # Chrome can acknowledge the click while the old document is still active.
+            sleep(min(CONFIRMATION_POLL_INTERVAL, _time_left(deadline)))
+
+
+def _select_enrollment_checkbox(browser, name, *, must_start_unchecked=False):
+    label = f"{name} checkbox"
+    selector = f'input[type="checkbox"][name="{name}"]'
+    script = f"return document.querySelector({json.dumps(selector)})?.checked ?? null;"
+    read_stage = f"read the browser {label}"
+    with _browser_operation(read_stage):
+        checked = browser.evaluate(script)
+    require(isinstance(checked, bool), f"{read_stage} (unknown checkbox state)")
+    if must_start_unchecked:
+        require(not checked, f"{read_stage} (already checked)")
+    if not checked:
+        browser.click(selector, label=label)
+    confirm_stage = f"confirm the browser {label}"
+    with _browser_operation(confirm_stage):
+        checked = browser.evaluate(script)
+    require(isinstance(checked, bool), f"{confirm_stage} (unknown checkbox state)")
+    require(checked, f"{confirm_stage} (still unchecked)")
 
 
 def _read_confirmation(browser, *, timeout):
