@@ -15,7 +15,7 @@ use super::{
 use crate::{
     authorization::{
         AuthorizationError, BrowserClient, Issuer, LoginError, MailcowReply,
-        browser::login::{matching_cookie, set_cookie},
+        browser::login::{LoginPurpose, matching_cookie, set_cookie},
         consent::{Action, CalendarIntent, ConsentPost, MailIntent, TaskIntent},
         mailcow::MailcowSignIn,
     },
@@ -199,6 +199,18 @@ impl Endpoint {
                 match path {
                     "/.well-known/oauth-authorization-server" if uri.query().is_none() => {
                         json_bytes(client.metadata().to_string().into_bytes())
+                    }
+                    "/authorize" if target == "/authorize?view=connections" => {
+                        let _writer = self.issuer_writer.lock().map_err(|_| Unavailable)?;
+                        if !reply_open(send) {
+                            return Err(Unavailable);
+                        }
+                        let start = client
+                            .begin_connections(&self.sessions, &reg.origin, &reg.client_id, || {
+                                (self.now)().unwrap_or(0)
+                            })
+                            .map_err(login_error)?;
+                        redirect(&start.location, Some(&start.set_cookie))?
                     }
                     "/authorize" => match client.authorize(target) {
                         Err(AuthorizationError::Local) => return Err(Invalid),
@@ -473,19 +485,15 @@ impl Endpoint {
                 return Err(Unavailable);
             }
             client
-                .callback(&self.sessions, target, cookies, || {
-                    (self.now)().unwrap_or(0)
-                })
+                .browser_callback(
+                    &self.sessions,
+                    target,
+                    cookies,
+                    &reg.origin,
+                    &reg.client_id,
+                    || (self.now)().unwrap_or(0),
+                )
                 .map_err(login_error)?
-        };
-        let denied = |error| {
-            redirect(
-                &client.response("error", error, callback.request.client_state()),
-                Some(&callback.set_cookie),
-            )
-        };
-        let MailcowReply::Exchange { code, verifier } = callback.outcome else {
-            return denied("access_denied");
         };
         // The login is spent. Do not hold the writer or the grant lock while
         // waiting for the upstream token and active mailbox profile.
@@ -502,6 +510,42 @@ impl Endpoint {
         let proof = BrowserProof {
             state,
             token: matching_cookie(state, cookies).ok_or(Invalid)?,
+        };
+        let LoginPurpose::Authorize(request) = callback.request else {
+            let mailbox = match callback.outcome {
+                MailcowReply::Denied => None,
+                MailcowReply::Exchange { code, verifier } => {
+                    match tokio::runtime::Handle::current()
+                        .block_on(provider.active_mailbox(&code, &verifier))
+                    {
+                        Ok(mailbox) => mailbox,
+                        Err(_) => return page::connections_error(&callback.set_cookie, 503),
+                    }
+                }
+            };
+            let Some(mailbox) = mailbox else {
+                return page::connections_error(&callback.set_cookie, 403);
+            };
+            let _writer = self.issuer_writer.lock().map_err(|_| Unavailable)?;
+            if !reply_open(send) {
+                return Err(Unavailable);
+            }
+            return match self.with_consent_connection(reg, |connection| {
+                connection.connection_counts(&proof, callback.expires_at, &mailbox)
+            }) {
+                Ok(Some(counts)) => page::connections(&mailbox, counts, &callback.set_cookie),
+                Ok(None) => page::connections_error(&callback.set_cookie, 403),
+                Err(_) => page::connections_error(&callback.set_cookie, 503),
+            };
+        };
+        let denied = |error| {
+            redirect(
+                &client.response("error", error, request.client_state()),
+                Some(&callback.set_cookie),
+            )
+        };
+        let MailcowReply::Exchange { code, verifier } = callback.outcome else {
+            return denied("access_denied");
         };
         let account = if self.sessions.accepts_accounts() {
             let mailbox = match tokio::runtime::Handle::current()
@@ -532,12 +576,7 @@ impl Endpoint {
                 .with_current_record(|snapshot, drafts| {
                     let connection = reg.connection(self, client, &snapshot, drafts);
                     let review = connection
-                        .begin_account_review(
-                            &proof,
-                            &callback.request,
-                            callback.expires_at,
-                            &mailbox,
-                        )
+                        .begin_account_review(&proof, &request, callback.expires_at, &mailbox)
                         .map_err(|_| Unavailable)?
                         .ok_or(Invalid)?;
                     let options = account::Options::suggested(self, &review, &connection.grants);
@@ -547,12 +586,10 @@ impl Endpoint {
                         state,
                         review,
                         &mailbox,
-                        callback.request.scope() == crate::session_ledger::OFFLINE,
+                        request.scope() == crate::session_ledger::OFFLINE,
                         options,
                     )
-                    .map(|reply| {
-                        BrowserStep::show(Role::Account, callback.request.scope()).mark(reply)
-                    })
+                    .map(|reply| BrowserStep::show(Role::Account, request.scope()).mark(reply))
                 })
                 .map_err(|_| Unavailable)?;
         }
@@ -568,13 +605,7 @@ impl Endpoint {
             .with_current_record(|snapshot, drafts| {
                 let connection = reg.connection(self, client, &snapshot, drafts);
                 let review = connection
-                    .review(
-                        &proof,
-                        &callback.request,
-                        callback.expires_at,
-                        evidence,
-                        observation,
-                    )
+                    .review(&proof, &request, callback.expires_at, evidence, observation)
                     .map_err(|_| Unavailable)?
                     .ok_or(Invalid)?;
                 page::render(
@@ -586,9 +617,7 @@ impl Endpoint {
                     &issues,
                     page::PasswordPrompt::original(self.sessions.is_migrated()),
                 )
-                .map(|reply| {
-                    BrowserStep::show(Role::Original, callback.request.scope()).mark(reply)
-                })
+                .map(|reply| BrowserStep::show(Role::Original, request.scope()).mark(reply))
             })
             .map_err(|_| Unavailable)?
     }

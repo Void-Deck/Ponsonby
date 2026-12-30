@@ -180,10 +180,23 @@ impl AuthorizationRequest<'_> {
         state: &str,
         verifier: &str,
     ) -> Option<String> {
+        self.client
+            .mailcow_url(origin, mailcow_client_id, state, verifier)
+    }
+}
+
+impl Issuer<'_> {
+    fn mailcow_url(
+        &self,
+        origin: &str,
+        mailcow_client_id: &str,
+        state: &str,
+        verifier: &str,
+    ) -> Option<String> {
         if !is_canonical_32_byte_base64url(state) || !is_canonical_32_byte_base64url(verifier) {
             return None;
         }
-        let callback = format!("{}/callback", self.client.issuer);
+        let callback = format!("{}/callback", self.issuer);
         let challenge = URL.encode(digest(&SHA256, verifier.as_bytes()));
         let query = Serializer::new(String::new())
             .append_pair("response_type", "code")
