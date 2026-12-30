@@ -89,6 +89,8 @@ jobs:
           persist-credentials: false
       - name: Check delayed confirmations and browser timeouts
         run: python3 -I -B tests/ssh_install/check_confirmation.py
+      - name: Check how the SSH rehearsal reports HTTPS failures
+        run: python3 -I -B tests/ssh_install/check_public_probe.py
       - name: Exercise the one-time browser flow on loopback
         run: python3 -I -B tests/check_setup_browser.py
       - name: Build the server from the checked-out source and install it on isolated networks
