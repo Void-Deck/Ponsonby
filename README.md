@@ -1,16 +1,23 @@
 # Ponsonby
 
-Ponsonby connects an AI assistant to mail, tasks and appointments through the
-Model Context Protocol (MCP). It uses IMAP for mail and CalDAV for tasks and
-appointments. The mailbox holder chooses which tools and fields to share.
+Ponsonby is a self-hosted Model Context Protocol (MCP) server for Mailcow.
+Connect an AI assistant to one or more mailboxes. Each mailbox holder chooses
+what it can read, change and monitor. Ponsonby uses IMAP for mail
+and CalDAV for tasks and appointments in SOGo.
+
+**In v0.3.0** you can [upgrade over SSH](#upgrading-from-02), make an
+encrypted backup and [check notification delivery](#receive-notifications)
+in the chat that receives your alerts.
 
 [Visit the project site](https://void-deck.github.io/Ponsonby/) to explore fictional examples of
 mail, task and calendar permissions without connecting an account.
 
 ## Set up a server
 
-On a Linux AMD64 server, [prepare Docker Compose, Traefik and the Mailcow network](setup/README.md#prepare-the-host).
-Open an SSH terminal and start the wizard for the **latest stable release**.
+[Prepare a Linux AMD64 server](setup/README.md#prepare-the-host) with Docker
+Compose, Traefik and a private route to Mailcow. The command needs curl
+and Python 3.11 or newer. In a private SSH terminal, start the wizard for
+the **latest stable release**.
 
 ```sh
 (setup=$(curl -qfsS https://void-deck.github.io/Ponsonby/install.sh) && [ -n "$setup" ] && sh -c "$setup")
@@ -28,35 +35,41 @@ and enter credentials yourself.
 
 ### Upgrading from 0.2
 
-To try the [latest development build](setup/README.md#download-the-development-build),
-run one command on the Docker host. The launcher checks the download before
-opening the upgrade wizard. You don't need a GitHub account on the server.
+Use the v0.3.0 installer on the Docker host. It checks
+[wizard installations](setup/README.md#upgrade-a-wizard-installation)
+and [supported direct Compose projects](setup/README.md#upgrade-an-existing-direct-installation)
+while services are running. From outside the project, replace
+`/srv/ponsonby` with your installation’s absolute path.
 
-Keep the previous image, a verified backup of the stopped installation
-and the keys needed to restore it. Keep any external key separate from the backup.
-The first notification save [converts the store to SQLite](deploy/notifications.md#upgrading-notification-storage-from-02).
-An older reader needs the matching backup to resume delivery.
+```sh
+(setup=$(curl -qfsS https://void-deck.github.io/Ponsonby/install.sh) && [ -n "$setup" ] && sh -c "$setup" sh --release v0.3.0 -- upgrade --directory /srv/ponsonby)
+```
 
-- **Wizard and supported direct installations** can [encrypt the upgrade backup with age](setup/README.md#make-an-encrypted-upgrade-backup).
-  On Debian and Ubuntu, the development wizard can install the encryption tools with your approval.
-  It can also prepare the recovery key and backup location for you.
-  Keep the recovery identity separately. You can [restore on the original host](setup/README.md#restore-a-verified-encrypted-backup).
-  [Recovery on a replacement host](setup/README.md#recover-after-losing-the-original-host)
-  requires a wizard installation, an empty Docker host and an archive without draft ledgers,
-  selection databases or their related SQLite files.
-- **External installation keys** use a [manual procedure](rust/packaging/README.md#adopt-an-external-key-for-an-existing-installation).
-  Upgrade and verify the new version with the existing key before changing where you keep it.
+1. Choose [an encrypted backup](setup/README.md#make-an-encrypted-upgrade-backup).
+   The wizard can prepare the recovery key and offer to install the encryption
+   tools on Debian and Ubuntu. Store the key separately off the server.
+2. Review the services and target image. If prompted, approve **Adopt this
+   installation** once for a supported direct project. Choose **Upgrade now**
+   during a maintenance window. Keep the previous image and verified backup.
+3. [Check each subscription](#receive-notifications) before reconnecting.
+   The first notification save [converts the store to SQLite](deploy/notifications.md#upgrading-notification-storage-from-02).
+   Rolling back requires the matching backup of the stopped installation and its keys.
+
+For custom layouts, keep your overrides and follow the [manual upgrade guide](rust/packaging/README.md#upgrade-a-direct-rc3-installation).
+
+[Restore on the original host](setup/README.md#restore-a-verified-encrypted-backup)
+when possible. [Recovery on a replacement host](setup/README.md#recover-after-losing-the-original-host)
+requires a wizard installation, an empty Docker host and an archive without
+draft ledgers, selection databases or their related SQLite files.
+To [store the installation key separately](rust/packaging/README.md#adopt-an-external-key-for-an-existing-installation),
+upgrade and verify with the existing key first.
 
 ### Other ways to get started
 
 - **Existing installation** — [Upgrade a wizard installation](setup/README.md#upgrade-a-wizard-installation)
   over SSH, [run a downloaded installer from your computer](setup/README.md#run-a-downloaded-installer-from-your-computer)
   or [review a plan with an agent](setup/README.md#upgrade-with-an-agent).
-  If you already use the public direct Compose files, [check your running
-  installation](setup/README.md#upgrade-an-existing-direct-installation) with
-  a development installer before changing anything.
-  For other deployments, review [the manual upgrade and rollback steps](rust/packaging/README.md#upgrade-a-direct-rc3-installation)
-  before changing the image. An [rc.1 installation](rust/packaging/README.md#enable-more-mailboxes-on-an-rc1-installation)
+  An [rc.1 installation](rust/packaging/README.md#enable-more-mailboxes-on-an-rc1-installation)
   needs a one-time activation to accept other mailboxes.
 - **Build from source** — [Set up a server from a checkout](deploy/first_install/README.md).
 - **Try it locally** — [Run the tests](#build-and-test) with fictional data
@@ -119,8 +132,16 @@ without mailbox credentials. They do not set up a live installation.
 With the optional delivery service enabled, a compatible assistant can subscribe to
 [new mail, task changes, appointment changes and reminders](deploy/notifications.md).
 Each mailbox holder chooses which alerts to allow. Ask the assistant to
-subscribe on each connection and check its registrations after reconnecting.
-You can also run a [one-time fictional test](deploy/event-trial.md).
+subscribe on each connection. After an upgrade, start in the same chat.
+
+> Check `get_notification_status` for each mailbox. Tell me which alerts
+> are registered, whether monitoring is ready and when to renew. Leave
+> subscriptions and connections unchanged.
+
+[Check the results](deploy/notifications.md#check-whether-alerts-are-set-up)
+before subscribing again. A different chat can report missing alerts.
+To verify delivery, leave the subscribed chat idle and send a fictional
+message to a subscribed inbox.
 
 ## What stays private
 

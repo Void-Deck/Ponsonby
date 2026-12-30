@@ -7,7 +7,7 @@
 <meta name="referrer" content="no-referrer">
 <meta name="theme-color" content="#faf7ed">
 <title>Ponsonby · An MCP server for Mailcow</title>
-<meta name="description" content="Connect an AI assistant to your Mailcow inbox, tasks and calendar. Explore fictional examples and see how to choose what your assistant can access.">
+<meta name="description" content="Connect an AI assistant to Mailcow and SOGo. Try fictional examples, choose permissions and install or upgrade Ponsonby over SSH.">
 <style>
 *{box-sizing:border-box}
 :root{--paper:#faf7ed;--ink:#143c33;--red:#bd3e1d;--accent:#f05b31;--muted:#486259;--rule:#cfdbcc;--pale:#eff2e7;--serif:Georgia,"Times New Roman",serif;--sans:"Avenir Next",Avenir,"Segoe UI",Arial,sans-serif;color-scheme:light;scroll-behavior:smooth}
@@ -66,7 +66,7 @@ label:hover{border-color:#fff}
 .access{gap:8px;font-size:14px;color:var(--muted);margin-top:24px}
 .access:before{content:"✓";display:grid;place-items:center;background:#dcece0;border-radius:50%;width:20px;line-height:20px;font-weight:bold}
 #access{padding:100px 0 90px}
-#access .status,#faq .status{margin-bottom:18px}
+#access .status,#faq .status,#install .status{margin-bottom:18px}
 .steps{display:grid;grid-template-columns:repeat(3,1fr);gap:49px;margin-top:44px}
 .step{border-top:1px solid #afc2b7;padding:22px 0}
 .num{font:italic 24px var(--serif);color:var(--red)}
@@ -74,7 +74,11 @@ h3{font-size:32px;letter-spacing:-1.2px;margin:18px 0 14px}
 .step p,details p{color:var(--muted);text-wrap:pretty}
 .note{background:#e8efe3;padding:23px 30px;border-radius:8px;margin-top:22px;display:flex;align-items:baseline;gap:20px}
 .note strong{flex-shrink:0}
-#faq{padding:73px 0 82px;border-top:1px solid var(--rule);display:grid;grid-template-columns:.85fr 1.25fr;gap:8%}
+#faq,#install{padding:73px 0 82px;border-top:1px solid var(--rule);display:grid;grid-template-columns:minmax(0,.85fr) minmax(0,1.25fr);gap:8%}
+#install h2{margin-bottom:22px}
+#install p:not(.status){color:var(--muted);text-wrap:pretty}
+#install p+p,#install .command{margin-top:18px}
+#install .command{border-left:3px solid var(--ink)}
 details{border-bottom:1px solid #b9c7bc}
 details p{padding:0 18px 24px 0}
 .command{display:block;overflow-wrap:anywhere;user-select:all;color:var(--ink);background:#e8efe3;border-radius:8px;padding:14px 16px;margin-bottom:20px;font:15px/1.6 monospace}
@@ -91,10 +95,10 @@ footer .brand{font-size:24px;color:var(--ink)}
 }
 @media(max-width:740px){
  body{font-size:16px}.frame{padding:0 6.4%}header{height:76px}.brand{font-size:26px;gap:8px}.logo{width:31px}
- nav{font-size:14px;gap:16px}nav a:first-child{display:none}.hero,.demo-grid,.steps,#faq{display:block}
+ nav{font-size:14px;gap:16px}nav a:first-child{display:none}.hero,.demo-grid,.steps,#faq,#install{display:block}
  .hero{padding:45px 0 23px}h1{font-size:clamp(52px,12.6vw,78px);margin:18px 0 21px}.actions{margin-top:24px;gap:23px}
  .post{width:min(100%,430px);display:block;margin:18px auto 0}.lede{font-size:18px}.status,.kicker{font-size:11px;letter-spacing:1.25px}
- .demo,#access,#faq{padding:51px 0}.intro{margin-bottom:28px;font-size:16px}.demo h2{margin-bottom:14px}
+ .demo,#access,#faq,#install{padding:51px 0}#install>div+div{margin-top:24px}.intro{margin-bottom:28px;font-size:16px}.demo h2{margin-bottom:14px}
  .steps{margin-top:30px}.step{padding:22px 0 26px}h3{margin:8px 0 10px;font-size:29px}.note{margin:0;padding:21px}
  label{padding:9px 16px;font-size:14px}.example-title,.access{font-size:13px}.examples{padding:22px;min-height:330px}
  .row{font-size:16px;gap:6px}.row:nth-child(2){font-size:20px}.smallcap{font-size:10px}#faq h2{margin-bottom:19px}
@@ -130,11 +134,11 @@ footer .brand{font-size:24px;color:var(--ink)}
   <div class="frame">
     <section class="hero" aria-labelledby="headline">
       <div>
-        <p class="status">Mailcow MCP · v0.3.0 guide</p>
+        <p class="status">Mailcow MCP · v0.3.0</p>
         <h1 id="headline">Your inbox,<br><em>meet your AI.</em></h1>
-        <p class="lede">Connect your AI assistant to your own Mailcow server. Search mail, draft replies and plan your week in SOGo. You choose what your assistant can see and change.</p>
+        <p class="lede">Connect your AI assistant to your own Mailcow server. Search mail, draft replies and get reminders for your SOGo appointments. You choose what your assistant can see and change.</p>
         <div class="actions">
-          <a class="primary" href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/README.md">Install over SSH <span aria-hidden="true">↗</span></a>
+          <a class="primary" href="#install">Install or upgrade <span aria-hidden="true">↓</span></a>
           <a href="#demo">Explore examples <span aria-hidden="true">↓</span></a>
         </div>
       </div>
@@ -264,6 +268,23 @@ footer .brand{font-size:24px;color:var(--ink)}
       </div>
       <aside class="note"><strong>What leaves your server?</strong><p>Your AI client and its model provider can receive the results of tool calls. Even a subject, preview, search match or busy time can reveal private information.</p></aside>
     </section>
+    <section id="install" aria-labelledby="install-title">
+      <div>
+        <p class="status">Setup · v0.3.0</p>
+        <h2 id="install-title">Install over SSH.</h2>
+        <p>Start on your server and finish in your own browser. You’ll need Linux AMD64, Docker Compose, Traefik and a private route to Mailcow.</p>
+        <p><a href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/README.md#prepare-the-host">Prepare your server</a> or <a href="https://github.com/Void-Deck/Ponsonby/blob/main/deploy/first_install/README.md">build from source</a>.</p>
+      </div>
+      <div>
+        <h3>First installation</h3>
+        <p>Run this command in a private SSH terminal with curl and Python 3.11 or newer. The <a href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/install.sh">launcher</a> will verify the latest stable installer against <code>SHA256SUMS</code> before running it.</p>
+        <code class="command">(setup=$(curl -qfsS https://void-deck.github.io/Ponsonby/install.sh) &amp;&amp; [ -n "$setup" ] &amp;&amp; sh -c "$setup")</code>
+        <p>For v0.3.0, wait until both <code>ponsonby-setup</code> and <code>SHA256SUMS</code> appear on <a href="https://github.com/Void-Deck/Ponsonby/releases">GitHub Releases</a>. You can also <a href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/README.md#start-with-one-command">choose an exact version</a>.</p>
+        <h3>Already running Ponsonby?</h3>
+        <p><a href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/README.md#upgrade-to-v030-over-ssh">Start the v0.3.0 upgrade</a> on the Docker host. The wizard checks your installation while it’s running. It can also <a href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/README.md#upgrade-an-existing-direct-installation">recognize supported direct Compose projects</a>.</p>
+        <p>Choose an encrypted backup. Save the recovery key separately off the server before approving the upgrade. Keep the previous image and verified backup for rollback.</p>
+      </div>
+    </section>
     <section id="faq" aria-labelledby="faq-title">
       <div>
         <p class="status">FAQ</p>
@@ -271,19 +292,9 @@ footer .brand{font-size:24px;color:var(--ink)}
       </div>
       <div>
         <details>
-          <summary>How do I install Ponsonby?</summary>
-          <p>You’ll need a Linux AMD64 host with Docker Compose, Traefik and a private network to Mailcow. You can run the installer over SSH and finish setup in a browser on your own computer.</p>
-          <p>To start the latest stable installer, run this command in your SSH terminal. It runs a <a href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/install.sh">script from this site</a> to verify the installer against <code>SHA256SUMS</code> before running it.</p>
-          <code class="command">(setup=$(curl -qfsS https://void-deck.github.io/Ponsonby/install.sh) &amp;&amp; [ -n "$setup" ] &amp;&amp; sh -c "$setup")</code>
-          <p>Want v0.3.0 specifically? Wait until both <code>ponsonby-setup</code> and <code>SHA256SUMS</code> appear under Assets for v0.3.0 on <a href="https://github.com/Void-Deck/Ponsonby/releases">GitHub Releases</a>. Follow the <a href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/README.md#start-with-one-command">installation guide</a> to choose the version or <a href="https://github.com/Void-Deck/Ponsonby/blob/main/deploy/first_install/README.md">build from source</a>.</p>
-        </details>
-        <details>
-          <summary>How do I upgrade an existing server?</summary>
-          <p>If you used the setup wizard, run the new installer on the same server and choose <a href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/README.md#upgrade-a-wizard-installation">Upgrade existing installation</a>. Choose an encrypted backup and keep the recovery key separately.</p>
-          <p>To try a development build, <a href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/README.md#upgrade-directly-on-the-server">run one command on the server</a> or <a href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/README.md#run-a-downloaded-installer-from-your-computer">start the upgrade from your computer over SSH</a>. The wizard can prepare an encrypted backup. Save the new recovery key off the server before you approve.</p>
-          <p>Already using the direct Docker Compose files? The <a href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/README.md#upgrade-an-existing-direct-installation">development installer can check your setup</a> while Ponsonby keeps running. If it matches, you can keep your proxy address, mailboxes and storage. You approve the switch once and confirm each upgrade.</p>
-          <p>For custom setups, follow the <a href="https://github.com/Void-Deck/Ponsonby/blob/main/rust/packaging/README.md#upgrade-a-direct-rc3-installation">manual upgrade and rollback guide</a>.</p>
-          <p>Upgrading from 0.2 with notifications enabled? Keep the backup made while Ponsonby was stopped. After the first notification save, the old version needs that backup and its keys to resume delivery.</p>
+          <summary>What happens to my alerts when I upgrade?</summary>
+          <p>On the first save after upgrading from 0.2, Ponsonby moves notifications into SQLite. Each subscription stays encrypted. To go back, you’ll need the backup made while Ponsonby was stopped and the matching keys.</p>
+          <p>Before reconnecting, ask your assistant to <a href="https://github.com/Void-Deck/Ponsonby/blob/main/deploy/notifications.md#check-whether-alerts-are-set-up">check each mailbox’s subscriptions</a> in the chat that receives the alerts. A different chat can show them as missing.</p>
         </details>
         <details>
           <summary>Can I get alerts while my chat is idle?</summary>

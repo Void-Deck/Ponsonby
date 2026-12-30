@@ -14,7 +14,7 @@ launcher and setup require Python 3.11 or newer as `python3`. The launcher
 also needs curl. Setup uses OpenSSL.
 Anyone with Docker access can read installed secrets.
 
-The development wizard checks for missing tools before asking for settings.
+The v0.3.0 wizard checks for missing tools before asking for settings.
 On Debian and Ubuntu it can install OpenSSL. A downloaded installer can
 also offer the system Python package on Debian 12 or later and Ubuntu
 24.04 or later. If your server offers a version older than 3.11, choose
@@ -78,10 +78,9 @@ with `SHA256SUMS`. These checks detect mismatched files. Both files and the
 metadata come from GitHub. For an independent comparison, pass
 `--sha256` with the installer digest you already trust.
 
-[Finish setup in your own browser](#finish-in-your-own-browser) or choose
-**Upgrade existing installation** for a [wizard project](#upgrade-a-wizard-installation)
-at `$HOME/ponsonby`. Check the version before approving an upgrade.
-Customized Compose projects still require the [manual upgrade procedure](../rust/packaging/README.md#upgrade-a-direct-rc3-installation).
+[Finish setup in your own browser](#finish-in-your-own-browser). For a wizard
+project at `$HOME/ponsonby`, choose **Upgrade existing installation**.
+For other directories, [start an upgrade with the installation path](#upgrade-to-v030-over-ssh).
 
 To request **only v0.3.0**, use the following command. If the release or its
 assets are missing, setup stops. Wait for publication or use the manual
@@ -90,6 +89,22 @@ instructions if GitHub limits API requests.
 ```sh
 (setup=$(curl -qfsS https://void-deck.github.io/Ponsonby/install.sh) && [ -n "$setup" ] && sh -c "$setup" sh --release v0.3.0)
 ```
+
+### Upgrade to v0.3.0 over SSH
+
+Run this from outside the installation on the Docker host as the installation
+owner. Replace `/srv/ponsonby` with the absolute path to the directory that
+contains your active Compose file.
+
+```sh
+(setup=$(curl -qfsS https://void-deck.github.io/Ponsonby/install.sh) && [ -n "$setup" ] && sh -c "$setup" sh --release v0.3.0 -- upgrade --directory /srv/ponsonby)
+```
+
+Check the target image before approving. The wizard can install an older
+image if you request it. Review the instructions for your
+[wizard project](#upgrade-a-wizard-installation) or
+[direct Compose project](#upgrade-an-existing-direct-installation).
+For customized layouts, use the [manual upgrade procedure](../rust/packaging/README.md#upgrade-a-direct-rc3-installation).
 
 ### Run an installer command
 
@@ -232,9 +247,8 @@ Already running Ponsonby behind your own HTTPS proxy? Check the running
 installation first. You can keep the project, proxy address, networks,
 mailboxes and storage without repeating browser setup.
 
-Use the [one-command development upgrade](#upgrade-directly-on-the-server)
-or a [downloaded installer](#download-from-github-yourself)
-that lists `--adopt` in `--help` until a stable release includes it.
+Use the [v0.3.0 upgrade command](#upgrade-to-v030-over-ssh)
+or [download the v0.3.0 installer](#download-a-release-over-ssh).
 The v0.2.1 installer cannot do this. The guided upgrade starts with a
 read-only check. To inspect the plan separately, run the following command
 from a separate folder on the Docker host as the installation owner.
@@ -319,7 +333,8 @@ Replacement-host recovery is limited to wizard installations.
 ## Upgrade a wizard installation
 
 Use the **new version's installer** on the same host and as the same operator.
-For development builds you can [start the upgrade directly](#upgrade-directly-on-the-server).
+[Start the v0.3.0 upgrade over SSH](#upgrade-to-v030-over-ssh) or
+[try a development build](#upgrade-directly-on-the-server).
 For a manual download, verify the [release](#download-a-release-over-ssh) or
 [development build](#download-from-github-yourself) in a separate private folder.
 Keep the previous image on the host. Choose a newer build deliberately.
@@ -411,7 +426,7 @@ is complete.
 ### Make an encrypted upgrade backup
 
 Both encrypted options need [age](https://age-encryption.org/) and
-`age-keygen` on the Docker host. The development wizard shows missing tools
+`age-keygen` on the Docker host. The v0.3.0 wizard shows missing tools
 before you choose a backup. On [supported hosts](#prepare-the-host), select
 either encrypted option and choose **Install packages** to get both tools
 from the `age` package. This does not approve the upgrade. If you decline,
@@ -419,7 +434,7 @@ installation fails or either tool is still missing, setup stops before
 preparing keys or applying the upgrade. For agent upgrades, install both tools
 from a trusted source first.
 
-**Let setup prepare the backup.** In the development installer, choose
+**Let setup prepare the backup.** In the v0.3.0 installer, choose
 **Encrypted backup (recommended)**. Setup creates a private folder for
 `before.age` and a new, separate recovery key file in your home folder.
 It shows both paths and the public recipient. Copy the key file to protected
