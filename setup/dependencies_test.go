@@ -9,9 +9,12 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestPackageHostUsesPresentToolsWithoutPrompt(t *testing.T) {
@@ -44,9 +47,15 @@ func TestPackageHostInstallsOnlyMissingPackagesAfterApproval(t *testing.T) {
 		packages  []string
 	}{
 		{
-			name: "Debian as root", osRelease: "ID=debian\n",
+			name: "Debian 12 as root", osRelease: "ID=debian\nVERSION_ID=12\n",
 			tools:   []string{"python3", "openssl"},
 			present: []string{"/usr/bin/apt-get", "openssl"},
+			missing: []string{"python3"}, packages: []string{"python3"},
+		},
+		{
+			name: "Ubuntu 24.04 with noninteractive sudo", osRelease: "ID=ubuntu\nVERSION_ID=\"24.04\"\n",
+			uid: 1000, tools: []string{"python3", "openssl"},
+			present: []string{"/usr/bin/apt-get", "/usr/bin/sudo", "openssl"},
 			missing: []string{"python3"}, packages: []string{"python3"},
 		},
 		{
@@ -56,9 +65,9 @@ func TestPackageHostInstallsOnlyMissingPackagesAfterApproval(t *testing.T) {
 			missing: []string{"age", "age-keygen"}, packages: []string{"age"},
 		},
 		{
-			name: "age key generator alone", osRelease: "ID=debian\n",
-			tools:   []string{"age", "age-keygen"},
-			present: []string{"/usr/bin/apt-get", "age"},
+			name: "age key generator alone with Python present on unknown Debian release", osRelease: "ID=debian\n",
+			tools:   []string{"python3", "age", "age-keygen"},
+			present: []string{"/usr/bin/apt-get", "python3", "age"},
 			missing: []string{"age-keygen"}, packages: []string{"age"},
 		},
 	}
@@ -70,7 +79,28 @@ func TestPackageHostInstallsOnlyMissingPackagesAfterApproval(t *testing.T) {
 			t.Setenv("SUDO_ASKPASS", privateValue)
 			t.Setenv("PATH", privateValue)
 
-			prompt := packageTestPrompt(context.Background(), "2\nsettings\n")
+			prompt := packageTestPrompt(context.Background(), "")
+			input := &packageTestApprovalInput{
+				Reader: strings.NewReader("2\nsettings\n"),
+				beforeAnswer: func() {
+					info, err := os.Stdout.Stat()
+					if err != nil {
+						t.Fatal(err)
+					}
+					disclosure, err := io.ReadAll(io.NewSectionReader(os.Stdout, 0, info.Size()))
+					if err != nil {
+						t.Fatal(err)
+					}
+					offer := strings.ToLower(string(disclosure))
+					if !strings.Contains(offer, "services") || !strings.Contains(offer, "restart") {
+						t.Error("approval prompt did not warn about service restarts before reading the answer")
+					}
+					if slices.Contains(test.missing, "python3") && !strings.Contains(offer, "3.11") {
+						t.Error("approval prompt did not give the Python 3.11 minimum before reading the answer")
+					}
+				},
+			}
+			prompt.input = bufio.NewReader(input)
 			preinstalled := packageTestLookup(test.present...)
 			newlyInstalled := packageTestLookup(test.missing...)
 			var calls int
@@ -178,6 +208,42 @@ func TestPackageHostRefusesWithoutRunningAPT(t *testing.T) {
 	}
 }
 
+func TestPackageHostRequiresManualPythonOnOldOrUnknownReleases(t *testing.T) {
+	tests := []struct {
+		name      string
+		osRelease string
+	}{
+		{"Debian 11", "ID=debian\nVERSION_ID=11\n"},
+		{"Ubuntu 22.04", "ID=ubuntu\nVERSION_ID=\"22.04\"\n"},
+		{"unknown Debian release", "ID=debian\n"},
+		{"conflicting Ubuntu releases", "ID=ubuntu\nVERSION_ID=22.04\nVERSION_ID=24.04\n"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			host := packageHost{
+				osRelease: test.osRelease,
+				lookup:    packageTestLookup("/usr/bin/apt-get", "openssl"),
+				run:       rejectPackageCommand(t),
+			}
+			prompt := packageTestPrompt(context.Background(), "2\n")
+			output, err := capturePackagePrompt(t, func() error { return host.ensure(prompt, "python3", "openssl") })
+			if err == nil {
+				t.Fatal("missing Python was accepted")
+			}
+			diagnostic := strings.ToLower(output + err.Error())
+			if !strings.Contains(diagnostic, "python") || !strings.Contains(diagnostic, "3.11") {
+				t.Error("refusal did not give the Python 3.11 minimum")
+			}
+			if answer, err := prompt.input.ReadString('\n'); answer != "2\n" || err != nil {
+				t.Error("manual Python requirement consumed a package approval answer")
+			}
+			if strings.Contains(strings.ToLower(output), "install packages") {
+				t.Error("manual Python requirement displayed a package approval prompt")
+			}
+		})
+	}
+}
+
 func TestPackageHostStopsAtPackageFailureOrMissingCommand(t *testing.T) {
 	const privateChildError = "fixture credentials and raw terminal output"
 	tests := []struct {
@@ -270,6 +336,174 @@ func TestPackageHostCancellationPrecludesFurtherCommands(t *testing.T) {
 			t.Fatalf("expected refresh followed by cancellation: refresh=%v, err=%v", refreshRan, err)
 		}
 	})
+	t.Run("during final tool check", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		beforeInstall := packageTestLookup("/usr/bin/apt-get")
+		afterInstall := packageTestLookup("/usr/bin/apt-get", "age")
+		calls := 0
+		canceledDuringLookup := false
+		host := packageHost{
+			osRelease: "ID=debian\n",
+			lookup: func(name string) (string, error) {
+				if calls == 2 && name == "age" {
+					canceledDuringLookup = true
+					cancel()
+					return afterInstall(name)
+				}
+				return beforeInstall(name)
+			},
+			run: func(cmd *exec.Cmd) error {
+				calls++
+				if calls > 2 {
+					t.Fatal("started another package command after installation")
+				}
+				return nil
+			},
+		}
+		prompt := packageTestPrompt(ctx, "2\n")
+		output, err := capturePackagePrompt(t, func() error { return host.ensure(prompt, "age") })
+		if !canceledDuringLookup || calls != 2 {
+			t.Fatal("did not reach cancellation during the post-install lookup")
+		}
+		if err == nil {
+			t.Fatal("successful tool lookup hid cancellation")
+		}
+		diagnostic := strings.ToLower(output + err.Error())
+		if !strings.Contains(diagnostic, "interrupt") && !strings.Contains(diagnostic, "cancel") {
+			t.Error("post-install failure did not report cancellation")
+		}
+	})
+}
+
+const (
+	packageTestChildEnv    = "PONSONBY_TEST_STUBBORN_PACKAGE_CHILD=1"
+	packageTestChildOutput = "fixture private package process output"
+)
+
+func TestPackageHostReapsUnresponsivePackageChildOnCancellation(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for index, phase := range []string{"refresh", "install"} {
+		t.Run(phase, func(t *testing.T) {
+			cancelAt := index + 1
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			calls := 0
+			host := packageHost{
+				osRelease: "ID=debian\n",
+				lookup:    packageTestLookup("/usr/bin/apt-get"),
+				run: func(cmd *exec.Cmd) error {
+					calls++
+					switch {
+					case calls < cancelAt:
+						assertPackageTestAPTUpdate(t, packageTestAPTArguments(t, cmd, 0))
+						return nil
+					case calls > cancelAt:
+						t.Fatal("started another package command after cancellation")
+					}
+					if cmd.WaitDelay <= 0 || cmd.WaitDelay > time.Minute {
+						t.Fatalf("package cancellation grace = %s, want within (0, 1m]", cmd.WaitDelay)
+					}
+					cmd.WaitDelay = min(cmd.WaitDelay, time.Second)
+					return runUnresponsivePackageChild(t, cmd, executable, cancel)
+				},
+			}
+			prompt := packageTestPrompt(ctx, "2\n")
+			output, err := capturePackagePrompt(t, func() error { return host.ensure(prompt, "age") })
+			if calls != cancelAt || err == nil {
+				t.Fatalf("expected cancellation after %d package commands, got %d and %v", cancelAt, calls, err)
+			}
+			if strings.Contains(output+err.Error(), packageTestChildOutput) {
+				t.Error("package cancellation exposed private child output")
+			}
+			if diagnostic := strings.ToLower(err.Error()); !slices.ContainsFunc(
+				[]string{"interrupt", "cancel", "timed out", "timeout", "deadline exceeded"},
+				func(word string) bool { return strings.Contains(diagnostic, word) },
+			) {
+				t.Error("package failure did not report interruption or timeout")
+			}
+		})
+	}
+}
+
+func runUnresponsivePackageChild(t *testing.T, cmd *exec.Cmd, executable string, cancel context.CancelFunc) error {
+	t.Helper()
+	read, write, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.Close()
+	defer write.Close()
+	if err := read.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	cmd.Path = executable
+	cmd.Args = []string{executable, "-test.run=^TestPackageUnresponsiveChildFixture$"}
+	cmd.Env = []string{packageTestChildEnv}
+	cmd.ExtraFiles = []*os.File{write}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	}()
+	_ = write.Close()
+
+	events := bufio.NewReader(read)
+	if line, err := events.ReadString('\n'); line != "ready\n" || err != nil {
+		t.Fatal("package child did not become ready")
+	}
+	if err := read.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	watchdog := time.AfterFunc(5*time.Second, func() { _ = cmd.Process.Kill() })
+	cancel()
+	err = cmd.Wait()
+	if !watchdog.Stop() {
+		t.Error("package child required emergency cleanup after cancellation")
+	}
+	if line, err := events.ReadString('\n'); line != "interrupted\n" || err != nil {
+		t.Error("package child had no opportunity to handle the interrupt")
+	}
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+		t.Error("package child was not reaped after forced termination")
+	}
+	return err
+}
+
+func TestPackageUnresponsiveChildFixture(t *testing.T) {
+	if !slices.Contains(os.Environ(), packageTestChildEnv) {
+		return
+	}
+	events := os.NewFile(3, "package child events")
+	interrupts := make(chan os.Signal, 1)
+	signal.Notify(interrupts, os.Interrupt)
+	_, _ = io.WriteString(os.Stdout, packageTestChildOutput)
+	_, _ = io.WriteString(os.Stderr, packageTestChildOutput)
+	_, _ = io.WriteString(events, "ready\n")
+	for range interrupts {
+		_, _ = io.WriteString(events, "interrupted\n")
+	}
+}
+
+type packageTestApprovalInput struct {
+	io.Reader
+	beforeAnswer func()
+}
+
+func (input *packageTestApprovalInput) Read(buffer []byte) (int, error) {
+	if input.beforeAnswer != nil {
+		input.beforeAnswer()
+		input.beforeAnswer = nil
+	}
+	return input.Reader.Read(buffer)
 }
 
 func packageTestLookup(present ...string) func(string) (string, error) {

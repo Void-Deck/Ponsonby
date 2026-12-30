@@ -9,22 +9,30 @@ or [an existing direct installation](#upgrade-an-existing-direct-installation).
 ## Prepare the host
 
 Use a trusted account with access to local Docker at `/var/run/docker.sock`.
-Install the system-wide Docker Compose plugin with `up --wait`. The launcher
-requires curl and Python 3.11 or newer as `python3`. Setup also uses OpenSSL.
+Install the system-wide Docker Compose plugin with `up --wait`. Both the
+launcher and setup require Python 3.11 or newer as `python3`. The launcher
+also needs curl. Setup uses OpenSSL.
 Anyone with Docker access can read installed secrets.
 
 The development wizard checks for missing tools before asking for settings.
-On Debian and Ubuntu it can install OpenSSL, or Python 3 if you start a
-downloaded installer directly. It also checks the encryption tools when
+On Debian and Ubuntu it can install OpenSSL. A downloaded installer can
+also offer the system Python package on Debian 12 or later and Ubuntu
+24.04 or later. If your server offers a version older than 3.11, choose
+**No** and install a supported version first.
+The wizard also checks the encryption tools when
 you [choose an upgrade backup](#make-an-encrypted-upgrade-backup).
 
 **Install packages** lets APT refresh the server’s package lists and
 install the named packages and required dependencies. The default is **No**.
+Your server’s package settings can cause services to restart. If downtime
+would be a problem, choose **No** and install the tools during maintenance.
 You need root access or permission to run those commands with `sudo -n`.
 If your account needs a password, authenticate with `sudo -v` in the same
 terminal before starting, or ask an administrator to install the tools.
 The wizard checks again and continues under your account. Packages stay
 installed if you cancel later. Setup never installs Docker or Compose.
+If setup times out or you interrupt it, check whether any package commands
+are still running and verify the package state before you try again.
 
 On other systems, install the tools first. Agent commands and offline
 recovery never offer or install packages.
@@ -408,7 +416,7 @@ before you choose a backup. On [supported hosts](#prepare-the-host), select
 either encrypted option and choose **Install packages** to get both tools
 from the `age` package. This does not approve the upgrade. If you decline,
 installation fails or either tool is still missing, setup stops before
-preparing keys or stopping Ponsonby. For agent upgrades, install both tools
+preparing keys or applying the upgrade. For agent upgrades, install both tools
 from a trusted source first.
 
 **Let setup prepare the backup.** In the development installer, choose
