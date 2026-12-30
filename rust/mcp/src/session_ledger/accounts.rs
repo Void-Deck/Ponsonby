@@ -43,6 +43,21 @@ pub(crate) struct ConnectionCounts {
     pub renewable: i64,
 }
 
+impl super::SessionLedger {
+    /// The compatibility profile is only used before offline activation.
+    pub(crate) fn uses_original_consent(&self, mailbox: &str) -> bool {
+        !self.mailbox_owners() && !self.is_server() && mailbox.eq_ignore_ascii_case(&self.mailbox)
+    }
+
+    pub(crate) fn account_capabilities(&self, installed: &InboxGrants) -> InboxGrants {
+        if self.mailbox_owners() {
+            InboxGrants::mailbox_capabilities()
+        } else {
+            installed.clone()
+        }
+    }
+}
+
 impl HolderConnection<'_> {
     /// The caller has verified this active mailbox with Mailcow for this login.
     pub(crate) fn connection_counts(
@@ -64,8 +79,7 @@ impl HolderConnection<'_> {
             }
 
             let has_account_records = self.ledger.accepts_accounts();
-            let is_original =
-                !self.ledger.is_server() && mailbox.eq_ignore_ascii_case(&self.ledger.mailbox);
+            let is_original = self.ledger.uses_original_consent(mailbox);
             let subject = if is_original {
                 None
             } else {
@@ -173,6 +187,10 @@ pub(crate) struct AccountAccess {
 pub(crate) struct Permissions {
     pub list: bool,
     pub body: bool,
+    // Before activation the installed listing policy included any preview.
+    // Preserve those serialized decisions until activation revokes them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<bool>,
     #[serde(default, skip_serializing_if = "no_search")]
     pub search: SearchChoice,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -197,11 +215,17 @@ impl Permissions {
             || !self.calendar.is_valid()
             || self.list && !ceiling.can_list()
             || self.body && !ceiling.can_open_body()
+            || self.preview == Some(true)
+                && !(self.list && ceiling.lists(crate::inbox_grants::ListField::Preview))
             || self.read_state && !(self.list && ceiling.can_change_read_state())
         {
             return None;
         }
-        let (listing, search) = ceiling.masks();
+        let (listing, search) = if self.preview == Some(false) {
+            ceiling.clone().without_preview().masks()
+        } else {
+            ceiling.masks()
+        };
         let fields = search & !(SearchField::Body as u64);
         let allowed = match self.search {
             SearchChoice::Off => 0,

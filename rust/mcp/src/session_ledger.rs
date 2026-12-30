@@ -147,15 +147,22 @@ impl SessionLedger {
     }
 
     pub(crate) fn verify_consent(&self, mail_key: &[u8; 32]) -> Result<(), LedgerUnavailable> {
-        self.file.read(&self.holder, |db| {
-            if self.accepts_accounts() {
-                accounts::verify(db, &self.holder, mail_key)?;
-            }
-            if !self.is_server() {
-                mail_consent::read(db, mail_key)?;
-            }
-            Ok(())
-        })
+        self.file
+            .read(&self.holder, |db| self.verify_consent_records(db, mail_key))
+    }
+
+    fn verify_consent_records(
+        &self,
+        transaction: &Transaction<'_>,
+        mail_key: &[u8; 32],
+    ) -> Result<(), LedgerUnavailable> {
+        if self.accepts_accounts() {
+            accounts::verify(transaction, &self.holder, mail_key)?;
+        }
+        if !self.is_server() {
+            mail_consent::read(transaction, mail_key)?;
+        }
+        Ok(())
     }
 
     /// The calendar picker needs an authenticated version 3 holder record.
@@ -194,6 +201,11 @@ impl SessionLedger {
 
     pub(crate) fn is_migrated(&self) -> bool {
         self.file.is_migrated()
+    }
+
+    /// Whether the operator activated mailbox-owner sign-in on this ledger.
+    pub fn mailbox_owners(&self) -> bool {
+        self.file.mailbox_owners()
     }
 
     /// Read the migrated holder's replacement before opening a ledger transaction.
@@ -398,22 +410,31 @@ impl SessionLedger {
             if !is_current() {
                 return Err(LedgerUnavailable);
             }
-            if self.accepts_accounts() {
-                accounts::clear_suggestions(transaction, &self.holder, mail_key)?;
-            }
-            if !self.is_server() {
-                mail_consent::revoke(transaction, mail_key)?;
-            }
-            transaction.execute_batch(
-                "DELETE FROM browser_authorization;
-                 DELETE FROM authorization_code;
-                 DELETE FROM session;",
-            )?;
+            self.withdraw_all_sessions(transaction, mail_key)?;
             if !is_current() {
                 return Err(LedgerUnavailable);
             }
             Ok(())
         })
+    }
+
+    fn withdraw_all_sessions(
+        &self,
+        transaction: &Transaction<'_>,
+        mail_key: &[u8; 32],
+    ) -> Result<(), LedgerUnavailable> {
+        if self.accepts_accounts() {
+            accounts::clear_suggestions(transaction, &self.holder, mail_key)?;
+        }
+        if !self.is_server() {
+            mail_consent::revoke(transaction, mail_key)?;
+        }
+        transaction.execute_batch(
+            "DELETE FROM browser_authorization;
+             DELETE FROM authorization_code;
+             DELETE FROM session;",
+        )?;
+        Ok(())
     }
 
     /// The caller verifies the access token and holds the current grant

@@ -27,7 +27,7 @@ sys.path.insert(0, str(SOURCE))
 sys.path.insert(0, str(SOURCE.parent / "deploy"))
 sys.path.insert(0, str(SOURCE / "installed_upgrade"))
 
-from check_enrollment import tls_context
+from check_enrollment import NO_INSTALLED_GRANTS, tls_context
 from check_setup_browser import Page, REGISTRATION_FIELDS
 from first_install.enrollment import CheckFailed, CheckStage, MailcowRegistration, Registration
 from first_install.stack import Host, SetupError, Stack
@@ -452,7 +452,7 @@ class DockerStackTests(unittest.TestCase):
         original_compose = compose_path.read_bytes()
         original_files = set(self.host.directory.iterdir())
         durable_volumes = [object_inspect("volume", self.volume_names[suffix]) for suffix in VOLUMES]
-        doctor = {"listEnabled": True, "plainTextBody": True}
+        doctor = NO_INSTALLED_GRANTS
 
         overlay("up", "-d", "--no-deps", "--wait", "event-delivery", "ponsonby")
         enabled = self.running_services()
@@ -696,8 +696,7 @@ fi
         self.assert_volume_permissions()
         self.assert_private_container_boundary(stack)
 
-        mailcow = MailcowRegistration(client_id="upstream", client_secret="fictional-secret",
-                                      listing=True, body=True)
+        mailcow = MailcowRegistration(client_id="upstream", client_secret="fictional-secret")
         compose_path = self.host.directory / "compose.yaml"
         prepared_compose = compose_path.read_bytes()
         prepared_files = set(self.host.directory.iterdir())
@@ -720,7 +719,7 @@ fi
         for name in ("ponsonby", "mcp", "sign-in", "mail-link"):
             self.assertEqual(running[name]["State"]["Health"]["Status"], "healthy")
         self.assertEqual(json.loads(self.compose("run", "--rm", "--no-deps", "owner", "doctor-local")),
-                         {"listEnabled": True, "plainTextBody": True})
+                         NO_INSTALLED_GRANTS)
 
         stack.stop_link()
         after_stop = self.running_services()
@@ -890,8 +889,7 @@ printf '%s\\n' external-key-mounted
 """
         self.assertTrue(stack.run_private(script, b"", temporary=True) == b"external-key-mounted\n",
                         "isolated enrollment did not verify the read-only external mount")
-        mailcow = MailcowRegistration(client_id=UPSTREAM_ID, client_secret=UPSTREAM_SECRET,
-                                      listing=True, body=True)
+        mailcow = MailcowRegistration(client_id=UPSTREAM_ID, client_secret=UPSTREAM_SECRET)
         Registration.generate(self.host, mailcow).install(stack)
         self.assertEqual(self.installation_key_path(), INSTALLATION_KEY_PATH)
         try:
@@ -902,7 +900,7 @@ printf '%s\\n' external-key-mounted
         self.assert_external_key_on_reader(path)
         self.assertEqual(self.running_services()["ponsonby"]["State"]["Health"]["Status"], "healthy")
         doctor = self.compose("run", "--rm", "--no-deps", "owner", "doctor-local")
-        self.assertEqual(json.loads(doctor), {"listEnabled": True, "plainTextBody": True})
+        self.assertEqual(json.loads(doctor), NO_INSTALLED_GRANTS)
         container = self.running_services()["ponsonby"]
         runtime_config = json.dumps(container["Config"], ensure_ascii=True).encode("ascii")
         logs = b""
@@ -1006,8 +1004,7 @@ printf '%s\\n' external-key-mounted
     def test_adopts_a_distinct_key_file_rejects_bad_sources_and_reverts_to_managed(self):
         stack = Stack(self.host)
         stack.prepare()
-        mailcow = MailcowRegistration(client_id=UPSTREAM_ID, client_secret=UPSTREAM_SECRET,
-                                      listing=True, body=True)
+        mailcow = MailcowRegistration(client_id=UPSTREAM_ID, client_secret=UPSTREAM_SECRET)
         Registration.generate(self.host, mailcow).install(stack)
         managed = "compose.yaml"
         mail_overlay, reader = self.fictional_mailboxes()
@@ -1130,8 +1127,7 @@ printf '%s\\n' external-key-mounted
     def test_offline_key_verification_refuses_a_second_mount_of_the_managed_key(self):
         stack = Stack(self.host)
         stack.prepare()
-        mailcow = MailcowRegistration(client_id="upstream", client_secret="fictional-secret",
-                                      listing=True, body=True)
+        mailcow = MailcowRegistration(client_id="upstream", client_secret="fictional-secret")
         Registration.generate(self.host, mailcow).install(stack)
         stack.stop_link()
         self.assertEqual(self.running_services(), {})
@@ -1227,8 +1223,7 @@ exec /opt/ponsonby/ponsonby-stage owner-installed "$installation" verify-install
         self.assert_compose_topology()
         self.assertEqual(set(self.running_services()), {"mail-link"})
 
-        mailcow = MailcowRegistration(client_id="upstream", client_secret="fictional-secret",
-                                      listing=True, body=True)
+        mailcow = MailcowRegistration(client_id="upstream", client_secret="fictional-secret")
         Registration.generate(self.host, mailcow).install(stack)
         stack.start()
         running = self.running_services()
@@ -1239,7 +1234,7 @@ exec /opt/ponsonby/ponsonby-stage owner-installed "$installation" verify-install
         self.assert_running_event_boundary(running, event_network)
         self.assert_operator_trial_lifecycle(running)
         self.assertEqual(json.loads(self.compose("run", "--rm", "--no-deps", "owner", "doctor-local")),
-                         {"listEnabled": True, "plainTextBody": True})
+                         NO_INSTALLED_GRANTS)
 
         isolated_services = {"mcp", "sign-in", "event-delivery"}
         compose_path = self.host.directory / "compose.yaml"
@@ -1304,8 +1299,7 @@ exec /opt/ponsonby/ponsonby-stage owner-installed "$installation" verify-install
                 cookie = headers.get("Set-Cookie", "").split(";", 1)[0] or None
                 form = {
                     **REGISTRATION_FIELDS, "token": fields[0]["value"], "mailcow": self.host.mailcow,
-                    "listing": "on", "preview": "on", "search": "on", "create_calendar": "on",
-                    "task_read": "on", "task_write": "on", "history_unlimited": "on",
+                    "history_unlimited": "on", "zone": "America/Los_Angeles",
                 }
                 status, _, _ = post_wizard(server.server_address, "/install", form, cookie=cookie)
                 self.assertLess(status, 400)
@@ -1354,15 +1348,14 @@ done
 cat /var/lib/ponsonby/config/account-calendars.json
 """
         policy = json.loads(self.compose("run", "--rm", "--no-deps", "--entrypoint", "/bin/sh", "owner", "-c", command))
-        self.assertIs(policy["allowCreation"], True)
-        self.assertIs(policy["taskRead"], True)
-        self.assertIs(policy["taskWrite"], True)
         self.assertEqual(policy["davHistoryDays"], 0)
+        self.assertEqual(policy["zone"], "America/Los_Angeles")
         self.assertTrue(policy["storeId"])
-        for name in ("availability", "details", "location", "write", "taskDelete"):
-            self.assertIs(policy[name], False, name)
+        for name in ("availability", "details", "location", "write", "allowCreation",
+                     "taskRead", "taskWrite", "taskDelete"):
+            self.assertIs(policy[name], True, name)
         self.assertEqual(json.loads(self.compose("run", "--rm", "--no-deps", "owner", "doctor-local")),
-                         {"listEnabled": True, "plainTextBody": False})
+                         NO_INSTALLED_GRANTS)
 
     def test_abort_before_activation_stops_only_the_owned_relay(self):
         outsider = docker(
@@ -1401,11 +1394,10 @@ cat /var/lib/ponsonby/config/account-calendars.json
         stack = Stack(self.host)
         stack.prepare()
         try:
-            mailcow = MailcowRegistration(client_id="upstream", client_secret="fictional-secret",
-                                          listing=True, body=True)
+            mailcow = MailcowRegistration(client_id="upstream", client_secret="fictional-secret")
             Registration.generate(self.host, mailcow).install(stack)
             self.assertEqual(json.loads(self.compose("run", "--rm", "--no-deps", "owner", "doctor-local")),
-                             {"listEnabled": True, "plainTextBody": True})
+                             NO_INSTALLED_GRANTS)
             self.assertEqual(set(self.running_services()), {"mail-link"})
             self.assertFalse(object_inspect("network", reviewed_id)["Containers"])
             docker("network", "rm", reviewed_id)

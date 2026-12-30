@@ -77,11 +77,16 @@ impl CalDavAccount<'_> {
         {
             return None;
         }
+        let policy = DiscoveryPolicy {
+            unrestricted_history: true,
+            write: true,
+            confirmed_combined: Some(child),
+        };
         let path = format!("{}{child}/", home.path);
         setup_request(self, &home, &path, Step::CheckAbsent, current).await?;
         setup_request(self, &home, &path, Step::Create, current).await?;
         let bytes = setup_request(self, &home, &path, Step::Read, current).await?;
-        verify_target(&home, child, &bytes, false, true)?;
+        verify_target(&home, child, &bytes, policy, false, true)?;
         setup_request(self, &home, &path, Step::RestrictAcl, current).await?;
         let bytes = setup_request(self, &home, &path, Step::WriteSettings, current).await?;
         let doc = xml::document(&bytes, MAX_METADATA, false)?;
@@ -94,7 +99,7 @@ impl CalDavAccount<'_> {
             return None;
         }
         let bytes = setup_request(self, &home, &path, Step::Read, current).await?;
-        verify_target(&home, child, &bytes, true, true)?;
+        verify_target(&home, child, &bytes, policy, true, true)?;
         current().then_some(())
     }
 
@@ -146,6 +151,7 @@ impl CalDavAccount<'_> {
     pub(crate) async fn verify_setup_target(
         &self,
         child: &str,
+        require_write: bool,
         current: &impl Fn() -> bool,
         missing: &impl Fn(),
     ) -> Option<()> {
@@ -155,7 +161,12 @@ impl CalDavAccount<'_> {
         }
         let path = format!("{}{child}/", home.path);
         let bytes = setup_request(self, &home, &path, Step::Verify(missing), current).await?;
-        verify_target(&home, child, &bytes, true, false)?;
+        let policy = DiscoveryPolicy {
+            unrestricted_history: true,
+            write: require_write,
+            confirmed_combined: Some(child),
+        };
+        verify_target(&home, child, &bytes, policy, true, false)?;
         current().then_some(())
     }
 
@@ -300,17 +311,13 @@ fn verify_target(
     home: &Home<'_>,
     child: &str,
     bytes: &[u8],
+    policy: DiscoveryPolicy<'_>,
     configured: bool,
     require_created_name: bool,
 ) -> Option<()> {
     let doc = xml::document(bytes, MAX_METADATA, false)?;
     let row = exact_row(home, child, &doc)?;
     let props = Properties::parse(row, xml::home_property)?;
-    let policy = DiscoveryPolicy {
-        unrestricted_history: true,
-        write: true,
-        confirmed_combined: Some(child),
-    };
     let (choice, issues) = eligibility::classify(home, child, &props, policy, false).ok()??;
     if !choice.combined
         || (require_created_name && choice.name != CALENDAR_NAME)

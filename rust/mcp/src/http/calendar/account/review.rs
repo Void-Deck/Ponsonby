@@ -8,7 +8,7 @@ use tokio::runtime::Handle;
 
 use super::{
     Account, AccountCalendarGrant, AccountSelection, AccountSetup, AttemptState,
-    CalendarPermissions, DiscoveryPolicy, MANAGED_SETUP, authenticated, opaque_id,
+    CalendarPermissions, DiscoveryPolicy, MANAGED_SETUP, ManagedClaim, authenticated, opaque_id,
 };
 use crate::caldav::{CalendarChoice, CalendarIssue};
 
@@ -68,7 +68,7 @@ impl AccountSetup {
                 ..Default::default()
             };
         };
-        let current = || self.policy.is_current() && current();
+        let current = || account.is_current() && current();
         let mut review = account.discover(&current);
         if self.allows_creation
             && !review.creation_interrupted
@@ -89,7 +89,7 @@ impl AccountSetup {
         current: &impl Fn() -> bool,
     ) -> Option<AccountCalendarGrant> {
         let account = self.account(reference_key, mailbox, password)?;
-        let current = || self.policy.is_current() && current();
+        let current = || account.is_current() && current();
         let offer = account
             .discover(&current)
             .calendars
@@ -102,8 +102,10 @@ impl AccountSetup {
         }
         if !offer.native.combined {
             // Recheck the exact child instead of authorizing from home metadata alone.
-            let claim = account.target_claim(&offer.native.collection)?;
-            let observation = claim.as_ref().map(|claim| claim.begin_read());
+            let attempts = account.attempts()?;
+            let claim = account.target_claim(&attempts, &offer.native.collection)?;
+            let claim = claim.as_ref().map(ManagedClaim::claim);
+            let observation = claim.map(|claim| claim.begin_read());
             if observation.as_ref().is_some_and(Option::is_none) {
                 return None;
             }
@@ -152,10 +154,11 @@ impl AccountSetup {
             return None;
         }
         let lock = store.lock()?;
-        let current = || current() && self.policy.is_current() && lock.is_current();
+        let current = || current() && account.is_current() && lock.is_current();
         let provider = account.provider();
         let runtime = Handle::current();
-        if !matches!(store.status(&operation)?, AttemptState::Unused)
+        if !account.legacy_allows_creation()?
+            || !matches!(store.status(&operation)?, AttemptState::Unused)
             || runtime.block_on(provider.can_provision_calendar(self.limits.task_read, &current))
                 != Some(true)
         {
@@ -172,34 +175,49 @@ impl Account<'_> {
     fn discovery_policy<'a>(&self, managed: Option<&'a str>) -> DiscoveryPolicy<'a> {
         DiscoveryPolicy {
             unrestricted_history: true,
-            write: self.setup.limits.write || self.setup.limits.task_write,
+            write: !self.setup.mailbox_owners
+                && (self.setup.limits.write || self.setup.limits.task_write),
             confirmed_combined: managed,
         }
     }
 
     fn discover(&self, current: &impl Fn() -> bool) -> AccountCalendarReview {
         let mut review = AccountCalendarReview::default();
-        let attempt = if let Some(store) = &self.store {
-            let Some(attempt) = self.status(store) else {
-                review.issues.insert(CalendarIssue::Metadata);
-                return review;
-            };
-            Some((store, attempt))
-        } else {
-            None
+        let Some(attempts) = self.attempts() else {
+            review.issues.insert(CalendarIssue::Metadata);
+            return review;
         };
-        review.creation_interrupted = attempt.as_ref().is_some_and(|(_, attempt)| {
+        review.creation_interrupted = attempts.current.as_ref().is_some_and(|(_, attempt)| {
             matches!(
                 attempt,
                 AttemptState::Interrupted(_) | AttemptState::Finished(_)
             )
         });
-        let managed = match &attempt {
-            Some((store, AttemptState::Confirmed(record))) => store.original_child(record),
-            _ => None,
-        };
         let runtime = Handle::current();
         let provider = self.provider();
+        let mut managed = None;
+        if let Some(legacy) = &attempts.legacy {
+            let store = &legacy.account.store;
+            review.creation_interrupted |= legacy.has_other_attempts
+                || matches!(
+                    &legacy.state,
+                    AttemptState::Interrupted(_) | AttemptState::Finished(_)
+                );
+            if let AttemptState::Confirmed(record) = &legacy.state {
+                // Earlier receipts authenticated the native ID without
+                // encoding it in the claim UID.
+                managed = store.original_child(record).or_else(|| {
+                    runtime.block_on(
+                        provider.find_setup_child(|child| store.matches(record, child), current),
+                    )
+                });
+            }
+        }
+        if managed.is_none()
+            && let Some((store, AttemptState::Confirmed(record))) = &attempts.current
+        {
+            managed = store.original_child(record);
+        }
         let policy = self.discovery_policy(managed.as_deref());
         let Ok(home) = runtime.block_on(provider.discover(policy, current)) else {
             review.issues.insert(CalendarIssue::Metadata);
@@ -210,33 +228,34 @@ impl Account<'_> {
             .options
             .into_iter()
             .filter_map(|native| {
-                let claim = match &attempt {
-                    Some((store, attempt)) => {
-                        self.claim_in_attempt(store, attempt, &native.collection)?
-                    }
-                    None => None,
-                };
+                let claim = self.target_claim(&attempts, &native.collection)?;
                 let mut ceiling = self.setup.limits;
-                ceiling.delete &= native.deletable;
+                // The activated picker offers read access when the exact
+                // private calendar has no DAV bind privilege.
+                ceiling.write &= native.writable;
+                ceiling.delete &= ceiling.write && native.deletable;
                 if native.combined {
-                    let claim = claim.as_deref()?;
+                    let claim = claim.as_ref()?.claim();
                     let active = || current() && claim.with_current(|active| active);
                     let (name, writable, deletable) = runtime.block_on(
                         provider.verify_consent_target(policy, &native.collection, &active),
                     )?;
-                    let observation = claim.begin_read()?;
-                    runtime.block_on(provider.verify_setup_target(
-                        &native.collection,
-                        &active,
-                        &|| observation.retire(),
-                    ))?;
                     if name != native.name {
                         return None;
                     }
                     ceiling.write &= writable;
                     ceiling.delete &= ceiling.write && deletable;
-                    ceiling.task_write &= writable;
+                    ceiling.task_write &= native.writable && writable;
                     ceiling.task_delete &= ceiling.task_write && deletable;
+                    let require_write =
+                        !self.setup.mailbox_owners || ceiling.write || ceiling.task_write;
+                    let observation = claim.begin_read()?;
+                    runtime.block_on(provider.verify_setup_target(
+                        &native.collection,
+                        require_write,
+                        &active,
+                        &|| observation.retire(),
+                    ))?;
                 } else {
                     ceiling.task_read = false;
                     ceiling.task_categories = false;
@@ -277,7 +296,8 @@ impl Account<'_> {
 
     fn creation_offer(&self, current: &impl Fn() -> bool) -> Option<String> {
         let store = self.store.as_ref().filter(|store| store.is_current())?;
-        if !matches!(self.status(store)?, AttemptState::Unused)
+        if !self.legacy_allows_creation()?
+            || !matches!(self.status(store)?, AttemptState::Unused)
             || Handle::current().block_on(
                 self.provider()
                     .can_provision_calendar(self.setup.limits.task_read, current),

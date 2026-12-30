@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Review and perform one operator-approved, image-only upgrade."""
+"""Review and perform one operator-approved upgrade."""
 
 from contextlib import ExitStack, contextmanager
 from hashlib import sha256
@@ -20,6 +20,16 @@ from first_install.stack import SetupError, _trusted_parent
 from direct import DirectProject, installed_project
 from direct_files import check_exchange, exchange_project, read_project
 from installed import lock_installation, read_compose
+
+
+_SERVER_WIDE_WARNING = (
+    "Every active mailbox on this Mailcow server can sign in separately. "
+    "Each mailbox owner chooses what their own assistant may access."
+)
+_RECONNECT_WARNING = (
+    "Every mailbox must reconnect after switching to mailbox-owner access. "
+    "Review your permissions and check your alert subscriptions after reconnecting."
+)
 
 
 class UpgradeFailure(SetupError):
@@ -52,7 +62,7 @@ def review(installed, target, observed, encrypted=None):
     plan = dict(status="ready", directory=str(host.directory), project=host.project,
                 backupParent=str(host.directory.parent), services=sorted(observed["containers"]),
                 currentImage=host.image, image=target.host.image, downtime=True,
-                warnings=["A new tool can require fresh approval and alert subscriptions for each mailbox."])
+                warnings=[_SERVER_WIDE_WARNING, _RECONNECT_WARNING])
     if isinstance(installed, DirectProject):
         plan["direct"] = installed.preview()
     if encrypted is not None:
@@ -60,6 +70,7 @@ def review(installed, target, observed, encrypted=None):
     if host.image == target.host.image:
         plan.update(status="current", downtime=False, warnings=[])
     else:
+        plan["requiresServerWideSignInConfirmation"] = True
         facts = [plan, observed]
         if encrypted is not None:
             facts.append(encrypted.parent_identity)
@@ -187,7 +198,15 @@ def perform(fd, installed, target, observed, notify, route, encrypted=None):
         ) from None
 
     try:
+        # Persist the candidate pin before changing sessions so ordinary
+        # restarts use an image that understands mailbox-owner access.
         os.fsync(fd)
+        stage = "mailboxOwners"
+        installed.check_stopped(observed)
+        unchanged(target)
+        target.activate_mailbox_owners()
+        installed.check_stopped(observed)
+        unchanged(target)
         stage = "start"
         target._installed_compose("up", "-d", "--wait", "--wait-timeout", "120", timeout=145,
                                   error="The upgraded services did not become healthy.")
@@ -200,9 +219,18 @@ def perform(fd, installed, target, observed, notify, route, encrypted=None):
         if not route(target.host):
             raise SetupError("The upgraded public sign-in checks failed.")
     except (SetupError, OSError, ValueError, KeyError, TypeError) as failure:
-        # Never rewind a session ledger after the candidate could have served
-        # requests. Even a failed external probe cannot establish that it didn't.
+        # The activation may already have changed sessions, even without a receipt.
         reason = str(failure) if isinstance(failure, SetupError) else "Could not verify the upgrade."
+        if stage == "mailboxOwners":
+            try:
+                installed.check_stopped(observed)
+            except (SetupError, OSError, ValueError, KeyError, TypeError):
+                pass
+            else:
+                raise UpgradeFailure(
+                    f"{reason} The installation is stopped. Review recovery using the verified backup at {backup}.",
+                    stage, "stopped", backup,
+                ) from None
         try:
             target._stop_connections({"mcp", "sign-in", "event-delivery"})
             state = "The public services and notifications were stopped."
@@ -211,13 +239,14 @@ def perform(fd, installed, target, observed, notify, route, encrypted=None):
             state = "Isolate public access and notifications now."
             recovery = "isolateNow"
         raise UpgradeFailure(
-            f"{reason} {state} Check the installation and review recovery from {backup}. No backup was restored.",
+            f"{reason} {state} Check the installation and review recovery from {backup}.",
             stage, recovery, backup,
         ) from None
     notify("verified", "The upgraded services and public addresses passed. Keep the backup and previous image. "
-           "If prompted, reconnect each mailbox and check its alerts.",
+           f"{_SERVER_WIDE_WARNING} {_RECONNECT_WARNING}",
            image=target.host.image, backup=str(backup), project=target.host.project,
-           mcp=f"https://{target.host.mcp}/mcp")
+           mcp=f"https://{target.host.mcp}/mcp", mailboxOwnersActive=True,
+           warnings=[_SERVER_WIDE_WARNING, _RECONNECT_WARNING])
 
 
 def run_upgrade(command, options, image, route):
@@ -233,6 +262,12 @@ def run_upgrade(command, options, image, route):
         return 0
 
     required = {"--directory"} if plan_only else {"--directory", "--approve"}
+    sign_in = options.pop("--confirm-server-wide-sign-in", None)
+    if plan_only:
+        if sign_in is not None:
+            raise SetupError("Confirm server-wide sign-in only when applying the reviewed upgrade.")
+    elif sign_in != "yes":
+        raise SetupError("Review the plan and confirm server-wide sign-in before applying the upgrade.")
     adopt = options.pop("--adopt", None)
     if adopt is not None and (plan_only or adopt != "yes"):
         raise SetupError("Confirm adoption only when applying the reviewed direct upgrade.")

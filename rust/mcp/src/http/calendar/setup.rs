@@ -16,7 +16,7 @@ use crate::{
     caldav::{CALENDAR_NAME, CalDavAccount, DiscoveryPolicy},
     calendar_claim::{
         CalendarChecks, CalendarClaim,
-        attempts::Record,
+        attempts::{CalendarReferenceScope, Record},
         setup::{
             AttemptState, ExistingAuthority, ExistingPolicy, Files, SetupLock, SetupOperation,
             SetupStore,
@@ -28,7 +28,7 @@ use crate::{
     },
 };
 
-use super::{Confirmed, Enrollment};
+use super::{CalendarIdentity, Confirmed, Enrollment};
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -149,17 +149,8 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     T::deserialize(input).map(Some)
 }
 
-// Retain the property order in the two authenticated identity inputs.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Scope<'a> {
-    owner_id: &'a str,
-    connection_id: &'a str,
-    mailbox_id: &'a str,
-}
-
-fn scope(config: &super::Settings) -> Scope<'_> {
-    Scope {
+fn scope(config: &super::Settings) -> CalendarReferenceScope<'_> {
+    CalendarReferenceScope {
         owner_id: &config.owner_id,
         connection_id: &config.connection_id,
         mailbox_id: &config.mailbox_id,
@@ -181,7 +172,75 @@ impl Profile {
     }
 }
 
+/// The old profile can resolve its own receipt keys after consent is revoked.
+pub(super) struct LegacyCalendar {
+    pub(super) identity: CalendarIdentity,
+    policy: Arc<OperatorPolicy>,
+    pub(super) store_id: String,
+}
+
+impl LegacyCalendar {
+    pub(super) fn is_current(&self) -> bool {
+        self.policy.is_current()
+    }
+
+    pub(super) fn operation(&self, store: &SetupStore, credential: &str) -> Option<SetupOperation> {
+        store.operation(&self.policy.raw, credential)
+    }
+
+    pub(super) fn current_check(&self) -> impl Fn() -> bool + use<> {
+        let policy = self.policy.clone();
+        move || policy.is_current()
+    }
+
+    pub(super) fn tasks(
+        &self,
+        child: &str,
+        claim: &CalendarClaim,
+        limits: CalendarPermissions,
+    ) -> Option<crate::stored_session::TaskIdentity> {
+        let identity = &self.identity;
+        let enrollment = combined_enrollment(identity, child, &self.policy.raw, claim.store_id())?;
+        identity.task_identity(
+            child,
+            &enrollment,
+            &identity.stock_enrollment(claim)?,
+            limits.task_write,
+            limits.task_delete,
+        )
+    }
+}
+
+fn combined_enrollment(
+    identity: &CalendarIdentity,
+    child: &str,
+    policy: &str,
+    store_id: &str,
+) -> Option<String> {
+    let path = format!("{}/Calendar/{child}/", identity.principal);
+    authenticated(
+        &identity.reference_key,
+        &(
+            "ponsonby/calendar/v1",
+            identity.scope(),
+            &identity.origin,
+            path,
+            "consent",
+            policy,
+            store_id,
+        ),
+    )
+}
+
 impl Setup {
+    pub(super) fn legacy_calendar(&self, config: &super::Settings) -> Option<LegacyCalendar> {
+        Some(LegacyCalendar {
+            identity: CalendarIdentity::new(config, &self.enrollment.origin)?,
+            policy: self.policy.as_ref()?.operator.clone(),
+            store_id: self.files.as_ref()?.store_id().to_owned(),
+        })
+    }
+
     pub(super) fn calendar_checks(&self) -> Option<CalendarChecks> {
         self.files.as_ref().map(|store| store.checks.clone())
     }
@@ -536,6 +595,7 @@ impl Setup {
             details: self.enrollment.details,
             location: self.enrollment.location,
             tasks: None,
+            legacy_write_identity: None,
             write: self.enrollment.write,
         })
     }
@@ -556,20 +616,9 @@ impl Setup {
         }
         let policy = self.policy.as_ref()?.clone();
         let mut enrollment = self.enrollment.clone();
-        let principal = crate::caldav::encoded_principal(&enrollment.origin, &config.mailbox)?;
-        let path = format!("{principal}/Calendar/{child}/");
-        enrollment.enrollment = authenticated(
-            &config.reference_key,
-            &(
-                "ponsonby/calendar/v1",
-                scope(config),
-                &enrollment.origin,
-                &path,
-                "consent",
-                &policy.operator.raw,
-                files.store_id(),
-            ),
-        )?;
+        let identity = CalendarIdentity::new(config, &enrollment.origin)?;
+        enrollment.enrollment =
+            combined_enrollment(&identity, child, &policy.operator.raw, files.store_id())?;
         enrollment.collection = child.to_owned();
         let claim = files.claim(
             record,

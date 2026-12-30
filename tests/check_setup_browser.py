@@ -21,6 +21,7 @@ from urllib.parse import urlencode, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
 
 from first_install.enrollment import CheckFailed, CheckStage, MailcowRegistration, Registration, RegistrationRefused
+from first_install.limits import DavSettings
 from first_install.stack import Host, SetupError
 from first_install.wizard import open_wizard
 
@@ -44,7 +45,7 @@ REGISTRATION_FIELDS = {
     "saved": "on",
 }
 
-PERMISSION_CHECKBOXES = (
+RETIRED_PERMISSION_CHECKBOXES = (
     "listing",
     "body",
     "preview",
@@ -54,6 +55,7 @@ PERMISSION_CHECKBOXES = (
     "archive",
     "draft_read",
     "draft_write",
+    "create_drafts",
     "availability",
     "details",
     "location",
@@ -62,9 +64,8 @@ PERMISSION_CHECKBOXES = (
     "task_read",
     "task_write",
     "task_delete",
-    "history_unlimited",
 )
-PERMISSION_DEFAULTS = {"archive_path": "Archive", "draft_path": "Drafts", "zone": "UTC"}
+RETIRED_MAILBOX_PATHS = {"archive_path": "Private/Projects", "draft_path": "Private/Drafts"}
 
 
 class Page(HTMLParser):
@@ -261,17 +262,15 @@ class BrowserContract(unittest.TestCase):
         self.assertIn(f"https://{ISSUER}/callback", response[2])
         self.assertCountEqual(
             [field["name"] for field in page.inputs if "name" in field],
-            [*REGISTRATION_FIELDS, "token", *PERMISSION_CHECKBOXES, *PERMISSION_DEFAULTS],
+            [*REGISTRATION_FIELDS, "token", "history_unlimited", "zone"],
         )
-        for name in PERMISSION_CHECKBOXES:
-            fields = page.fields(name)
-            self.assertEqual(len(fields), 1, f"Expected one {name} option")
-            self.assertEqual(fields[0].get("type"), "checkbox")
-            self.assertEqual(fields[0].get("value", "on"), "on")
-            self.assertNotIn("checked", fields[0])
-        for name, value in PERMISSION_DEFAULTS.items():
-            self.assertEqual(len(page.fields(name)), 1, f"Expected one {name} setting")
-            self.assertEqual(page.fields(name)[0].get("value", value), value)
+        history = page.fields("history_unlimited")
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0].get("type"), "checkbox")
+        self.assertEqual(history[0].get("value", "on"), "on")
+        self.assertNotIn("checked", history[0])
+        self.assertEqual(len(page.fields("zone")), 1)
+        self.assertEqual(page.fields("zone")[0].get("value"), "UTC")
         return self.install_token(page), unescape(response[2])
 
     def assert_rejected(self, response, code):
@@ -312,8 +311,7 @@ class BrowserContract(unittest.TestCase):
             self.assertEqual(mailcow.redirect, REDIRECT)
             self.assertTrue(mailcow.client_secret == MAILCOW_CLIENT_SECRET,
                             "Mailcow client secret changed")
-            self.assertIs(mailcow.listing, False)
-            self.assertIs(mailcow.body, False)
+            self.assertEqual(mailcow.dav, DavSettings())
             self.assertTrue(bool(client.identifier and client.secret), "Client credentials are empty")
             self.assertTrue(client.identifier in registration_page and
                             client.secret in registration_page,
@@ -460,22 +458,12 @@ class BrowserContract(unittest.TestCase):
             ("mailbox address", {"mailbox": REJECTED_MAILBOX_ADDRESS}, {}, ""),
             ("mailbox username", {"username": REJECTED_MAILBOX_ADDRESS}, {}, ""),
             ("mailbox password", {"password": REJECTED_MAILBOX_PASSWORD}, {}, ""),
-            ("invalid listing checkbox", {"listing": "true"}, {}, ""),
-            ("invalid body checkbox", {"body": "false"}, {}, ""),
-            ("malformed new checkbox", {"listing": "on", "search": "true"}, {}, ""),
-            ("field search without listing", {"search": "on"}, {}, ""),
-            ("mark-read without listing", {"read_state": "on"}, {}, ""),
-            ("body search without body", {"listing": "on", "search": "on", "full_text": "on"}, {}, ""),
-            ("availability without explicit calendar history", {"availability": "on"}, {}, ""),
-            ("task read without explicit calendar history", {"task_read": "on", "create_calendar": "on"}, {}, ""),
-            ("task read without calendar creation", {"task_read": "on", "history_unlimited": "on"}, {}, ""),
-            ("calendar location without details", {"location": "on", "history_unlimited": "on"}, {}, ""),
-            ("calendar write without details", {"calendar_write": "on", "history_unlimited": "on"}, {}, ""),
-            ("calendar creation without write", {"details": "on", "create_calendar": "on",
-                                                  "history_unlimited": "on"}, {}, ""),
-            ("task write without read", {"task_write": "on", "history_unlimited": "on"}, {}, ""),
-            ("task deletion without write", {"task_read": "on", "task_delete": "on", "create_calendar": "on",
-                                               "history_unlimited": "on"}, {}, ""),
+            ("invalid DAV history checkbox", {"history_unlimited": "true"}, {}, ""),
+            ("invalid DAV time zone", {"zone": "Fictional/Invalid"}, {}, ""),
+            *((f"former permission {name}", {name: "on"}, {}, "")
+              for name in RETIRED_PERMISSION_CHECKBOXES),
+            *((f"former folder {name}", {name: path}, {}, "")
+              for name, path in RETIRED_MAILBOX_PATHS.items()),
             ("invalid mailcow", {"mailcow": f"https://{MAILCOW}/"}, {}, ""),
             ("wrong redirect", {"redirect": REDIRECT + "/"}, {}, ""),
         )
@@ -533,71 +521,20 @@ class BrowserContract(unittest.TestCase):
                 self.assertFalse(server.completed)
                 self.assertFalse({"check", "install", "start"}.intersection(provider.calls))
 
-    def test_listing_and_body_permissions_are_independent(self):
-        for listing, body in ((True, False), (False, True), (True, True)):
-            with self.subTest(listing=listing, body=body), self.wizard() as (
-                server, browser, code, provider, worker
-            ):
-                token, _ = self.unlock(browser, code)
-                form = {**REGISTRATION_FIELDS, "token": token}
-                for name, granted in (("listing", listing), ("body", body)):
-                    if granted:
-                        form[name] = "on"
-                response = browser.request("POST", "/install", form)
-                worker.join(timeout=2)
-                self.assertTrue(server.completed)
-                self.assertEqual(len(provider.registrations), 1)
-                mailcow = provider.registrations[0][1]
-                self.assertIs(mailcow.listing, listing)
-                self.assertIs(mailcow.body, body)
-                self.assert_secrets_omitted(str(response[1]) + response[2], code, token)
-
-    def test_operator_can_offer_mail_features_and_keep_others_off(self):
-        cases = (
-            ({"listing", "body", "search", "full_text", "read_state"}, {}),
-            ({"listing", "preview", "search"}, {}),
-            ({"archive", "draft_read", "draft_write"},
-             {"archive_path": "Private/Projects", "draft_path": "Private/Drafts"}),
-        )
-        for checked, names in cases:
-            with self.subTest(checked=checked), self.wizard() as (
-                server, browser, code, provider, worker
-            ):
-                token, _ = self.unlock(browser, code)
-                form = {**REGISTRATION_FIELDS, "token": token, **names,
-                        **{name: "on" for name in sorted(checked)}}
-                response = browser.request("POST", "/install", form)
-                worker.join(timeout=2)
-                self.assertFalse(worker.is_alive(), "Successful install did not stop the wizard")
-                self.assertTrue(server.completed)
-                self.assertEqual(provider.calls, ["prepare", "check", "install", "start"])
-                self.assertEqual(len(provider.registrations), 1)
-                mailcow = provider.registrations[0][1]
-                for name in ("listing", "body"):
-                    self.assertIs(getattr(mailcow, name), name in checked)
-                for name in ("preview", "search", "full_text", "read_state", "archive", "draft_read", "draft_write"):
-                    self.assertIs(getattr(mailcow.limits, name), name in checked)
-                for name in ("archive_path", "draft_path"):
-                    self.assertEqual(getattr(mailcow.limits, name), names.get(name, PERMISSION_DEFAULTS[name]))
-                self.assert_secrets_omitted(str(response[1]) + response[2], code, token)
-
-    def test_task_read_can_create_its_calendar_without_appointment_permissions(self):
+    def test_operator_can_confirm_dav_history_and_set_its_zone(self):
         with self.wizard() as (server, browser, code, provider, worker):
             token, _ = self.unlock(browser, code)
             response = browser.request("POST", "/install", {
-                **REGISTRATION_FIELDS, "token": token, "task_read": "on",
-                "create_calendar": "on", "history_unlimited": "on",
+                **REGISTRATION_FIELDS, "token": token,
+                "history_unlimited": "on", "zone": "America/Los_Angeles",
             })
             worker.join(timeout=2)
             self.assertFalse(worker.is_alive(), "Successful install did not stop the wizard")
             self.assertTrue(server.completed)
             self.assertEqual(provider.calls, ["prepare", "check", "install", "start"])
             self.assertEqual(len(provider.registrations), 1)
-            limits = provider.registrations[0][1].limits
-            for name in ("task_read", "create_calendar", "history_unlimited"):
-                self.assertIs(getattr(limits, name), True, name)
-            for name in ("availability", "details", "location", "calendar_write", "task_write", "task_delete"):
-                self.assertIs(getattr(limits, name), False, name)
+            self.assertEqual(provider.registrations[0][1].dav,
+                             DavSettings(history_unlimited=True, zone="America/Los_Angeles"))
             self.assert_secrets_omitted(str(response[1]) + response[2], code, token)
 
     def test_provider_failure_requires_fresh_token_before_retry(self):
@@ -683,12 +620,12 @@ class BrowserContract(unittest.TestCase):
     def test_check_failures_report_each_stage_and_stop_after_three_attempts(self):
         stage_feedback = {
             CheckStage.FILES: r"(?i)\btemporary\b.*\bfiles\b",
-            CheckStage.PERMISSIONS: r"(?i)\binbox\b.*\bpermissions\b",
+            CheckStage.CALENDAR: r"(?i)\b(?:calendar|task)\b",
             CheckStage.LOCAL: r"(?i)\blocal(?:\s+setup)?\s+settings\b",
             CheckStage.PROVIDERS: r"(?i)(?=.*\bMailcow\b)(?=.*\bTLS\b)(?=.*\bnetwork\b)",
             None: r"(?i)\bprivate\s+setup\s+container\b",
         }
-        for stages in ((CheckStage.FILES, CheckStage.PERMISSIONS, CheckStage.LOCAL),
+        for stages in ((CheckStage.FILES, CheckStage.CALENDAR, CheckStage.LOCAL),
                        (CheckStage.LOCAL, None, CheckStage.PROVIDERS)):
             with self.subTest(stages=stages), self.wizard(lifetime=10) as (server, browser, code, provider, worker):
                 provider.check_failures = [
@@ -769,7 +706,6 @@ class RegistrationCheckContract(unittest.TestCase):
             )
             registration = Registration.generate(host, MailcowRegistration(
                 client_id="fictional-mailcow-client", client_secret=MAILCOW_CLIENT_SECRET,
-                listing=True, body=True,
             ))
             stack = Mock(spec=["run_private"])
             receipt = b'{"status":"providers-verified"}\n'

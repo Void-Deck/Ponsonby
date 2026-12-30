@@ -153,9 +153,15 @@ if arguments[:2] == ["-I", "-B"] and len(arguments) >= 4 and arguments[3].starts
     with (root / "upgrade.calls").open("a", encoding="utf-8") as log:
         print(json.dumps(command), file=log)
     expected = ["upgrade-plan", "--directory", str(root / "backups" / "fixture")]
-    if command != expected:
-        sys.exit("Upgrade call outside the read-only fixture contract")
-    print((root / "upgrade.json").read_text(encoding="utf-8"))
+    if command == expected:
+        print((root / "upgrade.json").read_text(encoding="utf-8"))
+    elif command == [
+        "upgrade-apply", "--directory", str(root / "backups" / "fixture"),
+        "--approve", "c" * 64, "--confirm-server-wide-sign-in", "yes",
+    ]:
+        print(json.dumps({"status": "verified"}))
+    else:
+        sys.exit("Upgrade call outside the fixture contract")
 else:
     dns_fixture = Path(__file__).with_name("fixture_dns.py")
     os.execv(sys.executable, [sys.executable, "-I", "-B", str(dns_fixture), *arguments])
@@ -681,7 +687,9 @@ class SetupCLI(unittest.TestCase):
                 "project": "fixture", "directory": str(self.installation),
                 "currentImage": DIRECT_IMAGE, "image": DIRECT_IMAGE[:-64] + "b" * 64,
                 "services": ["reader"], "backupParent": str(self.installation.parent),
-                "downtime": True, "warnings": [], "approval": "c" * 64,
+                "downtime": True, "warnings": [
+                    "Mailcow sign-in will be available server-wide. All mailboxes must reconnect.",
+                ], "approval": "c" * 64, "requiresServerWideSignInConfirmation": True,
             }
         (self.root / "upgrade.json").write_text(json.dumps(plan), encoding="utf-8")
         (self.root / "upgrade.calls").write_text("", encoding="utf-8")
@@ -760,8 +768,47 @@ class SetupCLI(unittest.TestCase):
 
         self.simulated_upgrade()
         result = self.command("upgrade", "plan", "--directory", str(self.installation))
-        self.assertEqual(self.machine_response(result)["status"], "ready")
+        self.assertIs(self.machine_response(result)["requiresServerWideSignInConfirmation"], True)
         self.assertNotIn(b"Install packages", result.stderr)
+        self.assert_upgrade_has_only_planned()
+
+    def test_agent_upgrade_requires_and_forwards_separate_server_wide_confirmation(self):
+        self.simulated_upgrade()
+        reviewed = self.command("upgrade", "plan", "--directory", str(self.installation))
+        plan = self.machine_response(reviewed)
+        self.assertIs(plan["requiresServerWideSignInConfirmation"], True)
+        self.assertRegex(" ".join(plan["warnings"]), r"(?i)server.wide.*reconnect")
+
+        arguments = ("upgrade", "apply", "--directory", str(self.installation), "--approve", plan["approval"])
+        refused = self.command(*arguments)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(self.machine_response(refused, error=True)["status"], "error")
+        self.assertIn(b"confirm-server-wide-sign-in", refused.stdout + refused.stderr)
+        self.assert_upgrade_has_only_planned()
+
+        approved = self.command(*arguments, "--confirm-server-wide-sign-in")
+        self.assertEqual(approved.returncode, 0)
+        self.assertEqual(self.machine_response(approved)["status"], "verified")
+        calls = (self.root / "upgrade.calls").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(json.loads(calls[-1]), [
+            "upgrade-apply", "--directory", str(self.installation), "--approve", plan["approval"],
+            "--confirm-server-wide-sign-in", "yes",
+        ])
+
+    def test_guided_upgrade_defaults_to_declining_server_wide_sign_in(self):
+        self.simulated_upgrade()
+        with self.start_interactive("upgrade", "--directory", str(self.installation), "--plain") as (terminal, process):
+            backup = self.upgrade_backup_prompt(terminal)
+            choose_setup_option(terminal, backup, "Unencrypted backup folder")
+            confirmation = plain_setup_prompt(terminal, "Confirm server-wide sign-in?", option="No")
+            self.assertRegex(backup + confirmation, r"(?i)server.wide")
+            warning = " ".join((backup + confirmation).split())
+            self.assertRegex(warning, r"(?i)(?:all|every)(?:\s+existing)?\s+mailbox(?:es)?\b.{0,80}\breconnect\b")
+            self.assertRegex(confirmation, r"(?m)^\s*\d+[.)]\s+Confirm server-wide sign-in\s*$")
+            os.write(terminal, b"\r")
+            output = terminal_text(read_terminal(terminal))
+            self.assertNotEqual(process.wait(timeout=5), 0)
+        self.assertNotIn("Apply this upgrade?", output)
         self.assert_upgrade_has_only_planned()
 
     def test_upgrade_refuses_invalid_requests_without_creating_an_installation(self):
@@ -1847,6 +1894,7 @@ class UpgradeSafetyTests(unittest.TestCase):
         target_state = b"fixture state written by the active target\n"
         for scenario, stage, recovery in (
             ("forced shutdown", "stop", "checkOriginal"),
+            ("activation failure after a write", "mailboxOwners", "stopped"),
             ("discovery failure with isolation", "discovery", "isolated"),
             ("discovery and isolation failure", "discovery", "isolateNow"),
         ):
@@ -1902,6 +1950,16 @@ class UpgradeSafetyTests(unittest.TestCase):
                         raise self.setup_error("Fixture service exited with status 137")
 
                 backup = Mock()
+
+                def activate_mailbox_owners():
+                    backup.assert_called_once()
+                    current.owner_checks.assert_called()
+                    target.owner_checks.assert_called()
+                    self.assertEqual(compose.read_bytes(), target_compose)
+                    if stage == "mailboxOwners":
+                        state_marker.write_bytes(target_state)
+                        raise self.setup_error("Fixture activation failed after writing sessions")
+
                 current = SimpleNamespace(
                     host=current_host, _compose_bytes=current_compose,
                     observe=Mock(return_value=current_observed),
@@ -1914,7 +1972,8 @@ class UpgradeSafetyTests(unittest.TestCase):
                     observe=Mock(return_value=target_observed),
                     owner_checks=Mock(return_value={"owner": "fixture"}), check_image=Mock(),
                     _prepare_image=Mock(), _installed_compose=start_target,
-                    _stop_connections=isolate,
+                    _stop_connections=Mock(side_effect=isolate),
+                    activate_mailbox_owners=Mock(side_effect=activate_mailbox_owners),
                 )
                 handled_signals = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
                 handlers = {kind: signal.getsignal(kind) for kind in handled_signals}
@@ -1944,8 +2003,19 @@ class UpgradeSafetyTests(unittest.TestCase):
                     self.assertNotIn("target started", events)
                     self.assertEqual(compose.read_bytes(), current_compose)
                     self.assertFalse(state_marker.exists())
+                    target.activate_mailbox_owners.assert_not_called()
                     backup_path = outcome.get("backup")
+                elif stage == "mailboxOwners":
+                    target.activate_mailbox_owners.assert_called_once()
+                    self.assertNotIn("target started", events)
+                    target._stop_connections.assert_not_called()
+                    self.assertEqual(compose.read_bytes(), target_compose)
+                    self.assertEqual(state_marker.read_bytes(), target_state)
+                    backed_up_stack, backup_path = backup.call_args.args
+                    self.assertIs(backed_up_stack, current)
+                    self.assertEqual(outcome.get("backup"), str(backup_path))
                 else:
+                    target.activate_mailbox_owners.assert_called_once()
                     self.assertIn("target isolation attempted", events)
                     self.assertEqual(compose.read_bytes(), target_compose)
                     self.assertEqual(state_marker.read_bytes(), target_state)

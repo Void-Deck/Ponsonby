@@ -63,6 +63,17 @@ pub struct InboxGrants {
 }
 
 impl InboxGrants {
+    /// These capabilities only bound what an owner may approve. Each
+    /// session derives its actual rights from the exchanged choices.
+    pub(crate) fn mailbox_capabilities() -> Self {
+        Self {
+            body: true,
+            listing: LIST_BITS,
+            search: SEARCH_BITS,
+            read_state: true,
+        }
+    }
+
     /// Only pass None for a field absent from an older snapshot. The storage
     /// adapter must reject malformed fields before calling this method.
     pub fn decode(
@@ -101,6 +112,12 @@ impl InboxGrants {
 
     pub(crate) fn without_search(mut self) -> Self {
         self.search = 0;
+        self
+    }
+
+    pub(crate) fn without_preview(mut self) -> Self {
+        self.listing &= !(ListField::Preview as u64);
+        self.search &= !(SearchField::Preview as u64);
         self
     }
 

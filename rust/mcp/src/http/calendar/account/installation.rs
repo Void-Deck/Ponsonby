@@ -177,6 +177,7 @@ impl AccountSetup {
         root: &Path,
         settings: &Settings,
         legacy: Option<&Setup>,
+        mailbox_owners: bool,
     ) -> Result<Option<Self>, Unavailable> {
         let config_dir = root.join("config");
         let config = PrivateDirectory::open(&config_dir, settings.uid)?;
@@ -192,7 +193,14 @@ impl AccountSetup {
             return Ok(None);
         };
         let origin = settings.browser.as_ref().ok_or(Unavailable)?.origin.clone();
-        let setup = Self {
+        let legacy = match (mailbox_owners, legacy) {
+            (true, Some(legacy)) => Some(legacy.legacy_calendar(settings).ok_or(Unavailable)?),
+            (false, _) | (true, None) => None,
+        };
+        let store_id = policy
+            .store_id
+            .or_else(|| legacy.as_ref().map(|calendar| calendar.store_id.clone()));
+        let mut setup = Self {
             uid: settings.uid,
             origin,
             roots: settings.imap.roots.clone(),
@@ -201,15 +209,19 @@ impl AccountSetup {
             zone: policy.zone,
             limits: policy.limits,
             allows_creation: policy.allows_creation,
-            storage: policy
-                .store_id
+            mailbox_owners,
+            storage: store_id
                 .map(|id| {
                     let files = files(root, settings.uid, id)?;
                     SetupStore::open(files, settings.uid, &[0; 32], "@server").ok_or(Unavailable)
                 })
                 .transpose()?,
+            legacy,
             claims: Mutex::default(),
         };
+        if setup.mailbox_owners {
+            setup.use_mailbox_permissions();
+        }
         if !setup.installation_current() {
             return Err(Unavailable);
         }
@@ -223,6 +235,7 @@ impl AccountSetup {
     pub(in crate::http) fn same_installation(&self, prepared: &Self) -> bool {
         self.origin == prepared.origin
             && self.revision == prepared.revision
+            && self.mailbox_owners == prepared.mailbox_owners
             && self.storage.as_ref().map(SetupStore::store_id)
                 == prepared.storage.as_ref().map(SetupStore::store_id)
             && self.installation_current()

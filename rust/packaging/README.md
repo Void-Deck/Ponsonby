@@ -49,7 +49,7 @@ Use the [first-time setup guide](../../deploy/first_install/README.md) to
 build the server image from this checkout and prepare a new installation.
 The launcher renders a direct HTTPS Compose project for Traefik. Each
 mailbox holder signs in through Mailcow and chooses access to their own
-mailbox within the configured limits. The published v0.1.0-rc.1 image predates this setup.
+mailbox during OAuth consent. The published v0.1.0-rc.1 image predates this setup.
 
 For an unchanged wizard installation, [use the new version's installer](../../setup/README.md#upgrade-a-wizard-installation).
 For a generated direct project, [check whether setup can upgrade it](../../setup/README.md#upgrade-an-existing-direct-installation).
@@ -265,27 +265,16 @@ back to. Use the separate recovery copy for it.
 
 ## Enable more mailboxes on an rc.1 installation
 
-Use this procedure once for an existing **direct HTTPS** deployment with
-the original Mailcow mailbox enrolled as its own sign-in. The rc.1 and
-rc.2 binaries predate the migration command. Build this checkout or
-choose a verified image that includes it. Fresh multi-mailbox installations
-already accept additional accounts.
+Use this procedure for an existing direct HTTPS installation with one
+enrolled mailbox. The operator must first confirm that every active
+Mailcow mailbox may sign in through the existing registration. If that
+change is unacceptable, stop before upgrading.
 
-Changing the image alone keeps the single-mailbox policy. Running
-`enable-multi-mailbox` lets other active mailboxes on the same Mailcow
-server connect through the existing OAuth registration. Each new user
-must sign in, provide their own app password and review the permissions.
-Review the server’s inbox limits before allowing these sign-ins. The published
-rc.3 image offers additional accounts inbox listing and message text only.
-
-The original mailbox keeps its identity, IMAP credential, grants, consent,
-message references and valid sessions. Its draft folder, calendar and
-task settings stay in place. In 0.2.0, other accounts can
-select their own eligible resources. See [per-mailbox limits and storage](../../deploy/first_install/permissions.md)
-before updating a server that already accepts multiple accounts.
-The migration adds account storage to the sign-in
-database in one transaction. It does not contact Mailcow or copy mail,
-drafts, tasks or events.
+Version 0.3.1 uses one connection flow for every mailbox. The upgrade
+retains installation identity, credentials, draft ledgers and task state.
+It retires every old session, unused code and pending browser approval.
+Each mailbox owner reconnects and approves their own permissions.
+A change of image alone does not perform the migration.
 
 ### Upgrade and verify
 
@@ -318,27 +307,27 @@ private. Skip the first-install wizard.
 
    ```sh
    docker compose run --rm --no-deps owner verify-upgrade
-   docker compose run --rm --no-deps ponsonby owner-installed /var/lib/ponsonby enable-multi-mailbox
+   docker compose run --rm --no-deps ponsonby owner-installed /var/lib/ponsonby activate-mailbox-owners
    docker compose run --rm --no-deps owner verify-upgrade
    docker compose run --rm --no-deps owner inbox-access --status
    docker compose run --rm --no-deps owner doctor-local
    ```
 
-4. Require `{"status":"multi-mailbox-enabled"}`, both verification receipts,
+4. Require `{"status":"mailbox-owners-active"}`, both verification receipts,
    the unchanged inbox revision and permissions, and a successful doctor.
-   Repeating the enable command on the same migrated installation is safe.
+   Repeating activation preserves connections made since the first activation.
    A failed or interrupted command may have committed before it could
    report success. Keep the services stopped and verify again.
 5. Run `docker compose up -d` and `docker compose ps`. Check the anonymous
-   MCP challenge and OAuth discovery on the original URLs. Verify the
-   original connection first. Follow [Connect and check](../../deploy/first_install/README.md#connect-and-check)
+   MCP challenge and OAuth discovery on the original URLs. Reconnect the original mailbox first. Follow [Connect and check](../../deploy/first_install/README.md#connect-and-check)
    in a separate client connection for each additional mailbox.
 
 ### Offline rollback
 
 Before reopening traffic, stop all services, restore the previous Compose
-files and image pin, and restore the complete pre-upgrade `sessions` contents
-with their original ownership and modes. Compare the restored file list
+files and image pin, and follow the [same-host recovery procedure](../../setup/README.md#recover-a-stopped-installation).
+Keep original draft ledger files in place. Never overwrite a draft ledger
+with a copy. Compare the restored file list
 and checksums with the offline backup. Keep all other original volumes,
 including the grant and anchor files, in place. Verify the previous
 `owner verify-upgrade`, permissions and doctor results before restarting.
@@ -408,7 +397,7 @@ For a new installation, check out the same commit and follow
 
 For unchanged wizard installations, use [guided or agent upgrades](../../setup/README.md#upgrade-a-wizard-installation).
 For a generated direct project, [check compatibility](../../setup/README.md#upgrade-an-existing-direct-installation)
-with the v0.3.0 installer. Use the following procedure
+with the v0.3.1 installer. Use the following procedure
 for other layouts or when the check cannot verify your installation.
 
 The [upgrade rehearsals](../../tests/installed_upgrade/README.md) cover both
@@ -416,7 +405,9 @@ ways to reach rc.3. A server configured for several mailboxes from the start
 has a different session layout from a server that enabled additional mailboxes
 later. Keep the existing layout in either case.
 
-1. Review the [operator limits and storage](../../deploy/first_install/permissions.md#existing-installations).
+1. Review [mailbox sign-in and storage](../../deploy/first_install/permissions.md#existing-installations).
+   Get explicit operator approval to allow every active Mailcow mailbox
+   to sign in before proceeding. All existing clients must reconnect.
    Use the original Compose directory, project name, environment and overrides
    for every command. Keep the networks, registration and volumes. Skip the
    setup wizard, the private-image launcher and the rc.1 activation command.
@@ -439,17 +430,25 @@ later. Keep the existing layout in either case.
 3. Change only the application image references in the installed project.
    Check `docker compose --profile owner config --images` for the same
    digest on all installed services and the owner profile. Stop on any unexpected
-   change to mounts, permissions or identities. Run `docker compose up -d --wait`.
-4. Verify the anonymous MCP HTTP 401 challenge and both OAuth discovery
-   documents. For an upgrade from rc.3, reconnect each mailbox, review
-   `get_notification_status` on **Allow access** and refresh discovery.
-   An upgrade from v0.2.1 adds no tools. Check
-   [alert subscriptions](../../deploy/notifications.md#after-an-upgrade-adds-tools)
-   in the intended conversation. Test each mailbox’s choices with fictional
-   records. Compare the offers to the saved limits. INBOX
-   search and read status require those permissions to be enabled already.
-   Folder, draft and calendar choices also depend on the installed policies
-   and eligible resources. Record missing options separately from the image test.
+   change to mounts, permissions or identities.
+4. With services still stopped, use the confirmed image in the existing
+   Compose project. Run the following command only after the operator
+   approves server-wide sign-in. It needs write access to sessions only.
+
+   ```sh
+   docker compose run --rm --no-deps ponsonby owner-installed /var/lib/ponsonby activate-mailbox-owners
+   ```
+
+   Require `{"status":"mailbox-owners-active"}`. If the command fails or
+   its reply is lost, keep the stack offline. Confirm the image, volumes
+   and backup. Repeat the same command to verify or finish activation.
+   If it still fails, keep the installation isolated for offline recovery.
+   Never start an older reader on the upgraded database.
+5. Repeat the owner checks, then run `docker compose up -d --wait`. Verify
+   the anonymous MCP challenge and both OAuth discovery documents.
+   Reconnect every mailbox, choose **Check folders and calendars** and
+   verify a known draft reference with its owner. Check [alert subscriptions](../../deploy/notifications.md#after-an-upgrade-adds-tools)
+   in the intended conversation. Use fictional data to verify isolation.
    For [renewable access](../../deploy/first_install/permissions.md#how-long-a-connection-lasts),
    confirm the challenge and protected resource metadata offer `offline_access`.
    If offered, select **Keep this mailbox connected** on the final

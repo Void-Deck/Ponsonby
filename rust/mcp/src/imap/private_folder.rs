@@ -1,17 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Verify one trusted private IMAP binding. No mailbox enumeration is needed.
+//! Discover personal IMAP paths and verify individual private folder bindings.
+
+use std::{collections::BTreeMap, time::Instant};
 
 use imap_codec::{ResponseCodec, decode::Decoder};
 use imap_next::imap_types::{
-    core::{AtomExt, Quoted},
+    command::CommandBody,
+    core::{AtomExt, Quoted, Vec1},
     flag::FlagNameAttribute,
     mailbox::Mailbox,
-    response::{Data, Response},
+    response::{Capability, Data, Response},
 };
 
-use super::Session;
-use crate::{mail_read::MessageUnavailable, outbox::Access, universal_search::Folder};
+use super::{ImapAccount, Reply, Session};
+use crate::{
+    account_folders::SEPARATE_DRAFTS,
+    mail_read::{MessageUnavailable, valid_private_folder_path},
+    outbox::Access,
+    universal_search::Folder,
+};
 
 #[derive(Clone, Copy)]
 enum Use {
@@ -35,6 +43,62 @@ pub(super) struct PrivateFolder<'a> {
 pub(super) struct Namespace {
     prefix: Vec<u8>,
     delimiter: Option<u8>,
+}
+
+impl ImapAccount<'_> {
+    /// Return candidate paths and their explicit Drafts role without selecting a folder.
+    /// The caller must inspect each candidate before it can be offered or granted.
+    pub(crate) fn personal_folder_paths(
+        &self,
+        deadline: Instant,
+        is_current: impl Fn() -> bool,
+    ) -> Result<Vec<(String, bool)>, MessageUnavailable> {
+        is_current().then_some(()).ok_or(MessageUnavailable)?;
+        let mut session = Session::login_before(
+            self.address,
+            self.server_name,
+            self.roots,
+            self.username,
+            self.password,
+            deadline,
+        )?;
+        session.guard_private_selection();
+        is_current().then_some(()).ok_or(MessageUnavailable)?;
+        let capabilities = session.capabilities()?;
+        if !has_capability(&capabilities, "NAMESPACE") || !has_capability(&capabilities, "ACL") {
+            return Err(MessageUnavailable);
+        }
+
+        is_current().then_some(()).ok_or(MessageUnavailable)?;
+        let (personal, excluded) = session.folder_metadata("NAMESPACE", namespaces)?;
+        if std::iter::once(&personal)
+            .chain(&excluded)
+            .any(|namespace| namespace.prefix.iter().any(|byte| b"*%".contains(byte)))
+        {
+            return Err(MessageUnavailable);
+        }
+        let prefix = str::from_utf8(&personal.prefix).map_err(|_| MessageUnavailable)?;
+        let pattern = quote_path(&format!("{prefix}*"));
+        let (command, use_xlist) = list_command(&capabilities, &pattern);
+        let mut paths = BTreeMap::new();
+        is_current().then_some(()).ok_or(MessageUnavailable)?;
+        session.folder_listing(&command, |frame| {
+            is_current().then_some(()).ok_or(MessageUnavailable)?;
+            read_listing(frame, use_xlist, |entry| {
+                let Some(path) = entry.personal_path(&personal, &excluded, prefix) else {
+                    return Ok(());
+                };
+                let candidate = (path.to_owned(), entry.has_drafts_role());
+                if paths.insert(path.to_ascii_lowercase(), candidate).is_some() {
+                    return Err(MessageUnavailable);
+                }
+                Ok(())
+            })
+        })?;
+        is_current()
+            .then(|| paths.into_values().collect())
+            .ok_or(MessageUnavailable)
+    }
 }
 
 impl PrivateFolder<'_> {
@@ -99,12 +163,7 @@ impl PrivateFolder<'_> {
         }
         current().then_some(()).ok_or(MessageUnavailable)?;
         let capabilities = session.capabilities()?;
-        let supports = |name: &str| {
-            capabilities
-                .as_ref()
-                .iter()
-                .any(|actual| actual.to_string().eq_ignore_ascii_case(name))
-        };
+        let supports = |name| has_capability(&capabilities, name);
         if !supports("NAMESPACE")
             || !supports("ACL")
             || (supports("OBJECTID") && self.provider_id.is_none() && !discover_identity)
@@ -125,20 +184,27 @@ impl PrivateFolder<'_> {
             return Err(MessageUnavailable);
         }
 
-        let quoted = format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""));
-        let special_use = supports("SPECIAL-USE");
-        let use_xlist = !special_use && supports("XLIST");
-        let verb = if use_xlist { "XLIST" } else { "LIST" };
-        let options = if special_use {
-            " RETURN (SPECIAL-USE)"
-        } else {
-            ""
-        };
+        let quoted = quote_path(path);
+        let (command, use_xlist) = list_command(&capabilities, &quoted);
         current().then_some(()).ok_or(MessageUnavailable)?;
-        let has_drafts_role = session
-            .folder_metadata(&format!("{verb} \"\" {quoted}{options}"), |frame| {
-                check_listing(frame, use_xlist, bytes, &personal, purpose)
-            })?;
+        let has_drafts_role = session.folder_metadata(&command, |frame| {
+            read_listing(frame, use_xlist, |entry| {
+                let Mailbox::Other(mailbox) = &entry.mailbox else {
+                    return Err(MessageUnavailable);
+                };
+                let role = match purpose {
+                    Use::Archive => "\\Archive",
+                    Use::Draft(_) => "\\Drafts",
+                };
+                if mailbox.as_ref() != bytes
+                    || !entry.matches_delimiter(&personal)
+                    || !entry.flags_allow_role(role)
+                {
+                    return Err(MessageUnavailable);
+                }
+                Ok(entry.has_drafts_role())
+            })
+        })?;
 
         current().then_some(()).ok_or(MessageUnavailable)?;
         session.folder_metadata(&format!("MYRIGHTS {quoted}"), |frame| {
@@ -177,6 +243,49 @@ impl PrivateFolder<'_> {
     }
 }
 
+/// Require an absent, top-level name in the personal namespace.
+pub(super) fn require_absent_draft_folder(
+    session: &mut Session,
+    current: &dyn Fn() -> bool,
+) -> Result<bool, MessageUnavailable> {
+    current().then_some(()).ok_or(MessageUnavailable)?;
+    let capabilities = session.capabilities()?;
+    let supports = |name| has_capability(&capabilities, name);
+    if !(supports("IMAP4REV1") || supports("IMAP4REV2"))
+        || !["NAMESPACE", "ACL", "UIDPLUS"].into_iter().all(supports)
+    {
+        return Err(MessageUnavailable);
+    }
+
+    current().then_some(()).ok_or(MessageUnavailable)?;
+    let (personal, excluded) = session.folder_metadata("NAMESPACE", namespaces)?;
+    let path = SEPARATE_DRAFTS.as_bytes();
+    if !personal.prefix.is_empty()
+        || personal.delimiter.is_some_and(|byte| path.contains(&byte))
+        || excluded.iter().any(|namespace| namespace.overlaps(path))
+    {
+        return Err(MessageUnavailable);
+    }
+
+    let exact_list = CommandBody::list("", SEPARATE_DRAFTS).map_err(|_| MessageUnavailable)?;
+    current().then_some(()).ok_or(MessageUnavailable)?;
+    // Any data, including an ineligible or unexpected LIST entry, leaves
+    // absence unproved. Only the tagged completion can confirm zero matches.
+    session.command(exact_list, |reply| match reply {
+        Reply::Complete(None) => Ok(()),
+        _ => Err(MessageUnavailable),
+    })?;
+    session.require_no_pending_response()?;
+    Ok(supports("OBJECTID"))
+}
+
+fn has_capability(capabilities: &Vec1<Capability<'_>>, name: &str) -> bool {
+    capabilities
+        .as_ref()
+        .iter()
+        .any(|actual| actual.to_string().eq_ignore_ascii_case(name))
+}
+
 impl Namespace {
     fn contains(&self, path: &[u8]) -> bool {
         let Some(relative) = path.strip_prefix(self.prefix.as_slice()) else {
@@ -213,13 +322,28 @@ fn namespaces(frame: &[u8]) -> Result<(Namespace, Vec<Namespace>), MessageUnavai
     Ok((personal, excluded))
 }
 
-fn check_listing(
+fn quote_path(path: &str) -> String {
+    format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn list_command(capabilities: &Vec1<Capability<'_>>, quoted_pattern: &str) -> (String, bool) {
+    if has_capability(capabilities, "SPECIAL-USE") {
+        (
+            format!("LIST \"\" {quoted_pattern} RETURN (SPECIAL-USE)"),
+            false,
+        )
+    } else if has_capability(capabilities, "XLIST") {
+        (format!("XLIST \"\" {quoted_pattern}"), true)
+    } else {
+        (format!("LIST \"\" {quoted_pattern}"), false)
+    }
+}
+
+fn read_listing<T>(
     frame: &[u8],
     xlist: bool,
-    path: &[u8],
-    namespace: &Namespace,
-    purpose: Use,
-) -> Result<bool, MessageUnavailable> {
+    check: impl FnOnce(ListedFolder<'_>) -> Result<T, MessageUnavailable>,
+) -> Result<T, MessageUnavailable> {
     // XLIST sends the same fields under a different response name.
     let compatible_frame;
     let frame = if xlist {
@@ -227,6 +351,7 @@ fn check_listing(
         compatible_frame = [b"* LIST ".as_slice(), suffix].concat();
         compatible_frame.as_slice()
     } else {
+        strip_prefix_ignore_case(frame, b"* LIST ").ok_or(MessageUnavailable)?;
         frame
     };
     let Ok((
@@ -234,37 +359,81 @@ fn check_listing(
         Response::Data(Data::List {
             items,
             delimiter,
-            mailbox: Mailbox::Other(mailbox),
+            mailbox,
         }),
     )) = ResponseCodec::new().decode(frame)
     else {
         return Err(MessageUnavailable);
     };
-    let valid_flags = items.len() <= 64
-        && items.iter().all(|flag| match flag {
-            FlagNameAttribute::Noinferiors
-            | FlagNameAttribute::Marked
-            | FlagNameAttribute::Unmarked => true,
-            FlagNameAttribute::Noselect => false,
-            FlagNameAttribute::Extension(_) => {
-                let name = flag.to_string();
-                let role = match purpose {
-                    Use::Archive => "\\Archive",
-                    Use::Draft(_) => "\\Drafts",
-                };
-                [role, "\\HasChildren", "\\HasNoChildren", "\\Subscribed"]
-                    .iter()
-                    .any(|allowed| name.eq_ignore_ascii_case(allowed))
-            }
-        });
-    let matches_namespace =
-        delimiter.map(|value| value.inner()) == namespace.delimiter.map(char::from);
-    if mailbox.as_ref() != path || !matches_namespace || !valid_flags {
-        return Err(MessageUnavailable);
+    check(ListedFolder {
+        mailbox,
+        delimiter: delimiter.map(|value| value.inner()),
+        flags: items,
+    })
+}
+
+struct ListedFolder<'a> {
+    mailbox: Mailbox<'a>,
+    delimiter: Option<char>,
+    flags: Vec<FlagNameAttribute<'a>>,
+}
+
+impl ListedFolder<'_> {
+    fn personal_path(
+        &self,
+        personal: &Namespace,
+        excluded: &[Namespace],
+        prefix: &str,
+    ) -> Option<&str> {
+        let Mailbox::Other(mailbox) = &self.mailbox else {
+            return None;
+        };
+        let bytes = mailbox.as_ref();
+        if !self.matches_delimiter(personal)
+            || !personal.contains(bytes)
+            || excluded.iter().any(|namespace| namespace.overlaps(bytes))
+        {
+            return None;
+        }
+        let path = str::from_utf8(bytes).ok()?;
+        let relative = path.strip_prefix(prefix)?;
+        // Discovery presents the wire path directly. Previously stored draft
+        // destinations can still use the existing modified UTF-7 conversion.
+        let safe_name =
+            |name: &str| valid_private_folder_path(name) || name.eq_ignore_ascii_case("Drafts");
+        (path.is_ascii()
+            && !path.contains('&')
+            && safe_name(path)
+            && safe_name(relative)
+            && (self.flags_allow_role("\\Archive") || self.flags_allow_role("\\Drafts")))
+        .then_some(path)
     }
-    Ok(items
-        .iter()
-        .any(|flag| flag.to_string().eq_ignore_ascii_case("\\Drafts")))
+
+    fn matches_delimiter(&self, namespace: &Namespace) -> bool {
+        self.delimiter == namespace.delimiter.map(char::from)
+    }
+
+    fn flags_allow_role(&self, role: &str) -> bool {
+        self.flags.len() <= 64
+            && self.flags.iter().all(|flag| match flag {
+                FlagNameAttribute::Noinferiors
+                | FlagNameAttribute::Marked
+                | FlagNameAttribute::Unmarked => true,
+                FlagNameAttribute::Noselect => false,
+                FlagNameAttribute::Extension(_) => {
+                    let name = flag.to_string();
+                    [role, "\\HasChildren", "\\HasNoChildren", "\\Subscribed"]
+                        .iter()
+                        .any(|allowed| name.eq_ignore_ascii_case(allowed))
+                }
+            })
+    }
+
+    fn has_drafts_role(&self) -> bool {
+        self.flags
+            .iter()
+            .any(|flag| flag.to_string().eq_ignore_ascii_case("\\Drafts"))
+    }
 }
 
 fn strip_prefix_ignore_case<'a>(bytes: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {

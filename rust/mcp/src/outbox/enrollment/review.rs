@@ -233,7 +233,7 @@ impl Settings<'_> {
         )
     }
 
-    fn previous_legacy(
+    pub(super) fn previous_legacy(
         &self,
         config: &PrivateDirectory,
         sessions: &PrivateDirectory,

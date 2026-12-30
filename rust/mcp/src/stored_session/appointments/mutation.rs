@@ -19,7 +19,7 @@ use crate::{
     caldav::{Acknowledgment, EventTarget, MemberFile},
     calendar_claim::{
         CalendarOperation,
-        attempts::{Attempts, Phase, Record},
+        attempts::{Attempts, CalendarAttemptIdentity, CalendarReferenceScope, Phase, Record},
     },
     calendar_file::{Component, read_component, unfold},
     event_calendar::change::Editable,
@@ -181,37 +181,23 @@ impl StoredSearch<'_> {
         }
     }
 
-    // Match the collection key independently of bearer refresh.
+    // The receipt key is independent of bearer refresh or a new mailbox grant.
     fn attempt_key(&self, source: &CalendarSource<'_>) -> Option<hmac::Key> {
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Binding<'a> {
-            owner_id: &'a str,
-            connection_id: &'a str,
-            mailbox_id: &'a str,
-        }
         let inbox = &self.session.request.inbox;
         let account = &source.account;
-        let scope = Binding {
-            owner_id: inbox.scope.owner_id,
-            connection_id: inbox.scope.connection_id,
-            mailbox_id: inbox.scope.mailbox_id,
-        };
+        if let Some(identity) = &source.legacy_write_identity {
+            return identity.key(inbox.reference_key, account.origin, source.collection);
+        }
         let principal = crate::caldav::encoded_principal(account.origin, account.username)?;
-        let path = format!("{principal}/Calendar/{}/", source.collection);
-        let bytes = serde_json::to_vec(&(
-            "ponsonby/calendar/v1",
-            scope,
-            account.origin,
-            path,
-            "references",
-        ))
-        .ok()?;
-        let key = hmac::Key::new(hmac::HMAC_SHA256, inbox.reference_key);
-        Some(hmac::Key::new(
-            hmac::HMAC_SHA256,
-            hmac::sign(&key, &bytes).as_ref(),
-        ))
+        CalendarAttemptIdentity {
+            scope: CalendarReferenceScope {
+                owner_id: inbox.scope.owner_id,
+                connection_id: inbox.scope.connection_id,
+                mailbox_id: inbox.scope.mailbox_id,
+            },
+            principal: &principal,
+        }
+        .key(inbox.reference_key, account.origin, source.collection)
     }
 }
 

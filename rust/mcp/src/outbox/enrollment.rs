@@ -21,6 +21,7 @@ use std::{
 };
 
 pub(crate) struct Settings<'a> {
+    pub(crate) mailbox_owners: bool,
     pub(crate) uid: u32,
     pub(crate) config_dir: &'a Path,
     pub(crate) session_dir: &'a Path,

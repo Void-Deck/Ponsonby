@@ -171,6 +171,22 @@ impl GrantStore {
         })
     }
 
+    /// Activate the offline mailbox-owner upgrade under the existing grant.
+    pub(crate) fn activate_mailbox_owners(
+        &self,
+        sessions: &mut SessionLedger,
+        mail_key: &[u8; 32],
+        installation: &installed::Current,
+    ) -> Result<(), GrantUnavailable> {
+        self.with_current_snapshot(|_, anchor| {
+            sessions
+                .activate_mailbox_owners(mail_key, || {
+                    installation.verify().is_some() && self.files.read_snapshot(anchor).is_ok()
+                })
+                .map_err(|_| GrantUnavailable)
+        })
+    }
+
     fn with_current_snapshot<T>(
         &self,
         use_snapshot: impl FnOnce(Snapshot, &Transaction<'_>) -> Result<T, GrantUnavailable>,

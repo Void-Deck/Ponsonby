@@ -10,8 +10,8 @@ mod dispatch;
 mod installed;
 pub mod trial_callback;
 pub use installed::{
-    InstalledReader, InstalledRoute, MailcowCheck, enable_multi_mailbox, inspect_installed,
-    revoke_installed, verify_mailcow, verify_upgrade,
+    InstalledReader, InstalledRoute, MailcowCheck, activate_mailbox_owners, enable_multi_mailbox,
+    inspect_installed, revoke_installed, verify_mailcow, verify_upgrade,
 };
 mod transport;
 
@@ -270,6 +270,7 @@ impl Endpoint {
         let outbox = c.outbox.as_ref().or(self.account_outbox.as_ref())?;
         Some(DraftSource {
             settings: enrollment::Settings {
+                mailbox_owners: self.sessions.mailbox_owners(),
                 uid: c.uid,
                 config_dir: &outbox.config_dir,
                 session_dir: &c.session_dir,
