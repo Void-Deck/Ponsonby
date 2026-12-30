@@ -16,7 +16,7 @@ import (
 	"golang.org/x/term"
 )
 
-var errSetupCanceled = errors.New("setup canceled before opening the setup page")
+var errSetupCanceled = errors.New("setup canceled")
 
 type setupPrompt struct {
 	ctx              context.Context
@@ -73,7 +73,7 @@ func guided(host Inventory, plain bool) error {
 
 	if prompt.plain {
 		prompt.heading("Ponsonby setup")
-		prompt.line("Check the host settings here, then finish in your browser.")
+		prompt.line("Review and install Ponsonby from this terminal.")
 		prompt.line("Press Ctrl+C to cancel setup.")
 	}
 	if prompt.plain || len(host.Networks) < 2 {
@@ -104,9 +104,8 @@ func guided(host Inventory, plain bool) error {
 	if len(host.Networks) > 2 || config.EventNetwork != "" {
 		steps = append(steps, func() error { return prompt.events(&config, host.Networks) })
 	}
-	if os.Getenv("SSH_CONNECTION") != "" || os.Getenv("SSH_TTY") != "" {
-		steps = append(steps, func() error { return prompt.browser(&config) })
-	}
+	enrollment := terminalEnrollment{redirect: assistantCallback, archive: "Archive", drafts: "Drafts", zone: "UTC"}
+	steps = append(steps, func() error { return prompt.enrollment(&enrollment) })
 
 	prompt.total = len(steps) + 1 // Include review, even if some steps did not apply.
 	for i, step := range steps {
@@ -139,23 +138,26 @@ func guided(host Inventory, plain bool) error {
 		{"event notifications", func() error {
 			return prompt.events(&config, host.Networks)
 		}},
-		{"browser connection", func() error {
-			return prompt.browser(&config)
+		{"installation limits and credentials destination", func() error {
+			return prompt.enrollment(&enrollment)
 		}},
 		{"advanced settings", func() error {
 			return prompt.advanced(&config)
 		}},
 	}
 
-	var handoffError error
+	var recheckError error
 	for {
 		prompt.step = prompt.total
 		var plan Plan
-		err := handoffError
-		handoffError = nil
+		err := recheckError
+		recheckError = nil
 		if err == nil {
 			prompt.line("Checking your settings…")
-			plan, err = makePlan(config)
+			plan, err = enrollment.plan(config)
+		}
+		if errors.Is(err, errSetupCanceled) {
+			return err
 		}
 		var next setupChoice
 		if err != nil {
@@ -163,8 +165,8 @@ func guided(host Inventory, plain bool) error {
 			prompt.line(err.Error())
 			next = setupChoice{label: "Check again", value: "check"}
 		} else {
-			prompt.review(plan, host.Ingress)
-			next = setupChoice{label: "Continue to browser setup", value: "continue"}
+			prompt.review(plan, host.Ingress, enrollment.credentialsFile)
+			next = setupChoice{label: "Approve and install", value: "continue"}
 		}
 		options := []setupChoice{
 			{label: "Choose what to do", value: ""},
@@ -185,10 +187,18 @@ func guided(host Inventory, plain bool) error {
 		case action == "check":
 			continue
 		case action == "continue":
-			handoffError = runHost([]string{"interactive", "--approve", plan.Approval}, &plan.Config, nil)
-			if !errors.Is(handoffError, errPublicDNS) {
-				return handoffError
+			// Recheck before requesting secrets, then let apply recheck once
+			// more after the operator has entered them.
+			confirmed, err := enrollment.plan(config)
+			if err != nil {
+				recheckError = err
+				continue
 			}
+			if confirmed.Approval != plan.Approval {
+				recheckError = errors.New("The settings, server or networks changed after review. Review a fresh plan.")
+				continue
+			}
+			return prompt.installEnrollment(enrollment, plan)
 		default:
 			prompt.step = 0 // Editing a section from review.
 			index, _ := strconv.Atoi(action)
@@ -202,7 +212,7 @@ func guided(host Inventory, plain bool) error {
 func (p setupPrompt) publicNames(config *Config, warnings []string, ingressGuidance string) error {
 	p = p.stage("Public addresses")
 	if !p.plain {
-		p.summary = "Point both domains at Traefik. Finish setup in your own browser."
+		p.summary = "Point both domains at Traefik."
 		if ingressGuidance != "" {
 			p.summary += "\n" + safeTerminalText(ingressGuidance)
 		}
@@ -334,21 +344,6 @@ func (p setupPrompt) events(config *Config, networks []string) error {
 		"no", []setupChoice{{"I still need to check", "no"}, {"I checked the network is dedicated and isolated", "yes"}})
 	config.EventsChecked = answer == "yes"
 	return err
-}
-
-func (p setupPrompt) browser(config *Config) error {
-	p = p.stage("Browser connection")
-	if p.plain {
-		p.line("Keep this terminal open during setup. On a remote Docker host, open the page in a browser on your own computer through SSH port forwarding.")
-	} else {
-		p.summary = "You’ll finish on your own computer. Keep this terminal open."
-	}
-	return p.fields(setupInput{
-		"SSH destination (optional)",
-		"Enter your SSH nickname or user@host for a forwarding command. Leave blank for local setup or an existing tunnel.",
-		&config.SSH,
-		true,
-	})
 }
 
 func networkChoices(networks []string, exclude string) []setupChoice {

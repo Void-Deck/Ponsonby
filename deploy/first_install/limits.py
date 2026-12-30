@@ -82,6 +82,11 @@ class Limits:
             except (ValueError, ZoneInfoNotFoundError):
                 raise ValueError("Use an IANA time zone such as America/Los_Angeles.") from None
 
+    def validate_first_install(self, listing, body):
+        self.validate(listing, body)
+        if self.task_read and not self.create_calendar:
+            raise ValueError("Offer calendar creation for tasks on a fresh server.")
+
     def mail_policy(self):
         folders = []
         if self.archive:

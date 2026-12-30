@@ -17,8 +17,9 @@ const usage = `Ponsonby setup · Install, upgrade or recover on a Docker host
   ponsonby-setup --plain         Use simple prompts
   ponsonby-setup --licenses      Show software notices
   ponsonby-setup inspect         Show detected settings as JSON
-  ponsonby-setup plan --config FILE
-  ponsonby-setup apply --config FILE --approve HASH --code-file PATH
+  ponsonby-setup plan --config FILE --limits-file ABS
+  ponsonby-setup apply --config FILE --limits-file ABS --registration-file ABS
+                       --approve HASH --credentials-file NEW_ABS
   ponsonby-setup upgrade [--directory ABS] [--plain]
   ponsonby-setup upgrade plan --directory ABS
   ponsonby-setup upgrade apply --directory ABS --approve HASH [--adopt]
@@ -29,9 +30,10 @@ const usage = `Ponsonby setup · Install, upgrade or recover on a Docker host
   ponsonby-setup recover apply --directory ABS --backup-file ABS --recovery-identity ABS --backup-sha256 SHA --approve HASH
 
 Use - for a JSON configuration on stdin. Inspect and plan make no changes
-to Docker. Review the plan before using its approval hash. Choose a new
-file inside a private directory for the one-time browser code. Keep the
-installer running while the operator completes setup on their computer.
+to Docker. Review the plan before using its approval hash. Keep the
+limits and Mailcow registration in owner-only JSON files in private
+directories. Choose an unused file in a private directory for the
+assistant credentials. Guided setup reads the registration without echo.
 Guided setup can offer missing packages on Debian and Ubuntu. Only an
 explicit choice starts APT. Agent and recovery commands never install tools.
 Guided upgrades default to $HOME/ponsonby. Choose Encrypted backup to let
@@ -138,5 +140,9 @@ func run(args []string, machine bool) error {
 	if err := runHost([]string{"inspect"}, nil, &inventory); err != nil {
 		return err
 	}
-	return guided(inventory, plain)
+	err := guided(inventory, plain)
+	if errors.Is(err, errSetupCanceled) {
+		return errors.New("Setup canceled before installation began.")
+	}
+	return err
 }

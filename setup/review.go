@@ -2,6 +2,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -19,14 +20,14 @@ func mailcowLocation(config Config) string {
 	return "On a different host"
 }
 
-func (p setupPrompt) review(plan Plan, ingress IngressObservation) {
+func (p setupPrompt) review(plan Plan, ingress IngressObservation, credentialsFile string) {
 	p.reviewHeading("Review setup")
-	p.line("Services start only after you finish setup in your browser.")
+	p.line("Review the installation before allowing setup to start services.")
 	p.reviewIngress(ingress)
 	config := plan.Config
 	p.heading("Public addresses")
 	p.row("Assistant", "https://"+config.MCP+"/mcp")
-	p.row("Sign-in host", config.Issuer)
+	p.row("Sign-in", "https://"+config.Issuer)
 	p.row("Traefik entry point", config.Entrypoint)
 	if config.Resolver == "" {
 		p.row("Certificates", "Use existing Traefik certificates")
@@ -53,15 +54,30 @@ func (p setupPrompt) review(plan Plan, ingress IngressObservation) {
 	p.row("Compose project", config.Project)
 	p.row("Services", strings.Join(plan.Services, ", "))
 	p.row("Ponsonby image", plan.Image)
-	p.line(plan.Storage)
+	p.row("Storage", plan.Storage)
 
-	p.heading("Browser setup")
-	p.row("On this host", "127.0.0.1:8766")
-	if config.SSH != "" {
-		p.row("SSH destination", config.SSH)
-		p.line("Continue to see the SSH forwarding command.")
-	} else {
-		p.line("For a remote host, use SSH port forwarding to open setup on your computer.")
+	p.heading("OAuth registration")
+	p.row("Mailcow certificate name", plan.Enrollment.Mailcow)
+	p.row("Mailcow callback", plan.Enrollment.MailcowCallback)
+	p.row("Assistant callback", plan.Enrollment.AssistantCallback)
+	p.row("Private assistant credentials file", credentialsFile)
+
+	p.heading("Installation limits")
+	for _, permission := range permissionChoices {
+		if string(plan.Enrollment.Limits[permission.value]) == "true" {
+			p.row(permission.label, permission.value)
+		}
+	}
+	p.line("All other permissions are off. Each mailbox holder approves access separately.")
+	for _, setting := range []setupChoice{
+		{"Archive folder", "archive_path"},
+		{"Drafts folder", "draft_path"},
+		{"Calendar and task time zone", "zone"},
+	} {
+		var value string
+		if json.Unmarshal(plan.Enrollment.Limits[setting.value], &value) == nil {
+			p.row(setting.label, value)
+		}
 	}
 	for _, warning := range plan.Warnings {
 		p.line("• " + warning)

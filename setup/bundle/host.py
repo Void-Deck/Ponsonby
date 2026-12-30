@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Shared execution path for the guided terminal and unattended JSON interface."""
 
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import runpy
@@ -15,8 +16,9 @@ if sys.version_info < (3, 11) or not (ROOT / "image").is_file():
 sys.path[:0] = [str(ROOT), str(ROOT / "deploy")]
 
 from discovery import inspect_host, docker_engine_id
-from first_install.handoff import report_status, run_install
+from first_install.handoff import installation_signals, report_status, run_install
 from first_install.stack import SetupError, Stack
+from first_install.terminal import Enrollment, install_terminal, read_private_json, unique_object
 from plan import build_plan, read_settings, settings
 
 
@@ -69,61 +71,91 @@ def execute(command, args):
     if command == "inspect" and not args:
         print(json.dumps(inspect_host()))
         return 0
-    expected = {"plan": {"--config"}, "interactive": {"--settings", "--approve"},
-                "apply": {"--config", "--approve", "--code-file"}}
-    if expected.get(command) != args.keys():
+    guided = command in ("terminal-plan", "terminal-install")
+    planning = command in ("plan", "terminal-plan")
+    terminal = guided or "--limits-file" in args
+    if guided:
+        expected = set() if planning else {"--approve", "--credentials-file"}
+    elif terminal:
+        expected = {"--config", "--limits-file"}
+        if not planning:
+            expected |= {"--approve", "--registration-file", "--credentials-file"}
+    else:
+        expected = {"plan": {"--config"}, "apply": {"--config", "--approve", "--code-file"}}.get(command)
+    if command not in ("plan", "apply", "terminal-plan", "terminal-install") or expected != args.keys():
         raise SetupError("Check the setup command and required options with --help.")
-    data = args["--settings"] if command == "interactive" else read_settings(args["--config"])
-    config = settings(data)
-    host, plan, reviewed_engine, reviewed_networks = build_plan(config, (ROOT / "image").read_text().strip())
-    try:
-        check_public_names(host)
-    except SetupError as problem:
-        if command != "interactive":
-            raise
-        # Only this pre-listener failure can return to the guided review.
-        print(problem, file=sys.stderr)
-        return 3
-    if command == "plan":
-        print(json.dumps(plan))
+
+    if guided:
+        packet = json.loads(read_settings("-"), object_pairs_hook=unique_object)
+        provided = {"config", "limits"} if planning else {"config", "limits", "registration"}
+        if not isinstance(packet, dict) or packet.keys() != provided:
+            raise SetupError("Could not read the guided installation settings.")
+        config = settings(json.dumps(packet["config"]))
+        enrollment = Enrollment.parse(packet["limits"])
+    else:
+        config = settings(read_settings(args["--config"]))
+        enrollment = Enrollment.parse(read_private_json(args["--limits-file"])) if terminal else None
+    host, plan, reviewed_engine, reviewed_networks = build_plan(config, (ROOT / "image").read_text().strip(), enrollment)
+    check_public_names(host)
+    if planning:
+        report_status(**plan)
         return 0
     if args["--approve"] != plan["approval"]:
-        raise SetupError("The settings, server or networks differ from the reviewed plan. Review a fresh plan.")
+        raise SetupError("The settings, installation limits, server or networks differ from the reviewed plan. Review a fresh plan.")
 
     class ReviewedStack(Stack):
         def check_networks(self):
             networks = super().check_networks()
             if docker_engine_id() != reviewed_engine or networks != reviewed_networks:
-                raise SetupError("The server or networks changed while setup was open. Review a fresh plan.")
+                raise SetupError("The server or networks changed after review. Review a fresh plan.")
             return networks
 
-    run_install(host, config["ssh"], args.get("--code-file"), stack_factory=ReviewedStack)
-    if command == "interactive" and config["ssh"]:
-        print("You can close the SSH tunnel now.")
-    if not route(host):
-        raise SetupError("Ponsonby is installed. Public sign-in did not verify. Check DNS, certificates and Traefik before connecting. Keep the installation.")
-    if command == "apply":
-        report_status("verified", mcp=f"https://{host.mcp}/mcp")
+    mcp = f"https://{host.mcp}/mcp"
+    issuer = f"https://{host.issuer}"
+    if enrollment is None:
+        run_install(host, config["ssh"], args["--code-file"], stack_factory=ReviewedStack)
     else:
-        print("Both public addresses passed the sign-in checks.")
-        print(f"Connect to https://{host.mcp}/mcp with OAuth and approve access in your browser.")
+        credentials = packet["registration"] if guided else read_private_json(args["--registration-file"])
+        install_terminal(host, ReviewedStack, enrollment.registration(credentials), args["--credentials-file"])
+        if guided:
+            print("Services are running. Keep the installation files and private Docker volumes.", flush=True)
+            print(f"Assistant credentials file: {args['--credentials-file']}", flush=True)
+        else:
+            report_status("installed", mcp=mcp, issuer=issuer)
+    if not route(host):
+        if enrollment is None:
+            raise SetupError("Ponsonby is installed. Public sign-in did not verify. Check DNS, certificates and Traefik before connecting. Keep the installation.")
+        raise SetupError("Ponsonby is installed. Could not verify both public endpoints. Check DNS, certificates "
+                         "and Traefik before connecting. Keep the installation and private credentials file.")
+    if guided:
+        print("Both public addresses passed the checks.")
+        print(f"Add {mcp} in your assistant, choose OAuth and use the client ID and secret from the private file.")
+        print("Each mailbox holder then signs in through Mailcow and chooses the permissions to grant.")
+    elif enrollment is None:
+        report_status("verified", mcp=mcp)
+    else:
+        report_status("verified", mcp=mcp, issuer=issuer)
     return 0
 
 
 if __name__ == "__main__":
     mode = sys.argv[1]
     try:
-        sys.exit(execute(mode, options(sys.argv[2:])))
+        args = options(sys.argv[2:])
+        terminal_install = mode == "terminal-install" or (mode == "apply" and "--limits-file" in args)
+        with installation_signals() if terminal_install or mode == "terminal-plan" else nullcontext():
+            status = execute(mode, args)
+        sys.exit(status)
     except (SetupError, KeyboardInterrupt, OSError, ValueError, KeyError, TypeError) as error:
         if isinstance(error, SetupError):
             message = str(error)
         elif isinstance(error, KeyboardInterrupt):
-            message = "Setup was interrupted. Keep any installation files."
+            message = "Setup was interrupted. Keep any installation files and private credentials."
         else:
-            message = "Check the settings file, Docker access, parent folder and availability of local port 8766."
+            message = "Check the installation settings, private files, Docker access and parent folder."
         if mode.startswith("upgrade-") and not isinstance(error, (SetupError, KeyboardInterrupt)):
             message = "Check the private wizard installation folder, Docker access and available disk space."
-        if mode in ("interactive", "upgrade-interactive"):
+        if mode in ("terminal-install", "upgrade-interactive"):
             print(message, file=sys.stderr)
         else:
             report_status("error", message=message, **getattr(error, "outcome", {}))

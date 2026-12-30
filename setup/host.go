@@ -56,6 +56,12 @@ type Plan struct {
 	Warnings                 []string
 	Approval, Image, Storage string
 	Services                 []string
+	Enrollment               EnrollmentReview
+}
+
+type EnrollmentReview struct {
+	Mailcow, MailcowCallback, AssistantCallback string
+	Limits                                      map[string]json.RawMessage
 }
 
 var pythonRequired = errors.New("Install Python 3.11 or newer on the Docker host.")
@@ -63,11 +69,9 @@ var pythonRequired = errors.New("Install Python 3.11 or newer on the Docker host
 //go:embed bundle
 var resources embed.FS
 
-var errPublicDNS = errors.New("Check DNS for the public names, then review setup again.")
-
 var reportedFailure = errors.New("setup reported a failure")
 
-func hostCommand(script string, args []string, config *Config) (*exec.Cmd, error) {
+func hostCommand(script string, args []string, input []byte) (*exec.Cmd, error) {
 	if strings.HasPrefix(args[0], "restore-") || strings.HasPrefix(args[0], "recover-") {
 		// Recovery runs as root. Use system tools and pass only the sudo identity.
 		cmd := exec.Command("/usr/bin/python3", append([]string{"-I", "-B", script}, args...)...)
@@ -83,18 +87,8 @@ func hostCommand(script string, args []string, config *Config) (*exec.Cmd, error
 	}
 	cmd := exec.Command(python, append([]string{"-I", "-B", script}, args...)...)
 	cmd.Stdin = os.Stdin
-	if config != nil {
-		data, err := json.Marshal(config)
-		if err != nil {
-			return nil, errors.New("Could not prepare these settings.")
-		}
-		if args[0] == "interactive" {
-			// Keep stdin attached to the operator's private terminal. The
-			// validated config contains only system settings.
-			cmd.Args = append(cmd.Args, "--settings", string(data))
-		} else {
-			cmd.Stdin = bytes.NewReader(data)
-		}
+	if input != nil {
+		cmd.Stdin = bytes.NewReader(input)
 	}
 	return cmd, nil
 }
@@ -105,15 +99,15 @@ func hostSignals() chan os.Signal {
 	return stop
 }
 
-func runHost(args []string, config *Config, result any) error {
+func runHost(args []string, input []byte, result any) error {
 	stop := hostSignals()
 	defer signal.Stop(stop)
-	return runHostWithSignals(args, config, result, stop)
+	return runHostWithSignals(args, input, result, stop)
 }
 
 // The private directory exists only for the lifetime of a host command.
 // The upgrade wizard manages its recovery files separately.
-func runHostWithSignals(args []string, config *Config, result any, stop <-chan os.Signal) error {
+func runHostWithSignals(args []string, input []byte, result any, stop <-chan os.Signal) error {
 	root, err := os.MkdirTemp("/tmp", "ponsonby-setup-")
 	if err != nil {
 		return errors.New("Setup needs space for a private temporary folder in /tmp.")
@@ -123,7 +117,7 @@ func runHostWithSignals(args []string, config *Config, result any, stop <-chan o
 	if err != nil || os.CopyFS(root, bundle) != nil {
 		return errors.New("Could not prepare the bundled installer.")
 	}
-	cmd, err := hostCommand(filepath.Join(root, "host.py"), args, config)
+	cmd, err := hostCommand(filepath.Join(root, "host.py"), args, input)
 	if err != nil {
 		return err
 	}
@@ -132,17 +126,20 @@ func runHostWithSignals(args []string, config *Config, result any, stop <-chan o
 		cmd.Stdout = &output
 	} else {
 		cmd.Stdout = os.Stdout
-		if config != nil || args[0] == "upgrade-interactive" {
+		if args[0] == "terminal-install" || args[0] == "upgrade-interactive" {
 			cmd.Stderr = os.Stderr
 		}
 	}
 	// Forward each signal once, including when the entire terminal group
-	// receives Ctrl+C. The browser wizard must remove any one-time code.
+	// receives Ctrl+C. The host process settles any installation in progress.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if args[0] == "upgrade-interactive" {
+	if args[0] == "upgrade-interactive" || args[0] == "terminal-install" || args[0] == "terminal-plan" {
 		select {
 		case <-stop:
-			return errUpgradeCanceled
+			if args[0] == "upgrade-interactive" {
+				return errUpgradeCanceled
+			}
+			return errSetupCanceled
 		default:
 		}
 	}
@@ -155,13 +152,21 @@ func runHostWithSignals(args []string, config *Config, result any, stop <-chan o
 	case sig := <-stop:
 		_ = cmd.Process.Signal(sig)
 		err = <-done
+		if args[0] == "terminal-plan" {
+			return errSetupCanceled
+		}
 	case err = <-done:
+		// A check and the interrupt can finish at the same time. Never
+		// promote a canceled plan to the review or credentials prompt.
+		if args[0] == "terminal-plan" {
+			select {
+			case <-stop:
+				return errSetupCanceled
+			default:
+			}
+		}
 	}
 	if err != nil {
-		// The bundled host reserves 3 for a DNS failure before the wizard opens.
-		if args[0] == "interactive" && cmd.ProcessState.ExitCode() == 3 {
-			return errPublicDNS
-		}
 		if result == nil && cmd.ProcessState.ExitCode() == 1 {
 			return reportedFailure
 		}
@@ -175,10 +180,4 @@ func runHostWithSignals(args []string, config *Config, result any, stop <-chan o
 		return errors.New("Setup could not read the system checks.")
 	}
 	return nil
-}
-
-func makePlan(config Config) (Plan, error) {
-	var plan Plan
-	err := runHost([]string{"plan", "--config", "-"}, &config, &plan)
-	return plan, err
 }

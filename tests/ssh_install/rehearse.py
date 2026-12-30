@@ -7,26 +7,27 @@ import os
 from pathlib import Path
 import re
 import select
+import shutil
 import signal
 import socket
 import stat
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 from time import monotonic
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from direct_adoption import direct_installation, exercise_direct_adoption
-from enrollment import enroll_chrome, enroll_http, wait_for_setup
+from enrollment import OAUTH_CALLBACK, enroll_http, registration, wait_for_setup
 from host_loss import capture_backup, replacement_host, save_matching_images
 from public_probe import (
     ProbeFailure, https_response, json_body, probe_context, probe_worker, response_body, run_https_probe,
 )
-from restore import exercise_restore, seed_restore_fixture
+from restore import exercise_restore, role_mounts, seed_restore_fixture
 from ssh_session import (
-    OUTPUT_LIMIT, SETUP_URL, SSH_ALIAS, RehearsalError, forward, idle_installation,
-    operator, recorded_command, require, run, terminal,
+    OUTPUT_LIMIT, SETUP_URL, SSH_ALIAS, RehearsalError, forward, guarded_apply, idle_installation,
+    operator, require, run, terminal,
 )
 from upgrade import (
     compose_command, exercise_automatic_encrypted_upgrade, exercise_guided_encrypted_upgrade, exercise_offline_failure,
@@ -39,6 +40,9 @@ ISSUER = "login.example.org"
 IMAGE_ID = re.compile(r"sha256:[a-f0-9]{64}")
 PROJECT = re.compile(r"[a-z0-9][a-z0-9_-]*")
 CODE = r"[A-Za-z0-9_-]{32}"
+MCP_URL = f"https://{MCP}/mcp"
+ISSUER_URL = f"https://{ISSUER}"
+NO_BROWSER_SETUP = ("127.0.0.1:8766", "ssh -N", "SSH destination")
 CLIENT_TIMEOUT = 900
 CLEANUP_TIMEOUT = 150
 
@@ -92,24 +96,76 @@ def remove_project(project):
     require(not any(project_objects(project, timeout=12).values()), "confirm project cleanup")
 
 
+def legacy_installation(root):
+    _, (remote_project, _) = rehearsal_projects(root)
+    return f"{remote_project}-browser", root / "home" / "browser-install"
+
+
+def apply_controls(root):
+    (_, guided_directory), (_, remote_directory) = rehearsal_projects(root)
+    _, legacy_directory = legacy_installation(root)
+    return {
+        guided_directory: root / "guided-enrollment" / "apply-session",
+        remote_directory: root / "remote-enrollment" / "apply-session",
+        legacy_directory: root / "legacy-enrollment" / "apply-session",
+    }
+
+
+def unsettled_apply(control):
+    return control is not None and control.exists() and not (control / "settled").exists()
+
+
+def retain_fixture_if_unsettled(root):
+    retain = root / "retain-install-rehearsal"
+    if any(unsettled_apply(control) for control in apply_controls(root).values()):
+        retain.touch(mode=0o600)
+    return retain.exists()
+
+
+@contextmanager
+def retained_rehearsal_directory():
+    root = Path(mkdtemp(prefix="ponsonby-ssh-", dir="/tmp"))
+    try:
+        yield root
+    finally:
+        if retain_fixture_if_unsettled(root):
+            print(f"Retained private SSH fixture for installer cleanup at {root}.", file=sys.stderr, flush=True)
+        else:
+            earlier_failure = sys.exc_info()[0] is not None
+            try:
+                shutil.rmtree(root)
+            except OSError:
+                if not earlier_failure:
+                    raise
+                print("SSH fixture file cleanup failed.", file=sys.stderr, flush=True)
+
+
 @contextmanager
 def admitted_projects(root):
-    projects = (*rehearsal_projects(root), direct_installation(root))
+    projects = (*rehearsal_projects(root), legacy_installation(root), direct_installation(root))
     for project, directory in projects:
         require_uninstalled(project, directory)
     try:
         yield
     finally:
+        earlier_failure = sys.exc_info()[0] is not None
+        controls = apply_controls(root)
         cleaned = True
         for project, directory in projects:
+            if unsettled_apply(controls.get(directory)):
+                (root / "retain-install-rehearsal").touch(mode=0o600)
+                cleaned = False
+                continue
             try:
-                # The client supervisor has reaped its namespace. Refuse to remove
-                # project objects while the corresponding installation is still locked.
                 with idle_installation(directory):
                     remove_project(project)
             except RehearsalError:
                 cleaned = False
-        require(cleaned, "clear the rehearsal projects before releasing fixture networks")
+        if not cleaned:
+            if earlier_failure:
+                print("SSH project cleanup could not be confirmed.", file=sys.stderr, flush=True)
+            else:
+                raise RehearsalError("clear the rehearsal projects before releasing fixture networks")
 
 
 def check_installation(login, directory, project, image, with_events):
@@ -209,17 +265,46 @@ def assert_closed_listener(login):
         "    stream.settimeout(2)\n"
         "    sys.exit(1 if stream.connect_ex(('127.0.0.1', 8766)) == 0 else 0)\n"
     )
-    run(login.command("python3", "-I", "-c", probe), "close wizard after successful enrollment")
+    run(login.command("python3", "-I", "-c", probe), "keep the setup listener closed")
+
+
+def read_assistant_credentials(path):
+    attributes = path.lstat()
+    require(stat.S_ISREG(attributes.st_mode) and stat.S_IMODE(attributes.st_mode) == 0o600
+            and attributes.st_uid == os.getuid() and attributes.st_size <= 4096,
+            "store the generated credentials in the requested owner-only file")
+    credentials = json.loads(path.read_bytes())
+    require(isinstance(credentials, dict) and set(credentials) == {"client_id", "client_secret"}
+            and all(isinstance(value, str) and value.strip() for value in credentials.values()),
+            "store exactly the generated assistant client ID and secret")
+    return credentials
+
+
+def check_issued_credentials(login, directory, project, delivered):
+    from recovery_accounts import reader_registration
+
+    _, mounts = role_mounts(login, directory, project)
+    installed, secret = reader_registration({role: Path(path) for role, path in mounts.items()})
+    require(delivered["client_id"] == installed["clientId"] and delivered["client_secret"] == secret,
+            "match the delivered credentials to the OAuth client issued for the same installation")
+
+
+def private_json(path, payload):
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+        json.dump(payload, output)
 
 
 def exercise_guided(login, fixture, binary, root, *, allow_recovery_inbox=False):
     (project, directory), _ = rehearsal_projects(root)
+    private = root / "guided-enrollment"
+    private.mkdir(mode=0o700)
+    credentials = private / "assistant.json"
+    provider = registration()
+    sensitive = (provider["client_id"], provider["client_secret"])
 
-    def before_install():
-        require_uninstalled(project, directory)
-
-    before_install()
-    with terminal(login, binary) as session:
+    require_uninstalled(project, directory)
+    with terminal(login, binary, forbidden_output=(*sensitive, *NO_BROWSER_SETUP)) as session:
         session.expect(r"(?s)Ponsonby name.*?>\s*$", "prompt for the Ponsonby name")
         session.answer(MCP)
         session.expect(r"(?s)Sign-in name.*?>\s*$", "prompt for the sign-in name")
@@ -230,29 +315,49 @@ def exercise_guided(login, fixture, binary, root, *, allow_recovery_inbox=False)
         session.expect(r"(?s)Notification network.*?1[.)]\s*Leave notifications off.*?Choose a number[^\n]*:\s*$",
                        "show optional notification choice")
         session.answer("1")
-        session.expect(r"(?s)SSH destination.*?>\s*$", "prompt for the SSH destination")
-        session.answer(SSH_ALIAS)
-        review = session.expect(r"(?s)(Review setup.*?Continue to browser setup.*?Choose a number[^\n]*:\s*$)",
-                                "review settings before browser setup").group()
-        require(all(value in review for value in (MCP, ISSUER, fixture.proxy_network, fixture.mail_network)),
-                "review exact local names and networks")
-        before_install()
-        session.answer("1")
-        prompted, code = session.handoff(CODE)
-        assert_private_listener(login, fixture)
-        with forward(login, prompted) as connection:
-            wait_for_setup(connection)
-            enroll_chrome(root / "chrome-profile", code, before_install,
-                          allow_recovery_inbox=allow_recovery_inbox)
-            connect = (rf"Connect\s+to\s+https://{re.escape(MCP)}/mcp\s+with\s+OAuth"
-                       r"\s+and\s+approve\s+access\s+in\s+your\s+browser\.")
-            proof = session.expect(r"(?s)(.*?)Both public addresses passed the sign-in checks.*?" + connect,
-                                   "offer assistant connection after public verification", 180)
-            require("All four services are healthy" in proof[1], "report installation before public verification")
-            require(not re.search(connect, proof[1], re.I), "do not offer assistant connection before verification")
-            session.finish()
+        session.expect(r"(?s)Mailcow certificate name.*?[>:]\s*$", "prompt for the Mailcow certificate name")
+        session.answer(provider["mailcow"])
+        callback = session.expect(r"(?s)Assistant callback.*?[>:]\s*$", "offer the standard assistant callback")
+        require(OAUTH_CALLBACK in callback[0], "show the exact default assistant callback")
+        session.answer("")
+        session.expect(r"(?s)Allowed permissions.*?[>:]\s*$", "review limits on mailbox holder permissions")
+        session.answer("listing,body" if allow_recovery_inbox else "")
+        session.expect(r"(?s)Private assistant credentials file.*?[>:]\s*$", "prompt for a private credential path")
+        session.answer(str(credentials))
+        review = session.expect(
+            r"(?s)Review setup.*?1[.)]\s*Approve and install.*?Choose a number[^\n]*:\s*$",
+            "review exact settings and require terminal approval",
+        )[0]
+        require(all(value in review for value in (
+            MCP_URL, ISSUER_URL, f"{ISSUER_URL}/callback", OAUTH_CALLBACK,
+            fixture.proxy_network, fixture.mail_network, provider["mailcow"],
+        )), "review both registrations, public addresses and networks")
+        require_uninstalled(project, directory)
+        require(not credentials.exists(), "leave credentials absent during review")
         assert_closed_listener(login)
-        return check_installation(login, directory, project, fixture.image, with_events=False)
+        session.answer("1")
+        session.expect(r"(?s)Mailcow OAuth client ID[^\n]*[>:]\s*$", "request client ID only after approval")
+        session.answer(provider["client_id"])
+        session.expect(r"(?s)Mailcow OAuth client secret[^\n]*[>:]\s*$", "request the secret without terminal echo")
+        require_uninstalled(project, directory)
+        assert_closed_listener(login)
+        # After this input, SSH transport failure cannot establish that setup stopped.
+        control = apply_controls(root)[directory]
+        control.mkdir(mode=0o700)
+        session.answer(provider["client_secret"])
+        outcome = session.finish(timeout=180, capture=True)
+        (control / "settled").touch(mode=0o600, exist_ok=False)
+        require(str(credentials) in outcome and MCP_URL in outcome,
+                "identify the private credential file and public MCP address on successful exit")
+        generated = read_assistant_credentials(credentials)
+        require(not any(value in outcome or value in sensitive for value in generated.values()),
+                "keep generated credentials distinct from Mailcow registration and out of terminal output")
+    assert_closed_listener(login)
+    doctor = check_installation(login, directory, project, fixture.image, with_events=False)
+    require(doctor["listEnabled"] is allow_recovery_inbox and doctor["plainTextBody"] is allow_recovery_inbox,
+            "install the reviewed guided permission limits")
+    check_issued_credentials(login, directory, project, generated)
+    return doctor
 
 
 def read_waiting(process):
@@ -272,18 +377,66 @@ def read_waiting(process):
     raise RehearsalError(stage)
 
 
-def machine_apply(login, binary, settings, approved, code_path):
-    return recorded_command(
-        login, code_path.with_name("apply.pid"), binary, "apply",
-        "--config", settings, "--approve", approved, "--code-file", code_path,
-    )
+def exercise_legacy_browser(login, fixture, binary, root):
+    project, directory = legacy_installation(root)
+    private = root / "legacy-enrollment"
+    private.mkdir(mode=0o700)
+    settings = private / "settings.json"
+    private_json(settings, remote_settings(fixture, project, directory) | {"ssh": SSH_ALIAS})
+
+    def before_install():
+        require_uninstalled(project, directory)
+
+    before_install()
+    plan = json.loads(run(login.command(binary, "plan", "--config", settings), "review explicit legacy plan"))
+    require(plan.get("status") == "ready", "keep plan without a limits file available")
+    code_path = private / "code"
+    command = (binary, "apply", "--config", settings, "--approve", plan["approval"], "--code-file", code_path)
+    with guarded_apply(login, apply_controls(root)[directory], *command) as process:
+        waiting, pending = read_waiting(process)
+        require(waiting["status"] == "waiting" and waiting["url"] == SETUP_URL,
+                "require explicit code-file to open the legacy browser")
+        attributes = code_path.lstat()
+        require(stat.S_ISREG(attributes.st_mode) and stat.S_IMODE(attributes.st_mode) == 0o600
+                and attributes.st_uid == os.getuid(), "require an operator-only code file")
+        code = run(login.command("cat", code_path), "read code in separate operator session").decode().strip()
+        require(re.fullmatch(CODE, code) and code not in json.dumps(waiting),
+                "keep one-time code out of the waiting receipt")
+        assert_private_listener(login, fixture)
+        with forward(login, waiting["forward"]) as connection:
+            wait_for_setup(connection)
+            enroll_http(code, before_install)
+        stdout, _ = process.communicate(timeout=45)
+        output = pending + stdout
+        require(process.returncode == 0 and len(output) <= OUTPUT_LIMIT and code.encode() not in output,
+                "finish legacy apply without disclosing the setup code")
+        outcomes = [json.loads(line) for line in output.splitlines()]
+        require([outcome["status"] for outcome in outcomes] == ["installed", "verified"],
+                "report legacy installation and public verification in order")
+    require(not code_path.exists(), "remove the code after successful legacy enrollment")
+    assert_closed_listener(login)
+    check_installation(login, directory, project, fixture.image, with_events=True)
+    stop_fixture_services(login, directory, project)
+    remove_project(project)
+
+
+def remote_settings(fixture, project, directory):
+    return {
+        "location": "remote", "directory": str(directory), "project": project,
+        "mcp": MCP, "issuer": ISSUER,
+        "imaps": "imap.example.org", "https": "webmail.example.org",
+        "proxyNetwork": fixture.proxy_network, "mailNetwork": fixture.mail_network,
+        "eventNetwork": fixture.event_network, "relayChecked": True, "eventsChecked": True,
+    }
 
 
 def exercise_remote(login, fixture, binary, root):
     _, (project, directory) = rehearsal_projects(root)
-    private = root / "private-code"
+    private = root / "remote-enrollment"
     private.mkdir(mode=0o700)
-    code_path = private / "code"
+    credentials = private / "assistant.json"
+    limits_file = private / "limits.json"
+    registration_file = private / "registration.json"
 
     def before_install():
         require_uninstalled(project, directory)
@@ -296,47 +449,54 @@ def exercise_remote(login, fixture, binary, root):
             "inspect detects only justified local defaults")
     require({fixture.proxy_network, fixture.mail_network, fixture.event_network}
             <= set(inspected["networks"]), "inspect lists the three real fixture bridges")
-    config = {
-        "location": "remote", "directory": str(directory), "project": project,
-        "mcp": MCP, "issuer": ISSUER,
-        "imaps": "imap.example.org", "https": "webmail.example.org",
-        "proxyNetwork": fixture.proxy_network, "mailNetwork": fixture.mail_network,
-        "eventNetwork": fixture.event_network, "relayChecked": True, "eventsChecked": True,
-        "ssh": SSH_ALIAS,
-    }
+    config = remote_settings(fixture, project, directory)
+    provider = registration()
+    provider_credentials = {field: provider[field] for field in ("client_id", "client_secret")}
+    private_json(limits_file, {"mailcow": provider["mailcow"]})
+    private_json(registration_file, provider_credentials)
     settings = root / "remote-settings"
     settings.write_text(json.dumps(config))
-    plan_command = login.command(binary, "plan", "--config", settings)
-    plan = json.loads(run(plan_command, "review explicit remote plan over SSH"))
+    plan_command = login.command(binary, "plan", "--config", settings, "--limits-file", limits_file)
+    plan_output = run(plan_command, "review explicit remote plan over SSH")
+    plan = json.loads(plan_output)
     approved = plan.get("approval", "")
     require(plan.get("status") == "ready" and re.fullmatch(r"[a-f0-9]{64}", approved)
             and all(plan["config"].get(key) == value for key, value in config.items()),
             "bind approval to reviewed remote settings")
+    enrollment = plan["enrollment"]
+    require(enrollment["mailcow"] == provider["mailcow"]
+            and enrollment["mailcowCallback"] == f"{ISSUER_URL}/callback"
+            and enrollment["assistantCallback"] == OAUTH_CALLBACK,
+            "bind exact upstream and downstream callbacks into approval")
+    require(not any(value.encode() in plan_output for value in provider_credentials.values()),
+            "keep provider credentials out of the machine plan")
     before_install()
-    require(not code_path.exists(), "keep code absent during review")
-    with machine_apply(login, binary, settings, approved, code_path) as process:
-        waiting, pending = read_waiting(process)
-        require(waiting["status"] == "waiting" and waiting["url"] == SETUP_URL,
-                "await remote operator on the private setup URL")
-        attributes = code_path.lstat()
-        require(stat.S_ISREG(attributes.st_mode) and stat.S_IMODE(attributes.st_mode) == 0o600
-                and attributes.st_uid == os.getuid(), "require an operator-only code file")
-        code = run(login.command("cat", code_path), "read code in separate operator session").decode().strip()
-        require(re.fullmatch(CODE, code) and code not in json.dumps(waiting),
-                "keep one-time code out of the waiting receipt")
-        assert_private_listener(login, fixture)
-        with forward(login, waiting["forward"]) as connection:
-            wait_for_setup(connection)
-            enroll_http(code, before_install)
-        remaining, _ = process.communicate(timeout=45)
-        output = pending + remaining
-        require(process.returncode == 0 and len(output) <= OUTPUT_LIMIT and code.encode() not in output,
-                "finish apply successfully without disclosing the code")
-        outcomes = [json.loads(line)["status"] for line in output.splitlines()]
-        require(outcomes == ["installed", "verified"], "report installation then public verification")
-    require(not code_path.exists(), "remove the operator code on exit")
+    require(not credentials.exists(), "leave the assistant credentials absent during review")
     assert_closed_listener(login)
-    return check_installation(login, directory, project, fixture.image, with_events=True)
+
+    with guarded_apply(
+        login, apply_controls(root)[directory], binary, "apply", "--config", settings,
+        "--limits-file", limits_file, "--registration-file", registration_file,
+        "--approve", approved, "--credentials-file", credentials,
+        stderr=subprocess.PIPE,
+    ) as process:
+        stdout, stderr = process.communicate(timeout=180)
+        require(process.returncode == 0 and len(stdout) + len(stderr) <= OUTPUT_LIMIT,
+                "complete terminal machine install and public checks over SSH")
+        generated = read_assistant_credentials(credentials)
+        sensitive = (*provider_credentials.values(), *generated.values())
+        require(not any(value.encode() in stdout + stderr + plan_output for value in sensitive)
+                and not any(text.encode() in stdout + stderr for text in NO_BROWSER_SETUP),
+                "keep credentials and legacy setup instructions out of the machine transcript")
+        outcomes = [json.loads(line) for line in stdout.splitlines()]
+        require([outcome["status"] for outcome in outcomes] == ["installed", "verified"],
+                "report successful activation followed by public verification")
+        require(all(outcome["mcp"] == MCP_URL and outcome["issuer"] == ISSUER_URL for outcome in outcomes),
+                "bind both installation receipts to the reviewed public addresses")
+    assert_closed_listener(login)
+    doctor = check_installation(login, directory, project, fixture.image, with_events=True)
+    check_issued_credentials(login, directory, project, generated)
+    return doctor
 
 
 def upgrade_installed(login, fixture, binary, installation, original_doctor, *, with_events, failure_binary=None):
@@ -362,16 +522,16 @@ def edge_networks(login, container):
     return set(json.loads(output))
 
 
-def stop_guided_fixture(login, directory, project):
+def stop_fixture_services(login, directory, project):
     containers = project_objects(project)["container"]
-    require(containers, "select the original guided services for shutdown")
-    run(compose_command(login, directory, project, "stop"), "stop the guided wizard services cleanly", timeout=90)
+    require(containers, "select the original fixture services for shutdown")
+    run(compose_command(login, directory, project, "stop"), "stop the fixture services cleanly", timeout=90)
     states = run(login.command("docker", "inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", *containers),
-                 "verify clean exits for the exact guided containers").decode().splitlines()
-    require(states == ["exited 0"] * len(containers), "confirm each guided service exited successfully")
+                 "verify clean exits for the exact fixture containers").decode().splitlines()
+    require(states == ["exited 0"] * len(containers), "confirm each fixture service exited successfully")
     run(compose_command(login, directory, project, "down"),
-        "remove the guided services and their public routes before the next fixture", timeout=90)
-    require(not project_objects(project)["container"], "confirm the guided containers are gone")
+        "remove the fixture services and public routes before the next project", timeout=90)
+    require(not project_objects(project)["container"], "confirm the fixture containers are gone")
 
 
 def isolated():
@@ -417,21 +577,24 @@ def isolated():
         require(check_installation(login, guided_directory, guided_project, fixture.upgrade_image, with_events=False)
                 == doctor, "retain healthy services, HTTPS discovery and grants after the automatic encrypted upgrade")
         # The wizard and direct projects share the fixture's public HTTPS names.
-        stop_guided_fixture(login, guided_directory, guided_project)
+        stop_fixture_services(login, guided_directory, guided_project)
         remove_project(guided_project)
-        print("Guided local installation and upgrades passed over SSH with headless Chrome.", flush=True)
+        print("Guided terminal installation and upgrades passed over SSH.", flush=True)
+        exercise_legacy_browser(login, fixture, binary, root)
+        print("Explicit legacy browser install and both public checks passed over SSH.", flush=True)
         doctor = exercise_remote(login, fixture, binary, root)
         remote_backup = upgrade_installed(login, fixture, upgrade_binary, remote, doctor, with_events=True,
                                           failure_binary=failure_binary)
-        print("Remote installation, encrypted backup and upgrade passed over SSH with event delivery enabled.",
+        print("Machine terminal installation, encrypted backup and upgrade passed over SSH with event delivery enabled.",
               flush=True)
         exercise_restore(login, fixture, upgrade_binary, remote[1], remote[0])
         if recovery_root is not None:
             capture_backup(Path(recovery_root), "drafts", remote_backup, binary, fixture.image, remote[1], remote[0])
         assert_closed_listener(login)
         print("Offline restore kept both fictional mailbox draft ledgers and left all services down.", flush=True)
-        require(not any(project_objects(project)["container"] for project, _ in (guided, remote)),
-                "leave both wizard projects offline before activating the direct proxy route")
+        require(not any(project_objects(project)["container"]
+                        for project, _ in (guided, remote, legacy_installation(root))),
+                "leave the three enrollment projects offline before activating the direct proxy route")
         require(edge_networks(login, fixture.edge_container) == {fixture.proxy_network},
                 "keep a single attached proxy network through the end of wizard verification")
         run(login.command("docker", "network", "connect", fixture.direct_network, fixture.edge_container),
@@ -504,9 +667,9 @@ def rehearse_source_host(args, recovery_root):
     from fixtures import environment
 
     require(IMAGE_ID.fullmatch(args.image), "require an immutable local candidate image ID")
-    with TemporaryDirectory(prefix="ponsonby-ssh-", dir="/tmp") as folder:
-        root = Path(folder)
-        with environment(root, args.image, args.traefik, args.peer_image) as fixture:
+    with retained_rehearsal_directory() as root:
+        with environment(root, args.image, args.traefik, args.peer_image,
+                         retain=lambda: retain_fixture_if_unsettled(root)) as fixture:
             input_values = {name: getattr(fixture, name) for name in (
                 "image", "upgrade_image", "failure_image", "edge", "proxy_network", "mail_network", "event_network",
                 "direct_network", "edge_container",
@@ -556,6 +719,9 @@ def main():
     parser.add_argument("--recover-after-host-loss", action="store_true")
     args = parser.parse_args()
     disposable_runner()
+    run([sys.executable, "-I", "-B", Path(__file__).with_name("check_apply_session.py")],
+        "verify the local SSH apply process guard", timeout=30)
+    print("SSH apply process guard checks passed.", flush=True)
     if not args.recover_after_host_loss:
         rehearse_source_host(args, None)
         return

@@ -128,8 +128,7 @@ class _Wizard(HTTPServer):
         try:
             host.validate()
             mailcow.validate()
-            if limits.task_read and not limits.create_calendar:
-                raise ValueError("Offer calendar creation for tasks on a fresh server.")
+            limits.validate_first_install(mailcow.listing, mailcow.body)
         except SetupError:
             return 400, self.form("Check the Mailcow server name. Use a separate DNS name without https:// or a path.")
         except ValueError as error:

@@ -7,9 +7,10 @@ For the [expanded permissions](permissions.md), use the 0.3.0 image
 with its matching source checkout or build this checkout locally.
 Sending mail stays disabled.
 
-For an SSH session or an installation agent, use the [guided installer](../../setup/README.md).
+For a new installation over SSH, use the [terminal installer](../../setup/README.md).
 It bundles the matching host scripts and image address. The commands below
-use a source checkout instead. Both paths share the private browser workflow.
+document the legacy source installation path, which keeps the private
+browser handoff and the external key option.
 
 ## Before you start
 
@@ -39,7 +40,7 @@ The source walkthrough uses a Traefik route.
   terminal, host and browser. Anyone with Docker access can read the
   installed secrets.
 
-## Start setup
+## Start legacy source setup
 
 For a remote server, forward the local setup port when opening your SSH
 session. Use the same port at both ends.
@@ -171,9 +172,9 @@ or [test a single event](../event-trial.md). Omit the flag for the four-service 
 
 ## Connect and check
 
-A healthy stack can still have a public routing error. Return to the installer
-terminal. With `ponsonby-setup`, wait for both public checks to pass. If you
-ran `Scripts/install` from source, verify the public routes yourself.
+A healthy stack can still have a public routing error. With `ponsonby-setup`,
+wait for both public checks to pass. If you ran the legacy `Scripts/install`
+from source, verify the public routes yourself.
 
 Add the MCP URL, such as `https://mcp.example.org/mcp`, in your assistant.
 Choose OAuth and enter the assistant client ID and secret you saved.
