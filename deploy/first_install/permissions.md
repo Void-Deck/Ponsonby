@@ -353,3 +353,8 @@ Restart with the reviewed configuration. Verify local and route diagnostics,
 then reconnect with a fictional account. Check the offered choices and
 the resulting tools. A successful diagnostic alone cannot prove consent,
 IMAP authentication or calendar eligibility.
+
+## Design proposals
+
+[Outbox draft discovery](outbox-discovery-proposal.md) describes a proposed
+permission and interface for finding drafts in a future release.
