@@ -15,12 +15,11 @@ from time import monotonic, sleep
 from ssh_session import RehearsalError
 
 
-ROUTE_CHECKS = {"mcp-challenge", "resource-metadata", "issuer-metadata"}
+CHALLENGE_CHECK = "mcp-challenge"
+METADATA_CHECKS = {"resource-metadata", "issuer-metadata"}
+ROUTE_CHECKS = {CHALLENGE_CHECK} | METADATA_CHECKS
 GRANT_CHECKS = {"mailbox-1-tools", "mailbox-2-tools"}
 REQUEST_CHECKS = ROUTE_CHECKS | GRANT_CHECKS
-OUTCOMES = {"setup-refused", "tls-context", "certificate", "tls-handshake", "timeout", "connection",
-            "http-status", "oversized-body", "invalid-json", "invalid-challenge", "invalid-metadata", "invalid-grant",
-            "unknown"}
 MAILBOX_TOOLS = ["get_message", "list_messages"]
 DIRECT_GRANT_PROOF = (json.dumps([MAILBOX_TOOLS, MAILBOX_TOOLS]) + "\n").encode("ascii")
 ROUTE_RECEIPT = b"probe ok\n"
@@ -41,6 +40,11 @@ class ProbeFailure(Exception):
         return self.outcome in {"timeout", "connection"} or self.status in {404, 502, 503, 504}
 
 
+class _UnknownRequestFailure(ProbeFailure):
+    def __init__(self, check, observed_status):
+        super().__init__(check, "unknown", observed_status)
+
+
 def probe_context():
     try:
         return ssl.create_default_context(cafile=os.environ["SSL_CERT_FILE"])
@@ -51,19 +55,46 @@ def probe_context():
 def _is_failure(check, outcome, status, request_checks):
     if type(check) is not str or type(outcome) is not str or type(status) is not int:
         return False
-    is_expected_check = check == "setup" or check in request_checks
-    is_valid_status = 100 <= status <= 599 or (status == 0 and outcome != "http-status")
-    return is_expected_check and outcome in OUTCOMES and is_valid_status
+    if check == "setup":
+        is_grant_input = outcome == "invalid-json" and GRANT_CHECKS <= request_checks
+        return status == 0 and (outcome in {"setup-refused", "tls-context", "unknown"} or is_grant_input)
+    if check not in request_checks:
+        return False
+
+    expected = 401 if check == CHALLENGE_CHECK else 200
+    match outcome:
+        case "http-status":
+            return 100 <= status <= 599 and status != expected
+        case "oversized-body":
+            return status == expected
+        case "invalid-challenge":
+            return check == CHALLENGE_CHECK and status == expected
+        case "invalid-metadata":
+            return check in METADATA_CHECKS and status == expected
+        case "invalid-grant":
+            return check in GRANT_CHECKS and status == expected
+        case "invalid-json":
+            return check != CHALLENGE_CHECK and status == expected
+        case "certificate":
+            return status == 0
+        case "connection" | "tls-handshake" | "timeout":
+            return status in (0, expected)
+        case "unknown":
+            return status == 0 or 100 <= status <= 599
+        case _:
+            return False
 
 
 def _safe_failure(error, *, active_check=None, observed_status=None):
     check, outcome = error.check, error.outcome
     status = 0 if error.status is None else error.status
     if _is_failure(check, outcome, status, REQUEST_CHECKS):
-        is_active_check = active_check is None or check == active_check
-        is_consistent_status = observed_status is None or status in (0, observed_status)
-        if is_active_check and is_consistent_status:
-            return ProbeFailure(check, outcome, status or observed_status)
+        fields_agree = active_check is None or (check == active_check and status == (observed_status or 0))
+        if fields_agree:
+            if outcome != "unknown" or status == 0:
+                return ProbeFailure(check, outcome, status)
+            if active_check is not None or type(error) is _UnknownRequestFailure:
+                return _UnknownRequestFailure(check, status)
 
     if active_check is not None:
         return ProbeFailure(active_check, "unknown")
@@ -104,7 +135,7 @@ def https_response(check, host, context, method, path, *, headers, body=None):
     except (OSError, HTTPException):
         raise ProbeFailure(check, "connection", status) from None
     except Exception:
-        raise ProbeFailure(check, "unknown", status) from None
+        raise _UnknownRequestFailure(check, status) from None
 
 
 def response_body(response, check, expected):
@@ -227,15 +258,17 @@ def run_https_probe(command, stage, *, timeout, data=b"", expected_proof=b""):
             raise RehearsalError(f"{stage} ({completion}; contradictory HTTPS probe receipt)")
         if reply == (expected_proof or ROUTE_RECEIPT):
             return reply if expected_proof else b""
-        raise RehearsalError(f"{stage} ({completion}; unexpected HTTPS probe receipt)")
+        raise RehearsalError(f"{stage} ({completion}; unexpected HTTPS probe receipt for this operation)")
 
     match = FAILURE_RECEIPT.fullmatch(reply)
     if match is None:
         raise RehearsalError(f"{stage} ({completion}; malformed HTTPS probe receipt)")
     check, outcome, status = (part.decode("ascii") for part in match.groups())
     request_checks = GRANT_CHECKS if expected_proof else ROUTE_CHECKS
+    if check in REQUEST_CHECKS and check not in request_checks:
+        raise RehearsalError(f"{stage} ({completion}; unexpected HTTPS probe receipt for this operation)")
     if not _is_failure(check, outcome, int(status), request_checks):
-        raise RehearsalError(f"{stage} ({completion}; unexpected HTTPS probe receipt)")
+        raise RehearsalError(f"{stage} ({completion}; invalid HTTPS probe receipt)")
     if process.returncode != 1:
         raise RehearsalError(f"{stage} ({completion}; contradictory HTTPS probe receipt)")
     detail = f", HTTP {status}" if status != "0" else ""

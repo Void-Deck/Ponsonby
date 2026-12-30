@@ -32,6 +32,13 @@ ROUTE_REQUESTS = [
     ("mcp.example.org", "GET", RESOURCE_METADATA),
     ("login.example.org", "GET", ISSUER_METADATA),
 ]
+INCONSISTENT_FAILURES = [
+    ("setup", "tls-context", 503, b""),
+    ("mcp-challenge", "http-status", 401, b""),
+    ("resource-metadata", "invalid-grant", 200, b""),
+    ("issuer-metadata", "certificate", 200, b""),
+    ("mailbox-2-tools", "setup-refused", 0, PROOF),
+]
 
 
 def python_command(source, *args):
@@ -47,19 +54,22 @@ def pipe_reply(stdout, stderr=b"", exit_code=0):
     )
 
 
-def worker_command(case):
-    return [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--worker", case]
+def worker_command(case, *details):
+    return [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--worker", case, *details]
 
 
-def offline_response(status, *, body=b"", content_type=None, challenge=None):
+def offline_response(status, *, body=b"", content_type=None, challenge=None, read_error=None):
     headers = f"HTTP/1.1 {status} Fixture\r\nContent-Length: {len(body)}\r\n"
     if content_type is not None:
         headers += f"Content-Type: {content_type}\r\n"
     if challenge is not None:
         headers += f"WWW-Authenticate: {challenge}\r\n"
     wire = (headers + "\r\n").encode("ascii") + body
+    stream = io.BytesIO(wire)
+    if read_error is not None:
+        stream.read = Mock(side_effect=read_error)
     connection = Mock()
-    connection.makefile.return_value = io.BytesIO(wire)
+    connection.makefile.return_value = stream
     response = http.client.HTTPResponse(connection)
     response.begin()
     return response
@@ -86,6 +96,14 @@ def run_offline_route(case):
         request_count = 1
     elif case == "resource":
         responses[1] = offline_response(503, body=PRIVATE_TEXT.encode())
+        request_count = 2
+    elif case == "resource-read-timeout":
+        responses[1] = offline_response(
+            200,
+            body=b"{}",
+            content_type="application/json",
+            read_error=TimeoutError(PRIVATE_TEXT),
+        )
         request_count = 2
     elif case == "issuer":
         responses[2] = offline_response(502, body=PRIVATE_TEXT.encode())
@@ -120,7 +138,15 @@ def run_offline_route(case):
     return exit_code
 
 
-def run_worker(case):
+def run_worker(case, *details):
+    if case == "inconsistent":
+        check, cause, status = details
+
+        def inconsistent_failure():
+            raise public_probe.ProbeFailure(check, cause, int(status))
+
+        return public_probe.probe_worker(inconsistent_failure)
+
     if case.startswith("untrusted-"):
         private_detail = PRIVATE_TEXT + case
 
@@ -137,38 +163,45 @@ def run_worker(case):
 
 
 class WorkerChecks(unittest.TestCase):
-    def worker_reply(self, case, expected_exit):
-        worker = subprocess.run(worker_command(case), capture_output=True, timeout=DEADLINE)
+    def worker_reply(self, command, expected_exit):
+        worker = subprocess.run(command, capture_output=True, timeout=DEADLINE)
         self.assertEqual(worker.returncode, expected_exit)
         self.assertLessEqual(len(worker.stdout), 128)
         self.assertNotIn(PRIVATE_TEXT.encode(), worker.stderr)
         return worker.stdout
 
     def test_route_worker_checks_all_three_requests_before_success(self):
-        self.assertEqual(self.worker_reply("healthy", 0), b"probe ok\n")
+        self.assertEqual(self.worker_reply(worker_command("healthy"), 0), b"probe ok\n")
 
     def test_route_worker_reports_the_failed_request(self):
         cases = [
             ("challenge", b"probe mcp-challenge invalid-challenge 401\n"),
             ("resource", b"probe resource-metadata http-status 503\n"),
             ("issuer", b"probe issuer-metadata http-status 502\n"),
+            ("resource-read-timeout", b"probe resource-metadata timeout 200\n"),
         ]
         for case, expected in cases:
             with self.subTest(case=case):
-                self.assertEqual(self.worker_reply(case, 1), expected)
+                self.assertEqual(self.worker_reply(worker_command(case), 1), expected)
 
     def test_unexpected_exception_keeps_the_active_request_without_its_text(self):
-        stdout = self.worker_reply("unexpected-issuer", 1)
+        stdout = self.worker_reply(worker_command("unexpected-issuer"), 1)
         self.assertIn(b"issuer-metadata", stdout)
         self.assertRegex(stdout, rb"(?i)unknown|unexpected")
         self.assertNotIn(PRIVATE_TEXT.encode(), stdout)
 
     def test_untrusted_probe_failure_uses_a_fixed_safe_diagnostic(self):
-        first = self.worker_reply("untrusted-first", 1)
-        second = self.worker_reply("untrusted-second", 1)
+        first = self.worker_reply(worker_command("untrusted-first"), 1)
+        second = self.worker_reply(worker_command("untrusted-second"), 1)
         self.assertEqual(first, second)
         self.assertRegex(first, rb"(?i)unknown|unexpected")
         self.assertNotIn(PRIVATE_TEXT.encode(), first)
+
+    def test_inconsistent_failure_serializes_as_unknown_without_http_status(self):
+        for check, cause, status, _ in INCONSISTENT_FAILURES:
+            with self.subTest(check=check, cause=cause, status=status):
+                command = worker_command("inconsistent", check, cause, str(status))
+                self.assertRegex(self.worker_reply(command, 1), rb"\Aprobe [a-z0-9-]+ unknown 0\n\Z")
 
 
 class SSHReplyChecks(unittest.TestCase):
@@ -188,6 +221,7 @@ class SSHReplyChecks(unittest.TestCase):
             ("challenge", "mcp-challenge", r"invalid[- ]challenge", 401),
             ("resource", "resource-metadata", r"HTTP[- ]status", 503),
             ("issuer", "issuer-metadata", r"HTTP[- ]status", 502),
+            ("resource-read-timeout", "resource-metadata", r"timeout|timed out", 200),
         ]
         for case, check, cause, status in cases:
             with self.subTest(case=case):
@@ -270,6 +304,16 @@ class SSHReplyChecks(unittest.TestCase):
                 self.assertNotIn(wrong_check, diagnostic)
                 self.assertNotIn("418", diagnostic)
 
+    def test_inconsistent_failure_receipt_does_not_report_an_http_observation(self):
+        for check, cause, status, expected_proof in INCONSISTENT_FAILURES:
+            with self.subTest(check=check, cause=cause, status=status):
+                command = pipe_reply(f"probe {check} {cause} {status}\n".encode(), exit_code=1)
+                diagnostic = self.failure(command, expected_proof=expected_proof)
+                self.assertRegex(diagnostic, r"(?i)invalid|malformed|inconsisten")
+                self.assertNotIn(check, diagnostic)
+                self.assertNotIn(cause, diagnostic)
+                self.assertNotRegex(diagnostic, rf"\b{status}\b")
+
     def test_oversized_output_has_a_bounded_distinct_failure(self):
         command = python_command(
             "import sys\n"
@@ -340,7 +384,7 @@ def report_failure():
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--worker"]:
-        sys.exit(run_worker(sys.argv[2]))
+        sys.exit(run_worker(*sys.argv[2:]))
     if sys.argv[1:] == ["--report-failure"]:
         sys.exit(report_failure())
     unittest.main()
