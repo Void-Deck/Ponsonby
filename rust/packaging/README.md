@@ -408,7 +408,7 @@ For a new installation, check out the same commit and follow
 
 For unchanged wizard installations, use [guided or agent upgrades](../../setup/README.md#upgrade-a-wizard-installation).
 For a generated direct project, [check compatibility](../../setup/README.md#upgrade-an-existing-direct-installation)
-with a development installer that supports adoption. Use the following procedure
+with the v0.3.0 installer. Use the following procedure
 for other layouts or when the check cannot verify your installation.
 
 The [upgrade rehearsals](../../tests/installed_upgrade/README.md) cover both
