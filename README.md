@@ -38,7 +38,8 @@ The first notification save [converts the store to SQLite](deploy/notifications.
 An older reader needs the matching backup to resume delivery.
 
 - **Wizard and supported direct installations** can [encrypt the upgrade backup with age](setup/README.md#make-an-encrypted-upgrade-backup).
-  The development installer can prepare the recovery key and backup location for you.
+  On Debian and Ubuntu, the development wizard can install the encryption tools with your approval.
+  It can also prepare the recovery key and backup location for you.
   Keep the recovery identity separately. You can [restore on the original host](setup/README.md#restore-a-verified-encrypted-backup).
   [Recovery on a replacement host](setup/README.md#recover-after-losing-the-original-host)
   requires a wizard installation, an empty Docker host and an archive without draft ledgers,
