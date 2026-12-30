@@ -77,6 +77,7 @@ func guided(host Inventory, plain bool) error {
 		prompt.line("Press Ctrl+C to cancel setup.")
 	}
 	if prompt.plain || len(host.Networks) < 2 {
+		prompt.reviewIngress(host.Ingress)
 		for _, warning := range host.Warnings {
 			prompt.line(warning)
 		}
@@ -92,7 +93,7 @@ func guided(host Inventory, plain bool) error {
 		mailEndpoints[config.Location] = [2]string{config.IMAPS, config.HTTPS}
 	}
 	steps := []func() error{
-		func() error { return prompt.publicNames(&config, host.Warnings) },
+		func() error { return prompt.publicNames(&config, host.Warnings, host.Ingress.Guidance) },
 		func() error {
 			if err := prompt.mailcow(&config, mailEndpoints, false); err != nil {
 				return err
@@ -120,7 +121,7 @@ func guided(host Inventory, plain bool) error {
 		edit  func() error
 	}{
 		{"public names", func() error {
-			return prompt.publicNames(&config, nil)
+			return prompt.publicNames(&config, nil, "")
 		}},
 		{"Mailcow connection", func() error {
 			hadRelayCheck := config.RelayChecked
@@ -162,7 +163,7 @@ func guided(host Inventory, plain bool) error {
 			prompt.line(err.Error())
 			next = setupChoice{label: "Check again", value: "check"}
 		} else {
-			prompt.review(plan)
+			prompt.review(plan, host.Ingress)
 			next = setupChoice{label: "Continue to browser setup", value: "continue"}
 		}
 		options := []setupChoice{
@@ -198,10 +199,13 @@ func guided(host Inventory, plain bool) error {
 	}
 }
 
-func (p setupPrompt) publicNames(config *Config, warnings []string) error {
+func (p setupPrompt) publicNames(config *Config, warnings []string, ingressGuidance string) error {
 	p = p.stage("Public addresses")
 	if !p.plain {
 		p.summary = "Point both domains at Traefik. Finish setup in your own browser."
+		if ingressGuidance != "" {
+			p.summary += "\n" + safeTerminalText(ingressGuidance)
+		}
 		for _, warning := range warnings {
 			p.summary += "\n" + safeTerminalText(warning)
 		}

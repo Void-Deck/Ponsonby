@@ -36,6 +36,19 @@ type Config struct {
 type Inventory struct {
 	Config                      Config
 	Networks, Warnings, Missing []string
+	Ingress                     IngressObservation
+}
+
+type IngressObservation struct {
+	Addresses, Proxies            []string
+	AddressStatus, ListenerStatus string
+	Listeners                     []IngressListener
+	Guidance                      string
+}
+
+type IngressListener struct {
+	Address, Owner string
+	Port           int
 }
 
 type Plan struct {

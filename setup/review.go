@@ -3,7 +3,9 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"os"
+	"strconv"
 	"strings"
 
 	"charm.land/lipgloss/v2"
@@ -17,9 +19,10 @@ func mailcowLocation(config Config) string {
 	return "On a different host"
 }
 
-func (p setupPrompt) review(plan Plan) {
+func (p setupPrompt) review(plan Plan, ingress IngressObservation) {
 	p.reviewHeading("Review setup")
 	p.line("Services start only after you finish setup in your browser.")
+	p.reviewIngress(ingress)
 	config := plan.Config
 	p.heading("Public addresses")
 	p.row("Assistant", "https://"+config.MCP+"/mcp")
@@ -63,6 +66,36 @@ func (p setupPrompt) review(plan Plan) {
 	for _, warning := range plan.Warnings {
 		p.line("• " + warning)
 	}
+}
+
+func (p setupPrompt) reviewIngress(ingress IngressObservation) {
+	if ingress.Guidance == "" {
+		return
+	}
+	p.heading("Public HTTPS on this host")
+	if ingress.AddressStatus == "unavailable" {
+		p.line("Could not list local addresses.")
+	} else if len(ingress.Addresses) == 0 {
+		p.line("No non-loopback addresses observed.")
+	} else {
+		p.row("Observed addresses", strings.Join(ingress.Addresses[:min(4, len(ingress.Addresses))], ", "))
+	}
+	if ingress.ListenerStatus == "unavailable" {
+		p.line("Could not fully check host listeners on TCP 80 and 443.")
+	} else if len(ingress.Listeners) == 0 {
+		p.line("No TCP bindings on ports 80 or 443 observed.")
+	}
+	for _, listener := range ingress.Listeners[:min(4, len(ingress.Listeners))] {
+		address := net.JoinHostPort(listener.Address, strconv.Itoa(listener.Port))
+		p.row("Observed TCP binding", address+" ("+listener.Owner+")")
+	}
+	if len(ingress.Addresses) > 4 || len(ingress.Listeners) > 4 {
+		p.line("Run ponsonby-setup inspect to see the full observations.")
+	}
+	if len(ingress.Proxies) > 0 {
+		p.row("Proxy hints", strings.Join(ingress.Proxies, ", "))
+	}
+	p.line(ingress.Guidance)
 }
 
 func (p setupPrompt) reviewHeading(title string) {

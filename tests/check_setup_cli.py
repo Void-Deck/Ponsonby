@@ -571,6 +571,23 @@ class SetupCLI(unittest.TestCase):
     def save_docker_observations(self):
         (self.root / "docker.json").write_text(json.dumps(self.observations), encoding="utf-8")
 
+    def set_ingress_probe(self, tool, arguments, output, *, exit_status=0, stderr=""):
+        executable = self.root / "bin" / tool
+        if output is None:
+            executable.unlink(missing_ok=True)
+            return
+        executable.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            f"if sys.argv[1:] != {arguments!r}:\n"
+            "    sys.exit('Host probe call outside fixture contract')\n"
+            f"sys.stdout.write({output!r})\n"
+            f"sys.stderr.write({stderr!r})\n"
+            f"sys.exit({exit_status!r})\n",
+            encoding="utf-8",
+        )
+        executable.chmod(0o755)
+
     def assert_docker_calls_read_only(self):
         unsupported = self.root / "unsupported.docker"
         self.assertFalse(unsupported.exists(), "The CLI made an undocumented Docker call")
@@ -878,6 +895,246 @@ class SetupCLI(unittest.TestCase):
         self.save_docker_observations()
         unsafe = self.machine_response(self.command("inspect"))
         self.assertFalse(unsafe["config"].get("mailNetwork"))
+
+    def test_inspect_reports_normalized_ingress_without_changing_plan(self):
+        initial_plan = self.plan()
+        containers = self.observations["containers"]
+        self.observations["containers"] = [containers[0]]
+        self.save_docker_observations()
+        addresses = [
+            {"family": "inet6", "local": "2001:0DB8:0:0::B", "prefixlen": 64, "scope": "global"},
+            {"family": "inet", "local": "192.0.2.8", "prefixlen": 24, "scope": "global"},
+            {"family": "inet6", "local": "2001:db8::b", "prefixlen": 64, "scope": "global"},
+            {"family": "inet6", "local": "::1", "prefixlen": 128, "scope": "host"},
+            {"family": "inet", "local": "127.9.0.2", "prefixlen": 8, "scope": "host"},
+        ]
+        self.set_ingress_probe("ip", ["-j", "address", "show", "up"], json.dumps([
+            {"ifindex": 2, "ifname": "PRIVATE-INTERFACE", "flags": ["UP"], "addr_info": addresses},
+        ]))
+        self.set_ingress_probe(
+            "ss", ["-H", "-ltnp"],
+            'LISTEN 0 512 [2001:0DB8:0:0::B]:443 [::]:* users:(("caddy",pid=31231,fd=7))\n'
+            'LISTEN 0 512 [2001:db8::b]:443 [::]:* users:(("caddy",pid=31231,fd=8))\n'
+            'LISTEN 0 512 *:80 *:* users:(("nginx",pid=31232,fd=7))\n'
+            'LISTEN 0 512 192.0.2.8:8080 0.0.0.0:* users:(("PRIVATE-PROCESS",pid=31233,fd=7))\n',
+        )
+        result = self.command("inspect")
+        ingress = self.machine_response(result)["ingress"]
+        self.assertEqual(ingress["addresses"], ["192.0.2.8", "2001:db8::b"])
+        self.assertEqual(ingress["addressStatus"], "observed")
+        self.assertEqual(ingress["listenerStatus"], "observed")
+        self.assertCountEqual(ingress["listeners"], [
+            {"address": "2001:db8::b", "port": 443, "owner": "caddy"},
+            {"address": "*", "port": 80, "owner": "nginx"},
+        ])
+        proxies = ingress["proxies"]
+        self.assertEqual(proxies, sorted(set(proxies)))
+        self.assertTrue({"caddy", "nginx", "traefik"} <= set(proxies))
+        self.assertEqual(ingress["recommendation"], "traefik")
+        self.assertEqual(ingress["supportedModes"], ["traefik"])
+        self.assertIsInstance(ingress["guidance"], str)
+        self.assertTrue(ingress["guidance"].strip())
+        for private_value in ("PRIVATE-INTERFACE", "PRIVATE-PROCESS", "fixture-edge", "31231", "31232"):
+            self.assertFalse(private_value.encode() in result.stdout + result.stderr, private_value)
+        self.observations["containers"] = containers
+        self.save_docker_observations()
+        observed_plan = self.plan()
+        self.assertEqual(observed_plan["config"], initial_plan["config"])
+        self.assertEqual(observed_plan["approval"], initial_plan["approval"])
+
+    def test_inspect_distinguishes_existing_proxy_from_an_occupied_port(self):
+        self.set_ingress_probe("ip", ["-j", "address", "show", "up"], json.dumps([{
+            "ifindex": 2, "ifname": "fixture", "flags": ["UP"],
+            "addr_info": [{"family": "inet", "local": "192.0.2.8", "prefixlen": 24, "scope": "global"}],
+        }]))
+        mailcow = self.observations["containers"][-1]
+        published_mailcow = mailcow | {"Ports": "192.0.2.8:443->443/tcp, :::443->443/tcp"}
+        caddy = {"Names": "caddy-fixture", "Image": "caddy:2", "Networks": "bridge"}
+        private_process = "fixture-unknown-worker"
+        for case, containers, processes, recommendation, owner in (
+            ("Docker Caddy", [caddy], (), "existing-proxy", None),
+            ("Host nginx", [], ("nginx",), "existing-proxy", "nginx"),
+            ("Ambiguous nginx", [mailcow], ("nginx",), "investigate", "unknown"),
+            ("Shared nginx socket", [], ("nginx", private_process), "investigate", "unknown"),
+            ("Mailcow published port", [published_mailcow], ("docker-proxy",), "investigate", None),
+            ("Unknown listener", [], ("docker-proxy",), "investigate", "unknown"),
+        ):
+            with self.subTest(case=case):
+                self.observations["containers"] = containers
+                self.save_docker_observations()
+                sockets = ""
+                if processes:
+                    users = ",".join(
+                        f'("{process}",pid={pid},fd=7)' for pid, process in enumerate(processes, start=7341)
+                    )
+                    sockets = f"LISTEN 0 4096 192.0.2.8:443 0.0.0.0:* users:({users})\n"
+                self.set_ingress_probe("ss", ["-H", "-ltnp"], sockets)
+                result = self.command("inspect")
+                ingress = self.machine_response(result)["ingress"]
+                self.assertEqual(ingress["recommendation"], recommendation)
+                self.assertEqual(ingress["listenerStatus"], "observed")
+                self.assertEqual(ingress["supportedModes"], ["traefik"])
+                if owner is not None:
+                    self.assertEqual(ingress["listeners"], [
+                        {"address": "192.0.2.8", "port": 443, "owner": owner},
+                    ])
+                if case in ("Ambiguous nginx", "Shared nginx socket"):
+                    self.assertNotIn("nginx", ingress["proxies"])
+                self.assertFalse(private_process.encode() in result.stdout + result.stderr)
+                self.assertFalse(b"7342" in result.stdout + result.stderr, "A listener PID leaked")
+
+    def test_inspect_needs_a_usable_address_to_recommend_standalone_https(self):
+        self.observations["containers"] = []
+        self.save_docker_observations()
+        self.set_ingress_probe("ss", ["-H", "-ltnp"], "")
+        unusable = [
+            {"family": "inet", "local": "127.0.0.1", "prefixlen": 8, "scope": "host"},
+            {"family": "inet", "local": "169.254.1.2", "prefixlen": 16, "scope": "link"},
+            {"family": "inet6", "local": "fe80::1", "prefixlen": 64, "scope": "link"},
+        ]
+        usable = {"family": "inet", "local": "192.0.2.8", "prefixlen": 24, "scope": "global"}
+        ipv6 = {"family": "inet6", "local": "2001:db8::8", "prefixlen": 64, "scope": "global"}
+        tentative = ipv6 | {"tentative": True}
+        duplicate = ipv6 | {"dadfailed": True}
+        for addresses, recommendation in (
+            ([], "investigate"),
+            (unusable, "investigate"),
+            ([tentative], "investigate"),
+            ([duplicate], "investigate"),
+            ([*unusable, usable], "standalone-https"),
+            ([ipv6], "standalone-https"),
+        ):
+            with self.subTest(addresses=addresses):
+                self.set_ingress_probe("ip", ["-j", "address", "show", "up"], json.dumps([
+                    {"ifindex": 2, "ifname": "fixture", "flags": ["UP"], "addr_info": addresses},
+                ]))
+                ingress = self.machine_response(self.command("inspect"))["ingress"]
+                self.assertEqual(ingress["addressStatus"], "observed")
+                self.assertEqual(ingress["listenerStatus"], "observed")
+                self.assertEqual(ingress["listeners"], [])
+                self.assertEqual(ingress["recommendation"], recommendation)
+                self.assertEqual(ingress["supportedModes"], ["traefik"])
+
+    def test_inspect_treats_missing_failed_and_malformed_probes_as_unavailable(self):
+        self.observations["containers"] = []
+        self.save_docker_observations()
+        marker = "::error::PRIVATE-INGRESS-PROBE"
+        malformed_addresses = json.dumps([{
+            "ifindex": 2, "ifname": "fixture", "flags": ["UP"],
+            "addr_info": [{"family": "inet", "local": marker, "prefixlen": 24, "scope": "global"}],
+        }])
+        for tool, output, exit_status in (
+            ("ip", None, 0),
+            ("ss", None, 0),
+            ("ss", "", 7),
+            ("ip", malformed_addresses, 0),
+            ("ss", marker + "x" * 131072, 0),
+        ):
+            with self.subTest(tool=tool, exit_status=exit_status, missing=output is None):
+                self.set_ingress_probe("ip", ["-j", "address", "show", "up"], "[]")
+                self.set_ingress_probe("ss", ["-H", "-ltnp"], "")
+                arguments = ["-j", "address", "show", "up"] if tool == "ip" else ["-H", "-ltnp"]
+                self.set_ingress_probe(tool, arguments, output, exit_status=exit_status, stderr=marker)
+                result = self.command("inspect")
+                ingress = self.machine_response(result)["ingress"]
+                expected_statuses = (
+                    ("unavailable", "observed") if tool == "ip" else ("observed", "unavailable")
+                )
+                self.assertEqual((ingress["addressStatus"], ingress["listenerStatus"]), expected_statuses)
+                self.assertEqual(ingress["recommendation"], "investigate")
+                self.assertFalse(marker.encode() in result.stdout + result.stderr, "A probe diagnostic leaked")
+                self.assertLess(len(result.stdout + result.stderr), 32768)
+
+    def test_inspect_marks_malformed_listener_rows_unavailable_before_port_filtering(self):
+        self.observations["containers"] = []
+        self.save_docker_observations()
+        self.set_ingress_probe("ip", ["-j", "address", "show", "up"], json.dumps([{
+            "ifindex": 2, "ifname": "fixture", "flags": ["UP"],
+            "addr_info": [{"family": "inet", "local": "192.0.2.8", "prefixlen": 24, "scope": "global"}],
+        }]))
+        local = "[2001:db8::8]:8080"
+        peer = "[::]:*"
+        valid_row = f"LISTEN 7 4096 {local} {peer}\n"
+        self.set_ingress_probe("ss", ["-H", "-ltnp"], valid_row)
+        ingress = self.machine_response(self.command("inspect"))["ingress"]
+        self.assertEqual(ingress["listenerStatus"], "observed")
+        self.assertEqual(ingress["listeners"], [])
+        self.assertEqual(ingress["recommendation"], "standalone-https")
+
+        private_value = "PRIVATE-BROKEN-LISTENER"
+        for case, fields in (
+            ("bad local address", f"7 4096 {private_value}:8080 {peer}"),
+            ("local port above TCP range", f"7 4096 [2001:db8::8]:65536 {peer}"),
+            ("negative local port", f"7 4096 [2001:db8::8]:-1 {peer}"),
+            ("nonnumeric receive queue", f"{private_value} 4096 {local} {peer}"),
+            ("negative send queue", f"7 -4096 {local} {peer}"),
+            ("malformed peer address", f"7 4096 {local} {private_value}:*"),
+            ("peer port above TCP range", f"7 4096 {local} [::]:65536"),
+        ):
+            with self.subTest(case=case):
+                self.set_ingress_probe(
+                    "ss", ["-H", "-ltnp"], valid_row + f"LISTEN {fields}\n",
+                    stderr=private_value,
+                )
+                result = self.command("inspect")
+                ingress = self.machine_response(result)["ingress"]
+                self.assertEqual(ingress["addressStatus"], "observed")
+                self.assertEqual(ingress["listenerStatus"], "unavailable")
+                self.assertEqual(ingress["recommendation"], "investigate")
+                self.assertFalse(private_value.encode() in result.stdout + result.stderr)
+
+    def test_inspect_bounds_valid_output_and_stalled_listener_probe_cleanup(self):
+        self.observations["containers"] = []
+        self.save_docker_observations()
+        self.set_ingress_probe("ip", ["-j", "address", "show", "up"], json.dumps([{
+            "ifindex": 2, "ifname": "fixture", "flags": ["UP"],
+            "addr_info": [{"family": "inet", "local": "192.0.2.8", "prefixlen": 24, "scope": "global"}],
+        }]))
+        private_process = "fixture-private-probe-process"
+        row = f'LISTEN 0 4096 192.0.2.8:8080 0.0.0.0:* users:(("{private_process}",pid=5934,fd=7))\n'
+        self.set_ingress_probe("ss", ["-H", "-ltnp"], row)
+        ingress = self.machine_response(self.command("inspect"))["ingress"]
+        self.assertEqual(ingress["listenerStatus"], "observed")
+        self.assertEqual(ingress["recommendation"], "standalone-https")
+
+        one_mebibyte = 1024 * 1024
+        oversized = row * (one_mebibyte // len(row) + 1)
+        self.set_ingress_probe("ss", ["-H", "-ltnp"], oversized)
+        result = self.command("inspect")
+        ingress = self.machine_response(result)["ingress"]
+        self.assertEqual(ingress["listenerStatus"], "unavailable")
+        self.assertEqual(ingress["recommendation"], "investigate")
+        self.assertFalse(private_process.encode() in result.stdout + result.stderr)
+        self.assertLess(len(result.stdout + result.stderr), 32768)
+
+        pid_path = self.root / "stalled-ss.pid"
+        executable = self.root / "bin" / "ss"
+        executable.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os\n"
+            "from pathlib import Path\n"
+            "import sys\n"
+            "import time\n"
+            "if sys.argv[1:] != ['-H', '-ltnp']:\n"
+            "    sys.exit('Host probe call outside fixture contract')\n"
+            f"Path({str(pid_path)!r}).write_text(str(os.getpid()), encoding='ascii')\n"
+            f"sys.stderr.write({private_process!r})\n"
+            "sys.stderr.flush()\n"
+            "time.sleep(12)\n"
+            f"sys.stdout.write({row!r})\n",
+            encoding="utf-8",
+        )
+        executable.chmod(0o755)
+        started = time.monotonic()
+        result = self.command("inspect")
+        self.assertLess(time.monotonic() - started, 8, "Discovery waited too long for the stalled probe")
+        self.assertTrue(pid_path.exists(), "The stalled ss fixture never ran")
+        with self.assertRaises(ProcessLookupError, msg="Discovery returned with its probe still running"):
+            os.kill(int(pid_path.read_text(encoding="ascii")), 0)
+        ingress = self.machine_response(result)["ingress"]
+        self.assertEqual(ingress["listenerStatus"], "unavailable")
+        self.assertEqual(ingress["recommendation"], "investigate")
+        self.assertFalse(private_process.encode() in result.stdout + result.stderr)
 
     def test_inspect_refuses_unsupported_host(self):
         self.observations["platform"] = "linux/arm64"
@@ -1311,6 +1568,19 @@ class SetupCLI(unittest.TestCase):
             self.assertEqual(setup_page()[0], 200)
             os.write(terminal, b"\x03")
             process.wait(timeout=8)
+            self.assert_setup_not_started()
+
+    def test_plain_setup_displays_ingress_guidance_and_accepts_the_first_answer(self):
+        ingress = self.machine_response(self.command("inspect"))["ingress"]
+        guidance = " ".join(ingress["guidance"].split())
+        self.assertTrue(guidance)
+        with self.start_interactive("--plain") as (terminal, process):
+            first = plain_setup_prompt(terminal, "Ponsonby name")
+            os.write(terminal, self.config["mcp"].encode() + b"\r")
+            second = plain_setup_prompt(terminal, "Sign-in name")
+            self.assertIn(guidance, " ".join((first + second).split()))
+            os.write(terminal, b"\x03")
+            process.wait(timeout=5)
             self.assert_setup_not_started()
 
     def test_guided_setup_at_ssh_terminal_size(self):

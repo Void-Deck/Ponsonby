@@ -7,6 +7,7 @@ import re
 import shutil
 
 from first_install.stack import _docker, _DOCKER_NAME, _json_object, SetupError
+from ingress import inspect_ingress
 
 
 def prerequisites():
@@ -56,8 +57,8 @@ def inspect_host():
     # Treat the names as hints only. Never forward the raw listings (which
     # can include arbitrary labels and command lines) to a terminal or agent.
     rows = _docker("ps", "--format", "{{json .}}", error="Could not list running Docker services.")
-    for row in rows.splitlines():
-        container = json.loads(row)
+    containers = [json.loads(row) for row in rows.splitlines()]
+    for container in containers:
         image = container["Image"].split("@")[0].split("/")[-1].split(":")[0]
         name = container["Names"]
         attached = set(container["Networks"].split(",")).intersection(networks)
@@ -84,4 +85,5 @@ def inspect_host():
         warnings.append("The suggested folder already exists. Keep it for upgrades or choose a new empty location.")
     required = ["location", "mcp", "issuer", "mailNetwork", "proxyNetwork", "imaps", "https", "relayChecked"]
     return dict(status="detected", config=config, networks=networks, warnings=warnings,
-                missing=[field for field in required if not config[field]])
+                missing=[field for field in required if not config[field]],
+                ingress=inspect_ingress(containers))
