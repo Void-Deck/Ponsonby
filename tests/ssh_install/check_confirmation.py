@@ -480,6 +480,7 @@ class EnrollmentDriver:
         ready_after=0,
         failed_operation=None,
         failure=None,
+        failure_status=400,
         stays_unchecked=None,
     ):
         self.clock = Clock()
@@ -489,11 +490,14 @@ class EnrollmentDriver:
         self.ready_after = ready_after
         self.failed_operation = failed_operation
         self.failure = failure
+        self.failure_status = failure_status
         self.stays_unchecked = stays_unchecked
         self.continued_at = None
         self.continue_clicks = 0
         self.session_closes = 0
+        self.read_starts = []
         self.reads = []
+        self.unlock_operations = []
         self.operations = []
         self.interactions = []
         self.checked = set()
@@ -555,9 +559,9 @@ class EnrollmentDriver:
                 self.continue_clicks += 1
                 if self.continued_at is None:
                     self.continued_at = self.clock.now
-                return 200, None
-            if name == "code":
-                return 200, None
+            if name in ("continue", "code"):
+                self.unlock_operations.append((operation, name))
+                return self.interaction_reply((operation, name), None)
             if operation == "click" and name != self.stays_unchecked:
                 self.checked.add(name)
             return self.interact((operation, name), None)
@@ -571,20 +575,23 @@ class EnrollmentDriver:
     def observe_unlock(self, timeout):
         if self.continued_at is None:
             return 200, self.starting_page
+        self.read_starts.append(self.elapsed)
+        if self.failed_operation == ("observe", "unlock") and isinstance(self.failure, TimeoutError):
+            self.clock.sleep(timeout)
+            raise self.failure
         self.clock.sleep(min(0.125, timeout))
-        if timeout < 0.125:
-            raise TimeoutError(PRIVATE_TIMEOUT)
         document = self.document()
         self.reads.append(document)
-        if self.failed_operation == ("observe", "unlock"):
-            return 500, self.failure
-        return 200, document
+        return self.interaction_reply(("observe", "unlock"), document)
 
     def interact(self, operation, result):
         self.operations.append(operation)
         self.interactions.append((operation, self.elapsed))
+        return self.interaction_reply(operation, result)
+
+    def interaction_reply(self, operation, result):
         if operation == self.failed_operation:
-            return 400, self.failure
+            return self.failure_status, self.failure
         return 200, result
 
 
@@ -604,7 +611,9 @@ class EnrollmentTests(unittest.TestCase):
                 allow_recovery_inbox=allow_recovery_inbox,
             )
 
-    def assert_enrollment_fails(self, driver, *, allow_recovery_inbox=False):
+    def assert_enrollment_fails(
+        self, driver, *, allow_recovery_inbox=False, expected_continue_clicks=1
+    ):
         output = io.StringIO()
         with (
             contextlib.redirect_stdout(output),
@@ -618,7 +627,7 @@ class EnrollmentTests(unittest.TestCase):
         self.assertNotIn("http://", diagnostics)
         self.assertNotIn("::error::", diagnostics)
         self.assertLess(len(message), 512)
-        self.assertEqual(driver.continue_clicks, 1)
+        self.assertEqual(driver.continue_clicks, expected_continue_clicks)
         self.assertEqual(driver.session_closes, 1)
         self.assertEqual(driver.install_steps, [])
         return message.lower()
@@ -655,15 +664,35 @@ class EnrollmentTests(unittest.TestCase):
                 self.assertEqual(driver.continue_clicks, 1)
                 self.assertEqual(driver.install_steps, ["before install", "submit"])
 
-    def test_unlock_stops_within_the_browser_budget_if_the_page_never_settles(self):
-        driver = EnrollmentDriver(
-            pending_page=unlock_page(ready=False, form=False, status=None), ready_after=30
+    def test_unlock_distinguishes_a_browser_read_timeout_from_navigation_waiting(self):
+        unreadable = EnrollmentDriver(
+            failed_operation=("observe", "unlock"), failure=TimeoutError(PRIVATE_TIMEOUT)
         )
-        message = self.assert_enrollment_fails(driver)
-        self.assertIn("unlock", message)
-        self.assertRegex(message, r"time|deadline")
-        self.assertLessEqual(driver.elapsed, 12)
-        self.assertEqual(driver.operations, [])
+        read_message = self.assert_enrollment_fails(unreadable)
+        self.assertIn("unlock", read_message)
+        self.assertRegex(read_message, r"\b(?:observ\w*|read\w*|inspect\w*)\b")
+        self.assertRegex(read_message, r"time(?:d )?out|deadline")
+        self.assertTrue(unreadable.read_starts)
+        self.assertEqual(unreadable.reads, [])
+        self.assertLessEqual(unreadable.elapsed, 12)
+        self.assertEqual(unreadable.operations, [])
+
+        for pending in (
+            unlock_page(url=SETUP_URL, form=False),
+            unlock_page(ready=False, form=False, status=None),
+        ):
+            with self.subTest(loading_target=pending["url"] == UNLOCK_URL):
+                driver = EnrollmentDriver(pending_page=pending, ready_after=30)
+                wait_message = self.assert_enrollment_fails(driver)
+                self.assertIn("unlock", wait_message)
+                self.assertRegex(wait_message, r"wait|navigat|settle|load|transition")
+                self.assertRegex(wait_message, r"time(?:d )?out|deadline")
+                self.assertNotEqual(wait_message, read_message)
+                self.assertTrue(driver.reads)
+                self.assertTrue(all(page == pending for page in driver.reads))
+                self.assertTrue(all(started_at < 12 for started_at in driver.read_starts))
+                self.assertLessEqual(driver.elapsed, 12)
+                self.assertEqual(driver.operations, [])
 
     def test_unlock_refuses_finished_errors_unexpected_pages_and_unusable_evidence(self):
         examples = (
@@ -690,11 +719,13 @@ class EnrollmentTests(unittest.TestCase):
 
     def test_unlock_observation_driver_failure_stops_before_registration(self):
         driver = EnrollmentDriver(
-            failed_operation=("observe", "unlock"), failure=driver_error("timeout")
+            failed_operation=("observe", "unlock"),
+            failure=driver_error("timeout"),
+            failure_status=500,
         )
         message = self.assert_enrollment_fails(driver)
         self.assertIn("unlock", message)
-        self.assertRegex(message, r"observ|read|check|inspect|wait")
+        self.assertRegex(message, r"observ|read|inspect")
         self.assertRegex(message, r"time(?:d )?out")
         self.assertEqual(driver.operations, [])
 
@@ -716,6 +747,43 @@ class EnrollmentTests(unittest.TestCase):
                     self.assertIn(category, message)
                     self.assertEqual(driver.operations[-1], (operation, field))
                     self.assertEqual(driver.operations.count((operation, field)), 1)
+
+    def test_mutating_browser_commands_refuse_contradictory_http_success(self):
+        commands = (
+            ("value", "code", r"typ|enter|fill", r"code|unlock"),
+            ("click", "continue", r"click|submit", r"continue|unlock|setup|code"),
+            ("clear", "mailcow", r"clear", r"mailcow"),
+            ("value", "client_secret", r"typ|enter|fill", r"client[_ -]secret"),
+            ("click", "saved", r"click|select", r"saved"),
+        )
+        responses = (
+            ("driver error in success", driver_error("stale element reference")),
+            ("non-null boolean value", False),
+            ("missing value envelope", b'{"message":"fixture-private-input"}'),
+        )
+        for operation, field, phase, identity in commands:
+            for problem, response in responses:
+                with self.subTest(operation=operation, field=field, problem=problem):
+                    failed_command = (operation, field)
+                    driver = EnrollmentDriver(
+                        failed_operation=failed_command, failure=response, failure_status=200
+                    )
+                    message = self.assert_enrollment_fails(
+                        driver, expected_continue_clicks=0 if field == "code" else 1
+                    )
+                    self.assertRegex(message, phase)
+                    self.assertRegex(message, identity)
+                    self.assertRegex(
+                        message,
+                        r"malformed|unexpected|invalid|unknown|non-null|protocol|stale element reference",
+                    )
+                    if field in ("continue", "code"):
+                        self.assertEqual(driver.unlock_operations[-1], failed_command)
+                        self.assertEqual(driver.unlock_operations.count(failed_command), 1)
+                        self.assertEqual(driver.operations, [])
+                    else:
+                        self.assertEqual(driver.operations[-1], failed_command)
+                        self.assertEqual(driver.operations.count(failed_command), 1)
 
     def test_checkbox_driver_failures_identify_operation_and_choice(self):
         examples = (

@@ -294,21 +294,26 @@ class Chrome:
             raise _WebDriverFailure("invalid WebDriver element response")
         return element
 
+    def _element_action(self, element, action, data, *, timeout=BROWSER_CALL_TIMEOUT):
+        result = self.call("POST", f"/element/{element}/{action}", data, timeout=timeout)
+        if result is not None:
+            _raise_webdriver_failure(result, fallback="invalid WebDriver acknowledgement (expected null)")
+
     def fill(self, name, value):
         field = name if name in {"code", "mailcow", "client_id", "client_secret", "redirect"} else "registration"
         with _browser_operation(f"look up the browser {field} field"):
             element = self.element(f'input[name="{name}"]')
         with _browser_operation(f"clear the browser {field} field"):
-            self.call("POST", f"/element/{element}/clear", {})
+            self._element_action(element, "clear", {})
         with _browser_operation(f"type in the browser {field} field"):
-            self.call("POST", f"/element/{element}/value", {"text": value})
+            self._element_action(element, "value", {"text": value})
 
     def click(self, selector, *, using="css selector", timeout=BROWSER_CALL_TIMEOUT, label=None):
         deadline = monotonic() + timeout
         with _browser_operation(f"look up the browser {label}") if label else nullcontext():
             element = self.element(selector, using, timeout=min(BROWSER_CALL_TIMEOUT, _time_left(deadline)))
         with _browser_operation(f"click the browser {label}") if label else nullcontext():
-            self.call("POST", f"/element/{element}/click", {}, timeout=_time_left(deadline))
+            self._element_action(element, "click", {}, timeout=_time_left(deadline))
 
     def evaluate(self, script, *, timeout=BROWSER_CALL_TIMEOUT):
         return self.call("POST", "/execute/sync", {"script": script, "args": []}, timeout=timeout)
@@ -329,12 +334,17 @@ def _webdriver_value(response):
     value = envelope["value"]
     if response.status == 200:
         return value
+
+    _raise_webdriver_failure(value, fallback="unknown WebDriver error")
+
+
+def _raise_webdriver_failure(value, *, fallback):
     category = value.get("error") if isinstance(value, dict) else None
     if category in ("timeout", "script timeout"):
         raise TimeoutError
     if isinstance(category, str) and category in WEBDRIVER_ERRORS:
         raise _WebDriverFailure(category)
-    raise _WebDriverFailure("unknown WebDriver error")
+    raise _WebDriverFailure(fallback)
 
 
 @contextmanager
@@ -451,9 +461,10 @@ def _wait_for_browser_unlock(browser):
     deadline = monotonic() + BROWSER_CALL_TIMEOUT
     with _browser_timeout("wait for the protected browser enrollment form after unlock"):
         while True:
-            with _browser_transport_failure("read the browser unlock document"):
-                observation = _read_browser_unlock(browser, timeout=_time_left(deadline))
-            _time_left(deadline)
+            remaining = _time_left(deadline)
+            with _browser_operation("read the browser unlock document"):
+                observation = _read_browser_unlock(browser, timeout=remaining)
+                _time_left(deadline)
             unexpected = "unexpected browser unlock document"
             fields = {"url": str, "ready": bool, "form": bool}
             require(isinstance(observation, dict) and all(
