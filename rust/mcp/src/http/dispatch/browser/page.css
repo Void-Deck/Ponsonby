@@ -41,3 +41,9 @@ main a:focus-visible, .mail-choice summary:focus-visible { outline: .2rem solid 
 .listing-needed, .text-needed { display: none; color: #883b17; font-weight: 600; }
 .mail-access:has([name=listing]:not(:checked)):has([name=inboxReadState]:checked, select option:not([value=off]):checked) .listing-needed,
 .mail-access:has([name=body]:not(:checked)):has(option[value=full]:checked) .text-needed { display: block; }
+article { margin-block: 1.5rem; padding-top: 1rem; border-top: 1px solid #cad9d2; }
+article h2 { margin-block: .25rem; font-size: 1.3rem; }
+article h3 { margin-bottom: .5rem; font-size: 1rem; }
+article ul { list-style: none; padding: 0; color: #375345; margin-top: .5rem; }
+article li { padding-block: .35rem; }
+button[value=disconnect] { background: #923226; border-color: #923226; color: white; }

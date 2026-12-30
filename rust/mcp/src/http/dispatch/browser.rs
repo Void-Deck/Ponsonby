@@ -5,6 +5,7 @@
 
 mod account;
 mod calendar;
+mod controls;
 mod page;
 
 use super::{
@@ -210,7 +211,16 @@ impl Endpoint {
                                 (self.now)().unwrap_or(0)
                             })
                             .map_err(login_error)?;
-                        redirect(&start.location, Some(&start.set_cookie))?
+                        // Discard a previous mailbox's controls even if the new
+                        // sign-in fails or that holder has no connections.
+                        let mut response = redirect(&start.location, Some(&start.set_cookie))?;
+                        response.headers_mut().append(
+                            header::SET_COOKIE,
+                            controls::control_cookie(None)
+                                .parse()
+                                .map_err(|_| Unavailable)?,
+                        );
+                        response
                     }
                     "/authorize" => match client.authorize(target) {
                         Err(AuthorizationError::Local) => return Err(Invalid),
@@ -232,6 +242,9 @@ impl Endpoint {
                     "/callback" => self.callback(reg, client, target, &cookies(headers)?, send)?,
                     _ => return Err(NotFound),
                 }
+            }
+            (&Method::POST, "/authorize") if target == "/authorize?view=connections" => {
+                self.connection_controls(reg, headers, body, send)?
             }
             (&Method::POST, "/authorize") if uri.query().is_none() => {
                 let cookies = cookies(headers)?;
@@ -526,14 +539,19 @@ impl Endpoint {
             let Some(mailbox) = mailbox else {
                 return page::connections_error(&callback.set_cookie, 403);
             };
-            let _writer = self.issuer_writer.lock().map_err(|_| Unavailable)?;
-            if !reply_open(send) {
-                return Err(Unavailable);
-            }
-            return match self.with_consent_connection(reg, |connection| {
-                connection.connection_counts(&proof, callback.expires_at, &mailbox)
-            }) {
-                Ok(Some(counts)) => page::connections(&mailbox, counts, &callback.set_cookie),
+            let overview = {
+                let _writer = self.issuer_writer.lock().map_err(|_| Unavailable)?;
+                if !reply_open(send) {
+                    return Err(Unavailable);
+                }
+                self.with_consent_connection(reg, |connection| {
+                    connection.connections(&proof, callback.expires_at, &mailbox)
+                })
+            };
+            return match overview {
+                Ok(Some(overview)) => {
+                    self.show_connections(&mailbox, overview, &callback.set_cookie)
+                }
                 Ok(None) => page::connections_error(&callback.set_cookie, 403),
                 Err(_) => page::connections_error(&callback.set_cookie, 503),
             };

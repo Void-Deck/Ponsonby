@@ -6,6 +6,7 @@
 
 mod broker;
 mod live;
+pub(super) use live::RegistrationCounts;
 
 use std::{
     sync::{Arc, Mutex, Weak},

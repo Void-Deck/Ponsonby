@@ -85,7 +85,8 @@ manage tasks and appointments, or [subscribe to notifications](#receive-notifica
 Sending mail stays disabled.
 
 **In development.** [Check your existing connections](deploy/first_install/permissions.md#check-your-existing-connections)
-to see how many sessions your mailbox has and how many can renew.
+to review permissions, renewal and notifications for each session.
+You can disconnect one session without affecting your other connections.
 
 ## Build and test
 

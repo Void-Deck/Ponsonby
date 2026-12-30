@@ -5,6 +5,7 @@
 mod origin;
 mod sender;
 mod status;
+pub(in crate::http::dispatch) use status::RegistrationCounts;
 mod storage;
 mod worker;
 

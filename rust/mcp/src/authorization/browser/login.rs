@@ -55,8 +55,12 @@ pub(crate) fn set_cookie(state: &str, value: &str, seconds: i64) -> String {
 }
 
 pub(crate) fn matching_cookie<'a>(state: &str, headers: &[&'a str]) -> Option<&'a str> {
+    named_cookie(&format!("{PREFIX}{state}"), headers)
+}
+
+pub(crate) fn named_cookie<'a>(key: &str, headers: &[&'a str]) -> Option<&'a str> {
     let mut remaining = MAX_BODY_BYTES;
-    let name = format!("{PREFIX}{state}=");
+    let name = format!("{key}=");
     let mut token = None;
     for (i, header) in headers.iter().enumerate() {
         if i != 0 {

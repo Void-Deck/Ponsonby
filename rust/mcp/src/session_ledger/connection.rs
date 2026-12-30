@@ -434,7 +434,11 @@ impl Connection<'_> {
         Ok(())
     }
 
-    fn is_inbox_grant(&self, hash: &str, revision: &str) -> Result<bool, LedgerUnavailable> {
+    pub(super) fn is_inbox_grant(
+        &self,
+        hash: &str,
+        revision: &str,
+    ) -> Result<bool, LedgerUnavailable> {
         Ok(hash == self.grant(revision)? || hash == self.declined(revision)?)
     }
 

@@ -307,6 +307,22 @@ impl RefreshRow {
 }
 
 impl Connection<'_> {
+    pub(super) fn managed_approval(
+        &self,
+        db: &Transaction<'_>,
+        keys: &AccountKeys,
+        subject: &str,
+        id: &str,
+    ) -> Result<Option<Permissions>, LedgerUnavailable> {
+        let session = AccountSession::load(db, id.to_owned())?;
+        let permissions = session.permissions(keys)?;
+        if session.subject != subject {
+            return Err(LedgerUnavailable);
+        }
+        let grant = self.ledger.account_grant(&self.grant(self.revision)?)?;
+        Ok((session.grant == grant).then_some(permissions))
+    }
+
     pub(super) fn prior_account_approval(
         &self,
         db: &Transaction<'_>,

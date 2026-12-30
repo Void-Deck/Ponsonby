@@ -43,7 +43,7 @@ from oauth_diagnostics import exchange_rendered_approval
 import protocol
 from protocol import PeerFailure, ReaderLifetime, RehearsalError, require
 import reconnect_forms as forms
-from renewable_access import INTERACTIVE, require_renewable
+from renewable_access import ConsentText, INTERACTIVE, require_renewable
 
 TASK = "ponsonby.task.changed"
 APPOINTMENT = "ponsonby.appointment.changed"
@@ -238,6 +238,13 @@ def check_remembered_calendar_choices(reader, client, listener, bob):
     reminders.require_discovery(client, narrowed, offered=True)
     require_discovery(client, bob, {TASK, APPOINTMENT})
     reminders.require_discovery(client, bob, offered=True)
+    html = live.open_connection_overview(reader, BOB, private=(
+        bob.access, bob.refresh, narrowed.access, narrowed.refresh, ALICE.address, BOB.subject, BOB.body,
+    ))
+    overview = live.ConnectionOverviewDetails(html)
+    require(any({"Read tasks", "Read appointments", "Permanently delete tasks"} <= choices
+                for choices in overview.saved_permission_choices()),
+            "the reviewed calendar connection omitted its approved task, appointment or deletion permission")
 
     prepared = forms.discover(reader, forms.open_review(reader, BOB))
     require_unchecked(prepared, TASK_OPT_IN)
@@ -856,6 +863,65 @@ def check_sender_unavailable(client, session, conversation):
         trial.require_error(client.rpc(session, "events/subscribe", request), "subscription during sender outage")
 
 
+
+DELIVERY_UNAVAILABLE_NOTICE = "Notification delivery is currently unavailable."
+
+
+def review_connection_during_outage(reader, account, html, headers, *, private):
+    path = "/authorize?view=connections"
+    forms_on_page = forms.RenderedForms(html.encode("utf-8")).forms
+    matches = [
+        form for form in forms_on_page if any(
+            control.name == "action" and control.kind == "submit"
+            and control.default() == "review" and not control.disabled
+            for control in form.controls
+        )
+    ]
+    require(len(matches) == 1, "expected one rendered connection review")
+    form, = matches
+    require(form.attrs.get("action") == path and form.attrs.get("method", "").lower() == "post",
+            "connection review did not target the local issuer")
+    fields = {name: form.control(name, "hidden").default() for name in ("view", "check", "choice")}
+    require(all(fields.values()), "connection review omitted a browser proof value")
+    controls = [header.split(";", 1)[0] for header in headers.get_all("Set-Cookie", [])
+                if header.startswith("__Host-ponsonby-controls=")]
+    require(len(controls) == 1 and controls[0].partition("=")[2],
+            "connection overview did not issue a browser controls cookie")
+
+    status_code, headers, page = protocol.request(
+        reader.issuer, "POST", path, headers={"Origin": protocol.ISSUER, "Cookie": controls[0]},
+        form={**fields, "action": "review"},
+    )
+    require(status_code == 200 and headers.get("Location") is None and
+            headers.get("Cache-Control") == "no-store",
+            "connection review did not return a private local confirmation")
+    visible = " ".join(" ".join(ConsentText(page).parts).split())
+    require("Disconnect this connection?" in visible and account.address in visible and
+            DELIVERY_UNAVAILABLE_NOTICE in visible,
+            "confirmation omitted the mailbox, reviewed action or sender availability")
+    html = page.decode("utf-8")
+    require(not any(marker and marker != account.address and marker in html for marker in private),
+            "connection confirmation exposed private mailbox or notification data")
+    rows = live.ConnectionFeedRows(html, "Appointment changes", article_only=False).states
+    live.require_connection_registration(rows, acknowledged=True)
+
+
+def require_browser_delivery_history(reader, account, approved, private, *, sender_unavailable):
+    private = (*private, approved.access, approved.refresh, BOB.address, BOB.subject, BOB.body)
+    html, headers = live.request_connection_overview(reader, account, private=private)
+    rows = live.ConnectionFeedRows(html, "Appointment changes").states
+    live.require_connection_registration(rows, acknowledged=True)
+    choices = live.ConnectionOverviewDetails(html).saved_permission_choices()
+    require(len(choices) == 1 and "Read appointments" in choices[0] and
+            {"Read tasks", "Permanently delete tasks", "Permanently delete appointments"}.isdisjoint(choices[0]),
+            "the appointment-only connection did not show just its approved calendar access")
+    visible = " ".join(" ".join(ConsentText(html.encode("utf-8")).parts).split())
+    require((DELIVERY_UNAVAILABLE_NOTICE in visible) == sender_unavailable,
+            "connection overview did not report the current availability of notification delivery")
+    if sender_unavailable:
+        review_connection_during_outage(reader, account, html, headers, private=private)
+
+
 def check_sender_outage(stage, work):
     runtime, reader = install_additional_calendar(stage, work)
     peers = reader.peers
@@ -906,6 +972,7 @@ def check_sender_outage(stage, work):
             private = (*private, delivered["event_id"], delivered["reference"])
             before = status.await_observation(lambda: saved_status("acknowledged registration before outage"),
                                               monitoring="ready", delivery="acknowledged")
+            require_browser_delivery_history(reader, ALICE, approved, private, sender_unavailable=False)
 
             cleared = {live.ACTION: False, APPOINTMENT_OPT_IN: False}
             quiet_poll = (("dav-home", ALICE.address), ("changes-report-VEVENT", ALICE.address),
@@ -926,6 +993,9 @@ def check_sender_outage(stage, work):
                 require(saved_status("saved registration during configured sender outage", outcome="senderUnavailable")
                         == before,
                         "sender outage changed the saved registration's monitoring, acknowledgment or deadline")
+                require_browser_delivery_history(reader, ALICE, approved, private, sender_unavailable=True)
+                require(saved_status("saved registration after the browser review", outcome="senderUnavailable")
+                        == before, "reviewing a planned disconnect changed the existing registration")
                 unavailable = forms.discover(reader, prepared, edits)
                 remembered_calendar_choice(unavailable, OWN_CALENDAR[ALICE.address][1])
                 for name in ("renew", "listing", "calendarDetails"):
@@ -938,6 +1008,7 @@ def check_sender_outage(stage, work):
                 listener = sender.enter_context(live.notify_peer(directory))
                 require(saved_status("saved registration after sender recovery") == before,
                         "sender recovery changed the saved registration's monitoring, acknowledgment or deadline")
+                require_browser_delivery_history(reader, ALICE, approved, private, sender_unavailable=False)
                 recovered = forms.discover(reader, unavailable)
                 require_appointment_alert_review(recovered, ALICE, checked=checked)
                 live.require_checkbox(recovered, live.ACTION, checked=checked)

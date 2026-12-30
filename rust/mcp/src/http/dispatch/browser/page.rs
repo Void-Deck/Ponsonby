@@ -7,7 +7,7 @@ use crate::{
     inbox_grants::{InboxGrants, InboxReads, ListField, SearchField},
     session_ledger::{
         ConnectionChoices, NotificationChoices, OFFLINE,
-        accounts::{CalendarDeletionHistory, ConnectionCounts},
+        accounts::CalendarDeletionHistory,
         calendar_consent::CalendarPermissions,
         connection::{CalendarSetupReview, DraftOffer, Review},
         mail_consent::{CalendarReview, MailReview, inbox_search_choices},
@@ -18,7 +18,7 @@ use http_body_util::Full;
 use hyper::{Response, header};
 use ring::digest::{SHA256, digest};
 
-const STYLE: &str = include_str!("page.css");
+pub(super) const STYLE: &str = include_str!("page.css");
 
 pub(super) fn text(value: &str) -> String {
     value
@@ -973,36 +973,6 @@ impl ConsentPage<'_> {
     }
 }
 
-pub(super) fn connections(
-    mailbox: &str,
-    counts: ConnectionCounts,
-    clear_cookie: &str,
-) -> Result<Reply, Failure> {
-    let mailbox = text(mailbox);
-    let ConnectionCounts {
-        unexpired,
-        renewable,
-    } = counts;
-    let detail = if unexpired == 0 {
-        "There are no unexpired sessions for this mailbox. To connect, start from your assistant."
-    } else {
-        "One app can have several sessions. Sessions with renewal let the app request more time without asking you to sign in again. Your permissions and notification settings can still limit access."
-    };
-    let document = format!(
-        r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Your connections · Ponsonby</title><style>{STYLE}</style></head><body>
-<main><header>Ponsonby</header><h1>Your connections</h1>
-<p>Assistant sessions for <strong><bdi>{mailbox}</bdi></strong> when you signed in.</p>
-<dl><dt>Unexpired sessions</dt><dd>{unexpired}</dd><dt>With renewal</dt><dd>{renewable}</dd></dl>
-<p>{detail}</p>
-<p>To change permissions, reconnect from your assistant. Viewing this page leaves your access unchanged.</p>
-<p>Close this tab when you finish. On a shared device, also sign out of Mailcow.</p>
-</main></body></html>"#
-    );
-    browser_page(document, clear_cookie, 200)
-}
-
 pub(super) fn connections_error(clear_cookie: &str, status: u16) -> Result<Reply, Failure> {
     let document = format!(
         r#"<!doctype html>
@@ -1015,7 +985,7 @@ pub(super) fn connections_error(clear_cookie: &str, status: u16) -> Result<Reply
     browser_page(document, clear_cookie, status)
 }
 
-fn browser_page(document: String, cookie: &str, status: u16) -> Result<Reply, Failure> {
+pub(super) fn browser_page(document: String, cookie: &str, status: u16) -> Result<Reply, Failure> {
     let hash = BASE64_STANDARD.encode(digest(&SHA256, STYLE.as_bytes()));
     Response::builder()
         .status(status)
