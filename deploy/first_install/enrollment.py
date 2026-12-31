@@ -223,10 +223,9 @@ check=calendar
 calendar=/work/account-calendars.json
 if test -f "$calendar"; then
     if test "${disposable:-no}" = yes; then mkdir task-state task-anchor; fi
-    receipt=$("$stage" owner-installed "$PWD" initialize-account-calendar-storage)
-    store=$(printf '%s\n' "$receipt" | sed -n 's/^.*"storeId":"\([A-Za-z0-9_-]\{43\}\)".*$/\1/p')
-    test "${#store}" = 43
-    sed "s/\"storeId\": \"PENDING\"/\"storeId\": \"$store\"/" "$calendar" > config/account-calendars.json
+    "$stage" owner-installed "$PWD" initialize-account-calendar-storage > /work/calendar-receipt.json
+    "$stage" owner-installed "$PWD" prepare-account-calendar-policy /work > /work/calendar-policy.json
+    cat /work/calendar-policy.json > config/account-calendars.json
 fi
 """
 _READBACK = '"$stage" owner-installed "$PWD" verify-upgrade'

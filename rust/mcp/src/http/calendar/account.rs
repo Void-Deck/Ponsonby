@@ -33,7 +33,7 @@ use crate::{
     stored_session::{CalendarAuthority, CalendarSource, TaskIdentity},
 };
 
-pub use installation::initialize_account_calendar_storage;
+pub use installation::{initialize_account_calendar_storage, prepare_account_calendar_policy};
 pub(in crate::http) use review::{AccountCalendarReview, Selection};
 
 pub(super) const POLICY_NAME: &str = "account-calendars.json";

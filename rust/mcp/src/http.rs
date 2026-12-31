@@ -4,7 +4,7 @@
 //! The launcher selects a pair of private sockets or ephemeral loopback ports.
 
 pub(crate) mod calendar;
-pub use calendar::account::initialize_account_calendar_storage;
+pub use calendar::account::{initialize_account_calendar_storage, prepare_account_calendar_policy};
 pub mod diagnostics;
 mod dispatch;
 mod installed;
