@@ -351,3 +351,7 @@ the first mailbox. After first activation, follow these steps.
 
 [Outbox draft discovery](outbox-discovery-proposal.md) describes a proposed
 permission and interface for finding drafts in a future release.
+
+[Outbox send approval](outbox-approval-design.md) describes how a future
+request would let you review one saved draft. No current permission allows
+an assistant to send mail.
