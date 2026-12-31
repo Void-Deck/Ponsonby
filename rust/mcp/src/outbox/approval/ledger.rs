@@ -8,8 +8,8 @@ use rusqlite::{Connection, MAIN_DB, OptionalExtension, Transaction, TransactionB
 use subtle::ConstantTimeEq;
 
 use super::{
-    ApprovalError, ApprovalId, ApprovalState, Cancellation, FreshDraft, ReviewStamp, Submission,
-    SubmissionOutcome, fingerprint, holder_fingerprint, message,
+    ApprovalError, ApprovalId, ApprovalState, Cancellation, FreshDraft, ReviewStamp, SavedDraft,
+    Submission, SubmissionOutcome, fingerprint, holder_fingerprint, message,
 };
 use crate::private_storage::LOCK_WAIT;
 
@@ -434,6 +434,17 @@ impl ApprovalLedger {
         review: &ReviewStamp,
         fresh: impl FnOnce() -> Option<FreshDraft<'a>>,
     ) -> Result<Submission, ApprovalError> {
+        self.claim_snapshot(id, holder_id, review, fresh)
+            .map(|(submission, _)| submission)
+    }
+
+    pub(super) fn claim_snapshot<'a>(
+        &mut self,
+        id: &ApprovalId,
+        holder_id: &str,
+        review: &ReviewStamp,
+        fresh: impl FnOnce() -> Option<FreshDraft<'a>>,
+    ) -> Result<(Submission, &'a SavedDraft<'a>), ApprovalError> {
         let tx = Self::write(&mut self.connection, &self.key, self.schema_cookie)?;
         let request = Request::for_holder(&tx, &self.key, id, holder_id)?;
         request.require_pending()?;
@@ -447,35 +458,24 @@ impl ApprovalLedger {
             return Err(ApprovalError::Denied);
         }
 
-        let state = match fresh() {
-            Some(live) => {
-                if live.now < request.created_at {
-                    return Err(ApprovalError::Closed);
-                }
-                if live.now >= request.expires_at {
-                    RecordedState::Expired
-                } else if request.matches(&self.key, &live) {
-                    RecordedState::Attempted
-                } else {
-                    RecordedState::Invalidated
-                }
+        let approved = match fresh() {
+            Some(live) if live.now < request.created_at => return Err(ApprovalError::Closed),
+            Some(live) if live.now >= request.expires_at => {
+                Err((RecordedState::Expired, ApprovalError::Closed))
             }
-            None => RecordedState::Invalidated,
+            Some(live) if request.matches(&self.key, &live) => Ok(live.saved),
+            _ => Err((RecordedState::Invalidated, ApprovalError::Changed)),
         };
-        request.leave_pending(&tx, &state)?;
+        let state = match &approved {
+            Ok(_) => &RecordedState::Attempted,
+            Err((state, _)) => state,
+        };
+        request.leave_pending(&tx, state)?;
         // No claim can escape before the irreversible transition is durable.
         tx.commit()?;
-        match state {
-            RecordedState::Attempted => Ok(Submission { record: request.id }),
-            RecordedState::Invalidated => Err(ApprovalError::Changed),
-            RecordedState::Expired
-            | RecordedState::Pending
-            | RecordedState::Declined
-            | RecordedState::Withdrawn
-            | RecordedState::Accepted
-            | RecordedState::Rejected
-            | RecordedState::Unknown => Err(ApprovalError::Closed),
-        }
+        approved
+            .map(|saved| (Submission { record: request.id }, saved))
+            .map_err(|(_, error)| error)
     }
 
     /// Consume the in-process claim. A failed settlement leaves no reusable authorization.
