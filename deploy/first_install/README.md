@@ -3,7 +3,7 @@
 Use this guide to set up a **new** Ponsonby Docker project on Linux AMD64.
 The operator sets up Mailcow, OAuth, storage and service limits.
 Each holder chooses access for a single mailbox on **Allow access**.
-For the [expanded permissions](permissions.md), use the 0.3.1 image
+For the [expanded permissions](permissions.md), use the 0.3.2 image
 with its matching source checkout or build this checkout locally.
 Sending mail stays disabled.
 
