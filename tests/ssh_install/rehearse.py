@@ -270,7 +270,7 @@ def guarded_operator_apply(login, binary, control, command, directory, approval,
 
 
 def check_operator_reports(login, binary, installation, current_image, installer_image,
-                           *, with_events, menu=False, private_values=()):
+                           *, layout, with_events, menu=False, private_values=()):
     project, directory = installation
     services = sorted(SERVICES | ({"event-delivery"} if with_events else set()))
     before = project_snapshot(login, directory, project)
@@ -287,6 +287,19 @@ def check_operator_reports(login, binary, installation, current_image, installer
         require(project_snapshot(login, directory, project) == before,
                 "keep the checked installation, running containers, volumes and operator home unchanged")
 
+    calendar_storage = layout == "direct"
+    if layout == "wizard":
+        roles = durable_roles(compose_config(login, directory, project))
+        calendar_storage = {"task-state", "task-anchor"} <= roles
+    settings = operator_report(login, binary, "settings", ("show", *arguments),
+                               (*private_values, project, current_image), healthy=True)
+    require(settings == {"status": "verified", "layout": layout,
+                         "eventDelivery": with_events, "calendarStorage": calendar_storage}
+            and isinstance(settings["eventDelivery"], bool) and isinstance(settings["calendarStorage"], bool),
+            "report only the verified server settings over SSH without a terminal")
+    require(project_snapshot(login, directory, project) == before,
+            "keep the installation unchanged after reading server settings")
+
     if menu:
         # The SSH server shares the internal fixture bridge, where GitHub is unavailable.
         updates = operator_report(login, binary, "check-updates", arguments, private_values, healthy=False)
@@ -298,7 +311,7 @@ def check_operator_reports(login, binary, installation, current_image, installer
         options = (
             "System status", "Run diagnostics", "Check for updates", "Backup verification and recovery",
             "Restart services", "Upgrade existing installation", "Start a new installation",
-            "Create an encrypted backup", "Done", "Cancel",
+            "Create an encrypted backup", "Server settings", "Done", "Cancel",
         )
         with terminal(login, binary, "manage", "--directory", directory,
                       forbidden_output=private_values) as session:
@@ -332,6 +345,19 @@ def check_operator_reports(login, binary, installation, current_image, installer
                     require(any(re.search(route_success, line, re.I) for line in routes)
                             and not any(re.search(route_failure, line, re.I) for line in routes),
                             "report anonymous route verification in the diagnostics menu action")
+            settings_choice = re.search(r"(?m)^\s*(9)[.)]\s+Server settings(?=\s|$)", screen)
+            require(settings_choice, "offer Server settings after the encrypted backup choice")
+            session.answer(settings_choice[1])
+            screen = session.screen(*options, stage="return to Manage after showing server settings")
+            report = "\n".join(line for line in screen.splitlines() if not re.match(r"^\s*\d+[.)]\s+", line))
+            event_state = "enabled" if with_events else "disabled"
+            calendar_state = "present" if calendar_storage else "absent"
+            require(re.search(rf"\b{layout}\b", report, re.I)
+                    and re.search(rf"event delivery[^\n]*\b{event_state}\b", report, re.I)
+                    and re.search(rf"calendar storage[^\n]*\b{calendar_state}\b", report, re.I)
+                    and re.search(r"mailbox permissions", report, re.I)
+                    and re.search(r"notification subscriptions", report, re.I),
+                    "show the verified local settings and explain their mailbox scope")
             session.answer("")
             session.finish(successful=False)
         require(project_snapshot(login, directory, project) == before,
@@ -965,8 +991,13 @@ def stop_fixture_services(login, directory, project, *, operator_binary=None):
             require(report.get("status") == "error" and isinstance(report.get("message"), str)
                     and report["message"].strip() and "route" not in report,
                     "refuse a previously healthy installation after its services stop")
+        settings = operator_report(login, operator_binary, "settings", ("show", "--directory", directory),
+                                   (str(directory), MCP, ISSUER), healthy=False)
+        require(settings.get("status") == "error"
+                and {"layout", "eventDelivery", "calendarStorage"}.isdisjoint(settings),
+                "omit partial server settings when the verified services are stopped")
         require(project_snapshot(login, directory, project) == before,
-                "leave stopped services and private files untouched after both refused checks")
+                "leave stopped services and private files untouched after the refused checks")
     run(compose_command(login, directory, project, "down"),
         "remove the fixture services and public routes before the next project", timeout=90)
     require(not project_objects(project)["container"], "confirm the fixture containers are gone")
@@ -999,7 +1030,7 @@ def isolated():
         doctor = exercise_guided(login, fixture, binary, root)
         require_mail_handshakes(Path(fixture.observations), expected=3)
         check_operator_reports(login, binary, guided, fixture.image, fixture.image,
-                               with_events=False, menu=True)
+                               layout="wizard", with_events=False, menu=True)
         check_guided_restart(login, binary, guided, fixture.image)
         check_guided_standalone_backup(login, binary, guided, fixture.image)
         require_mail_handshakes(Path(fixture.observations), expected=3)
@@ -1027,7 +1058,7 @@ def isolated():
         print("Explicit legacy browser install and both public checks passed over SSH.", flush=True)
         doctor = exercise_remote(login, fixture, binary, root)
         check_operator_reports(login, upgrade_binary, remote, fixture.image, fixture.upgrade_image,
-                               with_events=True)
+                               layout="wizard", with_events=True)
         seed_recovery_accounts(login, remote[1], remote[0], fixture.image, expect_calendar_discovery=True)
         remote_backup = upgrade_installed(login, fixture, upgrade_binary, remote, doctor, with_events=True,
                                           failure_binary=failure_binary)
@@ -1052,7 +1083,7 @@ def isolated():
 
         def verify_direct_operator(installation, private_values):
             check_operator_reports(login, binary, installation, fixture.image, fixture.image,
-                                   with_events=True, private_values=private_values)
+                                   layout="direct", with_events=True, private_values=private_values)
 
         exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_binary, root, verify_direct_route,
                                 check_operator=verify_direct_operator)

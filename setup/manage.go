@@ -19,6 +19,7 @@ func manageInstallation(directory string, plain bool) error {
 		{"Upgrade existing installation", "upgrade"},
 		{"Start a new installation", "install"},
 		{"Create an encrypted backup", "backup"},
+		{"Server settings", "settings"},
 		{"Done", "done"},
 		{"Cancel", "cancel"},
 	}
@@ -61,6 +62,9 @@ func manageInstallation(directory string, plain bool) error {
 			}
 			report, err := checkInstallation(action, directory)
 			result = installationSummary(report, err)
+		case "settings":
+			prompt.line("Checking local server settings…")
+			result = settingsSummary(readServerSettings(directory))
 		case "check-updates":
 			prompt.line("Checking the local installation and GitHub’s public release metadata…")
 			report, err := checkForUpdates(directory, nil)
@@ -106,4 +110,23 @@ func installerImageSummary(matchesInstaller bool) string {
 		return "The installed image matches the image in this installer."
 	}
 	return "The installed image differs from the image in this installer."
+}
+
+func settingsSummary(settings serverSettingsReport, err error) []string {
+	if err != nil {
+		return []string{safeTerminalText(err.Error())}
+	}
+	delivery, storage := "disabled", "absent"
+	if settings.EventDelivery {
+		delivery = "enabled"
+	}
+	if settings.CalendarStorage {
+		storage = "present"
+	}
+	return []string{
+		"Installation type: " + settings.Layout,
+		"Event delivery: " + delivery,
+		"Calendar storage: " + storage,
+		"This check does not show mailbox permissions or notification subscriptions.",
+	}
 }

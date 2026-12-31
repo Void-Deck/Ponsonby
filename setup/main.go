@@ -18,6 +18,7 @@ const usage = `Ponsonby setup · Install, upgrade or recover on a Docker host
   ponsonby-setup --licenses      Show software notices
   ponsonby-setup manage [--directory ABS] [--plain]
   ponsonby-setup recovery [--plain]        Guide backup checks and offline recovery
+  ponsonby-setup settings show [--directory ABS]   Show verified server settings as JSON
   ponsonby-setup status [--directory ABS]   Check installed services as JSON
   ponsonby-setup doctor [--directory ABS]   Also check public HTTPS as JSON
   ponsonby-setup check-updates [--directory ABS]
@@ -115,6 +116,11 @@ func run(args []string, machine bool) error {
 			return runBackup(args[1:])
 		case "restart":
 			return runRestart(args[1:])
+		case "settings":
+			if len(args) < 2 || args[1] != "show" {
+				return errors.New("Use settings show to check server settings.")
+			}
+			return runManagement("settings", args[2:])
 		case "manage", "status", "doctor", "check-updates":
 			return runManagement(args[0], args[1:])
 		}

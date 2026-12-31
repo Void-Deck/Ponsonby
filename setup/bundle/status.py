@@ -9,13 +9,13 @@ import re
 import stat
 import subprocess
 
-from direct import installed_project
+from direct import DirectProject, installed_project
 from direct_files import read_project
 from discovery import docker_engine_id
 from first_install.stack import (
     SetupError, _docker, _EVENT_SERVICE, _IMAGE_ID, _json_object, _PUBLIC_PACKAGE, _SERVICES, _trusted_parent,
 )
-from installed import lock_installation, ServiceMismatch
+from installed import lock_installation, ServiceMismatch, WizardProject
 
 
 _ROLES = (_SERVICES - {"owner"}) | {_EVENT_SERVICE}
@@ -89,7 +89,7 @@ def _observe_services(project, engine):
     return {**observed, "service_starts": service_starts}
 
 
-def inspect_installation(path, installer_image, probe_route=None):
+def inspect_installation(path, installer_image, probe_route=None, *, include_settings=False):
     try:
         with _check("installation"):
             if str(Path(path)) != path or not _IMAGE_ID.fullmatch(installer_image.removeprefix(_PUBLIC_PACKAGE)):
@@ -112,9 +112,15 @@ def inspect_installation(path, installer_image, probe_route=None):
                     _verify_files(directory, descriptor, files)
                     route = "verified"
                 current_image = project.host.image
-                return dict(status="healthy", services=sorted(observed["containers"]), currentImage=current_image,
-                            installerImage=installer_image, matchesInstaller=current_image == installer_image,
-                            route=route)
+                result = dict(status="healthy", services=sorted(observed["containers"]), currentImage=current_image,
+                              installerImage=installer_image, matchesInstaller=current_image == installer_image,
+                              route=route)
+                if include_settings:
+                    layout = {DirectProject: "direct", WizardProject: "wizard"}.get(type(project))
+                    if not layout:
+                        raise FailedCheck("installation")
+                    result.update(layout=layout, calendarStorage=project.host.calendar_storage)
+                return result
     except FailedCheck as failure:
         fields = dict(status="error", check=failure.name)
         if failure.service is not None:

@@ -63,13 +63,15 @@ def execute(command, args):
         from restart import restart
         report_status(**restart(command, args, route))
         return 0
-    if command in ("status", "doctor"):
+    if command in ("status", "doctor", "settings"):
         from status import inspect_installation
         if args.keys() != {"--directory"}:
             report_status("error", check="installation")
             return 0
         image = (ROOT / "image").read_text().strip()
-        report_status(**inspect_installation(args["--directory"], image, route if command == "doctor" else None))
+        report_status(**inspect_installation(args["--directory"], image,
+                                             probe_route=route if command == "doctor" else None,
+                                             include_settings=command == "settings"))
         return 0
     if command in ("upgrade-plan", "upgrade-interactive", "upgrade-apply", "upgrade-verify-backup"):
         from upgrade import run_upgrade

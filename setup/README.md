@@ -114,6 +114,7 @@ Add `--plain` for numbered prompts. Choose **Done** to exit after a check.
 | Upgrade existing installation | `upgrade plan`, then `upgrade apply` | [Review the plan and approve the exact upgrade](#upgrade-with-an-agent). |
 | Start a new installation | `inspect`, `plan`, then `apply` | Prepare a separate installation and follow the setup instructions. |
 | Create an encrypted backup | `backup plan`, then `backup apply` | [Back up the existing installation without upgrading](#back-up-without-upgrading). |
+| Server settings | `./ponsonby-setup settings show` | [Inspect the running installation](#view-server-settings) without making changes. |
 
 ### Read local status and run diagnostics
 
@@ -145,6 +146,26 @@ Read the exit code and the single JSON object on standard output.
   `message`. When known, `check` identifies `installation`, `docker`,
   `services` or `route`, and `role` names the affected service. Stop and
   review the cause before making any changes.
+
+### View server settings
+
+Choose **Server settings** in the menu or run the same check over SSH.
+
+```sh
+./ponsonby-setup settings show --directory /srv/ponsonby </dev/null
+```
+
+The installer checks the local Compose files, running services and storage.
+On success the command exits 0 and prints one JSON object.
+
+- `status` is `verified`. The `layout` is `wizard` or `direct`.
+- `eventDelivery` is true when the event delivery service is enabled.
+- `calendarStorage` is true when both calendar state volumes are present.
+
+These settings do not establish calendar eligibility, mailbox permissions
+or active subscriptions. The check leaves mailbox data and settings alone.
+If verification fails, the command exits nonzero and returns `status` set
+to `error` with a message. It omits the unverified settings.
 
 ### Check for a stable release
 

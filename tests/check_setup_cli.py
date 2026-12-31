@@ -997,6 +997,44 @@ class SetupCLI(unittest.TestCase):
                 self.assertEqual(self.direct_files_snapshot(), before)
                 self.assertEqual(self.dns_lookups(), [])
 
+    def assert_settings_error(self, result, *private_values):
+        self.assertEqual(result.stderr, b"", "Settings must return one machine response")
+        report = self.machine_response(result, error=True)
+        self.assertTrue({"layout", "eventDelivery", "calendarStorage"}.isdisjoint(report),
+                        "A refused settings request exposed partial installation facts")
+        for value in private_values:
+            self.assertFalse(value.encode() in result.stdout, "Settings exposed private fixture data")
+
+    def test_settings_cli_requires_show_and_accepts_closed_stdin(self):
+        private = "PRIVATE-SETTINGS-ARGUMENT"
+        for arguments in (
+            (), ("update",), ("show", private), ("show", "--directory"), ("show", "--directory", private),
+            ("show", "--url", private), ("show",),
+        ):
+            with self.subTest(arguments=arguments):
+                result = subprocess.run(
+                    [BINARY, "settings", *arguments], stdin=subprocess.DEVNULL,
+                    capture_output=True, env=self.env, cwd=self.root, timeout=5,
+                )
+                self.assert_settings_error(result, private, str(self.root))
+        self.assertFalse((self.root / "home" / "ponsonby").exists())
+        self.assertEqual(list(self.private.iterdir()), [])
+        self.assertEqual(self.dns_lookups(), [])
+        self.assert_docker_calls_read_only()
+
+    def test_settings_cli_refuses_untrusted_recipe_and_redacts_private_fields(self):
+        private_value = "PRIVATE-SETTINGS-COMPOSE-INCLUDE"
+        self.installation = self.root / "PRIVATE-SETTINGS-DIRECTORY"
+        changed = direct_compose_fixture() | {"include": [f"{private_value}.yaml"]}
+        self.direct_files(changed, direct_address_override())
+        before = self.direct_files_snapshot()
+
+        result = self.command("settings", "show", "--directory", str(self.installation))
+
+        self.assert_settings_error(result, str(self.installation), private_value, DIRECT_PROJECT, DIRECT_IMAGE)
+        self.assertEqual(self.direct_files_snapshot(), before)
+        self.assertEqual(self.dns_lookups(), [])
+
     def assert_restart_error(self, result, *private_values):
         self.assertEqual(result.stderr, b"", "The restart CLI must return one machine response")
         response = self.machine_response(result, error=True)
@@ -1126,9 +1164,9 @@ class SetupCLI(unittest.TestCase):
             options = (
                 "System status", "Run diagnostics", "Check for updates", "Backup verification and recovery",
                 "Restart services", "Upgrade existing installation", "Start a new installation",
-                "Create an encrypted backup", "Done", "Cancel",
+                "Create an encrypted backup", "Server settings", "Done", "Cancel",
             )
-            for action in options[:3]:
+            for action in (*options[:3], "Server settings"):
                 for number, option in enumerate(options, start=1):
                     row = rf"(?m)^[ \t]*{number}[.)]\s+{re.escape(option)}(?=\s|$)"
                     self.assertRegex(screen, row)
