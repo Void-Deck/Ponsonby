@@ -443,6 +443,19 @@ class InstallScriptTests(unittest.TestCase):
         self.assert_verified_downloads(f"{API}/latest")
         self.assert_cleanup()
 
+    def test_operator_agent_commands_run_without_a_terminal(self):
+        self.release_fixture()
+        self.environment["INSTALL_TEST_STATUS"] = "29"
+        for operation in ("status", "doctor"):
+            with self.subTest(operation=operation):
+                (self.fixture / "requests").unlink(missing_ok=True)
+                arguments = [operation, "--directory", "/srv/an existing project"]
+                result = self.run_launcher("--", *arguments)
+                self.assertEqual(result.returncode, 29, result.stderr)
+                self.assertEqual(json.loads(result.stdout), {"argv": arguments, "cwd": str(self.cwd)})
+                self.assert_verified_downloads(f"{API}/latest")
+                self.assert_cleanup()
+
     def test_explicit_release_under_posix_shells(self):
         self.release_fixture()
         shells = {"/bin/sh"}
@@ -1046,6 +1059,13 @@ class InstallScriptTests(unittest.TestCase):
     def assert_bootstrap_request(self):
         log = self.fixture / "bootstrap-requests"
         self.assertEqual(json.loads(log.read_text()), ["-qfsS", BOOTSTRAP_URL])
+
+    def test_manage_reads_the_actual_controlling_tty(self):
+        arguments = ("manage", "--directory", "/srv/an existing project", "--plain")
+        self.assert_guided_terminal(
+            'file=$1; shift; cat "$file" | sh -s -- -- "$@"', "sh", str(LAUNCHER), *arguments,
+            installer_arguments=arguments,
+        )
 
     def test_piped_launcher_reads_the_actual_controlling_tty(self):
         self.assert_guided_terminal('cat "$1" | sh', "sh", str(LAUNCHER))

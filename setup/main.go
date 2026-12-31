@@ -13,9 +13,12 @@ import (
 
 const usage = `Ponsonby setup · Install, upgrade or recover on a Docker host
 
-  ponsonby-setup                 Guided setup in this terminal
+  ponsonby-setup                 Guide setup or manage an existing installation
   ponsonby-setup --plain         Use simple prompts
   ponsonby-setup --licenses      Show software notices
+  ponsonby-setup manage [--directory ABS] [--plain]
+  ponsonby-setup status [--directory ABS]   Check installed services as JSON
+  ponsonby-setup doctor [--directory ABS]   Also check public HTTPS as JSON
   ponsonby-setup inspect         Show detected settings as JSON
   ponsonby-setup plan --config FILE
   ponsonby-setup apply --config FILE --approve HASH --code-file PATH
@@ -27,6 +30,10 @@ const usage = `Ponsonby setup · Install, upgrade or recover on a Docker host
   ponsonby-setup restore apply --directory ABS --backup-file ABS --recovery-identity ABS --approve HASH
   ponsonby-setup recover plan --directory ABS --backup-file ABS --recovery-identity ABS --backup-sha256 SHA
   ponsonby-setup recover apply --directory ABS --backup-file ABS --recovery-identity ABS --backup-sha256 SHA --approve HASH
+
+Management defaults to $HOME/ponsonby. Status compares images with this
+installer. A different image may be older or newer. Doctor also checks
+the public sign-in endpoints anonymously. Neither command makes changes.
 
 Use - for a JSON configuration on stdin. Inspect and plan make no changes
 to Docker. Review the plan before using its approval hash. Choose a new
@@ -77,7 +84,7 @@ func main() {
 }
 
 func usesJSON(args []string) bool {
-	if len(args) == 0 || args[0] == "--plain" {
+	if len(args) == 0 || args[0] == "--plain" || args[0] == "manage" {
 		return false
 	}
 	if args[0] == "upgrade" {
@@ -91,6 +98,9 @@ func privateTerminal() bool {
 }
 
 func run(args []string, machine bool) error {
+	if len(args) > 0 && (args[0] == "manage" || args[0] == "status" || args[0] == "doctor") {
+		return runManagement(args[0], args[1:])
+	}
 	if len(args) > 0 && args[0] == "upgrade" {
 		return runUpgrade(args[1:], machine)
 	}
@@ -102,7 +112,7 @@ func run(args []string, machine bool) error {
 	}
 	if machine {
 		if args[0] != "inspect" && args[0] != "plan" && args[0] != "apply" {
-			return errors.New("Choose inspect, plan, apply, upgrade, restore or recover. See --help.")
+			return errors.New("Choose manage, status, doctor, inspect, plan, apply, upgrade, restore or recover. See --help.")
 		}
 		for i := 1; i+1 < len(args); i += 2 {
 			if args[i] == "--config" && args[i+1] == "-" && term.IsTerminal(0) {
@@ -113,24 +123,12 @@ func run(args []string, machine bool) error {
 	}
 	plain := len(args) == 1 || os.Getenv("TERM") == "dumb"
 	if directory := defaultInstallDirectory(); hasComposeFile(directory) {
-		prompt := newSetupPrompt(plain)
-		prompt.heading("Ponsonby setup")
-		prompt.row("Existing installation", directory)
-		choice, err := prompt.choose("Choose what to do", "", "cancel", []setupChoice{
-			{"Upgrade existing installation", "upgrade"},
-			{"Start a new installation", "install"},
-			{"Cancel", "cancel"},
-		})
-		if errors.Is(err, errSetupCanceled) || (err == nil && choice == "cancel") {
-			return errors.New("Setup canceled before any changes.")
-		}
-		if err != nil {
-			return err
-		}
-		if choice == "upgrade" {
-			return guidedUpgrade(directory, prompt)
-		}
+		return manageInstallation(directory, plain)
 	}
+	return startInstallation(plain)
+}
+
+func startInstallation(plain bool) error {
 	if err := localPackages().checkSetupTools(newSetupPrompt(plain)); err != nil {
 		return err
 	}

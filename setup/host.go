@@ -82,7 +82,9 @@ func hostCommand(script string, args []string, config *Config) (*exec.Cmd, error
 		return nil, pythonRequired
 	}
 	cmd := exec.Command(python, append([]string{"-I", "-B", script}, args...)...)
-	cmd.Stdin = os.Stdin
+	if args[0] != "status" && args[0] != "doctor" {
+		cmd.Stdin = os.Stdin
+	}
 	if config != nil {
 		data, err := json.Marshal(config)
 		if err != nil {

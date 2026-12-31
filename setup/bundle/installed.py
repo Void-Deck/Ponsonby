@@ -35,7 +35,7 @@ class ServiceMismatch(SetupError):
 
 
 @contextmanager
-def lock_installation(path):
+def lock_installation(path, *, read_only=False):
     directory = Path(path)
     if (directory.anchor != "/" or not directory.name or ".." in directory.parts
             or not path.isprintable()):
@@ -52,10 +52,11 @@ def lock_installation(path):
             if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
                 raise SetupError("Use the installation account and a private folder with permissions 0700.")
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                access = fcntl.LOCK_SH if read_only else fcntl.LOCK_EX
+                fcntl.flock(fd, access | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise SetupError("Another upgrade is using this installation.") from None
-            if not os.access(".", os.W_OK | os.X_OK, dir_fd=parent):
+            if not read_only and not os.access(".", os.W_OK | os.X_OK, dir_fd=parent):
                 raise SetupError("The upgrade needs space for a private backup beside the installation.")
             yield directory, fd
         finally:
