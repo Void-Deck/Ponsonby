@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 import errno
+from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
@@ -20,7 +21,7 @@ from tempfile import TemporaryDirectory
 from threading import Condition
 from time import monotonic, sleep, time_ns
 from unittest.mock import patch
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlencode
 
 SOURCE = Path(__file__).resolve().parent
 sys.path[:0] = [str(SOURCE), str(SOURCE.parent)]
@@ -32,7 +33,8 @@ import reconnect_forms as forms
 from mailbox_peers import MailboxPeers
 from oauth_diagnostics import exchange_rendered_approval
 from protocol import (
-    Account, HOLDER, REDIRECT, RehearsalError, Session, basic, form_query, redirect, request, require,
+    Account, HOLDER, ISSUER, MAILCOW, REDIRECT, RehearsalError, Session, basic, cookie, form_query,
+    redirect, request, require,
 )
 from renewable_access import CheckFailed, INTERACTIVE, request_refresh, require_renewable, token_request
 
@@ -502,6 +504,203 @@ def check_pair_arrivals(client, listener, first, second, *, order, private, firs
     return notices
 
 
+
+class ConnectionOverviewDetails(HTMLParser):
+    """Read visible counters and connection descriptions from the browser overview."""
+
+    def __init__(self, html):
+        super().__init__()
+        self.counters = {}
+        self.articles = []
+        self.article = None
+        self.pending_term = None
+        self.entries = []
+        self.feed(html)
+
+    def saved_permission_choices(self):
+        return [
+            {permission.strip() for permission in details.get("Saved permissions", "").split("·")}
+            for details, _ in self.articles
+        ]
+
+    def handle_starttag(self, tag, attributes):
+        if tag == "article":
+            self.article = ({}, [])
+            self.articles.append(self.article)
+        elif tag in {"dt", "dd", "li"}:
+            self.entries.append((tag, []))
+
+    def handle_data(self, data):
+        for _, pieces in self.entries:
+            pieces.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "article":
+            self.article = None
+            return
+        if not self.entries or self.entries[-1][0] != tag:
+            return
+        _, pieces = self.entries.pop()
+        text = " ".join(" ".join(pieces).split())
+        if tag == "dt":
+            self.pending_term = text
+        elif tag == "dd" and self.pending_term is not None:
+            terms = self.counters if self.article is None else self.article[0]
+            if self.pending_term in {"Unexpired sessions", "With renewal", "Renewal", "Saved permissions"}:
+                require(self.pending_term not in terms, "connection overview duplicated a description term")
+                terms[self.pending_term] = text
+            self.pending_term = None
+        elif tag == "li" and self.article is not None:
+            self.article[1].append(text)
+
+
+class ConnectionFeedRows(HTMLParser):
+    """Read the public status rows for one feed."""
+
+    def __init__(self, html, feed="New mail", *, article_only=True):
+        super().__init__()
+        self.prefix = feed + " "
+        self.article_only = article_only
+        self.in_article = False
+        self.row = None
+        self.states = []
+        self.feed(html)
+
+    def handle_starttag(self, tag, attributes):
+        if tag == "article":
+            self.in_article = True
+        elif tag == "li" and (self.in_article or not self.article_only):
+            self.row = []
+
+    def handle_data(self, data):
+        if self.row is not None:
+            self.row.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "li" and self.row is not None:
+            rendered = " ".join(" ".join(self.row).split())
+            if rendered.startswith(self.prefix):
+                statuses = rendered.removeprefix(self.prefix)
+                self.states.append(tuple(part.strip() for part in statuses.split("·")))
+            self.row = None
+        elif tag == "article":
+            self.in_article = False
+
+
+def request_connection_overview(reader, account, *, private):
+    start = len(reader.peers.events)
+    status_code, headers, _ = request(reader.issuer, "GET", "/authorize?view=connections")
+    upstream = redirect(status_code, headers, MAILCOW + "/oauth/authorize")
+    require(form_query(upstream, "scope") == "profile" and
+            form_query(upstream, "redirect_uri") == ISSUER + "/callback",
+            "connection review did not request the synthetic mailbox profile")
+    code = reader.peers.approve(account, form_query(upstream, "code_challenge"))
+    query = urlencode({"state": form_query(upstream, "state"), "code": code})
+    status_code, headers, page = request(reader.issuer, "GET", "/callback?" + query,
+                                         headers={"Cookie": cookie(headers)})
+    require(status_code == 200 and headers.get("Location") is None and
+            headers.get("Cache-Control") == "no-store",
+            "connection overview was unavailable or could be cached")
+    verified = [event for event in reader.peers.checked_events(start)
+                if event[0] in {"upstream-token", "upstream-profile"}]
+    require(verified == [("upstream-token", account.address), ("upstream-profile", account.address)],
+            "connection overview did not freshly verify the expected mailbox")
+    html = page.decode("utf-8")
+    require(account.address in html, "connection overview omitted the verified mailbox")
+    require(not any(marker and marker != account.address and marker in html
+                    for marker in (*private, trial.SECRET, code, CHAT, OTHER_CHAT, EXPIRY_CHAT,
+                                   HOLDER.password, mail.BOB.password)),
+            "connection overview exposed private mailbox or notification data")
+    return html, headers
+
+
+def open_connection_overview(reader, account, *, private):
+    html, _ = request_connection_overview(reader, account, private=private)
+    return html
+
+
+def connection_feed_states(reader, account, *, private):
+    html = open_connection_overview(reader, account, private=private)
+    states = ConnectionFeedRows(html).states
+    require(states, "connection overview did not show New mail status")
+    return states
+
+
+def require_connection_registration(states, *, acknowledged):
+    registered = [row for row in states if "1 registered" in row]
+    require(len(registered) == 1 and {"Allowed", "1 ready"} <= set(registered[0]),
+            "connection overview did not distinguish the one ready registration from permission")
+    has_acknowledgment = any(re.fullmatch(r"[1-9][0-9]* acknowledged", item)
+                             for row in states for item in row)
+    require(has_acknowledgment == acknowledged and
+            (not acknowledged or "1 acknowledged" in registered[0]),
+            "connection overview did not follow the peer callback acknowledgment")
+
+
+
+def check_holder_listing_withdrawal(reader, worker, listener):
+    initial_review = inbox_review(reader, HOLDER)
+    before = require_renewable(
+        exchange_rendered_approval(reader, initial_review, {"listing": True, "renew": True, ACTION: True}),
+        "original holder approved listing and new mail",
+    )
+    client = trial.TrialClient(reader, before, before)
+    parameters = {**subscription("holder-listing-withdrawal"), "ttlMs": 1_200_000,
+                  "_meta": {"openai/session": CHAT}}
+    receipt = subscribe(client, worker, listener, before, parameters)
+    began = unix_ms()
+    reader.peers.add(HOLDER, BASELINE_UID + 6)
+    with next_notify(listener, parameters) as (channel, frame):
+        notice = validate_notice(frame, receipt, began)
+        authorize_delivery(channel)
+        channel.sendall(b"+")
+    private = (before.access, before.refresh, parameters["delivery"]["url"], receipt["id"],
+               notice["event_id"], notice["reference"], mail.BOB.address,
+               HOLDER.body, HOLDER.subject, mail.BOB.body, mail.BOB.subject)
+
+    def prior_status():
+        return live_status(client, before, CHAT, receipt, stage="before the holder withdrew listing",
+                           private=private)
+
+    status.await_observation(prior_status, monitoring="ready", delivery="acknowledged")
+    require_connection_registration(connection_feed_states(reader, HOLDER, private=private),
+                                    acknowledged=True)
+
+    # A background inbox poll is independent of the renewed browser profile proof.
+    checked_events = reader.peers.checked_events
+
+    def browser_events(start):
+        return [event for event in checked_events(start) if event[0].startswith("upstream-")]
+
+    with patch.object(reader.peers, "checked_events", browser_events):
+        narrower_review = inbox_review(reader, HOLDER)
+    require_checkbox(narrower_review, "listing", checked=True)
+    require_checkbox(narrower_review, ACTION, checked=True)
+    after = require_renewable(
+        exchange_rendered_approval(reader, narrower_review,
+                                   {"listing": False, "body": True, "renew": True, ACTION: False}),
+        "original holder retained body access and withdrew listing",
+    )
+    require(after.access != before.access and after.refresh != before.refresh,
+            "holder did not finish the narrowed reconnect")
+    reader.check_tools(after.access, mail.OPEN)
+    discover(client, after, expected=False)
+
+    denied_rows = connection_feed_states(reader, HOLDER, private=(*private, after.access, after.refresh))
+    require(any("Permission off" in row for row in denied_rows) and
+            not any(item == "Allowed" or re.fullmatch(r"[1-9][0-9]* (?:ready|acknowledged)", item)
+                    for row in denied_rows for item in row),
+            "the withdrawn listing grant still presented an enabled or ready New mail feed")
+
+    next_uid = BASELINE_UID + 7
+    reader.peers.add(HOLDER, next_uid)
+    expect_no_delivery(listener, POLL_WINDOW, "arrival after the original holder withdrew listing")
+    with reader.peers.changed:
+        require(not any(address == HOLDER.address and first <= next_uid <= last
+                        for address, first, last in reader.peers.searches),
+                "the earlier registration continued to scan after listing was withdrawn")
+
+
 def check_status_before_subscription(client, listener, holder, other, old, holder_parameters, other_parameters):
     status.require_tool(client, holder, offered=True)
     status.require_tool(client, other, offered=True)
@@ -670,6 +869,16 @@ def exercise(candidate, work, *, previous=None):
                 status.await_observation(holder_status, monitoring="ready", delivery="acknowledged")
                 require(other_status()["delivery"] == "unverified",
                         "acknowledging one mailbox changed another mailbox's delivery status")
+                browser_private = (*private, holder.access, holder.refresh, other.access, other.refresh,
+                                   old.access, old.refresh)
+                holder_states = connection_feed_states(reader, HOLDER, private=browser_private)
+                require_connection_registration(holder_states, acknowledged=True)
+                require(any("Permission off" in row for row in holder_states),
+                        "connection overview showed notification permission on an older unapproved connection")
+                require_connection_registration(
+                    connection_feed_states(reader, mail.BOB, private=browser_private),
+                    acknowledged=False,
+                )
 
                 holder = rotate(reader, holder)
                 discover(client, holder, expected=True)
@@ -706,6 +915,10 @@ def exercise(candidate, work, *, previous=None):
                 peers.wait_for_selection(mail.BOB, offline=True)
                 unsubscribe(client, other, other_parameters)
                 inbox_status(client, other, CHAT, "missing", stage="offline unsubscribe", private=private)
+                other_states = connection_feed_states(reader, mail.BOB, private=browser_private)
+                require(("Allowed", "No subscription") in other_states and
+                        not any("registered" in item for row in other_states for item in row),
+                        "connection overview conflated unsubscribing with withdrawing permission")
                 peers.set_offline(mail.BOB, False)
                 expires, expiry_private = expiry_subscription(client, worker, listener, other)
 
@@ -757,6 +970,7 @@ def exercise(candidate, work, *, previous=None):
                 require(other_status()["delivery"] == "acknowledged",
                         "withdrawing one mailbox lost the other mailbox's acknowledged registration")
                 unsubscribe(client, other, other_parameters)
+                check_holder_listing_withdrawal(reader, worker, listener)
 
 
 def main():

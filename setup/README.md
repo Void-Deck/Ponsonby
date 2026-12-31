@@ -15,7 +15,7 @@ launcher and setup require Python 3.11 or newer as `python3`. The launcher
 also needs curl. Setup uses OpenSSL.
 Anyone with Docker access can read installed secrets.
 
-The v0.3.1 wizard checks for missing tools before asking for settings.
+The v0.3.2 wizard checks for missing tools before asking for settings.
 On Debian and Ubuntu it can install OpenSSL. A downloaded installer can
 also offer the system Python package on Debian 12 or later and Ubuntu
 24.04 or later. If your server offers a version older than 3.11, choose
@@ -303,29 +303,33 @@ metadata come from GitHub. For an independent comparison, pass
 `--sha256` with the installer digest you already trust.
 
 With the development installer, [finish in your SSH terminal](#finish-in-your-ssh-terminal).
-For v0.3.1, [finish in your own browser](https://github.com/Void-Deck/Ponsonby/blob/v0.3.1/setup/README.md#finish-in-your-own-browser).
+For v0.3.2, [finish in your own browser](https://github.com/Void-Deck/Ponsonby/blob/v0.3.2/setup/README.md#finish-in-your-own-browser).
 For a wizard project at `$HOME/ponsonby`, choose **Upgrade existing installation**.
-For other directories, [start an upgrade with the installation path](#upgrade-to-v031-over-ssh).
+For other directories, [start an upgrade with the installation path](#upgrade-to-v032-over-ssh).
 
-To request **only v0.3.1**, use the following command. If the release or its
+To request **only v0.3.2**, use the following command. If the release or its
 assets are missing, setup stops. Wait for publication or use the manual
 instructions if GitHub limits API requests.
 
 ```sh
-curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh -s -- --release v0.3.1
+curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh -s -- --release v0.3.2
 ```
 
-### Upgrade to v0.3.1 over SSH
+### Upgrade to v0.3.2 over SSH
 
-**All mailbox owners must reconnect once.** Review this change before
-scheduling downtime. Every active Mailcow mailbox can sign in through the
+**From v0.3.1**, approved connections stay active. To see the new
+folder and permission controls, start a new connection from the assistant.
+Existing sessions keep their own permissions.
+
+**From an earlier version**, all mailbox owners must reconnect once.
+Review this change before scheduling downtime. Every active Mailcow mailbox can sign in through the
 existing OAuth registration. Only its owner can approve access to that
 mailbox. Upgrade stops before making changes if you decline server-wide
 sign-in. No folder names or permissions are needed from the operator.
 
 Keep the previous image and a verified backup of the stopped installation.
 The installer checks both enrollments and activates mailbox-owner access
-before starting the new image. Activation invalidates old sessions, refresh
+before starting the new image. First activation invalidates old sessions, refresh
 tokens, unused codes and incomplete approvals. Running activation again
 preserves connections made since the first successful activation.
 
@@ -334,7 +338,7 @@ owner. Replace `/srv/ponsonby` with the absolute path to the directory that
 contains your active Compose file.
 
 ```sh
-curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh -s -- --release v0.3.1 -- upgrade --directory /srv/ponsonby
+curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh -s -- --release v0.3.2 -- upgrade --directory /srv/ponsonby
 ```
 
 Check the target image before approving. The wizard can install an older
@@ -378,14 +382,14 @@ replace `inspect` with `plan --config settings.json` or
 `upgrade plan --directory "$HOME/ponsonby"`. Use a settings file because
 the launcher gives agent commands an empty input stream. Keep the same tag
 and checksum for every step.
-For v0.3.1, follow the [released agent instructions](https://github.com/Void-Deck/Ponsonby/blob/v0.3.1/setup/README.md#instructions-for-an-installation-agent).
+For v0.3.2, follow the [released agent instructions](https://github.com/Void-Deck/Ponsonby/blob/v0.3.2/setup/README.md#instructions-for-an-installation-agent).
 The [terminal enrollment instructions](#instructions-for-an-installation-agent)
 use a matching development build. Only that build accepts `--limits-file`.
 For offline recovery keep a verified local installer.
 
 ## Download a release over SSH
 
-Find `v0.3.1` in [GitHub Releases](https://github.com/Void-Deck/Ponsonby/releases).
+Find `v0.3.2` in [GitHub Releases](https://github.com/Void-Deck/Ponsonby/releases).
 Wait until **Assets** lists both `ponsonby-setup` and `SHA256SUMS`. The
 installer uses the verified Docker image for that release. You do not need
 a GitHub login or Go. Releases through `v0.1.0-rc.3` have no installer.
@@ -395,7 +399,7 @@ change `VERSION` to its exact tag first. The commands download both files
 into a private directory and verify the checksum. Stop if any command fails.
 
 ```sh
-VERSION='v0.3.1'
+VERSION='v0.3.2'
 URL="https://github.com/Void-Deck/Ponsonby/releases/download/$VERSION"
 mkdir -m 700 ponsonby-download &&
   cd ponsonby-download &&
@@ -408,7 +412,7 @@ mkdir -m 700 ponsonby-download &&
 The checksum detects a damaged download. To verify the file independently,
 compare it with the checksum in the **Publish the versioned installer**
 job summary for the trusted commit. Run `./ponsonby-setup` in the download
-directory and [finish in your own browser](https://github.com/Void-Deck/Ponsonby/blob/v0.3.1/setup/README.md#finish-in-your-own-browser).
+directory and [finish in your own browser](https://github.com/Void-Deck/Ponsonby/blob/v0.3.2/setup/README.md#finish-in-your-own-browser).
 
 ## Download the development build
 
@@ -499,8 +503,8 @@ Already running Ponsonby behind your own HTTPS proxy? Check the running
 installation first. You can keep the project, proxy address, networks,
 mailboxes and storage without repeating browser setup.
 
-Use the [v0.3.1 upgrade command](#upgrade-to-v031-over-ssh)
-or [download the v0.3.1 installer](#download-a-release-over-ssh).
+Use the [v0.3.2 upgrade command](#upgrade-to-v032-over-ssh)
+or [download the v0.3.2 installer](#download-a-release-over-ssh).
 The v0.2.1 installer cannot do this. The guided upgrade starts with a
 read-only check. To inspect the plan separately, run the following command
 from a separate folder on the Docker host as the installation owner.
@@ -585,7 +589,7 @@ Replacement-host recovery is limited to wizard installations.
 ## Upgrade a wizard installation
 
 Use the **new version's installer** on the same host and as the same operator.
-[Start the v0.3.1 upgrade over SSH](#upgrade-to-v031-over-ssh) or
+[Start the v0.3.2 upgrade over SSH](#upgrade-to-v032-over-ssh) or
 [try a development build](#upgrade-directly-on-the-server).
 For a manual download, verify the [release](#download-a-release-over-ssh) or
 [development build](#download-from-github-yourself) in a separate private folder.
@@ -687,7 +691,7 @@ is complete.
 ### Make an encrypted upgrade backup
 
 Both encrypted options need [age](https://age-encryption.org/) and
-`age-keygen` on the Docker host. The v0.3.1 wizard shows missing tools
+`age-keygen` on the Docker host. The v0.3.2 wizard shows missing tools
 before you choose a backup. On [supported hosts](#prepare-the-host), select
 either encrypted option and choose **Install packages** to get both tools
 from the `age` package. This does not approve the upgrade. If you decline,
@@ -695,7 +699,7 @@ installation fails or either tool is still missing, setup stops before
 preparing keys or applying the upgrade. For agent upgrades, install both tools
 from a trusted source first.
 
-**Let setup prepare the backup.** In the v0.3.1 installer, choose
+**Let setup prepare the backup.** In the v0.3.2 installer, choose
 **Encrypted backup (recommended)**. Setup creates a private folder for
 `before.age` and a new, separate recovery key file in your home folder.
 It shows both paths and the public recipient. Copy the key file to protected
@@ -1160,7 +1164,7 @@ For an existing wizard installation, use only step 1 below, then switch to
 [the agent upgrade commands](#upgrade-with-an-agent).
 
 For a new installation, use the development build for the terminal steps
-below. With v0.3.1, use the [v0.3.1 agent instructions](https://github.com/Void-Deck/Ponsonby/blob/v0.3.1/setup/README.md#instructions-for-an-installation-agent).
+below. With v0.3.2, use the [v0.3.2 agent instructions](https://github.com/Void-Deck/Ponsonby/blob/v0.3.2/setup/README.md#instructions-for-an-installation-agent).
 
 Give the agent this guide, the exact release tag and trusted installer
 checksum. For a development build, give the run ID and exact artifact name

@@ -98,6 +98,16 @@ impl Endpoint {
         if !self.notifications_enabled() {
             return None;
         }
+        self.with_notification_authority(binding, inspect)
+    }
+
+    /// Check the stored permission independently of sender availability.
+    /// Only local status reads may use this without a connected sender.
+    pub(super) fn with_notification_authority<T>(
+        &self,
+        binding: &str,
+        inspect: impl FnOnce(&StoredSearch<'_>) -> T,
+    ) -> Option<T> {
         let binding = Binding::parse(binding)?;
         let now = || {
             request_budget::may_check_authority()

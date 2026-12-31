@@ -41,3 +41,97 @@ main a:focus-visible, .mail-choice summary:focus-visible { outline: .2rem solid 
 .listing-needed, .text-needed { display: none; color: #883b17; font-weight: 600; }
 .mail-access:has([name=listing]:not(:checked)):has([name=inboxReadState]:checked, select option:not([value=off]):checked) .listing-needed,
 .mail-access:has([name=body]:not(:checked)):has(option[value=full]:checked) .text-needed { display: block; }
+
+/* The consent form stays usable without scripts or relational selectors. */
+.consent { max-width: 38rem; }
+.consent header { display: flex; align-items: center; gap: .625rem; letter-spacing: .02em; }
+.consent header::before { content: ""; width: 1.25rem; height: .875rem; border: 2px solid; border-radius: .25rem; background: linear-gradient(34deg, transparent 47%, currentColor 49% 56%, transparent 58%) left top / 51% 80% no-repeat, linear-gradient(-34deg, transparent 47%, currentColor 49% 56%, transparent 58%) right top / 51% 80% no-repeat; }
+.consent h1 { margin-block: 1.25rem .75rem; font-size: 2rem; letter-spacing: -.035em; }
+.consent dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .35rem 1rem; align-items: baseline; background: #ecf4ef; }
+.consent dt { margin: 0; }
+.consent dd { font-size: .9375rem; }
+.consent form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.25rem; }
+.consent form > * { min-width: 0; }
+.consent h2, .consent h3 { margin: 1rem 0 .25rem; font-size: 1rem; }
+.consent h3 { font-size: .9375rem; color: #40574d; }
+.consent .account, .consent .permissions { border-top: 1px solid #ccd9d1; padding-top: 1.25rem; }
+.consent .account > h2, .consent .permissions > h2 { margin: 0 0 .625rem; font-size: 1.375rem; letter-spacing: -.02em; }
+.consent p { margin: .5rem 0; }
+.consent form p, .consent form li, .consent .connections { font-size: .9375rem; color: #40574d; }
+.consent .discovery { margin-top: 1rem; }
+.consent button { min-height: 2.875rem; }
+.consent .discovery button { width: 100%; background: #ecf4ef; }
+.consent .permissions p { margin-bottom: 0; }
+.consent fieldset { padding: .75rem 1.125rem 1rem; border-radius: .875rem; border-color: #bccfc4; }
+.consent legend { padding-inline: .35rem; margin-inline-start: -.35rem; font-size: 1.2rem; font-weight: 700; }
+.consent .flag-choice label, .destination { font-weight: 500; min-height: 2.75rem; box-sizing: border-box; }
+.consent select { min-height: 2.875rem; margin-top: .375rem; border: 1px solid #768d81; text-overflow: ellipsis; box-sizing: border-box; }
+.consent label[for$="search"] { display: block; margin-top: .5rem; }
+.consent :focus-visible { outline: .2rem solid #1b65ba; outline-offset: .15rem; }
+.consent summary { color: #165740; cursor: pointer; font-weight: 600; padding: .625rem 0; min-height: 2.75rem; box-sizing: border-box; }
+.consent .learn { margin: .75rem 0 0; border-top: 1px solid #dce5df; }
+.consent .learn summary { padding-bottom: .2rem; font-size: .9375rem; }
+.folder { border-bottom: 1px solid #dce5df; }
+.folder[open] { padding-bottom: 1rem; }
+.folder[open] summary { color: #152d23; }
+.folder .active { display: none; }
+.folder:has(input:checked, option:not([value=off]):checked) .active { display: inline-block; margin-left: .5rem; font-size: .8125rem; }
+.consent .folder + .learn { margin-top: 0; border: none; }
+.destination { display: flex; align-items: flex-start; gap: .625rem; padding: .625rem; border: 1px solid #ccd9d1; border-radius: .5rem; margin-block: .375rem; cursor: pointer; }
+.destination input { flex: none; margin: .1875rem 0 0; width: 1.125rem; height: 1.125rem; accent-color: #165740; }
+.destination small:not(:empty), .active { display: inline-block; color: #165740; background: #e4f2e9; border-radius: .35rem; padding: .125rem .375rem; font-weight: 600; }
+.destination:has(:checked) { border-color: #165740; background: #f0f7f2; }
+.draft-rights { border-top: 1px solid #ccd9d1; margin-top: 1rem; }
+.drafts:not(:has([type=radio]:checked, [type=checkbox]:checked)) .draft-rights, .save-needed { display: none; }
+.consent :is(.listing-needed, .text-needed, .save-needed, [role=alert], #appointment-delete-warning, #task-delete-warning) { color: #813a15; background: #fff4e7; padding: .625rem; border-radius: .5rem; }
+.inbox:has([name=listing]:not(:checked)):has([name=inboxPreview]:checked) .listing-needed,
+.folder:has([name$="-list"]:not(:checked)):has([name$="-read"]:checked, option:not([value=off]):checked) .listing-needed,
+.folder:has([name$="-read"]:not(:checked)):has(option[value=full]:checked) .text-needed,
+.drafts:has([value=create]:checked):has([name=draft-save]:not(:checked)):has([name=draft-open]:checked) .save-needed { display: block; }
+.actions { display: flex; gap: .75rem; flex-wrap: wrap; }
+.actions button[value=allow] { flex-grow: 3; }
+.consent .connections { margin-top: 1.25rem; }
+@media (max-width: 32rem) {
+    .consent { margin-block: .75rem; padding: 1rem; }
+    .consent dl { display: block; padding: .75rem; }
+    .consent dd + dt { margin-top: .5rem; }
+    .consent fieldset { padding: .5rem .75rem .75rem; }
+    .consent button { padding-inline: .625rem; }
+}
+/* A keyboard user clearing a conflict keeps focus until they move on. */
+.drafts:has([data-writable=no]:checked) .flag-choice:not(:focus-within):has([name=draft-save]:not(:checked)),
+.drafts:has([value=create]:checked):has([name=draft-save]:not(:checked)) .flag-choice:not(:focus-within):has([name=draft-open]:not(:checked)),
+.read-only { display: none; }
+.drafts:has([data-writable=no]:checked):has([name=draft-save]:checked) .read-only { display: block; color: #813a15; }
+
+body.connections { --forest: #114c39; --mint: #e1f4e9; background: #d5ebdf; }
+body.connections main {
+  --inset: clamp(1rem, 5vw, 2.5rem);
+  padding: var(--inset);
+  border-color: #b1d3bf;
+  color: #193b2e;
+}
+body.connections header {
+  margin: calc(-1 * var(--inset)) calc(-1 * var(--inset)) 1.5rem;
+  padding: 1.5rem var(--inset);
+  background: var(--forest);
+  color: white;
+  border-radius: 1rem 1rem 0 0;
+}
+.wordmark { display: flex; align-items: center; gap: .6rem; color: #d1f5dc; font: bold 1.45rem/1.2 Georgia, serif; }
+.wordmark svg { width: 1.9rem; flex: none; transform: rotate(-9deg); }
+body.connections h1 { margin: 1rem 0 0; text-wrap: balance; }
+body.connections dl { background: var(--mint); }
+body.connections dt, body.connections h2, body.connections h3, body.connections strong { color: var(--forest); }
+body.connections dt { font-weight: 600; }
+.session-counts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); text-align: center; padding-inline: 0; }
+.session-counts div { padding-inline: .5rem; display: flex; flex-direction: column; justify-content: space-between; }
+.session-counts div + div { border-inline-start: 1px solid #9bc9aa; }
+.session-counts dd { font-weight: 700; font-size: 1.8rem; color: #116344; }
+body.connections article { margin-block: 1.75rem; padding-top: 1.5rem; border-top: 1px solid #b1d3bf; }
+body.connections h2 { margin-block: .25rem; font-size: 1.3rem; border-inline-start: .25rem solid #23805b; padding-inline-start: .65rem; }
+body.connections h3 { margin-bottom: .5rem; font-size: 1rem; }
+body.connections ul { list-style: none; padding: 0; color: #375345; margin-top: .5rem; }
+body.connections li { padding-block: .35rem; }
+body.connections button:hover { background: var(--mint); }
+body.connections button[value=disconnect] { background: #923226; border-color: #923226; color: white; }

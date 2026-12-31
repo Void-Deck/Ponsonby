@@ -1,6 +1,6 @@
 # Permissions for each mailbox
 
-These instructions apply to Ponsonby 0.3.1. The
+These instructions apply to Ponsonby 0.3.2. The
 [setup wizard](README.md) sets limits for the installation. Signing in
 through Mailcow selects one mailbox. A token carries only the choices that
 holder approved for that connection. A second mailbox needs its own sign-in,
@@ -15,15 +15,36 @@ installation’s HTTPS sign-in host. Bookmark that address before signing in.
 Keep the address you see after sign-in private.
 
 Sign in through Mailcow and check the mailbox shown on **Your connections**.
-The page counts unexpired assistant sessions for that mailbox. **With
-renewal** counts those sessions that still have an unused refresh token.
-One app can have several sessions. The counts alone cannot tell you whether
-a particular tool works or a notification subscription is active.
+Version 0.3.2 shows the number of unexpired sessions and how many have
+an unused refresh token. The development version adds the session
+details and disconnection controls described below.
 
-Viewing the counts leaves your permissions unchanged. To review or change
-permissions, reconnect from your assistant. To see updated counts, start again
-from the sign-in address. Close the tab when you finish. On a shared device,
-also sign out of Mailcow.
+Each entry represents one unexpired session for that mailbox. One app can
+have several sessions. **With renewal** counts sessions that have an unused
+refresh token. If the approval has expired or changed, the card tells you
+to reconnect. A rolling expiry moves when the assistant uses a tool.
+
+Compare each session’s current expiry, renewal and saved permissions.
+An approved folder or calendar can become unavailable later. To change
+permissions, reconnect from the assistant and review **Allow access**.
+
+For each type of notification, the page distinguishes permission from a
+registered subscription. An allowed event with no subscription needs a
+subscription from your assistant. **Ready** counts subscriptions that have
+completed an initial check. **Acknowledged** counts subscriptions with
+a recorded delivery receipt. A receipt doesn’t prove the app showed you an
+alert. If status is unavailable, check again before subscribing twice.
+
+To withdraw access, choose **Review disconnect** on the intended session.
+Check the mailbox and permissions again. **Confirm disconnect** ends
+that session, including renewal and new notifications. An alert already
+on its way can still arrive. Other sessions and mailboxes keep their access.
+If you cannot tell the connections apart, cancel and sign out.
+
+The controls expire within five minutes of starting sign-in. They work
+for one review followed by confirmation or cancellation. A change during
+review can require a fresh sign-in. Choose **Sign out of Ponsonby** when
+you finish. On a shared device, also sign out of Mailcow.
 
 ## Connect a mailbox
 
@@ -58,14 +79,28 @@ also sign out of Mailcow.
    tools. Existing sessions gain no new rights. Disconnect an older
    session separately if it should lose access.
 
+### Choose mail folders
+
+Open a folder under **Other mail folders** to see its permissions.
+Opening the row grants nothing. For example, you can allow listing and
+subject search in Archive and leave Notes off. Notes is an existing IMAP
+folder. Ponsonby treats its entries as messages. It cannot create or edit notes.
+
+Select **List messages** in each private folder you want to read or search.
+**Read message text** allows opening messages. Search by sender, subject
+and date or include message text if you also allow reading it. These choices
+apply only to that folder. Closing a row keeps its selections.
+
 ### Choose a drafts folder
 
-Choose **No access**, an eligible existing private folder, or an option
-to create **Ponsonby Drafts**. You can allow saving alone or opening and
-saving together. An existing destination also supports opening alone.
-Only **Allow access** with a creation option selected creates the folder.
-Checking folders, declining access and opening drafts alone create nothing.
-The folder stays in Mailcow if you disconnect.
+1. Under **Drafts**, select an eligible existing folder or **Create
+   Ponsonby Drafts**. Keep mail permissions off for that folder.
+2. Select **Save drafts**, **Reopen drafts** or both. A folder marked
+   **Reopen only** cannot accept new drafts. Leave both permissions off
+   for no draft access. Selecting a folder alone grants nothing.
+3. Select **Allow access**. Creating **Ponsonby Drafts** requires
+   **Save drafts**. Checking folders, declining access and reopening
+   drafts alone create nothing. The folder stays in Mailcow if you disconnect.
 
 Ponsonby checks the folder identity, privacy and rights. If **Ponsonby
 Drafts** already exists and passes these checks, you can select it without
@@ -130,10 +165,9 @@ connection. Existing connections retain their own approval.
 
 All mailboxes on a multi-mailbox installation use the same inbox controls.
 You can grant listing and opening message text independently. To allow
-subject search, turn on **List inbox messages** and choose **Search listed
-fields** or **Search fields and bodies** under **Search INBOX**. The second
-option also requires **Open message text**. Check that the hint includes
-subject. Listing, calendar access and notification choices alone grant
+subject search, turn on **List inbox messages** and choose **Sender, subject
+and date** or **Also search message text** under **Search** in **Inbox**.
+The second option also requires **Open message text**. Listing, calendar access and notification choices alone grant
 no search access. Clearing listing also requires turning off
 search and read status changes. Turn off body search before clearing
 access to message text.
@@ -161,8 +195,8 @@ keep its own permissions until you revoke it or it expires.
 
 Use fictional mailboxes and reconnect one at a time.
 
-1. On the final **Allow access** page, note the **Search INBOX** selection
-   and whether the hint includes subject. If the selector or subject is
+1. On the final **Allow access** page, check the **Search** choices in
+   **Inbox**. If the selector or subject option is
    missing, verify that you enabled listing and completed the [upgrade](#existing-installations).
 2. Check that the client exchanged the new authorization code. The
    [private OAuth watch](#diagnose-renewal) can confirm the server issued
@@ -215,7 +249,7 @@ scope and permissions. The app must store and use the refresh token.
 Revocation, reuse of a spent token or reaching the server’s credential
 limits can require an earlier sign-in.
 
-The first upgrade to 0.3.1 ends every existing connection. Reconnect each
+The first activation of mailbox-owner sign-in ends every earlier connection. Reconnect each
 mailbox and review its choices. A normal restart after activation keeps
 the approved session deadlines.
 
@@ -288,14 +322,18 @@ needed for the investigation. Never collect headers, tokens or request bodies.
 
 ## Existing installations
 
-Use the [upgrade and recovery guide](../../setup/README.md#upgrade-to-v031-over-ssh).
+Use the [upgrade and recovery guide](../../setup/README.md#upgrade-to-v032-over-ssh).
 Keep the original enrollment, keys, grants, draft ledgers and both task
 volumes. Do not repeat first installation.
 
-Version 0.3.1 requires operator confirmation that every active Mailcow
+Upgrading from 0.3.1 keeps existing approvals. Reconnect from the assistant
+to change permissions. The upgrade alone does not prompt you to sign in.
+
+The operator must confirm that every active Mailcow
 mailbox can sign in. The installer verifies a stopped backup and then
-activates mailbox-owner sign-in. This ends all existing sessions, unused
-codes and pending approvals, including those for the first mailbox.
+activates mailbox-owner sign-in. On first activation only, this ends all
+existing sessions, unused codes and pending approvals, including those for
+the first mailbox. After first activation, follow these steps.
 
 1. Reconnect each mailbox separately from your assistant. Check its
    identity and supply a dedicated app password if asked.

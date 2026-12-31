@@ -27,7 +27,8 @@ _SERVER_WIDE_WARNING = (
     "Each owner approves their own connection and chooses what their assistant may access."
 )
 _RECONNECT_WARNING = (
-    "Every mailbox must reconnect after the switch. "
+    "Every mailbox must reconnect on first activation of mailbox-owner sign-in. "
+    "Existing 0.3.1 owner connections stay active. "
     "Ask owners to review permissions and check their alert subscriptions."
 )
 

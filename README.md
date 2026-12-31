@@ -5,10 +5,11 @@ Connect an AI assistant to one or more mailboxes. Each mailbox holder chooses
 what it can read, change and monitor. Ponsonby uses IMAP for mail
 and CalDAV for tasks and appointments in SOGo.
 
-**Version 0.3.1 requires every mailbox to reconnect.** Each owner chooses
-permissions in the same Mailcow sign-in flow. On **Allow access**, check
-folders and calendars to choose a private draft destination or create
-**Ponsonby Drafts**. Saving drafts never sends mail.
+**Version 0.3.2 puts folders first.** On **Allow access**, choose
+**Check folders and calendars**. Open each mail folder to choose what
+the app can read and search. For drafts, choose an existing folder or
+create **Ponsonby Drafts**, then allow saving, reopening or both.
+Saving a draft never sends mail.
 
 [Visit the project site](https://void-deck.github.io/Ponsonby/) to explore fictional examples of
 mail, task and calendar permissions without connecting an account.
@@ -27,10 +28,10 @@ curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh
 This runs the [launcher](setup/install.sh) from the project site with your
 account’s permissions. It checks the installer against the release checksums
 before opening it. For scripts, use the [checked download](setup/README.md#check-the-launcher-download).
-For v0.3.1, wait for both `ponsonby-setup` and `SHA256SUMS` on
+For v0.3.2, wait for both `ponsonby-setup` and `SHA256SUMS` on
 [GitHub Releases](https://github.com/Void-Deck/Ponsonby/releases).
 
-With v0.3.1, [finish setup in your own browser](https://github.com/Void-Deck/Ponsonby/blob/v0.3.1/setup/README.md#finish-in-your-own-browser).
+With v0.3.2, [finish setup in your own browser](https://github.com/Void-Deck/Ponsonby/blob/v0.3.2/setup/README.md#finish-in-your-own-browser).
 The server needs no browser.
 
 **In development.** Finish [in your SSH terminal](setup/README.md#finish-in-your-ssh-terminal)
@@ -38,20 +39,24 @@ or [delegate installation to an agent](setup/README.md#instructions-for-an-insta
 The operator can supply the Mailcow registration privately. Each mailbox
 holder signs in and approves access separately.
 
-### Upgrading from 0.2 or 0.3.0
+### Upgrade an existing installation
+
+**From 0.3.1**, approved mailbox connections stay active. Reconnect
+only to review or change access. **From 0.2 or 0.3.0**, each mailbox
+must reconnect after the first activation of mailbox-owner sign-in.
 
 Before continuing, confirm that every
 active Mailcow mailbox may sign in. Each owner must separately authorize
 their assistant. Back up the stopped installation before activation.
 
-Use the v0.3.1 installer on the Docker host. It checks
+Use the v0.3.2 installer on the Docker host. It checks
 [wizard installations](setup/README.md#upgrade-a-wizard-installation)
 and [supported direct Compose projects](setup/README.md#upgrade-an-existing-direct-installation)
 while services are running. From outside the project, replace
 `/srv/ponsonby` with your installation’s absolute path.
 
 ```sh
-curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh -s -- --release v0.3.1 -- upgrade --directory /srv/ponsonby
+curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh -s -- --release v0.3.2 -- upgrade --directory /srv/ponsonby
 ```
 
 1. Choose [an encrypted backup](setup/README.md#make-an-encrypted-upgrade-backup).
@@ -61,7 +66,7 @@ curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh -s -- --release 
    Approve adoption separately for a supported direct project. Choose
    **Upgrade now** during a maintenance window. Keep the previous image
    and verified backup.
-3. Reconnect every mailbox from its assistant. Verify an existing draft
+3. On first activation, reconnect every mailbox from its assistant. Verify an existing draft
    using the same destination. [Check each subscription](#receive-notifications)
    in the conversation where you want alerts.
    The first notification save [converts the store to SQLite](deploy/notifications.md#upgrading-notification-storage-from-02).
@@ -99,6 +104,8 @@ Sending mail stays disabled.
 
 [Check your existing connections](deploy/first_install/permissions.md#check-your-existing-connections)
 to see how many sessions your mailbox has and how many can renew.
+The development version also shows each session’s permissions, renewal and
+notifications. You can disconnect one session without affecting your other connections.
 
 ## Build and test
 
@@ -132,7 +139,7 @@ Linux AMD64 image separately, run this command once the release files are
 available. No GitHub sign-in is required.
 
 ```sh
-docker pull --platform linux/amd64 ghcr.io/void-deck/ponsonby-server:v0.3.1
+docker pull --platform linux/amd64 ghcr.io/void-deck/ponsonby-server:v0.3.2
 ```
 
 For [development builds and rollback](rust/packaging/README.md#development-images),

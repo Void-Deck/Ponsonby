@@ -137,15 +137,27 @@ impl NotificationChoices {
         can_list: bool,
         calendar: Option<super::CalendarChoice<'_>>,
     ) -> bool {
-        let details = calendar.is_some_and(|choice| choice.details);
+        let permitted = self.restricted_to(
+            can_list,
+            calendar.is_some_and(|choice| choice.details),
+            calendar.is_some_and(|choice| choice.task_categories.is_some()),
+        );
         match kind {
-            NotificationKind::Inbox => self.inbox() && can_list,
-            NotificationKind::Reminders => self.reminders() && details,
-            NotificationKind::Tasks => {
-                self.tasks() && calendar.is_some_and(|choice| choice.task_categories.is_some())
-            }
-            NotificationKind::AppointmentChanges => self.appointment_changes() && details,
+            NotificationKind::Inbox => permitted.inbox(),
+            NotificationKind::Reminders => permitted.reminders(),
+            NotificationKind::Tasks => permitted.tasks(),
+            NotificationKind::AppointmentChanges => permitted.appointment_changes(),
         }
+    }
+
+    /// Saved notification choices cannot replace a withdrawn read permission.
+    pub(super) fn restricted_to(self, can_list: bool, details: bool, tasks: bool) -> Self {
+        Self::from_checks(
+            self.inbox() && can_list,
+            self.reminders() && details,
+            self.tasks() && tasks,
+            self.appointment_changes() && details,
+        )
     }
 
     pub(super) fn enabled() -> impl Iterator<Item = Self> {

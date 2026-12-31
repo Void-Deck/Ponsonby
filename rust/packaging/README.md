@@ -270,7 +270,7 @@ enrolled mailbox. The operator must first confirm that every active
 Mailcow mailbox may sign in through the existing registration. If that
 change is unacceptable, stop before upgrading.
 
-Version 0.3.1 uses one connection flow for every mailbox. The upgrade
+Version 0.3.2 uses one connection flow for every mailbox. The upgrade
 retains installation identity, credentials, draft ledgers and task state.
 It retires every old session, unused code and pending browser approval.
 Each mailbox owner reconnects and approves their own permissions.
@@ -397,7 +397,7 @@ For a new installation, check out the same commit and follow
 
 For unchanged wizard installations, use [guided or agent upgrades](../../setup/README.md#upgrade-a-wizard-installation).
 For a generated direct project, [check compatibility](../../setup/README.md#upgrade-an-existing-direct-installation)
-with the v0.3.1 installer. Use the following procedure
+with the v0.3.2 installer. Use the following procedure
 for other layouts or when the check cannot verify your installation.
 
 The [upgrade rehearsals](../../tests/installed_upgrade/README.md) cover both
