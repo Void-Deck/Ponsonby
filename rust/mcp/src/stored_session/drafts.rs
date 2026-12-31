@@ -2,7 +2,6 @@
 
 //! Authorize native drafts against the active operator, holder and destination.
 
-mod discovery;
 mod thread;
 
 use serde_json::{Value, json};
@@ -19,6 +18,8 @@ use crate::{
     protocol::{Revision, request_id},
     session_ledger::FolderChoice,
 };
+
+mod discovery;
 
 pub(crate) struct DraftSource<'a> {
     pub(crate) settings: Settings<'a>,
