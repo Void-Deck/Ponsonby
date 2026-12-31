@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import errno
 import fcntl
+from ipaddress import IPv4Address
 import os
 from pathlib import Path
 import pwd
@@ -11,10 +12,12 @@ import re
 import select
 import shlex
 import signal
+import socket
 import struct
 import subprocess
 import sys
 import termios
+from tempfile import NamedTemporaryFile
 from time import monotonic, sleep
 
 SSH_ALIAS = "ponsonby-rehearsal"
@@ -22,6 +25,12 @@ FORWARD = "127.0.0.1:8766:127.0.0.1:8766"
 SETUP_URL = "http://127.0.0.1:8766/"
 OUTPUT_LIMIT = 256 * 1024
 TERMINAL_CSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+FIXTURE_TLS_NAMES = ("mcp.example.org", "login.example.org")
+HOST_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+SUDO_HOST_WARNING = re.compile(
+    rb"sudo: unable to resolve host ([A-Za-z0-9.-]{1,253}): "
+    rb"(?:Temporary failure in name resolution|Name or service not known)\r?\n"
+)
 
 
 class RehearsalError(Exception):
@@ -31,6 +40,48 @@ class RehearsalError(Exception):
 def require(condition, stage):
     if not condition:
         raise RehearsalError(stage)
+
+
+def is_dns_hostname(hostname: str) -> bool:
+    if not 1 <= len(hostname) <= 253 or not all(HOST_LABEL.fullmatch(label) for label in hostname.split(".")):
+        return False
+    # The system resolver also recognizes legacy numeric IPv4 forms such as 127.1.
+    try:
+        socket.inet_aton(hostname)
+    except OSError:
+        return True
+    return False
+
+
+def fixture_hosts(hostname: str, *, edge: str | None = None) -> str:
+    require(is_dns_hostname(hostname) and hostname.lower() not in FIXTURE_TLS_NAMES,
+            "use an unambiguous local hostname for the SSH fixture")
+    loopback = "127.0.0.1 localhost"
+    if hostname.lower() != "localhost":
+        loopback += f" {hostname}"
+    if edge is None:
+        return loopback + "\n"
+    try:
+        address = IPv4Address(edge)
+    except ValueError:
+        raise RehearsalError("use an IPv4 edge for the SSH fixture") from None
+    return f"{loopback}\n{address} {' '.join(FIXTURE_TLS_NAMES)}\n"
+
+
+@contextmanager
+def private_hosts_file(directory: Path, *, edge: str | None = None):
+    hosts = fixture_hosts(socket.gethostname(), edge=edge)
+    with NamedTemporaryFile(mode="w", encoding="ascii", prefix="hosts-", dir=directory) as file:
+        file.write(hosts)
+        file.flush()
+        yield Path(file.name)
+
+
+def stderr_summary(stderr: bytes) -> str:
+    warning = SUDO_HOST_WARNING.fullmatch(stderr)
+    if warning and is_dns_hostname(warning[1].decode("ascii")):
+        return "unexpected stderr (sudo host resolution warning)"
+    return f"unexpected stderr ({len(stderr)} bytes)"
 
 
 def run(argv, stage, *, data=None, timeout=30, cwd=None):
@@ -189,8 +240,6 @@ def operator(root, network, edge, ca):
     authorized_keys = client_key.with_suffix(".pub")
     known_hosts = folder / "known-hosts"
     known_hosts.write_text(f"{SSH_ALIAS} {host_key.with_suffix('.pub').read_text()}")
-    hosts = folder / "hosts"
-    hosts.write_text(f"127.0.0.1 localhost\n{edge} mcp.example.org login.example.org\n")
     user = pwd.getpwuid(os.getuid()).pw_name
     port = 2222
     server_config = folder / "sshd_config"
@@ -213,28 +262,30 @@ def operator(root, network, edge, ca):
         "StrictHostKeyChecking yes\nIdentitiesOnly yes\nIdentityAgent none\n"
         "BatchMode yes\nControlMaster no\nConnectTimeout 3\n"
     )
-    service = [
-        *namespace, "unshare", "--mount", "--propagation", "private",
-        "/bin/sh", "-eu", "-c",
-        'mount --bind "$1" /etc/hosts && exec /usr/sbin/sshd -D -e -f "$2"',
-        "rehearsal-sshd", str(hosts), str(server_config),
-    ]
     login = Operator(client_config, home, ca)
-    with running(service, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                 stderr=subprocess.DEVNULL) as server:
-        deadline = monotonic() + 12
-        while monotonic() < deadline:
-            require(server.poll() is None, "start private SSH server")
-            try:
-                identity = run(login.command("id", "-u"), "open pinned SSH session", timeout=4)
-            except RehearsalError:
-                sleep(0.2)
-                continue
-            require(identity.strip() == str(os.getuid()).encode(), "check SSH operator identity")
-            break
-        else:
-            raise RehearsalError("open pinned SSH session")
-        yield login
+    with private_hosts_file(folder, edge=edge) as hosts:
+        # The server alone overlays its edge names atop the client's loopback hosts file.
+        service = [
+            *namespace, "unshare", "--mount", "--propagation", "private",
+            "/bin/sh", "-eu", "-c",
+            'mount --bind "$1" /etc/hosts && exec /usr/sbin/sshd -D -e -f "$2"',
+            "rehearsal-sshd", str(hosts), str(server_config),
+        ]
+        with running(service, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL) as server:
+            deadline = monotonic() + 12
+            while monotonic() < deadline:
+                require(server.poll() is None, "start private SSH server")
+                try:
+                    identity = run(login.command("id", "-u"), "open pinned SSH session", timeout=4)
+                except RehearsalError:
+                    sleep(0.2)
+                    continue
+                require(identity.strip() == str(os.getuid()).encode(), "check SSH operator identity")
+                break
+            else:
+                raise RehearsalError("open pinned SSH session")
+            yield login
 
 
 @contextmanager

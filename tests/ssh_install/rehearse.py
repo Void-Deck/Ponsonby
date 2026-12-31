@@ -29,7 +29,7 @@ from public_probe import (
 from restore import exercise_restore, role_mounts, seed_restore_fixture
 from ssh_session import (
     OUTPUT_LIMIT, SETUP_URL, SSH_ALIAS, RehearsalError, forward, guarded_apply, idle_installation,
-    operator, require, run, terminal,
+    operator, private_hosts_file, require, run, stderr_summary, terminal,
 )
 from upgrade import (
     check_encrypted_backup, compose_command, compose_config, durable_roles, enrollment_hashes,
@@ -307,7 +307,7 @@ def check_operator_receipt(login, binary, command, arguments, private_values, *,
     elif (status == 0) != (expected is not None):
         failures.append("unexpected command exit")
     if result.stderr:
-        failures.append(f"unexpected stderr ({len(result.stderr)} bytes)")
+        failures.append(stderr_summary(result.stderr))
 
     receipt = read_operator_receipt(result.stdout, private_values, failures)
     if receipt is not None:
@@ -1263,19 +1263,20 @@ def rehearse_source_host(args, recovery_root):
             ]
             # Preserve only the fixture network handle while replacing /proc with a private PID view.
             isolate = (
-                'holder="$1"; network="$2"; shift 2; '
+                'holder="$1"; network="$2"; hosts="$3"; shift 3; '
                 ': > "$network"; mount --bind "/proc/$holder/ns/net" "$network"; '
+                'mount --bind "$hosts" /etc/hosts; '
                 'exec unshare --net --pid --mount-proc --kill-child=SIGKILL "$@"'
             )
-            command = [
-                "sudo", "-n", "unshare", "--mount", "--propagation", "private",
-                "/bin/sh", "-eu", "-c", isolate, "rehearsal-namespaces",
-                str(fixture.pid), str(root / "ssh-holder-net"),
-                "/bin/sh", "-eu", "-c", 'ip link set lo up && exec "$@"', "rehearsal-client",
-                "setpriv", "--reuid", str(os.getuid()), "--regid", str(os.getgid()), "--init-groups",
-                "env", "-i", *clean_env, sys.executable, "-I", "-B", str(Path(__file__)), "--supervise-client",
-            ]
-            with admitted_projects(root):
+            with private_hosts_file(root) as hosts, admitted_projects(root):
+                command = [
+                    "sudo", "-n", "unshare", "--mount", "--propagation", "private",
+                    "/bin/sh", "-eu", "-c", isolate, "rehearsal-namespaces",
+                    str(fixture.pid), str(root / "ssh-holder-net"), str(hosts),
+                    "/bin/sh", "-eu", "-c", 'ip link set lo up && exec "$@"', "rehearsal-client",
+                    "setpriv", "--reuid", str(os.getuid()), "--regid", str(os.getgid()), "--init-groups",
+                    "env", "-i", *clean_env, sys.executable, "-I", "-B", str(Path(__file__)), "--supervise-client",
+                ]
                 require(run_isolated_client(command, input_values) == 0, "complete the isolated SSH installation, upgrade and adoption rehearsals")
             if recovery_root is not None:
                 save_matching_images(recovery_root, fixture.image, fixture.upgrade_image)
@@ -1292,6 +1293,9 @@ def main():
     run([sys.executable, "-I", "-B", Path(__file__).with_name("check_apply_session.py")],
         "verify the local SSH apply process guard", timeout=30)
     print("SSH apply process guard checks passed.", flush=True)
+    run([sys.executable, "-I", "-B", Path(__file__).with_name("check_host_resolution.py")],
+        "verify private SSH host resolution and receipt diagnostics", timeout=30)
+    print("SSH host resolution and receipt diagnostic checks passed.", flush=True)
     if not args.recover_after_host_loss:
         rehearse_source_host(args, None)
         return
