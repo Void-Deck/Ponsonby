@@ -141,10 +141,10 @@ def check_executable_access(docker, image_id, name, user, paths):
         try:
             subprocess.run(
                 [docker, "rm", "--force", "--volumes", container],
-                capture_output=True, stdin=subprocess.DEVNULL, timeout=5,
+                check=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=5,
             )
-        except (OSError, subprocess.TimeoutExpired):
-            print(f"Could not finish cleanup for {container}.", file=sys.stderr)
+        except (OSError, subprocess.SubprocessError, KeyboardInterrupt):
+            print(f"Docker cleanup could not confirm removal of {container}.", file=sys.stderr)
         raise
 
 
