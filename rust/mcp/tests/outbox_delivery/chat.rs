@@ -3,13 +3,13 @@
 use super::{
     BCC, CC, ENROLLMENT, GRANT, HOLDER, MAIL_FROM_ACCEPTED, NOW, OTHER_HOLDER, PARENT_MESSAGE_ID,
     SECRET, SENDER, SMTP_BUDGET, Snapshot, TO, TemporaryDirectory, WATCHDOG, assert_no_connection,
-    assert_state, endpoint, idle_listener, peer, through_data,
+    assert_state, endpoint, idle_listener, peer, review, through_data,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use hyper::Request;
-use ponsonby_mcp::http::send_review::{ReviewLogin, SendReview};
 use ponsonby_mcp::outbox::approval::chat::{CardAccess, ChatReview, Passkey, resource, tools};
-use ponsonby_mcp::outbox::approval::{ApprovalLedger, ApprovalState, Cancellation, SmtpCredential};
+use ponsonby_mcp::outbox::approval::{
+    ApprovalError, ApprovalLedger, ApprovalState, Cancellation, SmtpCredential,
+};
 use ponsonby_mcp::outbox::{Draft, encode, revision};
 use ring::digest::{SHA256, digest};
 use ring::rand::SystemRandom;
@@ -36,7 +36,7 @@ const VERIFIED: u8 = 0x04;
 const BACKUP_ELIGIBLE: u8 = 0x08;
 const BACKED_UP: u8 = 0x10;
 
-const PASSKEY: Passkey<'static> = Passkey {
+pub(super) const PASSKEY: Passkey<'static> = Passkey {
     credential_id: CREDENTIAL_ID,
     user_handle: USER_HANDLE,
     origin: ORIGIN,
@@ -44,7 +44,7 @@ const PASSKEY: Passkey<'static> = Passkey {
     backup_eligible: false,
 };
 
-fn holder_key() -> EcdsaKeyPair {
+pub(super) fn holder_key() -> EcdsaKeyPair {
     let rng = SystemRandom::new();
     let private_key = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
     EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, private_key.as_ref(), &rng).unwrap()
@@ -116,7 +116,7 @@ fn client_data(decision: &str, raw_review: &str) -> Value {
     })
 }
 
-fn authenticator_data(rp_id: &str, flags: u8, counter: u32) -> Vec<u8> {
+pub(super) fn authenticator_data(rp_id: &str, flags: u8, counter: u32) -> Vec<u8> {
     let mut data = digest(&SHA256, rp_id.as_bytes()).as_ref().to_vec();
     data.push(flags);
     data.extend_from_slice(&counter.to_be_bytes());
@@ -130,13 +130,29 @@ fn assertion(
     client_json: &[u8],
     auth_data: &[u8],
 ) -> Value {
+    sign_assertion(
+        paired_key,
+        decision,
+        &nonce(raw_review),
+        client_json,
+        auth_data,
+    )
+}
+
+pub(super) fn sign_assertion(
+    paired_key: &EcdsaKeyPair,
+    decision: &str,
+    nonce: &str,
+    client_json: &[u8],
+    auth_data: &[u8],
+) -> Value {
     let mut signed_bytes = auth_data.to_vec();
     signed_bytes.extend_from_slice(digest(&SHA256, client_json).as_ref());
     let signature = paired_key
         .sign(&SystemRandom::new(), &signed_bytes)
         .unwrap();
     json!({
-        "nonce": nonce(raw_review),
+        "nonce": nonce,
         "decision": decision,
         "credentialId": URL_SAFE_NO_PAD.encode(CREDENTIAL_ID),
         "userHandle": URL_SAFE_NO_PAD.encode(USER_HANDLE),
@@ -1325,28 +1341,14 @@ async fn browser_cannot_submit_the_same_pending_approval_while_chat_awaits_smtp(
     let database = TemporaryDirectory::new();
     let mut chat_ledger = database.ledger();
     let mut browser_ledger = database.reopen();
-    let paired_key = holder_key();
+    let paired_key = review::browser_key();
     let snapshot = Snapshot::new("chat-browser-claim", SUBJECT);
     let saved = snapshot.saved();
-    let (card, result) = request(&mut chat_ledger, &snapshot, &paired_key);
-    let send = signed_decision(&paired_key, "send", review_text(&result));
-    let login = || ReviewLogin {
-        holder_id: HOLDER,
-        browser_secret: &[0x8f; 32],
-        origin: "https://chat-fallback.example.invalid",
-        now: NOW,
-    };
-    let (browser, preview) = SendReview::open(&browser_ledger, card.id(), login(), || {
-        Some(snapshot.fresh(&saved))
-    })
-    .expect("open the same pending approval in the browser");
-    let proof = browser_proof(preview.body());
-    let confirm = Request::post("/send-review")
-        .header("Host", "chat-fallback.example.invalid")
-        .header("Origin", "https://chat-fallback.example.invalid")
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(format!("proof={proof}&decision=send&confirm=yes").into_bytes())
-        .unwrap();
+    let (card, result) = request(&mut chat_ledger, &snapshot, paired_key);
+    let signed_card = valid_assertion(paired_key, "send", review_text(&result));
+    let send = to_bytes(&signed_card);
+    let (browser, browser_proof) = review::open(&browser_ledger, card.id(), &snapshot);
+    let confirm = browser_proof.confirmed();
     let (received_data, wait_for_data) = oneshot::channel();
     let mut steps = through_data(&snapshot, MAIL_FROM_ACCEPTED);
     steps.extend([
@@ -1358,10 +1360,29 @@ async fn browser_cannot_submit_the_same_pending_approval_while_chat_awaits_smtp(
     let credential = SmtpCredential::new(SENDER, SECRET).unwrap();
     let listener = idle_listener();
     let browser_destination = endpoint(listener.local_addr().unwrap().port(), SMTP_BUDGET);
+    let (wrong_role_view, wrong_role_proof) = review::open(&browser_ledger, card.id(), &snapshot);
+    let mut routed_to_browser = signed_card;
+    routed_to_browser["nonce"] = json!(wrong_role_proof.value);
+    let wrong_role =
+        review::form(wrong_role_proof.body("decision=send&confirm=yes", &routed_to_browser));
+    assert!(
+        wrong_role_view
+            .decide(
+                &mut browser_ledger,
+                review::login(NOW),
+                &wrong_role,
+                || panic!("a chat assertion cannot read the browser draft"),
+                Some((&browser_destination, &credential)),
+            )
+            .await
+            .is_err()
+    );
+    assert_state(&browser_ledger, card.id(), ApprovalState::Pending);
+    assert_no_connection(&listener);
     {
         let submission = card.decide(
             &mut chat_ledger,
-            access(&snapshot, &paired_key),
+            access(&snapshot, paired_key),
             &send,
             || Some(snapshot.fresh(&saved)),
             Some((&chat_destination, &credential)),
@@ -1371,21 +1392,19 @@ async fn browser_cannot_submit_the_same_pending_approval_while_chat_awaits_smtp(
             result = &mut submission => panic!("chat settled before the SMTP peer received DATA: {:?}", result.err()),
             ready = timeout(WATCHDOG, wait_for_data) => ready.expect("SMTP peer reached DATA").expect("peer signaled receipt"),
         }
-        assert!(
-            timeout(
-                WATCHDOG,
-                browser.decide(
-                    &mut browser_ledger,
-                    login(),
-                    &confirm,
-                    || Some(snapshot.fresh(&saved)),
-                    Some((&browser_destination, &credential))
-                )
-            )
-            .await
-            .expect("overlapping browser decision completed")
-            .is_err()
-        );
+        let duplicate = timeout(
+            WATCHDOG,
+            browser.decide(
+                &mut browser_ledger,
+                review::login(NOW),
+                &confirm,
+                || Some(snapshot.fresh(&saved)),
+                Some((&browser_destination, &credential)),
+            ),
+        )
+        .await
+        .expect("overlapping browser decision completed");
+        assert_eq!(duplicate, Err(ApprovalError::Closed));
         assert_no_connection(&listener);
         // Keep the simulated server's reply unavailable and abandon the first submit after DATA.
     }
@@ -1394,29 +1413,4 @@ async fn browser_cannot_submit_the_same_pending_approval_while_chat_awaits_smtp(
     drop(browser_ledger);
     let ledger = database.reopen();
     assert_state(&ledger, card.id(), ApprovalState::OutcomeUnknown);
-}
-
-fn browser_proof(html: &str) -> &str {
-    html.split('<')
-        .filter_map(|part| part.split_once('>').map(|(tag, _)| tag))
-        .find_map(|tag| {
-            let mut fields = tag.split_ascii_whitespace();
-            if fields.next()? != "input" {
-                return None;
-            }
-            let mut name = None;
-            let mut value = None;
-            for field in fields {
-                if let Some((attribute, text)) = field.split_once('=') {
-                    let text = text.trim_end_matches('/').trim_matches(['\'', '"']);
-                    match attribute {
-                        "name" => name = Some(text),
-                        "value" => value = Some(text),
-                        _ => (),
-                    }
-                }
-            }
-            (name == Some("proof")).then_some(value).flatten()
-        })
-        .expect("browser displays its own confirmation proof")
 }

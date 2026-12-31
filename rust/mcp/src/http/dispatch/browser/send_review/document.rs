@@ -4,22 +4,31 @@ use super::super::page::{STYLE, text};
 use super::ACTION;
 use crate::outbox::{
     ReplyMode,
-    approval::{ApprovalError, SavedDraft},
+    approval::{
+        ApprovalError, ReviewStamp, SavedDraft,
+        passkey::{Choice, Passkey, Review},
+    },
 };
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use hyper::{Response, header};
 use ring::digest::{SHA256, digest};
 
+const DECISION_SCRIPT: &str = include_str!("decision.js");
 const REVIEW_STYLE: &str = "
 main { max-width: 40rem; }
 dd, .message { white-space: pre-wrap; overflow-wrap: anywhere; }
 .message { padding: 1rem; border: 1px solid #b9d1c2; border-radius: .6rem; }
 button[value=send] { background: #165740; color: white; }
+button:disabled { cursor: default; }
+button:disabled:hover { text-decoration: none; }
+button:disabled, button[value=send]:disabled { background: #edf2ef; border-color: #b7c6bb; color: #466056; }
 ";
 
 pub(super) fn render(
     saved: &SavedDraft<'_>,
     proof: &str,
+    stamp: &ReviewStamp,
+    passkey: Passkey<'_>,
 ) -> Result<Response<String>, ApprovalError> {
     let draft = saved.draft();
     let from = visible(saved.sender())?;
@@ -42,8 +51,13 @@ pub(super) fn render(
     }
     let style = format!("{STYLE}{REVIEW_STYLE}");
     let hash = BASE64_STANDARD.encode(digest(&SHA256, style.as_bytes()));
+    let script_hash = BASE64_STANDARD.encode(digest(&SHA256, DECISION_SCRIPT.as_bytes()));
+    let credential_id = passkey.id();
+    let review = Review::Browser { proof, stamp };
+    let send = review.challenge(Choice::Send);
+    let decline = review.challenge(Choice::Decline);
     let policy = format!(
-        "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; style-src 'sha256-{hash}'"
+        "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; style-src 'sha256-{hash}'; script-src 'sha256-{script_hash}'"
     );
     let html = format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -55,14 +69,14 @@ pub(super) fn render(
 <dt>Cc</dt><dd>{cc}</dd><dt>Bcc</dt><dd>{bcc}</dd>{thread}
 <dt>Subject</dt><dd dir="auto">{subject}</dd></dl>
 <h2>Message</h2><div class="message" dir="auto">{message}</div>
-<form action="{ACTION}" method="post">
+<form action="{ACTION}" method="post" data-credential-id="{credential_id}">
 <input type="hidden" name="proof" value="{proof}">
-<div class="flag-choice"><label><input type="checkbox" name="confirm" value="yes" required>
+<div class="flag-choice"><label><input type="checkbox" name="confirm" value="yes" required disabled>
 I’ve reviewed this message and all its recipients.</label></div>
-<p>Declining keeps the draft and sends nothing.</p>
-<button type="submit" name="decision" value="decline" formnovalidate>Decline</button>
-<button type="submit" name="decision" value="send">Send this message</button>
-</form></main></body></html>"#
+<p role="status" id="status">To confirm a decision, open this page in a browser with passkeys and JavaScript enabled. Your draft is safe.</p>
+<button type="submit" name="decision" value="decline" data-challenge="{decline}" formnovalidate disabled>Decline</button>
+<button type="submit" name="decision" value="send" data-challenge="{send}" disabled>Send this message</button>
+</form></main><script>{DECISION_SCRIPT}</script></body></html>"#
     );
     Response::builder()
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")

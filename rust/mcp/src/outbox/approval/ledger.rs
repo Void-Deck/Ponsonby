@@ -420,7 +420,7 @@ impl ApprovalLedger {
 
     /// Unlike a holder withdrawing an outstanding request directly, a
     /// decision from an old review must never act on renewed authority.
-    pub(super) fn decline_reviewed<'a>(
+    pub(crate) fn decline_reviewed<'a>(
         &mut self,
         id: &ApprovalId,
         holder_id: &str,

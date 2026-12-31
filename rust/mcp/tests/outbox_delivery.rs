@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![cfg(unix)]
 
+#[path = "outbox_delivery/browser_journey.rs"]
+mod browser_journey;
 #[path = "outbox_delivery/chat.rs"]
 mod chat;
 #[path = "outbox_delivery/chat_journey.rs"]

@@ -297,9 +297,9 @@ deployed chat still needs a separate check.
 ## Review one message for submission
 
 The chat card and signed-in browser share a single pending send request.
-The card requires a passkey assertion for the exact decision. The local
-rehearsal uses a simulated passkey and a fictional mail server. The installed
-service has no send tool or approval route. See the
+Both require a passkey assertion for the exact decision. A form submission
+alone cannot approve or decline. The offline components use a fictional
+mail server. The installed service keeps sending disabled. See the
 [review boundary and offline checks](../deploy/first_install/outbox-approval-design.md#in-chat-review-component)
 before integrating sign-in, pairing and the separate submission grant.
 
