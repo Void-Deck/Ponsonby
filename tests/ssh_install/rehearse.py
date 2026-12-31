@@ -30,7 +30,7 @@ from ssh_session import (
 )
 from upgrade import (
     compose_command, exercise_automatic_encrypted_upgrade, exercise_guided_encrypted_upgrade, exercise_offline_failure,
-    exercise_upgrade,
+    exercise_upgrade, project_snapshot,
 )
 
 SERVICES = {"ponsonby", "mail-link", "mcp", "sign-in"}
@@ -138,6 +138,85 @@ def check_installation(login, directory, project, image, with_events):
     run_https_probe(login.command("python3", "-I", "-B", Path(__file__), "--verify-public"),
                     "verify live Traefik HTTPS challenge and OAuth discovery", timeout=30)
     return json.loads(doctor)
+
+
+def operator_report(login, binary, command, arguments, private_values, *, healthy):
+    stage = f"check the operator {command} receipt over SSH without a terminal"
+    try:
+        result = subprocess.run(
+            login.command(binary, command, *arguments), stdin=subprocess.DEVNULL,
+            capture_output=True, timeout=45,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise RehearsalError(stage) from None
+    require((result.returncode == 0) == healthy and not result.stderr and len(result.stdout) <= OUTPUT_LIMIT, stage)
+    require(not any(value.encode() in result.stdout for value in private_values),
+            "omit private fixture values from the agent report")
+    try:
+        report = json.loads(result.stdout)
+    except ValueError:
+        raise RehearsalError(stage) from None
+    require(isinstance(report, dict), stage)
+    return report
+
+
+def check_operator_reports(login, binary, installation, current_image, installer_image,
+                           *, with_events, menu=False, private_values=()):
+    project, directory = installation
+    services = sorted(SERVICES | ({"event-delivery"} if with_events else set()))
+    before = project_snapshot(login, directory, project)
+    private_values = (str(directory), ISSUER, MCP, *(value.decode("ascii") for value in private_values))
+    arguments = () if directory == login.home / "ponsonby" else ("--directory", directory)
+
+    for command, route in (("status", "unchecked"), ("doctor", "verified")):
+        stage = f"check the operator {command} receipt over SSH without a terminal"
+        report = operator_report(login, binary, command, arguments, private_values, healthy=True)
+        require(report == {
+            "status": "healthy", "services": services, "currentImage": current_image,
+            "installerImage": installer_image, "matchesInstaller": current_image == installer_image, "route": route,
+        }, stage)
+        require(project_snapshot(login, directory, project) == before,
+                "keep the checked installation, running containers, volumes and operator home unchanged")
+
+    if menu:
+        options = ("Upgrade existing installation", "Start a new installation", "System status",
+                   "Run diagnostics", "Cancel")
+        with terminal(login, binary, "manage", "--directory", directory,
+                      forbidden_output=private_values) as session:
+            screen = session.screen(*options, stage="show the operator menu over SSH")
+            for option in ("System status", "Run diagnostics"):
+                row = re.search(rf"(?m)^\s*(\d+)[.)]\s+{re.escape(option)}(?=\s|$)", screen)
+                require(row is not None, "offer the read-only action as a keyboard choice")
+                session.answer(row[1])
+                screen = session.screen(*options, stage="return to the menu after the read-only action")
+                report = "\n".join(line for line in screen.splitlines() if not any(label in line for label in options))
+                role_patterns = (r"\b" + r"[- ]".join(role.split("-")) + r"\b" for role in services)
+                require(all(re.search(pattern, report, re.I) for pattern in role_patterns),
+                        "report the same independently expected services through the operator menu")
+                count = r"\b(?:4|four)\b" if len(services) == 4 else r"\b(?:5|five)\b"
+                require(re.search(count, report, re.I), "report the verified service count through the operator menu")
+                image_agreement = r"\b(?:match(?:es|ing)?|same|identical)\b"
+                image_disagreement = (
+                    r"\b(?:mismatch\w*|unmatched|different|differs?|false)\b"
+                    r"|\b(?:no|not|never|doesn['’]t|isn['’]t)\b[^.!?\n]{0,30}" + image_agreement
+                )
+                require(re.search(r"\bimages?\b", report, re.I) and re.search(image_agreement, report, re.I)
+                        and not re.search(image_disagreement, report, re.I),
+                        "explain the matching installed and bundled images")
+                if option == "Run diagnostics":
+                    routes = [line for line in report.splitlines() if re.search(r"(?i)route|public|https", line)]
+                    route_success = r"\b(?:verified|verification passed|pass(?:ed)?|working|reachable)\b"
+                    route_failure = (
+                        r"\b(?:unverified|unreachable|unavailable|failed|cannot)\b"
+                        r"|\b(?:no|not|never)\b[^.!?\n]{0,30}" + route_success
+                    )
+                    require(any(re.search(route_success, line, re.I) for line in routes)
+                            and not any(re.search(route_failure, line, re.I) for line in routes),
+                            "report anonymous route verification in the diagnostics menu action")
+            session.answer("")
+            session.finish(successful=False)
+        require(project_snapshot(login, directory, project) == before,
+                "preserve the installed services and files after the menu checks")
 
 
 def settle_public_route(login, stage):
@@ -361,13 +440,22 @@ def edge_networks(login, container):
     return set(json.loads(output))
 
 
-def stop_guided_fixture(login, directory, project):
+def stop_guided_fixture(login, directory, project, binary):
     containers = project_objects(project)["container"]
     require(containers, "select the original guided services for shutdown")
     run(compose_command(login, directory, project, "stop"), "stop the guided wizard services cleanly", timeout=90)
     states = run(login.command("docker", "inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", *containers),
                  "verify clean exits for the exact guided containers").decode().splitlines()
     require(states == ["exited 0"] * len(containers), "confirm each guided service exited successfully")
+    before = project_snapshot(login, directory, project)
+    for command in ("status", "doctor"):
+        report = operator_report(login, binary, command, ("--directory", directory),
+                                 (str(directory), MCP, ISSUER), healthy=False)
+        require(report.get("status") == "error" and isinstance(report.get("message"), str)
+                and report["message"].strip() and "route" not in report,
+                "refuse a previously healthy installation after its services stop")
+    require(project_snapshot(login, directory, project) == before,
+            "leave stopped services and private files untouched after both refused checks")
     run(compose_command(login, directory, project, "down"),
         "remove the guided services and their public routes before the next fixture", timeout=90)
     require(not project_objects(project)["container"], "confirm the guided containers are gone")
@@ -398,6 +486,9 @@ def isolated():
                 "offer the wizard a Traefik proxy attached to exactly its original network")
         doctor = exercise_guided(login, fixture, binary, root)
         require_mail_handshakes(Path(fixture.observations), expected=3)
+        check_operator_reports(login, binary, guided, fixture.image, fixture.image,
+                               with_events=False, menu=True)
+        require_mail_handshakes(Path(fixture.observations), expected=3)
         upgrade_installed(login, fixture, upgrade_binary, guided, doctor, with_events=False,
                           failure_binary=failure_binary)
         guided_project, guided_directory = guided
@@ -416,10 +507,12 @@ def isolated():
         require(check_installation(login, guided_directory, guided_project, fixture.upgrade_image, with_events=False)
                 == doctor, "retain healthy services, HTTPS discovery and grants after the automatic encrypted upgrade")
         # The wizard and direct projects share the fixture's public HTTPS names.
-        stop_guided_fixture(login, guided_directory, guided_project)
+        stop_guided_fixture(login, guided_directory, guided_project, upgrade_binary)
         remove_project(guided_project)
         print("Guided local installation and upgrades passed over SSH with headless Chrome.", flush=True)
         doctor = exercise_remote(login, fixture, binary, root)
+        check_operator_reports(login, upgrade_binary, remote, fixture.image, fixture.upgrade_image,
+                               with_events=True)
         remote_backup = upgrade_installed(login, fixture, upgrade_binary, remote, doctor, with_events=True,
                                           failure_binary=failure_binary)
         print("Remote installation, encrypted backup and upgrade passed over SSH with event delivery enabled.",
@@ -440,7 +533,12 @@ def isolated():
         def verify_direct_route(phase):
             settle_public_route(login, f"{phase}: verify direct HTTPS challenge and OAuth discovery")
 
-        exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_binary, root, verify_direct_route)
+        def verify_direct_operator(installation, private_values):
+            check_operator_reports(login, binary, installation, fixture.image, fixture.image,
+                                   with_events=True, private_values=private_values)
+
+        exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_binary, root, verify_direct_route,
+                                check_operator=verify_direct_operator)
         print("Direct adoption, ordinary upgrade and offline restore preserved both fictional mailbox grants.",
               flush=True)
 

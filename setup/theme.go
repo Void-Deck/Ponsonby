@@ -60,6 +60,9 @@ func (p setupPrompt) theme(dark bool) *huh.Styles {
 
 func (p setupPrompt) banner(title string) string {
 	name := stamp.Render(" ✉ ") + badge.Render(" Ponsonby setup ")
+	if p.total == 0 {
+		return name + "  " + strong.Render(title)
+	}
 	progress := "Editing"
 	if p.step > 0 {
 		progress = fmt.Sprintf("Step %d of %d", p.step, p.total)

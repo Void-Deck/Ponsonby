@@ -902,6 +902,123 @@ class SetupCLI(unittest.TestCase):
                 self.machine_response(result, error=True)
                 self.assertEqual(self.direct_files_snapshot(), before)
 
+    def assert_operator_error(self, result, *private_values):
+        self.assertEqual(result.stderr, b"", "Agent commands must keep stderr quiet")
+        response = self.machine_response(result, error=True)
+        self.assertLessEqual(set(response), {"status", "message", "check", "role"})
+        self.assertIsInstance(response.get("message"), str)
+        self.assertTrue(response["message"].strip(), "A refusal must explain how to proceed")
+        roles = {"event-delivery", "mail-link", "mcp", "ponsonby", "sign-in"}
+        if "check" in response:
+            self.assertIn(response["check"], roles | {"installation", "docker", "services", "route"})
+        if "role" in response:
+            self.assertIn(response["role"], roles)
+        for value in private_values:
+            self.assertFalse(value.encode() in result.stdout, "The error exposed a private value")
+
+    def test_operator_agent_commands_refuse_missing_and_invalid_directories(self):
+        default = self.root / "home" / "ponsonby"
+        private = str(self.root / "PRIVATE-OPERATOR-DIRECTORY")
+        invalid = (
+            (), ("--directory", private), ("--directory",), ("--directory", ""),
+            ("--directory", "relative"), ("--directory", private + "/../ponsonby"),
+            ("--directory", private, "--directory", private),
+            ("--directory", private, "--url", "https://private-option.example.invalid"),
+            ("--plain",),
+        )
+        for operation in ("status", "doctor"):
+            for arguments in invalid:
+                with self.subTest(operation=operation, arguments=arguments):
+                    result = self.command(operation, *arguments)
+                    self.assert_operator_error(result, private, str(default), "private-option.example.invalid")
+                    self.assertFalse(default.exists())
+                    self.assertFalse(Path(private).exists())
+        self.assertEqual(list(self.private.iterdir()), [])
+        self.assertEqual(self.dns_lookups(), [])
+
+    def test_operator_agent_commands_do_not_wait_for_stdin(self):
+        for operation in ("status", "doctor"):
+            with self.subTest(operation=operation), subprocess.Popen(
+                [BINARY, operation], env=self.env, cwd=self.root, start_new_session=True,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ) as process:
+                try:
+                    status = process.wait(timeout=5)
+                    stdout, stderr = process.communicate(timeout=5)
+                    self.assert_operator_error(
+                        subprocess.CompletedProcess(process.args, status, stdout, stderr), str(self.root),
+                    )
+                finally:
+                    if process.poll() is None:
+                        os.killpg(process.pid, signal.SIGKILL)
+                        process.wait(timeout=5)
+        self.assert_docker_calls_read_only()
+        self.assertEqual(self.dns_lookups(), [])
+
+    def test_operator_agent_reports_reject_and_redact_changed_compose(self):
+        private_value = "PRIVATE-UNSUPPORTED-COMPOSE-LABEL"
+        self.installation = self.root / "PRIVATE-OPERATOR-PATH"
+        changed = direct_compose_fixture()
+        changed["services"]["mail-link"]["image"] = "sha256:" + "b" * 64
+        changed["services"]["mail-link"]["labels"]["fixture-private"] = private_value
+        self.direct_files(changed, direct_address_override())
+        before = self.direct_files_snapshot()
+        for operation in ("status", "doctor"):
+            with self.subTest(operation=operation):
+                result = self.command(operation, "--directory", str(self.installation))
+                self.assert_operator_error(result, str(self.installation), private_value, DIRECT_PROJECT)
+                self.assertEqual(self.direct_files_snapshot(), before)
+                self.assertEqual(self.dns_lookups(), [])
+
+    def test_manage_requires_a_terminal_and_does_not_offer_new_setup_for_a_missing_folder(self):
+        default = self.root / "home" / "ponsonby"
+        self.direct_files(direct_compose_fixture(), direct_address_override())
+        self.assertNotEqual(self.command("manage", "--directory", str(self.installation)).returncode, 0)
+        for arguments in (
+            ("--directory", str(default)), ("--directory",),
+            ("--directory", ""), ("--directory", "relative"),
+            ("--directory", str(self.installation), "--directory", str(default)),
+            ("--plain",), ("--surprise",),
+        ):
+            with self.subTest(arguments=arguments), self.start_interactive(
+                "manage", "--plain", *arguments,
+            ) as (terminal, process):
+                outcome = terminal_text(read_terminal(terminal))
+                self.assertNotEqual(process.wait(timeout=5), 0)
+                self.assertNotIn("Ponsonby name", outcome)
+                self.assertNotIn("Start a new installation", outcome)
+        self.assertFalse(default.exists())
+        self.assertEqual(list(self.private.iterdir()), [])
+        self.assert_docker_calls_read_only()
+
+    def test_existing_default_menu_returns_after_failed_read_only_checks(self):
+        private_value = "PRIVATE-MENU-COMPOSE-LABEL"
+        self.installation = self.root / "home" / "ponsonby"
+        changed = direct_compose_fixture()
+        changed["services"]["mail-link"]["image"] = "sha256:" + "b" * 64
+        changed["services"]["mail-link"]["labels"]["fixture-private"] = private_value
+        self.direct_files(changed, direct_address_override())
+        before = self.direct_files_snapshot()
+        with self.start_interactive("--plain") as (terminal, process):
+            screen = plain_setup_prompt(terminal, "System status", option="Cancel")
+            for action in ("System status", "Run diagnostics"):
+                self.assertIn("Upgrade existing installation", screen)
+                self.assertIn("Start a new installation", screen)
+                choose_setup_option(terminal, screen, action)
+                screen = plain_setup_prompt(terminal, "System status", option="Cancel")
+                self.assertRegex(screen, r"(?i)refus|unable|could not|cannot|failed|support|changed|invalid|attention")
+                self.assertNotIn(private_value, screen)
+                self.assertNotIn(str(self.installation), screen)
+                self.assertNotIn(DIRECT_PROJECT, screen)
+            os.write(terminal, b"\r")
+            outcome = terminal_text(read_terminal(terminal))
+            self.assertNotEqual(process.wait(timeout=5), 0, "Cancel is the default choice")
+            self.assertNotIn("Ponsonby name", outcome)
+        self.assertEqual(self.direct_files_snapshot(), before)
+        self.assertEqual(list(self.private.iterdir()), [])
+        self.assertEqual(self.dns_lookups(), [])
+        self.assert_docker_calls_read_only()
+
     def test_inspect_suggests_only_unambiguous_local_settings(self):
         result = self.command("inspect")
         response = self.machine_response(result)
@@ -1730,6 +1847,127 @@ class SetupCLI(unittest.TestCase):
 
     def docker_log(self):
         return (self.root / "docker.calls").read_bytes()
+
+
+class OperatorReportTests(unittest.TestCase):
+    def setUp(self):
+        checkout = Path(__file__).resolve().parents[1]
+        module_paths = [str(checkout / "setup" / "bundle"), str(checkout / "deploy")]
+        with patch.object(sys, "path", module_paths + sys.path):
+            self.status = import_module("status")
+
+        workspace = tempfile.TemporaryDirectory(prefix="ponsonby-operator-report-")
+        self.addCleanup(workspace.cleanup)
+        self.directory = Path(workspace.name).resolve()
+        compose = self.directory / "compose.yaml"
+        compose.write_bytes(b"name: operator-fixture\n")
+        compose.chmod(0o600)
+
+        self.containers = {
+            "mcp": "1" * 64, "sign-in": "2" * 64,
+            "mail-link": "3" * 64, "ponsonby": "4" * 64,
+        }
+        self.rows = {
+            container: {
+                "status": "running", "health": "healthy",
+                "startedAt": "2026-06-02T03:04:05.123456789Z", "restartCount": 0,
+            }
+            for container in self.containers.values()
+        }
+        host = SimpleNamespace(image=DIRECT_IMAGE, mcp="mcp.example.invalid", issuer="login.example.invalid")
+        self.project = SimpleNamespace(host=host, observe=lambda: {
+            "engine": "fixture-engine", "containers": self.containers.copy(), "networks": {}, "volumes": {},
+            "imageId": "sha256:" + "e" * 64, "compose": "f" * 64,
+        })
+
+    def docker(self, *arguments, error, **options):
+        if arguments[:2] == ("compose", "version"):
+            return b"Docker Compose version v2.32.4\n"
+        if arguments[:3] == ("container", "inspect", "--format"):
+            containers = arguments[4:]
+            if containers[:1] == ("--",):
+                containers = containers[1:]
+            self.assertTrue(containers)
+            return b"".join(json.dumps(self.rows[container]).encode() + b"\n" for container in containers)
+        self.fail(f"Unexpected Docker operation in the operator fixture: {arguments[:2]!r}")
+
+    def report(self, *args):
+        with (
+            patch.object(self.status, "installed_project", return_value=self.project),
+            patch.object(self.status, "docker_engine_id", return_value="fixture-engine"),
+            patch.object(self.status, "_docker", side_effect=self.docker),
+        ):
+            return self.status.inspect_installation(str(self.directory), DIRECT_IMAGE, *args)
+
+    def assert_healthy(self, report, *, route):
+        self.assertEqual(report, {
+            "status": "healthy", "services": ["mail-link", "mcp", "ponsonby", "sign-in"],
+            "currentImage": DIRECT_IMAGE, "installerImage": DIRECT_IMAGE,
+            "matchesInstaller": True, "route": route,
+        })
+
+    def assert_failed_check(self, report, check):
+        self.assertEqual(report.get("status"), "error")
+        self.assertEqual(report.get("check"), check)
+        self.assertLessEqual(set(report), {"status", "check", "service"})
+        if "service" in report:
+            self.assertIn(report["service"], self.containers)
+
+    def test_doctor_verifies_the_route_when_the_services_stay_healthy(self):
+        probe = Mock(return_value=True)
+        self.assert_healthy(self.report(probe), route="verified")
+        probe.assert_called_once_with(self.project.host)
+
+    def test_doctor_route_failure_does_not_change_healthy_local_status(self):
+        probe = Mock(return_value=False)
+        self.assert_failed_check(self.report(probe), "route")
+        probe.assert_called_once_with(self.project.host)
+        self.assert_healthy(self.report(), route="unchecked")
+
+    def test_doctor_refuses_a_service_that_becomes_unhealthy_during_the_probe(self):
+        container = self.containers["mcp"]
+        initial = self.rows[container].copy()
+        for field, observed in (("status", "paused"), ("health", "starting")):
+            with self.subTest(state=observed):
+                self.rows[container] = initial.copy()
+                self.assert_healthy(self.report(), route="unchecked")
+
+                def probe(host):
+                    self.assertEqual(host, self.project.host)
+                    self.rows[container][field] = observed
+                    return True
+
+                supplied_probe = Mock(side_effect=probe)
+                self.assert_failed_check(self.report(supplied_probe), "services")
+                supplied_probe.assert_called_once_with(self.project.host)
+                self.assert_failed_check(self.report(), "services")
+
+                blocked_probe = Mock(return_value=True)
+                self.assert_failed_check(self.report(blocked_probe), "services")
+                blocked_probe.assert_not_called()
+
+    def test_doctor_refuses_a_restart_during_the_anonymous_probe(self):
+        container = self.containers["mcp"]
+        initial = self.rows[container].copy()
+        for field, observed in (
+            ("startedAt", "2026-06-02T03:04:06.987654321Z"), ("restartCount", 67903),
+        ):
+            with self.subTest(changed=field):
+                self.rows[container] = initial.copy()
+
+                def probe(host):
+                    self.assertEqual(host, self.project.host)
+                    self.rows[container][field] = observed
+                    return True
+
+                supplied_probe = Mock(side_effect=probe)
+                failure = self.report(supplied_probe)
+                supplied_probe.assert_called_once_with(self.project.host)
+                self.assert_failed_check(failure, "services")
+                rendered = json.dumps(failure)
+                for private in (container, initial["startedAt"], str(observed)):
+                    self.assertNotIn(private, rendered)
+                self.assert_healthy(self.report(), route="unchecked")
 
 
 class UpgradeSafetyTests(unittest.TestCase):
