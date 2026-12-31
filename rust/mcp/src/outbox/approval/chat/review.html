@@ -1,0 +1,199 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Review before sending · Ponsonby</title>
+<style>
+* { box-sizing: border-box }
+body { margin: 0; color: #172621; background: #fff; font: 1rem/1.5 system-ui, sans-serif }
+main { max-width: 44rem; margin: auto }
+header { display: flex; align-items: center; gap: .6rem; padding: .9rem 1.2rem;
+  font-weight: 650; background: #e5f3ea; color: #144e39 }
+section { padding: 1.3rem; overflow-wrap: anywhere }
+dl { display: grid; grid-template-columns: auto minmax(0,1fr); gap: .4rem 1rem; margin: 0 }
+dt, p { color: #4b6359; font-size: .92rem }
+dd, h1, article { margin: 0; white-space: pre-wrap; unicode-bidi: isolate }
+h1 { font-size: 1.25rem; margin: 1.1rem 0 .8rem; border-top: 1px solid #d7e1da; padding-top: 1rem }
+article { border-bottom: 1px solid #d7e1da; padding-bottom: 1rem }
+nav { display: flex; flex-wrap: wrap; gap: .65rem; justify-content: flex-end }
+button { padding: .65rem 1rem; min-height: 44px; border-radius: .65rem; font: inherit;
+  font-weight: 600; font-size: .94rem; color: #154832; background: #fff;
+  border: 1px solid #b0c9bc; cursor: pointer }
+button:last-child { color: white; background: #165740; border-color: #165740 }
+button:focus-visible { outline: 3px solid #248354; outline-offset: 3px }
+button:hover { box-shadow: inset 0 0 0 2px currentColor }
+[hidden] { display: none }
+@media(max-width: 420px) { section { padding: 1rem } button { flex:auto; padding: .6rem } }
+</style>
+</head>
+<body>
+<main>
+<header><svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m3 6 9 7 9-7"/></svg>Ponsonby · Review before sending</header>
+<section>
+<div id="review" hidden>
+<dl></dl>
+<h1 dir="auto"></h1>
+<article dir="auto"></article>
+</div>
+<p id="status" role="status">Waiting for the saved draft…</p>
+<nav hidden aria-label="Message approval">
+<button type="button" id="decline">Decline</button>
+<button type="button" id="send">Send this message</button>
+</nav>
+</section>
+</main>
+<script>
+"use strict";
+const version = "2026-01-26";
+const statusLine = document.getElementById("status");
+const actions = document.querySelector("nav");
+const fallback = "A passkey is needed to confirm this decision. Nothing was sent from this card. Review the draft in Ponsonby instead.";
+const uncertain = "The decision could not be confirmed. Check the request before trying again.";
+let phase = "starting";
+let hostOrigin;
+
+function post(message) {
+  const destination = !hostOrigin || hostOrigin === "null" ? "*" : hostOrigin;
+  window.parent.postMessage({jsonrpc: "2.0", ...message}, destination);
+}
+function finish(message) {
+  phase = "closed";
+  actions.hidden = true;
+  statusLine.textContent = message;
+}
+function encode(bytes) {
+  return btoa(String.fromCharCode(...new Uint8Array(bytes)))
+    .replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+}
+function credentialBytes(value) {
+  if (!/^[A-Za-z0-9_-]{2,1364}$/.test(value)) throw new Error();
+  const decoded = atob(value.replaceAll("-", "+").replaceAll("_", "/"));
+  return Uint8Array.from(decoded, character => character.charCodeAt(0));
+}
+async function requestAssertion(review, raw, decision) {
+  const data = new TextEncoder().encode("ponsonby/chat-send/v1\n" + decision + "\n" + raw);
+  const challenge = await crypto.subtle.digest("SHA-256", data);
+  if (phase !== "verifying") throw new Error();
+  const credential = await navigator.credentials.get({publicKey:{
+    challenge, rpId:review.rpId, userVerification:"required", timeout:60000,
+    allowCredentials:[{type:"public-key", id:credentialBytes(review.credentialId)}]
+  }});
+  if (!credential || encode(credential.rawId) !== review.credentialId) throw new Error();
+  const proof = credential.response;
+  return {
+    nonce:review.nonce, decision, credentialId:review.credentialId,
+    userHandle:proof.userHandle == null ? null : encode(proof.userHandle),
+    clientDataJSON:encode(proof.clientDataJSON),
+    authenticatorData:encode(proof.authenticatorData), signature:encode(proof.signature)
+  };
+}
+function field(label, value) {
+  const dt = document.createElement("dt");
+  const dd = document.createElement("dd");
+  dt.textContent = label;
+  dd.textContent = value;
+  document.querySelector("dl").append(dt, dd);
+}
+function lines(list) {
+  if (!Array.isArray(list) || !list.every(value => typeof value === "string")) throw new Error();
+  return list.length ? list.join("\n") : "None";
+}
+function showText(selector, text, cue) {
+  const element = document.querySelector(selector);
+  element.textContent = text;
+  if (!text.trim()) {
+    const explanation = document.createElement("p");
+    explanation.textContent = cue;
+    element.before(explanation);
+  }
+}
+function render(review) {
+  field("From", review.from);
+  field("To", lines(review.to));
+  field("Cc", lines(review.cc));
+  field("Bcc", lines(review.bcc));
+  if (review.reply) {
+    field(review.reply.mode === "replyAll" ? "Reply all" : "Reply", review.reply.inReplyTo);
+    field("References", lines(review.reply.references));
+  }
+  showText("h1", review.subject, "Blank subject");
+  showText("article", review.body, "Blank message");
+  document.getElementById("review").hidden = false;
+}
+function present(result) {
+  phase = "loading";
+  try {
+    const raw = result._meta["ponsonby/review"];
+    const review = JSON.parse(raw);
+    if (result.isError || !/^[a-f0-9]{64}$/.test(review.nonce) ||
+        !/^04[a-f0-9]{128}$/.test(review.device) || typeof review.from !== "string" ||
+        typeof review.subject !== "string" || typeof review.body !== "string") return finish(fallback);
+    if (!window.isSecureContext || !navigator.credentials?.get || !crypto.subtle ||
+        typeof review.rpId !== "string" || typeof review.credentialId !== "string") return finish(fallback);
+    render(review);
+    for (const button of actions.querySelectorAll("button")) {
+      button.addEventListener("click", async event => {
+        if (phase !== "review" || !event.isTrusted || !navigator.userActivation?.isActive) return;
+        const decision = button.id;
+        phase = "verifying";
+        actions.hidden = true;
+        statusLine.textContent = decision === "send"
+          ? "Use your passkey to send this message." : "Use your passkey to decline this request.";
+        try {
+          const proof = await requestAssertion(review, raw, decision);
+          if (phase !== "verifying") return;
+          phase = "submitting";
+          statusLine.textContent = "Checking this version…";
+          post({id:2,method:"tools/call",params:{name:"decide_send_draft",arguments:proof}});
+          setTimeout(() => { if (phase === "submitting") finish(uncertain); }, 30000);
+        } catch (error) {
+          if (phase === "closed") return;
+          if (phase === "verifying" && error?.name === "NotAllowedError") {
+            phase = "review";
+            statusLine.textContent = "Passkey verification didn’t finish. Nothing was sent. Try again or review in Ponsonby.";
+            actions.hidden = false;
+            return;
+          }
+          finish(phase === "submitting" ? uncertain : fallback);
+        }
+      });
+    }
+    statusLine.textContent = "No attachments. Confirm your choice with your passkey. Sending can’t be undone. Declining keeps the draft.";
+    phase = "review";
+    actions.hidden = false;
+  } catch {
+    finish(fallback);
+  }
+}
+window.addEventListener("message", event => {
+  if (event.source !== window.parent || window.parent === window ||
+      (hostOrigin !== undefined && event.origin !== hostOrigin)) return;
+  const message = event.data;
+  if (message?.jsonrpc !== "2.0") return;
+  if (phase === "starting" && message.id === 1 && !message.method) {
+    if (message.error || message.result?.protocolVersion !== version ||
+        !message.result?.hostCapabilities?.serverTools) return finish(fallback);
+    hostOrigin = event.origin;
+    phase = "waiting";
+    post({method:"ui/notifications/initialized",params:{}});
+    new ResizeObserver(() => post({method:"ui/notifications/size-changed",
+      params:{height:document.body.scrollHeight}})).observe(document.body);
+  } else if (message.method === "ui/notifications/tool-result" && phase === "waiting") {
+    present(message.params);
+  } else if (message.method === "ui/notifications/tool-cancelled") {
+    if (phase !== "closed") finish(phase === "submitting" ? uncertain : "Review cancelled.");
+  } else if (phase === "submitting" && message.id === 2 && !message.method) {
+    const outcome = message.result?.content?.[0]?.text;
+    finish(!message.error && !message.result?.isError && typeof outcome === "string" ? outcome : uncertain);
+  }
+});
+post({id:1,method:"ui/initialize",params:{
+  appInfo:{name:"Ponsonby",version:"1"},appCapabilities:{},protocolVersion:version
+}});
+setTimeout(() => { if (["starting","waiting","loading"].includes(phase)) finish(fallback); }, 15000);
+</script>
+</body>
+</html>

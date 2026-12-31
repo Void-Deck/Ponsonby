@@ -269,10 +269,12 @@ another draft.
 
 ## Review one message for submission
 
-The Rust browser component can present a pending draft and consume a
-holder decision. It is not connected to the installed router or exposed
-as an MCP tool. See the [review boundary and offline checks](../deploy/first_install/outbox-approval-design.md#browser-review-component)
-before integrating the mailbox sign-in and submission grant.
+The chat card and signed-in browser share a single pending send request.
+The card requires a passkey assertion for the exact decision. The local
+rehearsal uses a simulated passkey and a fictional mail server. The installed
+service has no send tool or approval route. See the
+[review boundary and offline checks](../deploy/first_install/outbox-approval-design.md#in-chat-review-component)
+before integrating sign-in, pairing and the separate submission grant.
 
 ## Threaded Outbox drafts in Rust
 

@@ -130,6 +130,20 @@ impl Request {
         Ok(())
     }
 
+    fn require_review(&self, key: &hmac::Key, review: &ReviewStamp) -> Result<(), ApprovalError> {
+        self.require_pending()?;
+        let expected = self.stamp(key);
+        if !bool::from(
+            expected
+                .as_str()
+                .as_bytes()
+                .ct_eq(review.as_str().as_bytes()),
+        ) {
+            return Err(ApprovalError::Denied);
+        }
+        Ok(())
+    }
+
     fn matches(&self, key: &hmac::Key, live: &FreshDraft<'_>) -> bool {
         live.binding(key)
             .is_some_and(|binding| bool::from(self.snapshot.ct_eq(&binding.snapshot)))
@@ -404,6 +418,30 @@ impl ApprovalLedger {
         Ok(request.stamp(&self.key))
     }
 
+    /// Unlike a holder withdrawing an outstanding request directly, a
+    /// decision from an old review must never act on renewed authority.
+    pub(super) fn decline_reviewed<'a>(
+        &mut self,
+        id: &ApprovalId,
+        holder_id: &str,
+        review: &ReviewStamp,
+        fresh: impl FnOnce() -> Option<FreshDraft<'a>>,
+    ) -> Result<(), ApprovalError> {
+        let tx = Self::write(&mut self.connection, &self.key, self.schema_cookie)?;
+        let request = Request::for_holder(&tx, &self.key, id, holder_id)?;
+        request.require_review(&self.key, review)?;
+        let live = fresh().ok_or(ApprovalError::Changed)?;
+        if request.state_at(live.now) != ApprovalState::Pending {
+            return Err(ApprovalError::Closed);
+        }
+        if !request.matches(&self.key, &live) {
+            return Err(ApprovalError::Changed);
+        }
+        request.leave_pending(&tx, &RecordedState::Declined)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn cancel(
         &mut self,
         id: &ApprovalId,
@@ -447,16 +485,7 @@ impl ApprovalLedger {
     ) -> Result<(Submission, &'a SavedDraft<'a>), ApprovalError> {
         let tx = Self::write(&mut self.connection, &self.key, self.schema_cookie)?;
         let request = Request::for_holder(&tx, &self.key, id, holder_id)?;
-        request.require_pending()?;
-        let expected = request.stamp(&self.key);
-        if !bool::from(
-            expected
-                .as_str()
-                .as_bytes()
-                .ct_eq(review.as_str().as_bytes()),
-        ) {
-            return Err(ApprovalError::Denied);
-        }
+        request.require_review(&self.key, review)?;
 
         let approved = match fresh() {
             Some(live) if live.now < request.created_at => return Err(ApprovalError::Closed),

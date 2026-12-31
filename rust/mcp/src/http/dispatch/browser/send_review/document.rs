@@ -84,19 +84,8 @@ fn recipients(addresses: &[String]) -> Result<String, ApprovalError> {
 // Review must not silently hide or reorder text in the submitted message.
 // Only escaped element content can come from mail. All controls are fixed.
 fn visible(value: &str) -> Result<String, ApprovalError> {
-    let mut chars = value.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\r' if chars.peek() == Some(&'\n') => (),
-            '\n' | '\t' => (),
-            '\u{061c}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}' => return Err(ApprovalError::Denied),
-            _ if ch.is_control() => return Err(ApprovalError::Denied),
-            _ => (),
-        }
+    if !crate::outbox::approval::reviewable_text(value) {
+        return Err(ApprovalError::Denied);
     }
     Ok(if value.trim().is_empty() {
         format!("<em>Blank</em>{}", text(value))
