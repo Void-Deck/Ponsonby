@@ -43,13 +43,20 @@ start. The proxy must listen and stop cleanly on a termination signal.
 The [image workflow](../../.github/workflows/image.yml) runs the build on
 GitHub-hosted Linux. Building and testing need no registry login or live mailbox.
 
-## Compare the installed runtimes
+## Installed runtime
 
-This branch is a qualification candidate. Keep it in draft until the
-maintainer selects the runtime. Merging this recipe would also switch
-[automatic development builds](../../.github/workflows/publish-image.yml)
-after a successful push to main. A release and deployment need separate
-decisions.
+The installed Linux AMD64 image uses Debian 13 (Trixie) slim. We selected
+it in [#153](https://github.com/Void-Deck/Ponsonby/issues/153) for its
+longer support window after checking installation, upgrade and rollback
+from v0.3.2. The [Dockerfile](reader.Dockerfile) pins the AMD64 manifest.
+The Rust build stage and the standalone proxy image still use Bookworm.
+
+[Development builds](../../.github/workflows/publish-image.yml) use the
+installed runtime after verification on main. A release and a deployment
+are separate decisions. Existing installations keep their pinned image
+until the operator upgrades them.
+
+### Compare the installed runtimes
 
 The [Linux qualification job](../../.github/workflows/verify.yml) stages
 the Debian 13 installed image without registry credentials. It builds the
