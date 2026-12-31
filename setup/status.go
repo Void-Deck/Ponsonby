@@ -50,14 +50,22 @@ func runManagement(command string, args []string) error {
 	}
 	if command == "manage" {
 		if !privateTerminal() {
-			return errors.New("Open the menu in a private terminal. For JSON, run ponsonby-setup status or doctor.")
+			return errors.New("Open the menu in a private terminal. For JSON commands, run ponsonby-setup --help.")
 		}
 		if !hasComposeFile(directory) {
 			return errors.New("No installation found. Choose the directory containing compose.yaml.")
 		}
 		return manageInstallation(directory, plain || os.Getenv("TERM") == "dumb")
 	}
+	if command == "check-updates" {
+		report, err := checkForUpdates(directory, nil)
+		return writeManagementReport(report, err)
+	}
 	report, err := checkInstallation(command, directory)
+	return writeManagementReport(report, err)
+}
+
+func writeManagementReport(report any, err error) error {
 	if err != nil {
 		var problem *installationProblem
 		if errors.As(err, &problem) {
@@ -72,7 +80,9 @@ func runManagement(command string, args []string) error {
 	return nil
 }
 
-var imagePin = regexp.MustCompile(`^(ghcr\.io/void-deck/ponsonby-server@)?sha256:[a-f0-9]{64}$`)
+const sha256DigestPattern = `sha256:[a-f0-9]{64}`
+
+var imagePin = regexp.MustCompile(`^(ghcr\.io/void-deck/ponsonby-server@)?` + sha256DigestPattern + `$`)
 
 // Only the two supported service sets and image pins may reach either display.
 // Never relay a Docker diagnostic or a host-supplied service name verbatim.

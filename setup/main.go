@@ -17,8 +17,15 @@ const usage = `Ponsonby setup · Install, upgrade or recover on a Docker host
   ponsonby-setup --plain         Use simple prompts
   ponsonby-setup --licenses      Show software notices
   ponsonby-setup manage [--directory ABS] [--plain]
+  ponsonby-setup recovery [--plain]        Guide backup checks and offline recovery
   ponsonby-setup status [--directory ABS]   Check installed services as JSON
   ponsonby-setup doctor [--directory ABS]   Also check public HTTPS as JSON
+  ponsonby-setup check-updates [--directory ABS]
+                                 Check GitHub for the stable release as JSON
+  ponsonby-setup backup plan --directory ABS --backup-file ABS --recovery-identity ABS
+  ponsonby-setup backup apply --directory ABS --backup-file ABS --recovery-identity ABS --approve HASH
+  ponsonby-setup restart plan --directory ABS
+  ponsonby-setup restart apply --directory ABS --approve HASH
   ponsonby-setup inspect         Show detected settings as JSON
   ponsonby-setup plan --config FILE --limits-file ABS
   ponsonby-setup apply --config FILE --limits-file ABS --registration-file ABS
@@ -34,7 +41,8 @@ const usage = `Ponsonby setup · Install, upgrade or recover on a Docker host
 
 Management defaults to $HOME/ponsonby. Status compares images with this
 installer. A different image may be older or newer. Doctor also checks
-the public sign-in endpoints anonymously. Neither command makes changes.
+the public sign-in endpoints anonymously. Check-updates reads public release
+metadata anonymously. These commands leave the installation unchanged.
 
 Use - for a JSON configuration on stdin. Inspect and plan make no changes
 to Docker. Review the plan before using its approval hash. Keep the
@@ -87,7 +95,7 @@ func main() {
 }
 
 func usesJSON(args []string) bool {
-	if len(args) == 0 || args[0] == "--plain" || args[0] == "manage" {
+	if len(args) == 0 || args[0] == "--plain" || args[0] == "manage" || args[0] == "recovery" {
 		return false
 	}
 	if args[0] == "upgrade" {
@@ -101,11 +109,21 @@ func privateTerminal() bool {
 }
 
 func run(args []string, machine bool) error {
-	if len(args) > 0 && (args[0] == "manage" || args[0] == "status" || args[0] == "doctor") {
-		return runManagement(args[0], args[1:])
+	if len(args) > 0 {
+		switch args[0] {
+		case "backup":
+			return runBackup(args[1:])
+		case "restart":
+			return runRestart(args[1:])
+		case "manage", "status", "doctor", "check-updates":
+			return runManagement(args[0], args[1:])
+		}
 	}
 	if len(args) > 0 && args[0] == "upgrade" {
 		return runUpgrade(args[1:], machine)
+	}
+	if len(args) > 0 && args[0] == "recovery" {
+		return runRecoveryMenu(args[1:])
 	}
 	if len(args) > 0 && (args[0] == "restore" || args[0] == "recover") {
 		return runRestore(args[0], args[1:])
@@ -115,7 +133,7 @@ func run(args []string, machine bool) error {
 	}
 	if machine {
 		if args[0] != "inspect" && args[0] != "plan" && args[0] != "apply" {
-			return errors.New("Choose manage, status, doctor, inspect, plan, apply, upgrade, restore or recover. See --help.")
+			return errors.New("Choose manage, status, doctor, check-updates, restart, backup, inspect, plan, apply, upgrade, recovery, restore or recover. See --help.")
 		}
 		for i := 1; i+1 < len(args); i += 2 {
 			if args[i] == "--config" && args[i+1] == "-" && term.IsTerminal(0) {

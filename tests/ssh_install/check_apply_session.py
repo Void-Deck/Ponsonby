@@ -1,6 +1,6 @@
 """Exercise the SSH apply process guard with disposable local processes."""
 
-from contextlib import redirect_stderr
+from contextlib import contextmanager, redirect_stderr
 import io
 from pathlib import Path
 import signal
@@ -145,6 +145,56 @@ class ApplySessionTests(unittest.TestCase):
         self.assertFalse(rehearse.retain_unverified_fixture(self.root))
         for project, _ in (guided, agent, legacy):
             remove.assert_any_call(project)
+
+    def test_guided_restart_cleanup_requires_settlement_readback_and_an_idle_lock(self):
+        for stage, settled, verified, locked in (
+            ("transport lost", False, False, False),
+            ("outcome unknown after settlement", True, False, False),
+            ("installation still locked", True, True, True),
+            ("settled and verified", True, True, False),
+        ):
+            with self.subTest(stage=stage), TemporaryDirectory(dir=self.root) as folder:
+                root = Path(folder)
+                (project, directory), _ = rehearse.rehearsal_projects(root)
+                setup = rehearse.apply_controls(root)[directory]
+                restart = rehearse.guided_restart_controls(root)["approved"]
+
+                @contextmanager
+                def installation_lock(candidate):
+                    if candidate == directory and locked:
+                        raise RehearsalError("The fixture installation lock is still busy")
+                    yield
+
+                diagnostic = io.StringIO()
+                original = RehearsalError("The restart rehearsal did not complete")
+                with (
+                    patch.object(rehearse, "project_objects", return_value={}),
+                    patch.object(rehearse, "idle_installation", installation_lock),
+                    patch.object(rehearse, "remove_project") as remove,
+                    redirect_stderr(diagnostic),
+                    self.assertRaises(RehearsalError) as failure,
+                ):
+                    with rehearse.admitted_projects(root):
+                        directory.mkdir(parents=True, mode=0o700)
+                        setup.mkdir(parents=True, mode=0o700)
+                        for marker in ("started", "settled", "verified"):
+                            (setup / marker).touch(mode=0o600)
+                        restart.mkdir(mode=0o700)
+                        (restart / "lease").touch(mode=0o600)
+                        (restart / "started").touch(mode=0o600)
+                        if settled:
+                            (restart / "settled").touch(mode=0o600)
+                        if verified:
+                            (restart / "verified").touch(mode=0o600)
+                        raise original
+                self.assertIs(failure.exception, original)
+                cleaned = {call.args[0] for call in remove.call_args_list}
+                want_retained = not settled or not verified or locked
+                self.assertEqual(project in cleaned, not want_retained)
+                for unrelated, _ in (*rehearse.rehearsal_projects(root)[1:], rehearse.legacy_installation(root),
+                                     rehearse.direct_installation(root)):
+                    self.assertIn(unrelated, cleaned)
+                self.assertEqual(rehearse.retain_unverified_fixture(root), want_retained)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux child subreaper")
     def test_cancellation_settles_installer_and_detached_helper_only(self):

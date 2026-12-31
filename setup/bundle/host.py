@@ -59,6 +59,10 @@ def options(args):
 
 
 def execute(command, args):
+    if command in ("restart-plan", "restart-apply", "backup-plan", "backup-apply"):
+        from restart import restart
+        report_status(**restart(command, args, route))
+        return 0
     if command in ("status", "doctor"):
         from status import inspect_installation
         if args.keys() != {"--directory"}:

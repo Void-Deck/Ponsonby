@@ -2,14 +2,17 @@
 """Verify age recovery archives through the packaged setup CLI on a simulated host."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import ctypes
 import fcntl
+import hashlib
 from importlib import import_module
 import io
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import signal
 import stat
@@ -17,6 +20,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import termios
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -404,6 +408,128 @@ class UpgradeBackupCLI(unittest.TestCase):
                 self.assert_verification()
                 self.backup.unlink()
 
+    def test_recovery_menu_requires_a_private_terminal(self):
+        before = set(self.host.root.rglob("*"))
+        result = self.host.command("recovery", "--plain", input="PRIVATE-NONTERMINAL-INPUT\n")
+        self.assertNotEqual(result.returncode, 0)
+        output = result.stdout + result.stderr
+        self.assertRegex(output, rb"(?i)terminal|interactive")
+        for value in (b"PRIVATE-NONTERMINAL-INPUT", b"Encrypted backup file", b"Recovery identity file"):
+            self.assertFalse(value in output, "Nonterminal invocation exposed input or prompted")
+        self.assertEqual(set(self.host.root.rglob("*")), before)
+
+    def test_recovery_menu_cancel_is_the_default_in_the_documented_order(self):
+        before = set(self.host.root.rglob("*"))
+        options = (
+            "Verify an encrypted backup", "Restore on the original host",
+            "Recover on a replacement host", "Cancel",
+        )
+        with self.host.start_interactive("recovery", "--plain") as (terminal, process):
+            screen = fixture.plain_setup_prompt(terminal, options[0], option="Cancel")
+            rows = [screen.index(option) for option in options]
+            self.assertEqual(rows, sorted(rows))
+            os.write(terminal, b"\r")
+            outcome = fixture.terminal_text(fixture.read_terminal(terminal))
+            self.assertNotEqual(process.wait(timeout=5), 0)
+            self.assertIn("Recovery canceled before changes.", outcome)
+            self.assertNotIn("Encrypted backup file", outcome)
+        self.assertEqual(set(self.host.root.rglob("*")), before)
+
+    def test_recovery_menu_ctrl_c_before_input_keeps_files_and_docker_untouched(self):
+        before = set(self.host.root.rglob("*"))
+        with self.host.start_interactive("recovery", "--plain", columns=36, rows=14) as (terminal, process):
+            verify = "Verify an encrypted backup"
+            screen = fixture.plain_setup_prompt(terminal, verify, option="Cancel")
+            fixture.choose_setup_option(terminal, screen, verify)
+            fixture.plain_setup_prompt(terminal, "Encrypted backup file")
+            os.write(terminal, b"\x03")
+            outcome = fixture.terminal_text(fixture.read_terminal(terminal))
+            self.assertNotEqual(process.wait(timeout=5), 0)
+            self.assertIn("Recovery canceled before changes.", outcome)
+            self.assertNotIn("Recovery identity file", outcome)
+        self.assertEqual(set(self.host.root.rglob("*")), before)
+
+    def enter_guided_backup_verification(self, terminal, identity, *, plain):
+        verify = "Verify an encrypted backup"
+        if plain:
+            screen = fixture.plain_setup_prompt(terminal, verify, option="Cancel")
+            fixture.choose_setup_option(terminal, screen, verify)
+        else:
+            previous_choices = ("Recover on a replacement host", "Restore on the original host", verify)
+            initial_screen = fixture.read_terminal(
+                terminal,
+                ready=lambda data: all(fixture.rendered_menu_choice(data, option)
+                                       for option in (*previous_choices, "Cancel")),
+                expected="the styled recovery choices",
+            )
+            # Later redraws may only paint the rows whose selection changed.
+            for option in previous_choices:
+                previous = fixture.rendered_menu_choice(initial_screen, option)
+                self.assertIsNotNone(previous)
+                os.write(terminal, b"\x1b[A")
+
+                def selection_changed(data):
+                    current = fixture.rendered_menu_choice(data, option)
+                    return current is not None and current != previous
+
+                fixture.read_terminal(terminal, ready=selection_changed, expected=f"selected {option}")
+            os.write(terminal, b"\r")
+        backup_prompt = self.recovery_input_prompt(terminal, "Encrypted backup file", plain=plain)
+        os.write(terminal, os.fsencode(self.backup) + b"\r")
+        identity_prompt = self.recovery_input_prompt(terminal, "Recovery identity file", plain=plain)
+        os.write(terminal, os.fsencode(identity) + b"\r")
+        return backup_prompt + identity_prompt
+
+    def recovery_input_prompt(self, terminal, label, *, plain):
+        if plain:
+            return fixture.plain_setup_prompt(terminal, label)
+        prompt = fixture.read_terminal(
+            terminal, ready=lambda data: label in fixture.terminal_text(data), expected=label,
+        )
+        return fixture.terminal_text(prompt)
+
+    def test_recovery_menu_verifies_ciphertext_privately_with_no_installation_or_docker(self):
+        ciphertext = self.encrypt(archive_bytes())
+        self.write_private(self.backup, ciphertext)
+        identity_bytes = self.identity.read_bytes()
+        (self.host.root / "bin" / "docker").unlink()
+        self.assert_verification()
+        before = set(self.host.root.rglob("*"))
+        for plain in (True, False):
+            arguments = ("--plain",) if plain else ()
+            with self.subTest(plain=plain), self.host.start_interactive(
+                "recovery", *arguments, columns=72,
+            ) as (terminal, process):
+                prompts = self.enter_guided_backup_verification(terminal, self.identity, plain=plain)
+                outcome = fixture.terminal_text(fixture.read_terminal(terminal, timeout=15))
+                self.assertEqual(process.wait(timeout=5), 0)
+                self.assertIn("Encrypted backup verified.", outcome)
+                self.assert_private_recovery_transcript(prompts + outcome, self.identity)
+            self.assertEqual(set(self.host.root.rglob("*")), before)
+            self.assertTrue(self.identity.read_bytes() == identity_bytes, "Verification changed the identity")
+            self.assertTrue(self.backup.read_bytes() == ciphertext, "Verification changed the backup")
+
+    def test_recovery_menu_refuses_a_valid_backup_with_the_wrong_identity(self):
+        wrong, _ = self.new_identity("unrelated-recovery-identity")
+        ciphertext = self.encrypt(archive_bytes())
+        self.write_private(self.backup, ciphertext)
+        identity_bytes = wrong.read_bytes()
+        before = set(self.host.root.rglob("*"))
+        with self.host.start_interactive("recovery", "--plain") as (terminal, process):
+            prompts = self.enter_guided_backup_verification(terminal, wrong, plain=True)
+            outcome = fixture.terminal_text(fixture.read_terminal(terminal, timeout=15))
+            self.assertNotEqual(process.wait(timeout=5), 0)
+            self.assertNotIn("Encrypted backup verified.", outcome)
+            self.assertRegex(outcome, r"(?i)refus|could not|cannot|unable|failed|invalid")
+            self.assert_private_recovery_transcript(prompts + outcome, wrong)
+        self.assertEqual(set(self.host.root.rglob("*")), before)
+        self.assertTrue(wrong.read_bytes() == identity_bytes, "Refusal changed the identity")
+        self.assertTrue(self.backup.read_bytes() == ciphertext, "Refusal changed the backup")
+
+    def assert_private_recovery_transcript(self, transcript, identity):
+        for value in (self.backup.name, identity.name, "AGE-SECRET-KEY-", STATE.decode().strip()):
+            self.assertFalse(value in transcript, "Guided verification exposed private inputs or archive contents")
+
     def test_refuses_truncated_or_corrupted_encrypted_bytes(self):
         encrypted = self.encrypt(archive_bytes())
         damaged = encrypted[:-1] + bytes([encrypted[-1] ^ 1])
@@ -490,6 +616,459 @@ class UpgradeBackupCLI(unittest.TestCase):
                 self.assertEqual(before, set(self.host.root.rglob("*")), "Refusal left extra files")
                 self.assertTrue(self.backup.read_bytes() == original, "Refusal modified the backup")
                 self.assertTrue(self.identity.read_bytes() == identity, "Refusal modified the recovery identity")
+
+
+class StandaloneBackupCLI(unittest.TestCase):
+    def setUp(self):
+        self.host = fixture.SetupCLI()
+        self.addCleanup(self.host.doCleanups)
+        self.host.setUp()
+        self.host.direct_files(fixture.direct_compose_fixture(), fixture.direct_address_override())
+        self.backup = self.host.private / "PRIVATE-BACKUP-DESTINATION.age"
+        self.identity = self.host.private / "PRIVATE-RECOVERY-IDENTITY"
+
+    def options(self, *, directory=None, backup=None, identity=None):
+        return (
+            "--directory", str(self.host.installation if directory is None else directory),
+            "--backup-file", str(self.backup if backup is None else backup),
+            "--recovery-identity", str(self.identity if identity is None else identity),
+        )
+
+    def create_identity(self):
+        for name in ("age", "age-keygen"):
+            program = shutil.which(name)
+            self.assertIsNotNone(program, f"Install {name} before running the recovery archive suite")
+            (self.host.root / "bin" / name).symlink_to(Path(program).resolve(strict=True))
+        generated = subprocess.run(
+            ["age-keygen", "-pq=false", "-o", self.identity], env=self.host.env,
+            cwd=self.host.root, stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
+        )
+        self.assertEqual(generated.returncode, 0, "Generate the disposable age identity")
+        self.assertEqual(stat.S_IMODE(self.identity.stat().st_mode), 0o600)
+
+    def snapshot(self):
+        entries = {}
+        for directory in (self.host.installation, self.host.private, self.host.root / "home"):
+            for path in (directory, *sorted(directory.rglob("*"))):
+                info = path.lstat()
+                contents = None
+                if stat.S_ISLNK(info.st_mode):
+                    contents = os.readlink(path)
+                elif stat.S_ISREG(info.st_mode):
+                    contents = path.read_bytes()
+                entries[path] = (info.st_mode, info.st_ino, info.st_mtime_ns, contents)
+        return entries
+
+    def assert_preserved(self, before):
+        self.assertTrue(self.snapshot() == before, "Backup refusal or cancellation changed a fixture file")
+        self.host.assert_docker_calls_read_only()
+
+    def assert_refused(self, operation, args, *, reason):
+        before = self.snapshot()
+        result = self.host.command("backup", operation, *args)
+        output = result.stdout + result.stderr
+        for private in (
+            os.fsencode(self.host.root), b"PRIVATE-RECOVERY-IDENTITY", b"PRIVATE-BACKUP-DESTINATION",
+            b"AGE-SECRET-KEY-", b"mcp.example.invalid", b"login.example.invalid",
+            b"PRIVATE-DOCKER-METADATA", b"PRIVATE-INVALID-IDENTITY-CONTENT",
+        ):
+            self.assertFalse(private in output, "The refusal exposed private input or host data")
+        report = self.host.machine_response(result, error=True)
+        self.assertIsInstance(report.get("message"), str)
+        self.assertRegex(report["message"], reason)
+        self.assertNotIn("approval", report, "A refused command returned an approval")
+        self.assertNotIn("backupDigest", report, "A refused command reported a completed archive")
+        self.assert_preserved(before)
+
+    def test_refuses_invalid_options_with_closed_stdin(self):
+        self.create_identity()
+        options = self.options()
+        option_reason = r"(?i)option|argument|usage|required|empty|duplicate|directory|backup|identity"
+        approval_reason = r"(?i)approv|hash|option|usage"
+        for label, operation, args, reason in (
+            ("missing identity", "plan", options[:-2], option_reason),
+            ("unknown option", "plan", (*options, "--unexpected"), option_reason),
+            ("duplicate destination", "plan", (*options, *options[2:4]), option_reason),
+            ("empty identity", "plan", self.options(identity=""), option_reason),
+            ("relative installation", "plan", self.options(directory="install"), option_reason),
+            ("relative destination", "plan", self.options(backup="backup.age"), option_reason),
+            ("relative identity", "plan", self.options(identity="identity"), option_reason),
+            ("approval supplied to plan", "plan", (*options, "--approve", "a" * 64), approval_reason),
+            ("missing approval", "apply", options, approval_reason),
+            ("uppercase approval", "apply", (*options, "--approve", "A" * 64), approval_reason),
+            ("short approval", "apply", (*options, "--approve", "a" * 63), approval_reason),
+            ("duplicate approval", "apply", (*options, "--approve", "a" * 64, "--approve", "a" * 64),
+             approval_reason),
+        ):
+            with self.subTest(case=label):
+                self.assert_refused(operation, args, reason=reason)
+
+    def test_refuses_unsafe_backup_paths_without_changing_inputs(self):
+        self.create_identity()
+        malformed = self.host.private / "malformed-key"
+        malformed.write_bytes(b"PRIVATE-INVALID-IDENTITY-CONTENT\n")
+        malformed.chmod(0o600)
+        weak = self.host.private / "weak-key"
+        weak.write_bytes(self.identity.read_bytes())
+        weak.chmod(0o644)
+        link = self.host.private / "identity-link"
+        link.symlink_to(self.identity)
+        inside = self.host.installation / "inside-key"
+        inside.write_bytes(self.identity.read_bytes())
+        inside.chmod(0o600)
+        self.backup.write_bytes(BACKUP_BYTES)
+        self.backup.chmod(0o600)
+        absent = self.host.private / "unused-backup.age"
+        for label, options, reason in (
+            ("existing archive", self.options(), r"(?i)destination|exist|overwrite|backup file"),
+            ("directory used as destination", self.options(backup=self.host.private),
+             r"(?i)destination|exist|directory|backup file"),
+            ("destination inside installation", self.options(backup=self.host.installation / "inside.age"),
+             r"(?i)destination|outside|separate|backup file"),
+            ("directory used as identity", self.options(backup=absent, identity=self.host.private),
+             r"(?i)identity|regular file"),
+            ("symlink identity", self.options(backup=absent, identity=link), r"(?i)identity|symbolic|symlink"),
+            ("weak identity permissions", self.options(backup=absent, identity=weak), r"(?i)identity|permission"),
+            ("identity inside installation", self.options(backup=absent, identity=inside),
+             r"(?i)identity|outside|separate"),
+            ("malformed identity", self.options(backup=absent, identity=malformed), r"(?i)identity|\bage\b"),
+        ):
+            with self.subTest(case=label):
+                self.assert_refused("plan", options, reason=reason)
+
+    def test_manage_offers_backup_and_ctrl_c_keeps_the_identity_private(self):
+        self.create_identity()
+        before = self.snapshot()
+        labels = (
+            "System status", "Run diagnostics", "Check for updates", "Backup verification and recovery",
+            "Restart services", "Upgrade existing installation", "Start a new installation",
+            "Create an encrypted backup", "Done", "Cancel",
+        )
+        with self.host.start_interactive("manage", "--plain", "--directory", str(self.host.installation)) as (
+            terminal, process,
+        ):
+            menu = fixture.plain_setup_prompt(terminal, "System status", option="Cancel")
+            positions = []
+            for label in labels:
+                row = re.search(rf"(?m)^[ \t]*\d+[.)][ \t]+{re.escape(label)}(?=\s|$)", menu)
+                self.assertIsNotNone(row, f"The Manage menu did not offer {label}")
+                positions.append(row.start())
+            self.assertEqual(positions, sorted(positions), "Backup must appear after new installation and before Done")
+            fixture.choose_setup_option(terminal, menu, "Create an encrypted backup")
+            destination = fixture.plain_setup_prompt(terminal, "Encrypted backup file")
+            os.write(terminal, os.fsencode(self.backup) + b"\r")
+            identity = fixture.plain_setup_prompt(terminal, "Recovery identity file")
+            self.assertFalse(termios.tcgetattr(terminal)[3] & termios.ECHO, "The identity path prompt echoes")
+            os.write(terminal, os.fsencode(self.identity) + b"\x03")
+
+            def menu_returned(content):
+                screen = fixture.terminal_text(content).rstrip()
+                return "System status" in screen and "Done" in screen and screen.endswith((":", ">"))
+
+            cancelled = fixture.read_terminal(
+                terminal, ready=menu_returned,
+            )
+            outcome = fixture.terminal_text(cancelled)
+            if menu_returned(cancelled):
+                fixture.choose_setup_option(terminal, outcome, "Done")
+                outcome += fixture.terminal_text(fixture.read_terminal(terminal))
+            process.wait(timeout=5)
+            self.assertTrue(termios.tcgetattr(terminal)[3] & termios.ECHO, "The terminal echo was not restored")
+        transcript = menu + destination + identity + outcome
+        self.assertFalse(str(self.identity) in transcript, "The terminal exposed the recovery identity path")
+        self.assertFalse("AGE-SECRET-KEY-" in transcript, "The terminal exposed the recovery identity")
+        self.assertNotIn("Encrypted backup verified", transcript)
+        self.assert_preserved(before)
+
+
+class StandaloneBackupSafetyTests(fixture.RestartSimulation, unittest.TestCase):
+    def prepare_backup(self, *, after_first_start=None):
+        self.reset_deployment()
+        self.after_stop = None
+        self.after_first_start = after_first_start
+        self.project.owner_checks = Mock()
+        backup_area = tempfile.TemporaryDirectory(prefix="ponsonby-backup-safety-")
+        self.addCleanup(backup_area.cleanup)
+        root = Path(backup_area.name).resolve()
+        self.backup_parent = root / "archives"
+        self.backup_parent.mkdir(mode=0o700)
+        self.backup_path = self.backup_parent / "fictional-backup.age"
+        self.identity_path = root / "fictional-recovery-identity"
+        self.ciphertext = None
+        self.backup_writes = Mock(side_effect=self.publish_fixture_backup)
+        self.backup_request, = bundle_modules("backup_request")
+        age_keygen = self.backup_tool("age-keygen")
+        self.run_backup_tool(age_keygen, "-pq=false", "-o", self.identity_path)
+        self.identity_bytes = self.identity_path.read_bytes()
+        self.recipient = self.run_backup_tool(age_keygen, "-y", self.identity_path).decode("ascii").strip()
+        return {
+            "--directory": str(self.directory),
+            "--backup-file": str(self.backup_path),
+            "--recovery-identity": str(self.identity_path),
+        }
+
+    def backup_tool(self, name):
+        executable = shutil.which(name)
+        self.assertIsNotNone(executable, f"Install {name} before running the backup safety tests")
+        return Path(executable).resolve(strict=True)
+
+    def run_backup_tool(self, program, *arguments, input=b""):
+        result = subprocess.run([program, *arguments], input=input, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, f"The fixture {program.name} operation failed")
+        return result.stdout
+
+    def publish_fixture_backup(self, _, archive):
+        self.assertFalse(self.running, "Backup packaging started while a reviewed service was running")
+        self.assertEqual(archive.backup.path, self.backup_path)
+        self.assertIsNotNone(self.ciphertext, "Unexpected archive publication")
+        archive.output.write(self.ciphertext)
+        archive.output.flush()
+        os.fsync(archive.output.fileno())
+        os.link(
+            archive.name, archive.backup.path.name,
+            src_dir_fd=archive.parent, dst_dir_fd=archive.parent, follow_symlinks=False,
+        )
+        return hashlib.sha256(self.ciphertext).hexdigest()
+
+    @contextmanager
+    def backup_operations(self):
+        with (
+            patch.object(self.restart, "installed_project", return_value=self.project),
+            patch.object(self.restart, "docker_engine_id", return_value=self.ENGINE),
+            patch.object(self.restart, "_docker", side_effect=self.docker),
+            patch.object(self.installed, "_docker", side_effect=self.docker),
+            patch.object(self.status, "installed_project", return_value=self.project),
+            patch.object(self.status, "docker_engine_id", return_value=self.ENGINE),
+            patch.object(self.status, "_docker", side_effect=self.docker),
+            patch.object(self.stack, "_docker", side_effect=self.docker),
+            patch.object(self.backup_request, "save_encrypted_backup", self.backup_writes),
+        ):
+            yield
+
+    def assert_backup_ready(self, arguments):
+        plan = self.restart.restart("backup-plan", arguments, self.probe_route)
+        self.assertEqual(plan.get("status"), "ready")
+        self.assertEqual(plan.get("services"), sorted(self.containers))
+        self.assertEqual(plan.get("currentImage"), fixture.DIRECT_IMAGE)
+        self.assertIs(plan.get("downtime"), True)
+        self.assertRegex(plan["approval"], r"\A[0-9a-f]{64}\Z")
+        self.assertIn(self.recipient, json.dumps(plan["encryptedBackup"]))
+        self.assertIn(str(self.backup_path), json.dumps(plan["encryptedBackup"]))
+        self.assertEqual(plan["encryptedBackup"].get("format"), "age-tar-v1")
+        self.assert_no_backup_downtime()
+        self.assertFalse(self.backup_path.exists())
+        return plan["approval"]
+
+    def assert_no_backup_downtime(self):
+        self.assertEqual(self.stop_calls, 0)
+        self.assertEqual(self.start_calls, [])
+        self.assertEqual(self.running, set(self.containers))
+        self.assertEqual(self.compose.read_bytes(), self.compose_bytes)
+        self.backup_writes.assert_not_called()
+
+    def assert_backup_refusal(self, outcome, *expected_checks):
+        self.assertEqual(outcome.get("status"), "error")
+        self.assertIn(outcome.get("check"), expected_checks)
+        rendered = json.dumps(outcome)
+        for private in (
+            str(self.directory), str(self.identity_path), str(self.backup_path),
+            "AGE-SECRET-KEY-", "mcp.example.invalid", "login.example.invalid", "fixture-age-diagnostic",
+        ):
+            self.assertFalse(private in rendered, "The refusal disclosed private backup evidence")
+
+    def test_backup_plan_and_apply_refuse_unusable_age_operations(self):
+        for failure in ("encrypt", "decrypt"):
+            with self.subTest(failure=failure):
+                arguments = self.prepare_backup()
+                real_age = shlex.quote(str(self.backup_tool("age")))
+                tools = self.identity_path.parent / "broken-tools"
+                tools.mkdir(mode=0o700)
+                age = tools / "age"
+                refuse = 'echo fixture-age-diagnostic >&2\nexit 7\n'
+                if failure == "encrypt":
+                    body = 'if [ "$1" = "--version" ]; then echo v1.3.1; exit 0; fi\n' + refuse
+                else:
+                    body = (
+                        'for argument in "$@"; do\n'
+                        '  case "$argument" in -d|--decrypt)\n' + refuse + ';; esac\n'
+                        f'done\nexec {real_age} "$@"\n'
+                    )
+                age.write_text("#!/bin/sh\n" + body, encoding="ascii")
+                age.chmod(0o700)
+                fixture_path = str(tools) + os.pathsep + os.environ["PATH"]
+                with self.backup_operations():
+                    approval = self.assert_backup_ready(arguments)
+                    with patch.dict(os.environ, {"PATH": fixture_path}):
+                        for command, options in (
+                            ("backup-plan", arguments),
+                            ("backup-apply", arguments | {"--approve": approval}),
+                        ):
+                            with self.subTest(command=command):
+                                outcome = self.restart.restart(command, options, self.probe_route)
+                                self.assert_backup_refusal(outcome, "destination", "approval")
+                                self.assert_no_backup_downtime()
+                                self.assertFalse(self.backup_path.exists())
+
+    def test_backup_plan_refuses_an_unusable_recovery_identity(self):
+        arguments = self.prepare_backup()
+        self.identity_path.write_text(
+            f"# public key: {self.recipient}\nAGE-SECRET-KEY-INVALID\n",
+            encoding="ascii",
+        )
+        with self.backup_operations():
+            outcome = self.restart.restart("backup-plan", arguments, self.probe_route)
+        self.assert_backup_refusal(outcome, "destination")
+        self.assert_no_backup_downtime()
+        self.assertFalse(self.backup_path.exists())
+
+    def test_backup_apply_refuses_recipient_parent_or_destination_changes_during_preflight(self):
+        for change in ("recipient", "parent", "destination"):
+            with self.subTest(change=change):
+                arguments = self.prepare_backup()
+                claimed_bytes = b"operator-owned destination\n"
+                replace_input = Mock()
+
+                def change_during_route_probe(host):
+                    if not replace_input.called:
+                        if change == "recipient":
+                            replacement = self.identity_path.with_name("replacement-recovery-identity")
+                            self.run_backup_tool(self.backup_tool("age-keygen"), "-pq=false", "-o", replacement)
+                            replacement.replace(self.identity_path)
+                        elif change == "parent":
+                            self.backup_parent.rename(self.backup_parent.with_name("moved-archives"))
+                            self.backup_parent.mkdir(mode=0o700)
+                        else:
+                            with self.backup_path.open("xb") as stream:
+                                stream.write(claimed_bytes)
+                        replace_input()
+                    return self.probe_route(host)
+
+                with self.backup_operations():
+                    approval = self.assert_backup_ready(arguments)
+                    outcome = self.restart.restart(
+                        "backup-apply", arguments | {"--approve": approval}, change_during_route_probe,
+                    )
+                replace_input.assert_called_once()
+                self.assert_backup_refusal(outcome, "destination", "approval")
+                self.assert_no_backup_downtime()
+                if change == "destination":
+                    self.assertEqual(self.backup_path.read_bytes(), claimed_bytes)
+                else:
+                    self.assertFalse(self.backup_path.exists())
+                if change == "parent":
+                    self.assertFalse((self.backup_parent.with_name("moved-archives") / self.backup_path.name).exists())
+
+    def test_backup_apply_refuses_service_restart_during_age_preflight(self):
+        arguments = self.prepare_backup()
+        real_age = shlex.quote(str(self.backup_tool("age")))
+        tools = self.identity_path.parent / "age-roundtrip-tools"
+        tools.mkdir(mode=0o700)
+        age = tools / "age"
+        arm_restart = tools / "restart-on-decrypt"
+        observed_start = tools / "mcp-started-at"
+        replacement_start = "2026-06-02T03:04:07.000000000Z"
+        age.write_text(
+            '#!/bin/sh\n'
+            f'if [ -f {shlex.quote(str(arm_restart))} ]; then\n'
+            '  for argument in "$@"; do\n'
+            '    case "$argument" in -d|--decrypt)\n'
+            f'      {real_age} "$@" || exit "$?"\n'
+            f'      printf "%s\\n" {shlex.quote(replacement_start)} > {shlex.quote(str(observed_start))}\n'
+            '      exit "$?"\n'
+            '      ;;\n'
+            '    esac\n'
+            '  done\n'
+            'fi\n'
+            f'exec {real_age} "$@"\n',
+            encoding="ascii",
+        )
+        age.chmod(0o700)
+        original_inspect = self.inspect_container
+
+        def inspect_current_start(role, template):
+            if role == "mcp" and observed_start.is_file():
+                self.starts[role] = observed_start.read_text(encoding="ascii").strip()
+            return original_inspect(role, template)
+
+        fixture_path = str(tools) + os.pathsep + os.environ["PATH"]
+        with (
+            self.backup_operations(),
+            patch.object(self, "inspect_container", side_effect=inspect_current_start),
+            patch.dict(os.environ, {"PATH": fixture_path}),
+        ):
+            approval = self.assert_backup_ready(arguments)
+            self.assertFalse(observed_start.exists())
+            arm_restart.touch()
+            outcome = self.restart.restart(
+                "backup-apply", arguments | {"--approve": approval}, self.probe_route,
+            )
+
+        self.assertEqual(observed_start.read_text(encoding="ascii").strip(), replacement_start)
+        self.assertEqual(self.starts["mcp"], replacement_start)
+        self.assert_backup_refusal(outcome, "approval", "services", "installation")
+        self.assert_no_backup_downtime()
+        self.assertFalse(self.backup_path.exists())
+
+    def test_backup_apply_checks_the_published_archive_after_service_start(self):
+        for change in ("none", "deleted", "replaced", "same bytes at another inode"):
+            with self.subTest(change=change):
+                foreign_bytes = b"operator-owned replacement\n"
+                changed_archive = Mock()
+
+                def during_start():
+                    self.assertEqual(self.backup_path.read_bytes(), self.ciphertext)
+                    if change == "deleted":
+                        self.backup_path.unlink()
+                    elif change != "none":
+                        original = self.backup_path.stat()
+                        replacement = self.backup_path.with_name("operator-replacement.age")
+                        replacement.write_bytes(foreign_bytes if change == "replaced" else self.ciphertext)
+                        replacement.chmod(stat.S_IMODE(original.st_mode))
+                        os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+                        replacement_inode = replacement.stat().st_ino
+                        self.assertNotEqual(replacement_inode, original.st_ino)
+                        replacement.replace(self.backup_path)
+                        changed_archive(replacement_inode)
+                        return
+                    changed_archive()
+
+                arguments = self.prepare_backup(after_first_start=during_start)
+                age = self.backup_tool("age")
+                payload = b"synthetic stopped project data\n"
+                self.ciphertext = self.run_backup_tool(age, "-r", self.recipient, input=payload)
+                with self.backup_operations():
+                    approval = self.assert_backup_ready(arguments)
+                    outcome = self.restart.restart(
+                        "backup-apply", arguments | {"--approve": approval}, self.probe_route,
+                    )
+                changed_archive.assert_called_once()
+                self.backup_writes.assert_called_once()
+                self.assertEqual(self.stop_calls, 1)
+                self.assertEqual(self.compose.read_bytes(), self.compose_bytes)
+                self.assertTrue(self.identity_path.read_bytes() == self.identity_bytes)
+                if change == "none":
+                    self.assertEqual(outcome, {
+                        "status": "backedUp", "services": sorted(self.containers),
+                        "currentImage": fixture.DIRECT_IMAGE, "route": "verified",
+                        "backupDigest": hashlib.sha256(self.ciphertext).hexdigest(),
+                    })
+                    self.assertEqual(self.start_calls, self.START_GROUPS)
+                    self.assertEqual(self.running, set(self.containers))
+                    self.assertEqual(self.probe_states[-1], set(self.containers))
+                    self.assertEqual(self.backup_path.read_bytes(), self.ciphertext)
+                    self.assertEqual(
+                        self.run_backup_tool(age, "-d", "-i", self.identity_path, input=self.ciphertext),
+                        payload,
+                    )
+                else:
+                    self.assert_backup_refusal(outcome, "verification", "finalization")
+                    if change == "deleted":
+                        self.assertFalse(self.backup_path.exists())
+                    else:
+                        self.assertEqual(self.backup_path.stat().st_ino, changed_archive.call_args.args[0])
+                        self.assertEqual(
+                            self.backup_path.read_bytes(), foreign_bytes if change == "replaced" else self.ciphertext,
+                        )
 
 
 class WizardRestoreLayout(unittest.TestCase):

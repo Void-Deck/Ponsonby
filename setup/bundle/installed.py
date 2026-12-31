@@ -35,7 +35,7 @@ class ServiceMismatch(SetupError):
 
 
 @contextmanager
-def lock_installation(path, *, read_only=False):
+def lock_installation(path, *, read_only=False, require_backup_parent=True):
     directory = Path(path)
     if (directory.anchor != "/" or not directory.name or ".." in directory.parts
             or not path.isprintable()):
@@ -55,8 +55,8 @@ def lock_installation(path, *, read_only=False):
                 access = fcntl.LOCK_SH if read_only else fcntl.LOCK_EX
                 fcntl.flock(fd, access | fcntl.LOCK_NB)
             except BlockingIOError:
-                raise SetupError("Another upgrade is using this installation.") from None
-            if not read_only and not os.access(".", os.W_OK | os.X_OK, dir_fd=parent):
+                raise SetupError("Another operation is using this installation.") from None
+            if require_backup_parent and not read_only and not os.access(".", os.W_OK | os.X_OK, dir_fd=parent):
                 raise SetupError("The upgrade needs space for a private backup beside the installation.")
             yield directory, fd
         finally:
@@ -262,12 +262,14 @@ class InstalledProject(Stack):
             _docker("container", "stop", "--time", "35", *(ids[key] for key in group if key in ids),
                     timeout=90, error="Could not stop the reviewed containers. Check the original services.")
 
-    def restart_reviewed(self, reviewed):
+    def restart_reviewed(self, reviewed, *, before_start=None):
         ids = reviewed["containers"]
         error = "Could not restart the original services."
         deadline = time.monotonic() + 120
         for group in (("mail-link", _EVENT_SERVICE), ("ponsonby",), ("mcp", "sign-in")):
             selected = [ids[key] for key in group if key in ids]
+            if before_start is not None:
+                before_start(selected)
             _docker("container", "start", *selected, error=error, timeout=45)
             while True:
                 states = _docker("container", "inspect", "--format", "{{.State.Health.Status}}",

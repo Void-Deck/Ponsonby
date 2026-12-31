@@ -2,6 +2,8 @@
 
 import argparse
 from contextlib import contextmanager
+from dataclasses import replace
+from hashlib import file_digest
 import json
 import os
 from pathlib import Path
@@ -14,7 +16,7 @@ import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory, mkdtemp
-from time import monotonic
+from time import monotonic, time_ns
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -30,8 +32,9 @@ from ssh_session import (
     operator, require, run, terminal,
 )
 from upgrade import (
-    compose_command, exercise_automatic_encrypted_upgrade, exercise_guided_encrypted_upgrade, exercise_offline_failure,
-    exercise_upgrade, project_snapshot,
+    check_encrypted_backup, compose_command, compose_config, durable_roles, enrollment_hashes,
+    exercise_automatic_encrypted_upgrade, exercise_guided_encrypted_upgrade, exercise_offline_failure, exercise_upgrade,
+    new_encrypted_recovery, project_snapshot, started_later, upgrade_command,
 )
 
 SERVICES = {"ponsonby", "mail-link", "mcp", "sign-in"}
@@ -111,8 +114,26 @@ def apply_controls(root):
     }
 
 
+def guided_restart_controls(root):
+    return {operation: root / "guided-enrollment" / f"restart-{operation}"
+            for operation in ("unrelated", "approved", "stale")}
+
+
+def guided_backup_controls(root):
+    return {operation: root / "guided-enrollment" / f"backup-{operation}"
+            for operation in ("menu", "occupied", "approved", "replay", "stale")}
+
+
+def project_cleanup_controls(root):
+    controls = {directory: (control,) for directory, control in apply_controls(root).items()}
+    (_, guided_directory), _ = rehearsal_projects(root)
+    controls[guided_directory] += tuple(guided_restart_controls(root).values())
+    controls[guided_directory] += tuple(guided_backup_controls(root).values())
+    return controls
+
+
 def preserve_apply_fixture(control):
-    if control is None or not control.exists():
+    if not control.exists():
         return False
     # The SSH guard settles processes even when the installer outcome is unknown.
     if not (control / "settled").is_file():
@@ -124,7 +145,8 @@ def preserve_apply_fixture(control):
 
 def retain_unverified_fixture(root):
     retain = root / "retain-install-rehearsal"
-    if any(preserve_apply_fixture(control) for control in apply_controls(root).values()):
+    if any(preserve_apply_fixture(control)
+           for controls in project_cleanup_controls(root).values() for control in controls):
         retain.touch(mode=0o600)
     return retain.exists()
 
@@ -156,17 +178,22 @@ def admitted_projects(root):
         yield
     finally:
         earlier_failure = sys.exc_info()[0] is not None
-        controls = apply_controls(root)
+        controls = project_cleanup_controls(root)
+        retain = root / "retain-install-rehearsal"
         cleaned = True
         for project, directory in projects:
-            if preserve_apply_fixture(controls.get(directory)):
-                (root / "retain-install-rehearsal").touch(mode=0o600)
+            if any(preserve_apply_fixture(control) for control in controls.get(directory, ())):
+                retain.touch(mode=0o600)
                 cleaned = False
                 continue
+            idle = False
             try:
                 with idle_installation(directory):
+                    idle = True
                     remove_project(project)
-            except RehearsalError:
+            except (OSError, RehearsalError):
+                if not idle:
+                    retain.touch(mode=0o600)
                 cleaned = False
         if not cleaned:
             if earlier_failure:
@@ -203,23 +230,42 @@ def check_installation(login, directory, project, image, with_events):
     return json.loads(doctor)
 
 
-def operator_report(login, binary, command, arguments, private_values, *, healthy):
+def operator_report(login, binary, command, arguments, private_values, *, healthy, timeout=45):
     stage = f"check the operator {command} receipt over SSH without a terminal"
     try:
         result = subprocess.run(
             login.command(binary, command, *arguments), stdin=subprocess.DEVNULL,
-            capture_output=True, timeout=45,
+            capture_output=True, timeout=timeout,
         )
     except (OSError, subprocess.TimeoutExpired):
         raise RehearsalError(stage) from None
-    require((result.returncode == 0) == healthy and not result.stderr and len(result.stdout) <= OUTPUT_LIMIT, stage)
-    require(not any(value.encode() in result.stdout for value in private_values),
+    return parse_operator_report(result.returncode, result.stdout, result.stderr, private_values, stage, healthy=healthy)
+
+
+def parse_operator_report(status, stdout, stderr, private_values, stage, *, healthy):
+    require((status == 0) == healthy and not stderr and len(stdout) <= OUTPUT_LIMIT, stage)
+    require(not any(value.encode() in stdout for value in private_values),
             "omit private fixture values from the agent report")
     try:
-        report = json.loads(result.stdout)
+        report = json.loads(stdout)
     except ValueError:
         raise RehearsalError(stage) from None
     require(isinstance(report, dict), stage)
+    return report
+
+
+def guarded_operator_apply(login, binary, control, command, directory, approval, private_values, *options,
+                           healthy, timeout=45):
+    stage = f"check the guarded {command} receipt over SSH without a terminal"
+    try:
+        with guarded_apply(login, control, binary, command, "apply", "--directory", directory, *options,
+                           "--approve", approval,
+                           stderr=subprocess.PIPE, successful=healthy) as process:
+            stdout, stderr = process.communicate(timeout=timeout)
+            report = parse_operator_report(process.returncode, stdout, stderr, (*private_values, approval), stage,
+                                           healthy=healthy)
+    except (OSError, subprocess.TimeoutExpired):
+        raise RehearsalError(stage) from None
     return report
 
 
@@ -242,8 +288,18 @@ def check_operator_reports(login, binary, installation, current_image, installer
                 "keep the checked installation, running containers, volumes and operator home unchanged")
 
     if menu:
-        options = ("Upgrade existing installation", "Start a new installation", "System status",
-                   "Run diagnostics", "Cancel")
+        # The SSH server shares the internal fixture bridge, where GitHub is unavailable.
+        updates = operator_report(login, binary, "check-updates", arguments, private_values, healthy=False)
+        require(set(updates) == {"status", "check", "message"} and updates["status"] == "error"
+                and updates["check"] == "release" and isinstance(updates["message"], str)
+                and updates["message"].strip(), "report when a healthy installation cannot check GitHub")
+        require(project_snapshot(login, directory, project) == before,
+                "preserve installed services and files after the unavailable release check")
+        options = (
+            "System status", "Run diagnostics", "Check for updates", "Backup verification and recovery",
+            "Restart services", "Upgrade existing installation", "Start a new installation",
+            "Create an encrypted backup", "Done", "Cancel",
+        )
         with terminal(login, binary, "manage", "--directory", directory,
                       forbidden_output=private_values) as session:
             screen = session.screen(*options, stage="show the operator menu over SSH")
@@ -280,6 +336,274 @@ def check_operator_reports(login, binary, installation, current_image, installer
             session.finish(successful=False)
         require(project_snapshot(login, directory, project) == before,
                 "preserve the installed services and files after the menu checks")
+
+
+def restart_networks(login, containers):
+    records = run(login.command(
+        "docker", "inspect", "--format", "{{.Id}} {{json .NetworkSettings.Networks}}", *containers,
+    ), "read the reviewed containers' network identities").decode().splitlines()
+    networks = {}
+    for row in records:
+        identity, value = row.split(" ", 1)
+        networks[identity] = {name: details["NetworkID"] for name, details in (json.loads(value) or {}).items()}
+    require(networks.keys() == containers.keys() and any(networks.values()),
+            "record network IDs for the exact reviewed containers")
+    return networks
+
+
+def check_clean_restart_events(login, project, identities, start_ns, end_ns):
+    since, until = (f"{value // 1_000_000_000}.{value % 1_000_000_000:09}" for value in (start_ns, end_ns))
+    events = run(login.command(
+        "docker", "events", "--since", since, "--until", until, "--filter", "type=container",
+        "--filter", f"label=com.docker.compose.project={project}", "--filter", "event=die",
+        "--filter", "event=start", "--filter", "event=create", "--filter", "event=destroy",
+        "--format", "{{json .}}",
+    ), "read the project-scoped restart events", timeout=15)
+    transitions = []
+    for line in events.splitlines():
+        event = json.loads(line)
+        actor = event["Actor"]
+        require(actor["ID"] in identities and event["Action"] in {"die", "start"},
+                "restart only the original project containers without recreation")
+        if event["Action"] == "die":
+            require(actor["Attributes"].get("exitCode") == "0", "observe every reviewed container exit cleanly")
+        transitions.append((event["Action"], actor["ID"]))
+    count = len(identities)
+    require(len(transitions) == 2 * count
+            and set(transitions[:count]) == {("die", identity) for identity in identities}
+            and set(transitions[count:]) == {("start", identity) for identity in identities},
+            "observe one clean shutdown of each original container before starting any of them")
+
+
+def check_restarted_installation(login, directory, project, before, networks, start, end):
+    after = project_snapshot(login, directory, project)
+    require(after.containers.keys() == before.containers.keys()
+            and after.files == before.files and after.volumes == before.volumes
+            and after.home_paths == before.home_paths and restart_networks(login, after.containers) == networks,
+            "preserve the exact reviewed containers, networks, volumes and files")
+    for identity, current in after.containers.items():
+        previous = before.containers[identity]
+        require(current.service == previous.service and current.image == previous.image
+                and current.mounts == previous.mounts and current.restart_policy == previous.restart_policy
+                and current.state == "running" and current.health == "healthy" and started_later(previous, current),
+                "observe fresh, healthy starts of the same services with unchanged pins and mounts")
+    check_clean_restart_events(login, project, before.containers.keys(), start, end)
+    run_https_probe(login.command("python3", "-I", "-B", Path(__file__), "--verify-public"),
+                    "independently check the public HTTPS routes after restart", timeout=30)
+    return after
+
+
+def check_guided_restart(login, binary, installation, image):
+    project, directory = installation
+    directory_option = ("--directory", directory)
+    before = project_snapshot(login, directory, project)
+    networks = restart_networks(login, before.containers)
+    private = (str(directory), MCP, ISSUER, *before.containers.keys())
+    controls = guided_restart_controls(binary.parent)
+    services = sorted(SERVICES)
+    ready = operator_report(login, binary, "restart", ("plan", *directory_option), private, healthy=True)
+    approval = ready.get("approval")
+    require(isinstance(approval, str) and re.fullmatch(r"[a-f0-9]{64}", approval),
+            "bind restart approval to the reviewed installation")
+    require(ready == {"status": "ready", "services": services, "currentImage": image,
+                      "approval": approval, "downtime": True} and ready["downtime"] is True,
+            "return the exact ready receipt with reviewed roles, image and downtime")
+    require(project_snapshot(login, directory, project) == before, "plan without changing the guided installation")
+
+    action = "Restart services"
+    with terminal(login, binary, "manage", *directory_option, forbidden_output=private) as session:
+        menu = session.screen("Backup verification and recovery", action, "Cancel",
+                              stage="show the restart action over SSH")
+        choice = re.search(r"(?m)^\s*(5)[.)]\s+Restart services\s*$", menu)
+        require(choice, "offer restart as the fifth choice after recovery")
+        session.answer(choice[1])
+        confirm = "Restart this installation?"
+        review = session.screen(confirm, "Restart these services", "Cancel", image,
+                                stage="review the pinned image and scope before restarting")
+        require(re.search(r"\b(?:offline|unavailable|downtime|interrupt\w*)\b", review, re.I)
+                and all(re.search(r"\b" + r"[- ]".join(role.split("-")) + r"\b", review, re.I)
+                        for role in services), "describe downtime and identify every reviewed role")
+        require(project_snapshot(login, directory, project) == before, "perform no changes before confirmation")
+        session.answer("")
+        session.screen("Run diagnostics", action, "Cancel", stage="return to Manage after declining restart")
+        require(project_snapshot(login, directory, project) == before, "perform no changes after default cancellation")
+        session.answer(choice[1])
+        session.screen(confirm, "Restart these services", "Cancel", image,
+                       stage="return to the confirmation after choosing restart again")
+        require(project_snapshot(login, directory, project) == before,
+                "keep the installation unchanged before interrupting the restart review")
+        session.send_keys(b"\x03")
+        interrupted = session.finish(successful=False, capture=True)
+        require(re.search(r"\bcancel(?:l)?ed\b", interrupted, re.I)
+                and re.search(r"\b(?:before (?:making |any )?changes|no changes)\b", interrupted, re.I),
+                "report that interrupting the restart review canceled it before changes")
+    require(project_snapshot(login, directory, project) == before
+            and restart_networks(login, before.containers) == networks,
+            "keep services, files, volumes and networks unchanged after Ctrl+C")
+
+    unrelated = ("0" if approval[0] != "0" else "1") + approval[1:]
+    refused = guarded_operator_apply(login, binary, controls["unrelated"], "restart", directory, unrelated, private,
+                                    healthy=False)
+    require(refused.get("status") == "error" and isinstance(refused.get("message"), str)
+            and refused["message"].strip() and set(refused) <= {"status", "message", "check"},
+            "refuse an unrelated approval with one safe actionable error")
+    require(project_snapshot(login, directory, project) == before, "keep every service untouched after refusal")
+    (controls["unrelated"] / "verified").touch(mode=0o600, exist_ok=False)
+
+    start = time_ns()
+    receipt = guarded_operator_apply(login, binary, controls["approved"], "restart", directory, approval, private,
+                                    healthy=True, timeout=100)
+    end = time_ns()
+    require(receipt == {"status": "restarted", "services": services, "currentImage": image, "route": "verified"},
+            "verify successful restart of exactly the approved roles and image over SSH")
+    after = check_restarted_installation(login, directory, project, before, networks, start, end)
+    (controls["approved"] / "verified").touch(mode=0o600, exist_ok=False)
+
+    replay = guarded_operator_apply(login, binary, controls["stale"], "restart", directory, approval, private,
+                                   healthy=False)
+    require(replay.get("status") == "error" and isinstance(replay.get("message"), str)
+            and replay["message"].strip() and set(replay) <= {"status", "message", "check"},
+            "refuse a stale approval after the original containers have restarted")
+    require(project_snapshot(login, directory, project) == after, "never apply the stale plan a second time")
+    (controls["stale"] / "verified").touch(mode=0o600, exist_ok=False)
+
+
+def cancel_guided_backup(login, binary, directory, recovery, image, services, control, private):
+    action = "Create an encrypted backup"
+    control.mkdir(mode=0o700)
+    # The PTY journey never grants approval. Retain it if its exit cannot be observed.
+    (control / "started").touch(mode=0o600, exist_ok=False)
+    with terminal(login, binary, "manage", "--directory", directory, forbidden_output=private) as session:
+        menu = session.screen("Start a new installation", action, "Done", "Cancel", stage="offer a standalone backup")
+        choice = re.search(rf"(?m)^\s*(8)[.)]\s+{re.escape(action)}\s*$", menu)
+        require(choice, "offer encrypted backup as the eighth Manage choice")
+        session.answer(choice[1])
+        session.expect(r"(?s)Encrypted backup file.*?[>:]\s*$", "prompt for the encrypted backup destination")
+        session.answer(str(recovery.backup))
+        session.expect(r"(?s)Recovery identity file.*?[>:]\s*$", "prompt privately for the recovery identity")
+        session.answer(str(recovery.identity))
+        review = session.screen("Create this backup?", "Create backup", "Cancel", image, str(recovery.backup),
+                                recovery.recipient, stage="review the approved backup destination, recipient and image")
+        require(re.search(r"(?m)^\s*1[.)]\s+Cancel\s*$", review)
+                and re.search(r"(?m)^\s*2[.)]\s+Create backup\s*$", review)
+                and re.search(r"\b(?:offline|unavailable|downtime|interrupt\w*)\b", review, re.I)
+                and all(re.search(r"\b" + r"[- ]".join(role.split("-")) + r"\b", review, re.I)
+                        for role in services), "show only explicit approval after the default Cancel choice")
+        require(not list(recovery.backup.parent.iterdir()), "write no archive before backup confirmation")
+        session.answer("")
+        result = session.finish(successful=False, capture=True)
+        require(re.search(r"\bcancel(?:l)?ed\b", result, re.I)
+                and re.search(r"\b(?:before (?:making |any )?changes|no changes)\b", result, re.I),
+                "report default backup cancellation before changes")
+    (control / "settled").touch(mode=0o600, exist_ok=False)
+
+
+def review_backup_plan(login, binary, directory, recovery, services, image, private):
+    plan = operator_report(login, binary, "backup", ("plan", "--directory", directory, *recovery.options()),
+                           private, healthy=True)
+    approval = plan.get("approval")
+    require(isinstance(approval, str) and re.fullmatch(r"[a-f0-9]{64}", approval), "bind backup to an exact approval")
+    require(plan == {"status": "ready", "services": services, "currentImage": image, "downtime": True,
+                     "encryptedBackup": recovery.plan_fields(), "approval": approval} and plan["downtime"] is True,
+            "report only the reviewed roles, image, downtime, encrypted destination and approval")
+    return approval
+
+
+def require_backup_refusal(report, stage):
+    require(report.get("status") == "error" and isinstance(report.get("message"), str)
+            and report["message"].strip() and "approval" not in report, stage)
+
+
+def check_guided_standalone_backup(login, binary, installation, image):
+    project, directory = installation
+    root = binary.parent
+    controls = guided_backup_controls(root)
+    recovery = new_encrypted_recovery(login, root, "standalone-encrypted-backup")
+    alternate_parent = root / "standalone-replay-destination"
+    alternate_parent.mkdir(mode=0o700)
+    stale_recovery = replace(recovery, backup=alternate_parent / recovery.backup.name)
+    root_entries = set(root.iterdir())
+    identity_bytes = recovery.identity.read_bytes()
+    recipe = compose_config(login, directory, project)
+    enrollment = enrollment_hashes(login, project, image, recipe["volumes"]["config"]["name"])
+    before = project_snapshot(login, directory, project)
+    networks = restart_networks(login, before.containers)
+    private = (str(directory), MCP, ISSUER, *before.containers.keys(), *recovery.private_output())
+    services = sorted(SERVICES)
+
+    cancel_guided_backup(login, binary, directory, recovery, image, services, controls["menu"], private)
+    require(project_snapshot(login, directory, project) == before and not list(recovery.backup.parent.iterdir())
+            and recovery.identity.read_bytes() == identity_bytes and set(root.iterdir()) == root_entries,
+            "leave the running installation, encrypted destination and identity untouched on default cancellation")
+    (controls["menu"] / "verified").touch(mode=0o600, exist_ok=False)
+
+    approval = review_backup_plan(login, binary, directory, recovery, services, image, private)
+    require(project_snapshot(login, directory, project) == before and not list(recovery.backup.parent.iterdir()),
+            "plan without changing the running installation or writing a backup")
+    with os.fdopen(os.open(recovery.backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+        witness = b"synthetic pre-existing backup destination\n"
+        stream.write(witness)
+    occupied = recovery.backup.stat()
+    refused = guarded_operator_apply(login, binary, controls["occupied"], "backup", directory, approval,
+                                    (*private, recovery.backup.name, witness.decode().strip()),
+                                    *recovery.options(), healthy=False)
+    require_backup_refusal(refused, "safely refuse an approved destination occupied after planning")
+    retained = recovery.backup.stat()
+    require(project_snapshot(login, directory, project) == before and recovery.backup.read_bytes() == witness
+            and (retained.st_ino, retained.st_mode, retained.st_mtime_ns)
+            == (occupied.st_ino, occupied.st_mode, occupied.st_mtime_ns),
+            "leave the existing destination and running services unchanged")
+    (controls["occupied"] / "verified").touch(mode=0o600, exist_ok=False)
+    recovery.backup.unlink()
+
+    approval = review_backup_plan(login, binary, directory, recovery, services, image, private)
+    stale_approval = review_backup_plan(login, binary, directory, stale_recovery, services, image, private)
+    require(approval != stale_approval and project_snapshot(login, directory, project) == before
+            and not list(recovery.backup.parent.iterdir()) and not list(alternate_parent.iterdir()),
+            "bind approval to each separate unused destination without stopping the installation")
+    start = time_ns()
+    created = guarded_operator_apply(login, binary, controls["approved"], "backup", directory, approval,
+                                    (*private, recovery.backup.name), *recovery.options(), healthy=True, timeout=100)
+    end = time_ns()
+    digest = created.get("backupDigest")
+    require(isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest), "return the verified backup checksum")
+    require(created == {"status": "backedUp", "services": services, "currentImage": image,
+                        "route": "verified", "backupDigest": digest},
+            "verify the approved backup and public routes without changing the installed image")
+    after = check_restarted_installation(login, directory, project, before, networks, start, end)
+    check_encrypted_backup(recovery.backup, recovery.identity, before.files["compose.yaml"][3],
+                           durable_roles(recipe), enrollment)
+    verified = upgrade_command(
+        login, binary, None, "verify-backup", *recovery.options(), expected="verified",
+        stage="verify the standalone backup through the installed CLI", private_identities=(recovery.identity,),
+        private_values=tuple(os.fsencode(value) for value in private),
+    )
+    require(len(verified) == 1 and verified[0].get("backup") == str(recovery.backup),
+            "use the existing verify-backup command to read the produced archive")
+    with recovery.backup.open("rb") as contents:
+        require(file_digest(contents, "sha256").hexdigest() == digest, "match the retained ciphertext to its receipt")
+    stored = recovery.backup.stat()
+    (controls["approved"] / "verified").touch(mode=0o600, exist_ok=False)
+
+    for operation, reviewed, reviewed_approval, stage in (
+        ("replay", recovery, approval, "refuse replay of the completed backup"),
+        ("stale", stale_recovery, stale_approval, "refuse the old approval for a still-unused destination"),
+    ):
+        rejected = guarded_operator_apply(login, binary, controls[operation], "backup", directory, reviewed_approval,
+                                         (*private, reviewed.backup.name, reviewed.backup.parent.name),
+                                         *reviewed.options(), healthy=False)
+        require_backup_refusal(rejected, stage)
+        with recovery.backup.open("rb") as contents:
+            retained = os.fstat(contents.fileno())
+            require((retained.st_ino, retained.st_mode, retained.st_mtime_ns)
+                    == (stored.st_ino, stored.st_mode, stored.st_mtime_ns)
+                    and file_digest(contents, "sha256").hexdigest() == digest,
+                    "preserve the accepted backup's identity and ciphertext after refusal")
+        require(project_snapshot(login, directory, project) == after and not list(alternate_parent.iterdir())
+                and recovery.identity.read_bytes() == identity_bytes and set(root.iterdir()) == root_entries
+                and list(recovery.backup.parent.iterdir()) == [recovery.backup],
+                "leave only the verified encrypted archive and preserve the existing installation and identity")
+        (controls[operation] / "verified").touch(mode=0o600, exist_ok=False)
 
 
 def settle_public_route(login, stage):
@@ -676,6 +1000,8 @@ def isolated():
         require_mail_handshakes(Path(fixture.observations), expected=3)
         check_operator_reports(login, binary, guided, fixture.image, fixture.image,
                                with_events=False, menu=True)
+        check_guided_restart(login, binary, guided, fixture.image)
+        check_guided_standalone_backup(login, binary, guided, fixture.image)
         require_mail_handshakes(Path(fixture.observations), expected=3)
         upgrade_installed(login, fixture, upgrade_binary, guided, doctor, with_events=False,
                           failure_binary=failure_binary)

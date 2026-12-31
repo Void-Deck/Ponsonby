@@ -71,6 +71,10 @@ var resources embed.FS
 
 var reportedFailure = errors.New("setup reported a failure")
 
+type hostProblem struct{ Message, Stage, Reason string }
+
+func (problem *hostProblem) Error() string { return problem.Message }
+
 func hostCommand(script string, args []string, input []byte) (*exec.Cmd, error) {
 	if strings.HasPrefix(args[0], "restore-") || strings.HasPrefix(args[0], "recover-") {
 		// Recovery runs as root. Use system tools and pass only the sudo identity.
@@ -88,7 +92,7 @@ func hostCommand(script string, args []string, input []byte) (*exec.Cmd, error) 
 	cmd := exec.Command(python, append([]string{"-I", "-B", script}, args...)...)
 	if input != nil {
 		cmd.Stdin = bytes.NewReader(input)
-	} else if args[0] != "status" && args[0] != "doctor" {
+	} else if args[0] != "status" && args[0] != "doctor" && !strings.HasPrefix(args[0], "restart-") && !strings.HasPrefix(args[0], "backup-") {
 		cmd.Stdin = os.Stdin
 	}
 	return cmd, nil
@@ -134,13 +138,32 @@ func runHostWithSignals(args []string, input []byte, result any, stop <-chan os.
 	// Forward each signal once, including when the entire terminal group
 	// receives Ctrl+C. The host process settles any installation in progress.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if args[0] == "upgrade-interactive" || args[0] == "terminal-install" || args[0] == "terminal-plan" {
+	switch args[0] {
+	case "upgrade-interactive", "terminal-install", "terminal-plan":
 		select {
 		case <-stop:
 			if args[0] == "upgrade-interactive" {
 				return errUpgradeCanceled
 			}
 			return errSetupCanceled
+		default:
+		}
+	case "backup-plan", "backup-apply":
+		select {
+		case <-stop:
+			return errBackupCanceled
+		default:
+		}
+	case "restart-plan", "restart-apply":
+		select {
+		case <-stop:
+			return errRestartCanceled
+		default:
+		}
+	case "restore-apply", "recover-apply":
+		select {
+		case <-stop:
+			return errRecoveryCanceled
 		default:
 		}
 	}
@@ -171,9 +194,9 @@ func runHostWithSignals(args []string, input []byte, result any, stop <-chan os.
 		if result == nil && cmd.ProcessState.ExitCode() == 1 {
 			return reportedFailure
 		}
-		var problem struct{ Message string }
+		var problem hostProblem
 		if json.Unmarshal(output.Bytes(), &problem) == nil && problem.Message != "" {
-			return errors.New(problem.Message)
+			return &problem
 		}
 		return errors.New("Setup stopped. Check your installation before trying again.")
 	}
