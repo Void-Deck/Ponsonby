@@ -2,6 +2,7 @@
 
 //! Stateless MCP discovery for authenticated readers.
 
+pub(crate) mod client_capabilities;
 mod params;
 
 use crate::{
@@ -195,6 +196,9 @@ pub(crate) enum NotificationTools {
 
 /// Select the entire inventory during a single protected handoff.
 pub(crate) trait InventoryAccess {
+    // The body-only library interface does not serve app resources.
+    const SERVES_APPS: bool;
+
     fn release_inventory(
         &self,
         notifications: NotificationTools,
@@ -203,6 +207,8 @@ pub(crate) trait InventoryAccess {
 }
 
 impl<T: DiscoveryAccess> InventoryAccess for T {
+    const SERVES_APPS: bool = false;
+
     fn release_inventory(
         &self,
         _notifications: NotificationTools,
@@ -212,10 +218,10 @@ impl<T: DiscoveryAccess> InventoryAccess for T {
     }
 }
 
-pub(crate) fn discover(
+pub(crate) fn discover<A: InventoryAccess>(
     body: RequestBody,
     protocol: Option<&str>,
-    access: &impl InventoryAccess,
+    access: &A,
     events: bool,
     notifications: NotificationTools,
     send: impl FnOnce(DiscoveryReply),
@@ -233,6 +239,9 @@ pub(crate) fn discover(
         "initialize" => {
             let id = request_id(&request["id"]).ok_or(InvalidRequest)?;
             let mut result = initialize(params)?;
+            if A::SERVES_APPS && client_capabilities::available() {
+                result["capabilities"]["resources"] = json!({});
+            }
             if events {
                 result["capabilities"]["events"] = json!({});
             }
@@ -249,6 +258,7 @@ pub(crate) fn discover(
             let list = list_messages_tool();
             let search = search_messages_tool();
             let mark = set_read_state_tool();
+            let check = A::SERVES_APPS.then(client_capabilities::descriptor);
             access.release_inventory(notifications, |current| {
                 let mut visible = Vec::with_capacity(5);
                 match current {
@@ -276,6 +286,7 @@ pub(crate) fn discover(
                             visible.push(mark);
                         }
                         visible.extend(additional);
+                        visible.extend(check);
                     }
                 }
                 visible.retain(|tool| {

@@ -165,7 +165,7 @@ impl Owner {
         // Sending this one short decision is the publication boundary.
         // Serialize it against withdrawal and unsubscribe, without waiting
         // on the peer. A partial decision cannot authorize a webhook.
-        session.with_event_access(|| {
+        session.with_current_access(|| {
             let mut slot = endpoint.trial.active.lock().ok()?;
             let s = slot.as_ref()?;
             if !Arc::ptr_eq(&s.id, &claim.id) || s.armed.is_none() || !s.deadline.current() {

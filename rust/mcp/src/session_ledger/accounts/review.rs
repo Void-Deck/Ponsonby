@@ -460,9 +460,20 @@ impl Connection<'_> {
 
                 let valid_review =
                     checked.review_hash == review_hash && offer.request.revision == self.revision;
+                let opted_into_send_requests = approval
+                    .permissions
+                    .mail
+                    .send_request_destination()
+                    .is_some();
+                let prepared = offer.prepared.as_ref();
+                let permits_send_requests = self.ledger.mailbox_owners()
+                    && prepared
+                        .and_then(|review| review.mail.as_ref())
+                        .is_some_and(|mail| mail.offers_send_requests());
                 if !valid_review
                     || approval.permissions.is_empty()
                     || !self.accepts_account_approval(&offer.request, &approval)
+                    || (opted_into_send_requests && !permits_send_requests)
                 {
                     return Ok(None);
                 }
@@ -496,7 +507,6 @@ impl Connection<'_> {
                     Account::remember_draft(db, &keys, &subject, id)?;
                 }
                 let permissions = approval.permissions;
-                let prepared = offer.prepared.as_ref();
                 let evidence = ApprovalEvidence {
                     mail_policy: if permissions.mail.is_empty() {
                         None

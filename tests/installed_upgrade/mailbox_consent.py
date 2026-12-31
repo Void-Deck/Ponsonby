@@ -25,6 +25,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 SOURCE = Path(__file__).resolve().parent
 sys.path.insert(0, str(SOURCE))
 
+from client_capabilities import check_card
 from draft_creation import exercise_draft_creation
 from local_privacy import marker_bytes, scan_tree
 from mailbox_owners import exercise_mailbox_owners
@@ -456,6 +457,7 @@ def exercise_fresh(stage, work):
             bob_list = reader.connect_mailbox(BOB, LISTING, password=BOB.password)
             reader.check_tools(alice_fields.access, FIELDS)
             reader.check_tools(bob_list.access, LIST)
+            check_card(reader, bob_list, private=(BOB.address, BOB.password, BOB.subject, BOB.body))
             alice_reference = reader.search(alice_fields, ALICE, "subject", "copper lighthouse")
             start = len(peers.events)
             unified = reader.call_json(alice_fields, "search", {"source": "mail", "query": "copper lighthouse"})
@@ -911,10 +913,10 @@ def installed_approval_sizes(runtime):
     return version, count, largest
 
 
-def retained_upgrade_access(reader, holder, holder_reference, bob, bob_reference):
-    reader.check_tools(holder.access, LIST_AND_BODY)
+def retained_upgrade_access(reader, holder, holder_reference, bob, bob_reference, *, client_card=True):
+    reader.check_tools(holder.access, LIST_AND_BODY, client_card=client_card)
     reader.message_body(holder.access, holder_reference, HOLDER)
-    reader.check_tools(bob.access, LIST)
+    reader.check_tools(bob.access, LIST, client_card=client_card)
     reader.list_message(bob.access, BOB)
     reader.denied_body(bob.access, bob_reference)
     reader.denied_body(holder.access, bob_reference)
@@ -1008,10 +1010,10 @@ def exercise_upgrade(previous, candidate, work):
                 "predecessor did not activate the existing installation")
         with runtime.listening(previous):
             old_bob = reader.connect_mailbox(BOB, LISTING, password=BOB.password)
-            reader.check_tools(old_bob.access, LIST)
+            reader.check_tools(old_bob.access, LIST, client_card=False)
             bob_reference = reader.list_message(old_bob.access, BOB)
             reader.denied_body(old_bob.access, bob_reference)
-            retained_upgrade_access(reader, holder, holder_reference, old_bob, bob_reference)
+            retained_upgrade_access(reader, holder, holder_reference, old_bob, bob_reference, client_card=False)
             reader.denied_body(old_bob.access, holder_reference)
         version, count, largest = installed_approval_sizes(runtime)
         require(version == 5 and count > 0 and 0 < largest <= 128,
@@ -1029,7 +1031,7 @@ def exercise_upgrade(previous, candidate, work):
                 require_old_catalog_refusal(reader, holder)
                 require_old_catalog_refusal(reader, old_bob)
             else:
-                retained_upgrade_access(reader, holder, holder_reference, old_bob, bob_reference)
+                retained_upgrade_access(reader, holder, holder_reference, old_bob, bob_reference, client_card=False)
                 reader.denied_body(old_bob.access, holder_reference)
         print("PASS candidate opened the activated rc.3 fixture and enforced its tool catalog", flush=True)
 
@@ -1137,7 +1139,7 @@ def exercise_upgrade(previous, candidate, work):
         # The stopped local backup does not reverse a password change at Mailcow.
         reader.peers.accounts[HOLDER.address] = HOLDER
         with runtime.listening(previous):
-            retained_upgrade_access(reader, holder, holder_reference, old_bob, bob_reference)
+            retained_upgrade_access(reader, holder, holder_reference, old_bob, bob_reference, client_card=False)
             reader.denied_body(old_bob.access, holder_reference)
             candidate_only = (reconnected, holder_successor, bob_successor, expanded_bob, expanded_successor,
                               alice, upgraded_bob, changed_holder)
@@ -1147,7 +1149,7 @@ def exercise_upgrade(previous, candidate, work):
                 reader.expect_revoked(session)
             restored_holder = reader.refresh(holder)
             restored_bob = reader.refresh(old_bob)
-            retained_upgrade_access(reader, restored_holder, holder_reference, restored_bob, bob_reference)
+            retained_upgrade_access(reader, restored_holder, holder_reference, restored_bob, bob_reference, client_card=False)
             reader.denied_body(restored_bob.access, holder_reference)
             reader.denied_body(restored_holder.access, changed_reference)
     print("PASS offline native rc.3 fixture rollback restored both original sessions and denied candidate credentials",

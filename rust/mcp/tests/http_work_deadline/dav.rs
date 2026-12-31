@@ -139,6 +139,7 @@ impl DavPeer {
             can_delete,
             present: AtomicBool::new(true),
             deletions: AtomicUsize::new(0),
+            connections: AtomicUsize::new(0),
         });
         let (server, _, _, _, ca_pem) = tls_material::material_with_ca();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -155,6 +156,7 @@ impl DavPeer {
                 tokio::select! {
                     next = listener.accept() => {
                         let (socket, _) = next.expect("accept private DAV connection");
+                        peer_fixture.connections.fetch_add(1, Ordering::Relaxed);
                         connections.spawn(serve(socket, acceptor.clone(), Arc::clone(&peer_fixture), Arc::clone(&peer_gates)));
                     }
                     Some(connection) = connections.join_next(), if !connections.is_empty() => {
@@ -170,6 +172,14 @@ impl DavPeer {
             fixture,
             listener,
         }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "the installed capability check observes DAV connections"
+    )]
+    pub(super) fn connections(&self) -> usize {
+        self.fixture.connections.load(Ordering::Relaxed)
     }
 
     pub(super) fn hold(&self, exchange: Exchange) -> ResponseGate {
@@ -210,6 +220,7 @@ struct Responses {
     can_delete: bool,
     present: AtomicBool,
     deletions: AtomicUsize,
+    connections: AtomicUsize,
 }
 
 const MULTI_STATUS: &str = "207 Multi-Status";

@@ -267,6 +267,20 @@ draft access, ask the mailbox holder to check the draft instead. For a
 conflicting draft creation, check the original request before creating
 another draft.
 
+## Check the chat client
+
+An approved session can use `check_client_capabilities` to display the
+embedded browser policy without accessing the mailbox. Run the
+[two-mailbox upgrade](../tests/installed_upgrade/README.md#check-tool-review-across-an-upgrade)
+to check the combined catalog review and the separate request permission.
+
+From the repository root, run
+`python3 -I -B tests/client_card_host.py > /path/to/temporary/index.html`
+with a new private directory. Serve only that directory on loopback and
+open the page in a browser. Check the nine simulated policy cases and
+the bridge results. Stop the server after testing. This rehearsal cannot
+establish the policy in a deployed client or verify a real passkey.
+
 ## Review one message for submission
 
 The chat card and signed-in browser share a single pending send request.

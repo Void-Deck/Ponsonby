@@ -1,0 +1,167 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Check the installed MCP capabilities card at its HTTP and resource boundaries."""
+
+import json
+
+from protocol import ISSUER, MAILCOW, request, require
+
+TOOL = "check_client_capabilities"
+URI = "ui://ponsonby/client-capabilities-v1.html"
+MIME = "text/html;profile=mcp-app"
+SEND_TOOLS = ("request_send_draft", "decide_send_draft")
+INITIALIZE = {
+    "protocolVersion": "2025-11-25",
+    "capabilities": {},
+    "clientInfo": {"name": "fictional-card-test", "version": "1"},
+}
+
+
+def rpc_response(reader, token, payload, *, protocol_version="2025-11-25"):
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        "MCP-Protocol-Version": protocol_version,
+    }
+    if token is not None:
+        headers["Authorization"] = "Bearer " + token
+    return request(reader.mcp, "POST", "/mcp", headers=headers, body=payload)
+
+
+def require_refusal(reader, token, payload, case, *, protocol_version="2025-11-25"):
+    status, _, body = rpc_response(reader, token, payload, protocol_version=protocol_version)
+    if status in {400, 401}:
+        return
+    require(status == 200, f"{case} returned unexpected HTTP {status}")
+    envelope = json.loads(body)
+    error = envelope.get("error")
+    tool_error = envelope.get("result", {}).get("isError") is True
+    require(isinstance(error, dict) or tool_error, f"{case} did not refuse the request")
+
+
+def raw_call(method, params, *, request_id=7):
+    return json.dumps({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+
+
+def require_approved_session(reader, token, *, status):
+    for method, params in (
+        ("tools/call", {"name": TOOL}),
+        ("resources/list", {}),
+        ("resources/templates/list", {}),
+        ("resources/read", {"uri": URI}),
+    ):
+        reader.rpc(token, method, params, status=status)
+
+
+def require_no_disclosure(value, private):
+    wire = json.dumps(value, ensure_ascii=False)
+    require(not any(marker and marker in wire for marker in private),
+            "capabilities response disclosed installation or mailbox data")
+
+
+def check_card(reader, session, *, private=(), malformed=False):
+    start = len(reader.peers.events)
+    connections = reader.peers.imap_connections
+    token = session.access
+    private = (token, session.refresh, ISSUER, MAILCOW, *private)
+
+    initial = reader.rpc(token, "initialize", INITIALIZE)
+    capabilities = initial.get("capabilities", {})
+    require({"tools", "resources"} <= capabilities.keys(),
+            "installed initialize did not advertise tools and resources")
+    tools = reader.rpc(token, "tools/list")["tools"]
+    matching = [tool for tool in tools if tool.get("name") == TOOL]
+    require(len(matching) == 1, "installed discovery did not advertise exactly one capabilities check")
+    metadata = matching[0]
+    schema = metadata.get("inputSchema", {})
+    require(schema.get("type") == "object" and schema.get("additionalProperties") is False and
+            not schema.get("properties") and not schema.get("required"),
+            "capabilities tool advertised input or an open argument object")
+    annotations = metadata.get("annotations", {})
+    expected = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
+    require(all(annotations.get(key) is value for key, value in expected.items()),
+            "capabilities tool published the wrong effect annotations")
+    meta = metadata.get("_meta", {})
+    require(meta.get("ui", {}).get("resourceUri") == URI and meta.get("openai/outputTemplate") == URI,
+            "capabilities tool metadata did not identify the same card for both hosts")
+
+    listing = reader.rpc(token, "resources/list")["resources"]
+    require(len(listing) == 1 and listing[0].get("uri") == URI and listing[0].get("mimeType") == MIME,
+            "installed reader did not advertise exactly the agreed UI resource")
+    require(reader.rpc(token, "resources/templates/list").get("resourceTemplates") == [],
+            "installed reader exposed a dynamically supplied resource")
+    contents = reader.rpc(token, "resources/read", {"uri": URI})["contents"]
+    require(len(contents) == 1 and contents[0].get("uri") == URI and contents[0].get("mimeType") == MIME,
+            "reading the advertised URI returned a different resource")
+    card = contents[0]
+    csp = card.get("_meta", {}).get("ui", {}).get("csp")
+    require(isinstance(csp, dict) and all(
+        not csp.get(directive) for directive in ("connectDomains", "resourceDomains", "frameDomains", "baseUriDomains")
+    ), "card resource did not declare a network-denying CSP")
+    markup = card.get("text", "")
+    require(isinstance(markup, str) and "Can this chat use passkeys?" in markup,
+            "the advertised resource did not contain the capabilities card")
+
+    without_arguments = reader.rpc(token, "tools/call", {"name": TOOL})
+    with_arguments = reader.rpc(token, "tools/call", {"name": TOOL, "arguments": {}})
+    require(without_arguments == with_arguments and set(with_arguments) == {"content"},
+            "the parameter-free check did not return the same static result")
+    content = with_arguments["content"]
+    require(isinstance(content, list) and len(content) == 1 and content[0].get("type") == "text" and
+            set(content[0]) == {"type", "text"}, "the check returned more than one static instruction")
+    instruction = content[0]["text"].casefold()
+    require("card" in instruction and "headline" in instruction and ("four" in instruction or "4" in instruction) and
+            "rows" in instruction, "the check did not ask the user for the card headline and four rows")
+    require_no_disclosure([metadata, listing, contents, without_arguments], private)
+    if malformed:
+        require_malformed_requests_refused(reader, session)
+        require_approved_session(reader, None, status=401)
+        require_approved_session(reader, "fictional-invalid-access", status=401)
+    require(reader.peers.checked_events(start) == [] and reader.peers.imap_connections == connections,
+            "capabilities checks or resource access contacted a provider")
+    return markup
+
+
+def require_malformed_requests_refused(reader, session):
+    for arguments in (None, [], 1, "fictional", {"permission": "fictional"}, {"uri": URI}):
+        require_refusal(reader, session.access, raw_call("tools/call", {"name": TOOL, "arguments": arguments}),
+                        "invalid capabilities arguments")
+    duplicate = ('{"jsonrpc":"2.0","id":7,"method":"tools/call","params":'
+                 '{"name":"check_client_capabilities","arguments":{},"arguments":{}}}')
+    require_refusal(reader, session.access, duplicate, "duplicate MCP arguments")
+
+    for method, params, case in (
+        ("resources/read", {"uri": URI + "#extra"}, "different card URI"),
+        ("resources/read", {"uri": "https://example.test/card"}, "external resource URI"),
+        ("resources/list", {"cursor": "fictional"}, "resources cursor"),
+        ("resources/templates/list", {"cursor": "fictional"}, "templates cursor"),
+        ("tools/list", {"cursor": "fictional"}, "tools cursor"),
+    ):
+        require_refusal(reader, session.access, raw_call(method, params), case)
+    require_refusal(reader, session.access, raw_call("tools/call", {"name": TOOL}, request_id=[]),
+                    "invalid MCP request ID")
+    require_refusal(reader, session.access, '{"jsonrpc":"1.0","id":7,"method":"resources/list"}',
+                    "wrong JSON-RPC envelope")
+    require_refusal(reader, session.access, raw_call("resources/list", {}), "wrong MCP protocol",
+                    protocol_version="1900-01-01")
+
+
+def require_hidden_send_tools(reader, session):
+    start = len(reader.peers.events)
+    connections = reader.peers.imap_connections
+    tools = reader.rpc(session.access, "tools/list")["tools"]
+    require(set(SEND_TOOLS).isdisjoint(tool.get("name") for tool in tools),
+            "installed MCP offered a send tool without a passkey and sending binding")
+    evidence = {
+        "consent": True,
+        "serverEvidence": "fictional-host-proof",
+        "draftReference": "fictional-draft-reference",
+        "approved": True,
+    }
+    for name in SEND_TOOLS:
+        for arguments in ({}, evidence):
+            status, _, _ = rpc_response(reader, session.access, raw_call(
+                "tools/call", {"name": name, "arguments": arguments},
+            ))
+            require(status == 400, "installed send call without server pairing was not rejected")
+    require(reader.peers.checked_events(start) == [] and reader.peers.imap_connections == connections,
+            "a hidden send tool call reached a provider")

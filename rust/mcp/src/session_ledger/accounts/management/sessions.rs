@@ -36,6 +36,8 @@ pub(crate) struct Access {
     pub search: SearchChoice,
     pub other_folders: FolderAccess,
     pub drafts: Option<(bool, bool)>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub send_requests: bool,
     pub calendar: CalendarPermissions,
 }
 
@@ -129,7 +131,9 @@ impl Connection<'_> {
                             read_state: p.read_state,
                             search: p.search,
                             other_folders,
-                            drafts: p.mail.draft.map(|d| (d.read, d.write)),
+                            drafts: p.mail.draft.as_ref().map(|d| (d.read, d.write)),
+                            send_requests: self.ledger.mailbox_owners()
+                                && p.mail.send_request_destination().is_some(),
                             calendar: p
                                 .calendar
                                 .selected

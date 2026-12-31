@@ -20,6 +20,22 @@ use crate::{
 type Fields<'a> = BTreeMap<Cow<'a, str>, Cow<'a, str>>;
 
 const RECHECK: &str = "Check folders and calendars again, then review your choices.";
+const SEND_REQUEST_FIELD: &str = "draft-request-send";
+const SEND_REQUEST_NEEDS_ACCESS: &str = "To allow send requests, choose a folder that supports both draft permissions and select Save drafts and Reopen drafts.";
+
+pub(super) enum DraftCreationChoice {
+    DraftAccess(DraftCreation),
+    WithSendRequests,
+}
+
+impl DraftCreationChoice {
+    pub(super) fn access(&self) -> DraftCreation {
+        match self {
+            Self::DraftAccess(access) => *access,
+            Self::WithSendRequests => DraftCreation::OpenAndSave,
+        }
+    }
+}
 
 fn checked(fields: &mut Fields<'_>, name: &str) -> Result<bool, &'static str> {
     match fields.remove(name).as_deref() {
@@ -33,7 +49,7 @@ pub(super) fn select(
     offer: &AccountMailOffer,
     fields: &mut Fields<'_>,
     approving: bool,
-) -> Result<(AccountMailPermissions, Option<DraftCreation>), &'static str> {
+) -> Result<(AccountMailPermissions, Option<DraftCreationChoice>), &'static str> {
     if !folders::bounded(offer) {
         return Err(RECHECK);
     }
@@ -79,10 +95,17 @@ fn select_draft(
     fields: &mut Fields<'_>,
     result: &mut AccountMailPermissions,
     approving: bool,
-) -> Result<Option<DraftCreation>, &'static str> {
+) -> Result<Option<DraftCreationChoice>, &'static str> {
     let write = checked(fields, "draft-save")?;
     let read = checked(fields, "draft-open")?;
+    let request_send = checked(fields, SEND_REQUEST_FIELD)?;
     let destination = fields.remove("draft-destination");
+    if request_send && !offer.offers_send_requests() {
+        return Err(RECHECK);
+    }
+    if approving && request_send && !(read && write && destination.is_some()) {
+        return Err(SEND_REQUEST_NEEDS_ACCESS);
+    }
     match destination.as_deref() {
         None if !approving || (!write && !read) => Ok(None),
         None => Err("Choose a folder for drafts or clear both draft permissions."),
@@ -100,13 +123,15 @@ fn select_draft(
                     Ok(None)
                 };
             }
-            let requested = if read {
-                DraftCreation::OpenAndSave
+            let requested = if request_send {
+                DraftCreationChoice::WithSendRequests
+            } else if read {
+                DraftCreationChoice::DraftAccess(DraftCreation::OpenAndSave)
             } else {
-                DraftCreation::Save
+                DraftCreationChoice::DraftAccess(DraftCreation::Save)
             };
             offered
-                .permits(requested)
+                .permits(requested.access())
                 .then_some(Some(requested))
                 .ok_or(RECHECK)
         }
@@ -131,6 +156,11 @@ fn select_draft(
                     read,
                     write,
                 });
+            }
+            if request_send {
+                result
+                    .allow_send_requests()
+                    .ok_or(SEND_REQUEST_NEEDS_ACCESS)?;
             }
             Ok(None)
         }
@@ -248,9 +278,14 @@ fn draft_controls(offer: &AccountMailOffer, saved: Option<&MailSuggestions>) -> 
     html.push_str(r#"<p>Choose one folder, then set permissions. The app can only use drafts managed by Ponsonby. Saving a draft never sends mail.</p>
 <h2>Draft folder</h2>"#);
     if offer.creation.is_some() {
+        let send_requests = if offer.creation == Some(DraftCreation::OpenAndSave) {
+            "yes"
+        } else {
+            "no"
+        };
         let _ = write!(
             html,
-            r#"<label class="destination"><input type="radio" name="draft-destination" value="create" aria-describedby="create-info"><span>Create {SEPARATE_DRAFTS} <small>Recommended</small></span></label>
+            r#"<label class="destination"><input type="radio" name="draft-destination" value="create" data-send-requests="{send_requests}" aria-describedby="create-info"><span>Create {SEPARATE_DRAFTS} <small>Recommended</small></span></label>
 <p id="create-info">Select Save drafts and Allow access to create this private folder. It stays in your mailbox if you disconnect.</p>"#
         );
     }
@@ -276,9 +311,14 @@ fn draft_controls(offer: &AccountMailOffer, saved: Option<&MailSuggestions>) -> 
             ""
         };
         let writable = if target.write { "yes" } else { "no" };
+        let send_requests = if target.can_open_and_save() {
+            "yes"
+        } else {
+            "no"
+        };
         let _ = write!(
             html,
-            r#"<label class="destination"><input type="radio" name="draft-destination" data-writable="{writable}" value="{index}"{checked}><span><bdi>{path}</bdi> <small>{note}</small></span></label>"#
+            r#"<label class="destination"><input type="radio" name="draft-destination" data-writable="{writable}" data-send-requests="{send_requests}" value="{index}"{checked}><span><bdi>{path}</bdi> <small>{note}</small></span></label>"#
         );
     }
     html.push_str(r#"<div class="draft-rights"><h2>Draft permissions</h2>"#);
@@ -296,6 +336,21 @@ fn draft_controls(offer: &AccountMailOffer, saved: Option<&MailSuggestions>) -> 
         current.is_some_and(|(_, read, _)| read),
         None,
     ));
+    if offer.offers_send_requests() {
+        let control = checkbox(
+            SEND_REQUEST_FIELD,
+            "Allow send requests",
+            true,
+            false,
+            Some("send-request-info"),
+        );
+        let _ = write!(
+            html,
+            r#"<div class="send-request-choice">{control}
+<p id="send-request-info">This lets the app ask you to review an exact draft. You’ll need to set up a passkey separately and approve each message individually. Sending is unavailable for now.</p>
+<p class="send-request-needs-access" role="status">{SEND_REQUEST_NEEDS_ACCESS} Or clear Allow send requests.</p></div>"#,
+        );
+    }
     html.push_str(
         r#"<p class="save-needed" role="status">Select Save drafts to create the folder.</p>
 <p class="read-only" role="status">This folder only allows reopening drafts. Clear Save drafts or choose another folder.</p>

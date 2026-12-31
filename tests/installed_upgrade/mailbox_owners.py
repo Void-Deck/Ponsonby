@@ -7,6 +7,7 @@ from dataclasses import replace
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from client_capabilities import require_hidden_send_tools
 from draft_creation import (
     CREATE_PATH, DRAFT_CHOICE, DRAFT_TOOLS, LIST, LISTING, SAVE, picked, require_create_attempts,
 )
@@ -26,6 +27,7 @@ LEGACY_DRAFT_BOTH = "0-both"
 DRAFT_DESTINATION = "draft-destination"
 DRAFT_SAVE = {"draft-save": "on"}
 DRAFT_OPEN = {"draft-open": "on"}
+DRAFT_REQUEST_SEND = "draft-request-send"
 DRAFT_BOTH = {**DRAFT_SAVE, **DRAFT_OPEN}
 CREATE_DRAFTS = {**DRAFT_BOTH, DRAFT_DESTINATION: "create"}
 ACTIVATED = {"status": "mailbox-owners-active"}
@@ -340,8 +342,10 @@ def exercise_fresh(stage, work, install_runtime):
 
             review = prepare_owner(reader, ALICE)
             creation_choice(review)
+            require(not checkbox_selected(review, DRAFT_REQUEST_SEND),
+                    "creating a draft destination selected send requests by default")
             start = len(peers.events)
-            alice = reader.finish_prepared(ALICE, review, draft_grant("create"))
+            alice = reader.finish_prepared(ALICE, review, {**draft_grant("create"), DRAFT_REQUEST_SEND: "on"})
             require_create_attempts(peers, ALICE)
             events = peers.checked_events(start)
             created_at = events.index(("imap-create", ALICE.address))
@@ -350,6 +354,7 @@ def exercise_fresh(stage, work, install_runtime):
                     {"imap-draft-identity", "imap-draft-status"} & reverified,
                     "owner received draft tools before verifying the created folder's privacy and identity")
             reader.check_tools(alice.access, LIST | DRAFT_TOOLS)
+            require_hidden_send_tools(reader, alice)
             reader.check_tools(listing.access, LIST)
             saved = save_draft(reader, alice, ALICE)
 
@@ -359,6 +364,8 @@ def exercise_fresh(stage, work, install_runtime):
             require(checkbox_selected(review, "draft-save") and checkbox_selected(review, "draft-open") and
                     [field["value"] for field in draft_radios(review) if "checked" in field] == [destination],
                     "reconnect did not restore the approved draft permissions and verified destination")
+            require(not checkbox_selected(review, DRAFT_REQUEST_SEND),
+                    "a new approval inherited the original send-request consent")
             reconnected = reader.finish_prepared(ALICE, review, draft_grant(destination))
             reopen_draft(reader, reconnected, ALICE, saved)
             require_create_attempts(peers, ALICE)

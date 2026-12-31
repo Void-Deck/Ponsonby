@@ -8,7 +8,10 @@ route, MCP send tool, submission permission or configured SMTP transport.
 ## Approval boundary
 
 A future assistant request can name only a saved managed draft and its expected
-revision. Live opt-in will be per connection and off by default.
+revision. **Allow send requests** starts unchecked for each connection.
+The mailbox owner must choose a verified draft destination and grant
+both save and open access. Checking folders again clears the request choice.
+The signed-in connections view shows the choice. It authorizes no submission.
 
 Prefer a review card inside the conversation. The mailbox holder makes the
 decision. The assistant may request review and report the result. A chat
@@ -84,13 +87,25 @@ action. Never resubmit automatically.
    A passkey confirms user verification. The host must protect what
    the holder sees. Do not enable a client that can silently authorize
    decisions or substitute a different review.
-3. Follow the [tool registration procedure](../../CONTRIBUTING.md#adding-an-mcp-tool).
-   Require a fresh opt-in on each connection. The browser fallback
+3. Enforce that connection’s request permission and the separate holder
+   pairing when exposing the registered tools. The browser fallback
    needs its own trusted holder session. It must not become an
    alternative a browser-controlling assistant can approve by itself.
    Test enrollment, withdrawal and both review surfaces before activation.
 
 #### ChatGPT compatibility
+
+The [catalog](../../CONTRIBUTING.md#adding-an-mcp-tool) includes
+`check_client_capabilities` and both send tool names in one change.
+Previous sessions must review the additions together. Only the check
+is discoverable and callable on an installed reader. The send adapter
+has no trusted enrollment or submission binding there.
+
+The [compatibility check](permissions.md#check-chat-compatibility) loads
+a static MCP App resource under the same authentication rules as the tool.
+It inspects the effective browser policy locally. The card exchanges only
+initialization and sizing messages with the host. No tool argument,
+reported capability or affirmative result is proof of a holder action.
 
 ChatGPT assigns each remote app a [sandbox origin](https://developers.openai.com/plugins/build/chatgpt-ui#widget-origins).
 An app cannot select its passkey origin by declaring a domain.

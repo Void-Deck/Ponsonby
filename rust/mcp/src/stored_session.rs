@@ -550,7 +550,7 @@ impl<'a> StoredSession<'a> {
 
     /// The caller may synchronously enqueue a local decision under the
     /// grant and session locks. Never wait for a socket under those locks.
-    pub(crate) fn with_event_access<T>(&self, release: impl FnOnce() -> T) -> Option<T> {
+    pub(crate) fn with_current_access<T>(&self, release: impl FnOnce() -> T) -> Option<T> {
         self.with_decision(|decision| decision.map(|_| release()))
     }
 

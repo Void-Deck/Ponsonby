@@ -198,6 +198,16 @@ pub(super) async fn discover(port: u16, bearer: &str) -> Vec<Value> {
         .clone()
 }
 
+pub(super) const CLIENT_CAPABILITIES: &str = "check_client_capabilities";
+
+#[track_caller]
+pub(super) fn assert_tool_catalog(tools: &[Value], permission_tools: &[&str]) {
+    let mut expected = permission_tools.to_vec();
+    expected.push(CLIENT_CAPABILITIES);
+    expected.sort_unstable();
+    assert_eq!(tool_names(tools), expected);
+}
+
 pub(super) fn tool_names(tools: &[Value]) -> Vec<&str> {
     let mut names: Vec<_> = tools
         .iter()

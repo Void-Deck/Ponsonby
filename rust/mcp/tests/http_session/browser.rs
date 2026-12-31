@@ -13,7 +13,7 @@ use super::browser_fixture::{
     BrowserFixture, CLIENT, IMAP_PASSWORD, ISSUER, MAILBOX, MAILCOW, REDIRECT, RESOURCE, SECRET,
     SUBJECT, UPSTREAM_CLIENT, UPSTREAM_SECRET, basic,
 };
-use super::client::{Response, discover, receive, rpc, send, tool_names};
+use super::client::{Response, assert_tool_catalog, discover, receive, rpc, send};
 use super::relay::Exchange;
 use super::tls;
 
@@ -571,7 +571,7 @@ async fn assert_tools(port: u16, bearer: &str, marking: bool) {
     } else {
         vec!["get_message", "list_messages"]
     };
-    assert_eq!(tool_names(&tools), expected);
+    assert_tool_catalog(&tools, &expected);
 }
 
 pub(super) fn redirect(reply: &Response) -> Url {

@@ -19,6 +19,9 @@ use super::{
     SmtpEndpoint, SubmissionOutcome, is_lowercase_hex, valid_request_id,
 };
 
+pub(crate) const REQUEST_TOOL: &str = "request_send_draft";
+pub(crate) const DECISION_TOOL: &str = "decide_send_draft";
+
 const LIFETIME: i64 = 300;
 
 /// Trusted, current server evidence. Never deserialize this from tool input.

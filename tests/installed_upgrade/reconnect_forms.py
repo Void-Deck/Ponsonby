@@ -103,7 +103,7 @@ class Control:
         return self.attrs.get('name', '')
 
     def default(self):
-        if self.kind == 'checkbox':
+        if self.kind in {'checkbox', 'radio'}:
             return self.attrs.get('value', 'on') if 'checked' in self.attrs else None
         if self.kind == 'select':
             require('multiple' not in self.attrs, 'unexpected multiple-choice select')
@@ -166,7 +166,7 @@ class Form:
             if control.kind == 'submit' and control is not submitter:
                 continue
             require(
-                control.kind in {'hidden', 'checkbox', 'select', 'submit', 'text', 'password'},
+                control.kind in {'hidden', 'checkbox', 'radio', 'select', 'submit', 'text', 'password'},
                 'unsupported enabled control in consent form',
             )
             value = control.edited(edits.pop(control.name)) if control.name in edits else control.default()

@@ -15,12 +15,16 @@ use crate::outbox::{
 const URI: &str = "ui://ponsonby/send-review-v1.html";
 
 pub fn tools(access: CardAccess<'_>) -> Vec<Value> {
-    if !access.available() {
+    if !access.available()
+        || ![super::REQUEST_TOOL, super::DECISION_TOOL]
+            .into_iter()
+            .all(crate::session_ledger::tool_review::registered)
+    {
         return Vec::new();
     }
     vec![
         json!({
-            "name":"request_send_draft",
+            "name":super::REQUEST_TOOL,
             "title":"Ask to send a saved draft",
             "description":"Ask the mailbox holder to review this exact saved revision. This does not send mail. A chat response cannot approve it.",
             "inputSchema":{
@@ -35,7 +39,7 @@ pub fn tools(access: CardAccess<'_>) -> Vec<Value> {
             "_meta":{"ui":{"resourceUri":URI,"visibility":["model"]}}
         }),
         json!({
-            "name":"decide_send_draft",
+            "name":super::DECISION_TOOL,
             "title":"Record the mailbox holder’s decision",
             "description":"Verify a decision confirmed with the mailbox holder’s passkey. Approval can submit this message once.",
             "inputSchema":{

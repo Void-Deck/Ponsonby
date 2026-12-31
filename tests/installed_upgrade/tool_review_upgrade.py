@@ -227,13 +227,13 @@ def renew(reader, session):
     return successor
 
 
-def check_mailbox(reader, account, session, *, body, search, notification_tools=False):
+def check_mailbox(reader, account, session, *, body, search, client_card, notification_tools=False):
     expected = mail.LIST_AND_BODY if body else mail.LIST
     if search:
         expected |= mail.FIELDS
     if notification_tools:
         expected |= {notification.TOOL, notification.PAIRING_TOOL}
-    reader.check_tools(session.access, expected)
+    reader.check_tools(session.access, expected, client_card=client_card)
     reference = reader.list_message(session.access, account)
     if body:
         reader.message_body(session.access, reference, account)
@@ -262,6 +262,7 @@ def exercise(previous, candidate, work, *, status_catalog_upgrade=False):
     activation = runtime.installed(previous, "enable-multi-mailbox")
     require(activation == {"status": "multi-mailbox-enabled"}, "Fixture could not activate mailbox migration")
     additional_search = not status_catalog_upgrade
+    client_card = not status_catalog_upgrade
     with reader.peers.serve(runtime.relay), ExitStack() as receiver:
         if status_catalog_upgrade:
             directory = work / "notify"
@@ -283,8 +284,8 @@ def exercise(previous, candidate, work, *, status_catalog_upgrade=False):
                     require(notification.PAIRING_TOOL not in names, "pre-upgrade inbox access offered conversation pairing")
                     notification.require_refused(client, session, CONVERSATION, private=(CONVERSATION,),
                                                  previous_catalog=True)
-            check_mailbox(reader, mail.HOLDER, original, body=True, search=False)
-            check_mailbox(reader, mail.BOB, additional, body=False, search=False)
+            check_mailbox(reader, mail.HOLDER, original, body=True, search=False, client_card=client_card)
+            check_mailbox(reader, mail.BOB, additional, body=False, search=False, client_card=client_card)
             original_before = pending_previous_connection(reader, mail.HOLDER, original)
             additional_before = pending_previous_connection(reader, mail.BOB, additional)
         print("PASS previous reader issued two distinct mailbox approvals", flush=True)
@@ -314,7 +315,7 @@ def exercise(previous, candidate, work, *, status_catalog_upgrade=False):
             require_stale_session(reader, additional_before, "Additional mailbox")
             original = exchange_approval(reader, approve_code(reader, original_review))
             original_reference = check_mailbox(reader, mail.HOLDER, original, body=True, search=False,
-                                               notification_tools=status_catalog_upgrade)
+                                               notification_tools=status_catalog_upgrade, client_card=client_card)
             require_stale_session(reader, original_before, "Original mailbox after its review")
             require_stale_session(reader, additional_before, "Other mailbox after original review")
             print("PASS original mailbox kept its prior choices and left search off", flush=True)
@@ -333,7 +334,7 @@ def exercise(previous, candidate, work, *, status_catalog_upgrade=False):
             check_review(additional_review.controls, text, body=False, status_catalog_upgrade=status_catalog_upgrade)
             edits = {forms.INBOX_SEARCH: "search"} if additional_search else {}
             additional = exchange_approval(reader, approve_code(reader, additional_review, edits))
-            check_mailbox(reader, mail.BOB, additional, body=False, search=additional_search)
+            check_mailbox(reader, mail.BOB, additional, body=False, search=additional_search, client_card=client_card)
             if additional_search:
                 private = (*private, original.access, original.refresh, additional.access, additional.refresh)
                 html = live.open_connection_overview(reader, mail.BOB, private=private)
@@ -343,7 +344,7 @@ def exercise(previous, candidate, work, *, status_catalog_upgrade=False):
                         "fresh approval did not show granted field search and explicitly declined message opening")
             reader.denied_body(additional.access, original_reference)
             check_mailbox(reader, mail.HOLDER, original, body=True, search=False,
-                          notification_tools=status_catalog_upgrade)
+                          notification_tools=status_catalog_upgrade, client_card=client_card)
             if status_catalog_upgrade:
                 check_status_scope(reader, original, additional)
                 trial.no_callback(listener, "status check after two separate reconnects")
@@ -357,13 +358,13 @@ def exercise(previous, candidate, work, *, status_catalog_upgrade=False):
 
         with runtime.listening(candidate):
             check_mailbox(reader, mail.HOLDER, original, body=True, search=False,
-                          notification_tools=status_catalog_upgrade)
-            check_mailbox(reader, mail.BOB, additional, body=False, search=additional_search)
+                          notification_tools=status_catalog_upgrade, client_card=client_card)
+            check_mailbox(reader, mail.BOB, additional, body=False, search=additional_search, client_card=client_card)
             original = renew(reader, original)
             check_mailbox(reader, mail.HOLDER, original, body=True, search=False,
-                          notification_tools=status_catalog_upgrade)
+                          notification_tools=status_catalog_upgrade, client_card=client_card)
             additional = renew(reader, additional)
-            check_mailbox(reader, mail.BOB, additional, body=False, search=additional_search)
+            check_mailbox(reader, mail.BOB, additional, body=False, search=additional_search, client_card=client_card)
             if status_catalog_upgrade:
                 check_status_scope(reader, original, additional)
                 trial.no_callback(listener, "status check after restart and renewal")
@@ -380,7 +381,7 @@ def run_upgrade(exercise, *, description, label, scratch_prefix, offer_status_mo
     parser.add_argument("--scratch-root", type=Path, default=default_scratch)
     if offer_status_mode:
         parser.add_argument("--status-catalog-upgrade", action="store_true",
-                            help="verify the addition of notification status instead of subject search")
+                            help="verify the historical addition of notification status before the capabilities card")
     options = parser.parse_args()
     if offer_status_mode and options.status_catalog_upgrade:
         exercise = partial(exercise, status_catalog_upgrade=True)

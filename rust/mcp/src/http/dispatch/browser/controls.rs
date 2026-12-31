@@ -286,6 +286,10 @@ fn permissions(access: &Access) -> String {
         ),
         (read, "Open drafts"),
         (write, "Save drafts"),
+        (
+            access.send_requests,
+            "Allow send requests (sending unavailable)",
+        ),
         (calendar.availability, "Check availability"),
         (calendar.details, "Read appointments"),
         (calendar.location, "Read locations"),

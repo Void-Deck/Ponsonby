@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Ponsonby passkey check</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;overflow-wrap:anywhere;font:1rem/1.5 system-ui,sans-serif;background:#fff;color:#202e28}
+main{max-width:41rem;margin:auto;padding:1.15rem}
+header{font-size:.88rem;font-weight:650;letter-spacing:.03em;color:#176346}
+h1{margin:.4rem 0 1rem;line-height:1.24;font-size:1.45rem}
+p{margin:.8rem 0 0}
+#result{padding:.82rem;background:#e7f5ed;color:#124932;border-radius:.6rem;font-weight:560}
+dl{margin:1rem 0 .65rem}
+dl div{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:.5rem;padding:.68rem 0;border-bottom:1px solid #dbe4df}
+dd{font-weight:650;margin:0}
+.note{font-size:.9rem;color:#43584e}
+</style>
+</head>
+<body>
+<main>
+<header>Ponsonby · Compatibility check</header>
+<h1>Can this chat use passkeys?</h1>
+<p id="result" role="status">Unknown. This card needs JavaScript to run.</p>
+<dl>
+<div><dt>Secure context</dt><dd id="secure">Unknown</dd></div>
+<div><dt>Passkey API</dt><dd id="api">Unknown</dd></div>
+<div><dt>Passkey verification</dt><dd id="get">Unknown</dd></div>
+<div><dt>Passkey registration</dt><dd id="create">Unknown</dd></div>
+</dl>
+<p class="note">This only checks the browser settings for this card. It never asks for a passkey, opens a mailbox or sends results to the assistant.</p>
+</main>
+<script>
+"use strict";
+function report(id, value) {
+  document.getElementById(id).textContent = value;
+}
+function policyFor(name) {
+  try {
+    const policy = document.permissionsPolicy ?? document.featurePolicy;
+    if (typeof policy?.allowsFeature !== "function") return "Unknown";
+    if (typeof policy.features === "function") {
+      if (!policy.features().includes(name)) return "Unknown";
+    } else if (!policy.allowsFeature(name)) {
+      // Unknown directives can also produce false.
+      return "Unknown";
+    }
+    const allowed = policy.allowsFeature(name);
+    return allowed === true ? "Allowed" : allowed === false ? "Blocked" : "Unknown";
+  } catch {
+    return "Unknown";
+  }
+}
+function inspect() {
+  const secure = window.isSecureContext === true;
+  let available = false;
+  try {
+    available = typeof window.PublicKeyCredential === "function" &&
+                typeof navigator.credentials?.get === "function";
+  } catch {}
+  const get = policyFor("publickey-credentials-get");
+  const create = policyFor("publickey-credentials-create");
+  report("secure", secure ? "Yes" : "No");
+  report("api", available ? "Yes" : "No");
+  report("get", get);
+  report("create", create);
+  if (!secure || !available || typeof window.origin !== "string" || window.origin === "null" || !window.origin) {
+    report("result", "This card lacks a usable passkey environment. You can still use Ponsonby without a passkey.");
+  } else if (get === "Blocked") {
+    report("result", "This chat blocks passkey verification inside the card.");
+  } else if (get === "Allowed") {
+    report("result", "The frame permits a verification request. A real passkey and site identity still need a separate test.");
+  } else {
+    report("result", "The browser doesn’t tell this card whether passkey verification is allowed.");
+  }
+}
+inspect();
+// Only initialize the display bridge and report its size. No tool calls.
+if (window.parent !== window) {
+  let initialized = false;
+  function post(message) {
+    window.parent.postMessage({jsonrpc:"2.0", ...message}, "*");
+  }
+  window.addEventListener("message", event => {
+    if (event.source !== window.parent || initialized || event.data?.jsonrpc !== "2.0" ||
+        event.data.id !== 1 || event.data.result?.protocolVersion !== "2026-01-26") return;
+    initialized = true;
+    post({method:"ui/notifications/initialized",params:{}});
+    const resize = () => post({
+      method:"ui/notifications/size-changed",
+      params:{height:Math.ceil(document.querySelector("main").getBoundingClientRect().height)}
+    });
+    resize();
+    if (typeof ResizeObserver === "function") new ResizeObserver(resize).observe(document.querySelector("main"));
+  });
+  post({id:1,method:"ui/initialize",params:{
+    appInfo:{name:"Ponsonby compatibility check",version:"1.0.0"},
+    appCapabilities:{},protocolVersion:"2026-01-26"
+  }});
+}
+</script>
+</body>
+</html>

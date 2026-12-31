@@ -42,7 +42,7 @@ mod tls_material;
 use serde_json::{Value, json};
 use tokio::task::LocalSet;
 
-use client::{Response, call, discover, receive, rpc, tool_names};
+use client::{Response, assert_tool_catalog, call, discover, receive, rpc};
 use dav::{DavPeer, Exchange};
 use enrollment::Seed;
 
@@ -70,7 +70,7 @@ async fn overlapping_task_list_and_search_preserve_the_approved_task_identity() 
                     .status,
                 401
             );
-            assert!(discover(reader.mcp, earlier).await.is_empty());
+            assert_tool_catalog(&discover(reader.mcp, earlier).await, &[]);
             assert_task_discovery(&discover(reader.mcp, current).await);
 
             let lists = receive(call(reader.mcp, current, "list_task_lists", json!({})).await)
@@ -170,7 +170,7 @@ fn opaque(value: &Value) -> &str {
 }
 
 fn assert_task_discovery(tools: &[Value]) {
-    assert_eq!(tool_names(tools), TASK_AND_AVAILABILITY_TOOLS);
+    assert_tool_catalog(tools, &TASK_AND_AVAILABILITY_TOOLS);
     for tool in tools {
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
         assert_eq!(tool["inputSchema"]["type"], "object");

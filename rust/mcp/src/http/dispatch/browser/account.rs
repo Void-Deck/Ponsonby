@@ -7,6 +7,8 @@ mod calendar;
 mod folders;
 mod owner_mail;
 
+use owner_mail::DraftCreationChoice;
+
 use super::{
     BrowserProof, BrowserStep, ConsentPost, Endpoint,
     Failure::{self, *},
@@ -139,7 +141,10 @@ impl Endpoint {
                     Err(message) => return super::page::account_error(message),
                 }
             }
-            Some(offer) => folders::select(offer, &mut fields).ok_or(Invalid)?,
+            Some(offer) => {
+                let (mail, creation) = folders::select(offer, &mut fields).ok_or(Invalid)?;
+                (mail, creation.map(DraftCreationChoice::DraftAccess))
+            }
             None => Default::default(),
         };
         let search = match fields.remove("mail-INBOX").as_deref() {
@@ -394,7 +399,8 @@ impl Endpoint {
             permissions: rights,
             calendar_offer: calendar.selection.as_ref().map(|choice| choice.id()),
         };
-        if let Some(requested) = draft_creation {
+        if let Some(creation) = draft_creation {
+            let requested = creation.access();
             let offer = offer.ok_or(Invalid)?;
             let source = drafts.as_ref().ok_or(Invalid)?;
             let claim = || {
@@ -447,6 +453,13 @@ impl Endpoint {
                 );
             };
             approval.permissions.mail.draft = Some(choice);
+            if matches!(creation, DraftCreationChoice::WithSendRequests) {
+                approval
+                    .permissions
+                    .mail
+                    .allow_send_requests()
+                    .ok_or(Invalid)?;
+            }
         }
         self.finish_account(reg, &proof, Some((&review, approval)), send)
     }

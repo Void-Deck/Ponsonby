@@ -24,7 +24,8 @@ use super::{
 };
 use crate::{
     authorization::{AccessValidity, IssuerRequest, RevocationReply},
-    discovery::{DiscoveryReply, NotificationTools, discover},
+    discovery::{DiscoveryReply, NotificationTools, client_capabilities, discover},
+    outbox::approval::chat,
     request_budget,
     stored_session::{StoredSearch, is_task_mutation, is_task_tool},
     universal_search::handle_search,
@@ -404,6 +405,47 @@ impl Endpoint {
         let body = collect(body)?;
         let route: serde_json::Value =
             serde_json::from_slice(&body.0).map_err(|_| Failure::Invalid)?;
+        // The low-level tool handler accepts transport extensions. The
+        // direct HTTP profile checks the closed envelope before dispatch.
+        let tool_call = route["method"] == "tools/call";
+        let enqueued = std::cell::Cell::new(None::<(i64, Bytes)>);
+        let take_success = || {
+            let (at, bytes) = enqueued.take()?;
+            successful_tool_result(&bytes).then_some(at)
+        };
+        let session = if tool_call {
+            session.track_tool_calls(&self.issuer_writer, &take_success)
+        } else {
+            session
+        };
+        // Lookups can return unavailable or uncertain outcomes
+        // without isError. They report success explicitly at release.
+        let sent = std::cell::Cell::new(false);
+        let deliver = |bytes: Vec<u8>, eligible: bool| {
+            if reply_open(send) {
+                let bytes = Bytes::from(bytes);
+                let at = now();
+                if send.try_send(json_bytes(bytes.clone())).is_ok() && eligible {
+                    sent.set(true);
+                    enqueued.set(at.map(|at| (at, bytes)));
+                }
+            }
+        };
+        // Only the read-only compatibility card is installed. A catalog
+        // review or request opt-in is never a paired passkey or SMTP grant.
+        let method = route["method"].as_str();
+        let tool = route["params"]["name"].as_str();
+        if tool_call && matches!(tool, Some(chat::REQUEST_TOOL | chat::DECISION_TOOL)) {
+            return Err(Failure::Invalid);
+        }
+        let checking_client = tool_call && tool == Some(client_capabilities::TOOL);
+        if checking_client || method.is_some_and(|name| name.starts_with("resources/")) {
+            let bytes =
+                client_capabilities::response(&route, &body.0, version).ok_or(Failure::Invalid)?;
+            return session
+                .with_current_access(|| deliver(bytes, checking_client))
+                .ok_or(Failure::Unauthorized);
+        }
         let target;
         let account_calendar;
         let calendar = match &account {
@@ -430,19 +472,6 @@ impl Endpoint {
                 }
             }
         };
-        // The low-level tool handler accepts transport extensions. The
-        // direct HTTP profile checks the closed envelope before dispatch.
-        let tool_call = route["method"] == "tools/call";
-        let enqueued = std::cell::Cell::new(None::<(i64, Bytes)>);
-        let take_success = || {
-            let (at, bytes) = enqueued.take()?;
-            successful_tool_result(&bytes).then_some(at)
-        };
-        let session = if tool_call {
-            session.track_tool_calls(&self.issuer_writer, &take_success)
-        } else {
-            session
-        };
         let search = StoredSearch {
             session: &session,
             imap: &provider,
@@ -460,19 +489,6 @@ impl Endpoint {
             if !crate::protocol::valid_envelope(&route) {
                 return Err(Failure::Invalid);
             }
-            // Lookups can return unavailable or uncertain outcomes
-            // without isError. They report success explicitly at release.
-            let sent = std::cell::Cell::new(false);
-            let deliver = |bytes: Vec<u8>, eligible: bool| {
-                if request_budget::is_active() {
-                    let bytes = Bytes::from(bytes);
-                    let at = now();
-                    if send.try_send(json_bytes(bytes.clone())).is_ok() && eligible {
-                        sent.set(true);
-                        enqueued.set(at.map(|at| (at, bytes)));
-                    }
-                }
-            };
             let enqueue = |bytes| deliver(bytes, true);
             let params = &route["params"];
             let name = params["name"].as_str();

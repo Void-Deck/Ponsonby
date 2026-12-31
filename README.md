@@ -107,6 +107,10 @@ to see how many sessions your mailbox has and how many can renew.
 The development version also shows each session’s permissions, renewal and
 notifications. You can disconnect one session without affecting your other connections.
 
+On a development build, you can also
+[check whether the chat allows passkeys](deploy/first_install/permissions.md#check-chat-compatibility)
+in the existing app. The check does not ask for a passkey or open mail.
+
 ## Build and test
 
 On Linux x86-64, install rustup, a C compiler, a linker, Git, the OpenSSL
