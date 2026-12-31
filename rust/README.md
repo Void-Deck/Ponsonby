@@ -267,6 +267,13 @@ draft access, ask the mailbox holder to check the draft instead. For a
 conflicting draft creation, check the original request before creating
 another draft.
 
+## Review one message for submission
+
+The Rust browser component can present a pending draft and consume a
+holder decision. It is not connected to the installed router or exposed
+as an MCP tool. See the [review boundary and offline checks](../deploy/first_install/outbox-approval-design.md#browser-review-component)
+before integrating the mailbox sign-in and submission grant.
+
 ## Threaded Outbox drafts in Rust
 
 Use `save_draft` with `mode` set to `reply` or `replyAll`. Pass the
