@@ -64,7 +64,9 @@ impl ExistingPolicy for FallbackPolicy {
 }
 
 fn parse_object<T: DeserializeOwned>(raw: &[u8]) -> Result<T, Unavailable> {
-    let mut document = serde_json::Deserializer::from_slice(raw);
+    // Ignored receipt fields can otherwise skip UTF-8 validation.
+    let text = std::str::from_utf8(raw).map_err(|_| Unavailable)?;
+    let mut document = serde_json::Deserializer::from_str(text);
     let object = crate::named_fields(&mut document).map_err(|_| Unavailable)?;
     document.end().map_err(|_| Unavailable)?;
     Ok(object)

@@ -90,7 +90,7 @@ def rehearse_unconfirmed_dav(root, stage):
 
 
 def write_calendar_receipt_stage(
-    fixture: Path, stage: Path, receipt: str, *, case: str,
+    fixture: Path, stage: Path, receipt: bytes, *, case: str,
 ) -> Path:
     wrapper = fixture / "stage-with-calendar-receipt"
     wrapper.write_text(
@@ -118,7 +118,8 @@ if len(arguments) == 3 and arguments[0] == "owner-installed":
         observed.touch(mode=0o600)
         observed.write_text(store_id, encoding="utf-8")
         receipt = {receipt!r}
-        sys.stdout.write(receipt.replace('"ACTUAL_STORE_ID"', json.dumps(store_id)))
+        encoded_store_id = json.dumps(store_id).encode("utf-8")
+        sys.stdout.buffer.write(receipt.replace(b'"ACTUAL_STORE_ID"', encoded_store_id))
         raise SystemExit(7 if case == "command-failure" else 0)
 if len(arguments) == 4 and arguments[0] == "owner-installed":
     if arguments[2] == "prepare-account-calendar-policy":
@@ -176,6 +177,7 @@ def rehearse_calendar_receipts(root: Path, stage: Path) -> None:
         ("formatted", valid_receipt),
         ("missing", json.dumps({**decoy_field, **receipt_fields})),
         ("malformed", valid_receipt + private_marker),
+        ("invalid-utf8", valid_receipt),
         ("wrong-type", json.dumps({**receipt_fields, "storeId": 7})),
         ("wrong-length", json.dumps({**receipt_fields, "storeId": short_id})),
         ("noncanonical", json.dumps({**receipt_fields, "storeId": noncanonical})),
@@ -190,7 +192,11 @@ def rehearse_calendar_receipts(root: Path, stage: Path) -> None:
         fixture.mkdir(mode=0o700)
         install = fixture / "install"
         install.mkdir(mode=0o700)
-        wrapper = write_calendar_receipt_stage(fixture, stage, receipt, case=case)
+        receipt_bytes = receipt.encode("utf-8")
+        if case == "invalid-utf8":
+            note = private_marker.encode("utf-8")
+            receipt_bytes = receipt_bytes.replace(note, note + b"\xff", 1)
+        wrapper = write_calendar_receipt_stage(fixture, stage, receipt_bytes, case=case)
 
         observed = fixture / "initialized-store-id"
         if case == "formatted":
