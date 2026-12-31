@@ -347,6 +347,21 @@ approved capabilities tool remains available after credential rotation and a
 same-build restart. This HTTPS and IMAP fixture does not exercise a chat host
 or passkey device.
 
+The installed runtime comparison starts with the published v0.3.2 server.
+For its two inbox-only approvals, the exact tools are `list_messages` and
+`get_message`. The candidate must also offer `check_client_capabilities`.
+To check both catalogs locally, set `stage_032` to the absolute path of
+the native v0.3.2 stage executable.
+
+```sh
+python3 -I -B tests/installed_upgrade/owner_inbox_recovery.py --previous "$stage_032"
+python3 -I -B tests/installed_upgrade/mailbox_consent.py --candidate "$stage" --case owner-inbox-recovery
+```
+
+Both commands cover limited and unlimited calendar history, separate
+mailboxes and refusal of cross-mailbox references. The hosted SSH check
+also runs the upgrade and restores the encrypted backup.
+
 ### Check notification subscriptions and pairing
 
 Run the notification journey with the same two native executables.
