@@ -109,7 +109,9 @@ notifications. You can disconnect one session without affecting your other conne
 
 On a development build, you can also
 [check whether the chat allows passkeys](deploy/first_install/permissions.md#check-chat-compatibility)
-in the existing app. The check does not ask for a passkey or open mail.
+in the existing app. Opening the card never prompts for a passkey. On a
+supported client, you can create a test passkey and try approving a
+fictional email. The card cannot open or send mail.
 
 ## Build and test
 

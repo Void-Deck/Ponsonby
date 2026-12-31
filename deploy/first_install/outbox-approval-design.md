@@ -117,6 +117,36 @@ on the generated origin. Check the actual origin, frame permission,
 enrollment and a user-verified assertion in each host. Keep the inline
 route disabled until they pass.
 
+#### Fictional approval in the compatibility card
+
+The [optional device test](permissions.md#try-a-fictional-approval)
+uses the `client-capabilities-v2.html` resource. Refresh cached tool
+metadata to load it. The catalog names, grants and session marker stay
+the same. Opening the card inspects policy without invoking WebAuthn.
+
+The test runs only inside a ChatGPT sandbox with affirmative create and
+get permissions. It checks the top frame before offering the test.
+If the browser hides the enclosing site, the card stays passive. It
+reserves space for all steps so the host receives no resize messages
+when the user makes a decision.
+
+The test uses the full generated widget hostname as the relying
+party and requires the browser to report that exact origin and
+`https://chatgpt.com` as the cross-origin top frame. The card requires
+two separate user actions. The first creates a discoverable test credential.
+The second requests a user-verified assertion for the unmodified example.
+The challenge hashes a test-only purpose, the approval decision and a fresh
+review including a random nonce and the visible message. Web Crypto verifies
+the ES256 signature over the original authenticator data and client data hash.
+An ended or expired test cannot accept a late result.
+
+The card checks possession of the key created in that view. It cannot
+verify mailbox ownership, qualify a credential for the server or establish
+that the embedding host presented a trustworthy review. No assertion,
+credential or decision goes back to Ponsonby or the assistant. This
+exercise has no pending send request, saved draft or SMTP connection.
+An authenticator may retain the test key after the card discards its state.
+
 ### Browser fallback
 
 Use the browser when the host cannot establish the required separation or

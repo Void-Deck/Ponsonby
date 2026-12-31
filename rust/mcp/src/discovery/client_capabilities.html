@@ -14,9 +14,24 @@ h1{margin:.4rem 0 1rem;line-height:1.24;font-size:1.45rem}
 p{margin:.8rem 0 0}
 #result{padding:.82rem;background:#e7f5ed;color:#124932;border-radius:.6rem;font-weight:560}
 dl{margin:1rem 0 .65rem}
-dl div{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:.5rem;padding:.68rem 0;border-bottom:1px solid #dbe4df}
+dl div{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:.5rem;padding:.46rem 0;border-bottom:1px solid #dbe4df}
 dd{font-weight:650;margin:0}
 .note{font-size:.9rem;color:#43584e}
+section{margin-top:1rem;border-top:2px solid #176346;padding-top:1rem}
+h2,h3{line-height:1.3;margin:0;font-size:1.22rem}
+article{border-left:.24rem solid #23815e;background:#f2f8f4;padding:.85rem 1rem;margin-top:1rem}
+article p{margin:0}
+article span{display:inline-block;min-width:3rem;color:#43584e}
+h3{margin:1rem 0 .4rem;font-size:1.06rem}
+.instructions,.next{display:grid}
+.instructions p,.next button{grid-area:1 / 1}
+.instructions p{color:#124932;font-weight:580}
+.instructions [aria-hidden],.actions button[hidden]{display:block;visibility:hidden}
+.actions{display:flex;gap:.6rem;flex-wrap:wrap;margin-top:.85rem}
+button{font:inherit;font-weight:650;cursor:pointer;color:white;background:#146144;border:1px solid #146144;padding:.62rem 1rem;border-radius:.5rem}
+#end-test{background:white;color:#146144}
+button:disabled{cursor:wait;background:#51685e}
+:focus-visible{outline:3px solid #176346;outline-offset:3px}
 </style>
 </head>
 <body>
@@ -30,7 +45,30 @@ dd{font-weight:650;margin:0}
 <div><dt>Passkey verification</dt><dd id="get">Unknown</dd></div>
 <div><dt>Passkey registration</dt><dd id="create">Unknown</dd></div>
 </dl>
-<p class="note">This only checks the browser settings for this card. It never asks for a passkey, opens a mailbox or sends results to the assistant.</p>
+<p class="note">Opening this card checks browser settings only. Your mailbox stays closed.</p>
+<p id="unavailable" class="note" hidden>This test needs a supported ChatGPT frame with both passkey permissions.</p>
+<section id="rehearsal" aria-labelledby="test-title" hidden>
+<h2 id="test-title">Try approving a fictional email</h2>
+<p>Nothing will be sent. Only you can see the result.</p>
+<article id="message" aria-label="Fictional email">
+<p><span>From</span> robin@example.invalid</p>
+<p><span>To</span> sam@example.invalid</p>
+<h3>Saturday at the marina</h3>
+<p>Meet me by the blue sailboat at ten.</p>
+</article>
+<p class="note">Your password manager may save and sync a real passkey for <bdi id="site"></bdi>.
+You can remove <strong id="key-name"></strong> there after the test. It won’t be linked to your mailbox.</p>
+<div class="instructions">
+<p id="rehearsal-status" role="status" tabindex="-1"></p>
+</div>
+<div class="actions">
+<div class="next">
+<button type="button" id="register-test">Create test passkey</button>
+<button type="button" id="approve-test" hidden disabled>Approve test email</button>
+</div>
+<button type="button" id="end-test" hidden>End test</button>
+</div>
+</section>
 </main>
 <script>
 "use strict";
@@ -88,18 +126,258 @@ if (window.parent !== window) {
         event.data.id !== 1 || event.data.result?.protocolVersion !== "2026-01-26") return;
     initialized = true;
     post({method:"ui/notifications/initialized",params:{}});
-    const resize = () => post({
-      method:"ui/notifications/size-changed",
-      params:{height:Math.ceil(document.querySelector("main").getBoundingClientRect().height)}
-    });
+    const main = document.querySelector("main");
+    let lastHeight;
+    const resize = () => {
+      const height = Math.ceil(main.getBoundingClientRect().height);
+      if (height === lastHeight) return;
+      lastHeight = height;
+      post({method:"ui/notifications/size-changed", params:{height}});
+    };
     resize();
-    if (typeof ResizeObserver === "function") new ResizeObserver(resize).observe(document.querySelector("main"));
+    if (typeof ResizeObserver === "function") new ResizeObserver(resize).observe(main);
   });
   post({id:1,method:"ui/initialize",params:{
-    appInfo:{name:"Ponsonby compatibility check",version:"1.0.0"},
+    appInfo:{name:"Ponsonby compatibility check",version:"2.0.0"},
     appCapabilities:{},protocolVersion:"2026-01-26"
   }});
 }
+</script>
+<script type="module">
+// This credential belongs to this one demonstration. Neither the key nor
+// an approval is accepted by a tool. Never take inputs from the host.
+const byId = id => document.getElementById(id);
+const chat = "https://chatgpt.com";
+const widget = /^https:\/\/mcp-endpoint-[0-9a-f]{32}\.web-sandbox\.oaiusercontent\.com$/;
+const utf8 = new TextEncoder();
+const hash = async bytes => new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+const random = () => crypto.getRandomValues(new Uint8Array(32));
+
+function supported() {
+  let parents;
+  try {
+    parents = location.ancestorOrigins;
+  } catch {
+    return false;
+  }
+  return window.parent !== window && widget.test(window.origin) &&
+    parents?.length > 0 && parents[parents.length - 1] === chat &&
+    window.isSecureContext && window.crypto?.subtle && typeof window.PublicKeyCredential === "function" &&
+    typeof navigator.credentials?.create === "function" &&
+    typeof navigator.credentials?.get === "function" &&
+    policyFor("publickey-credentials-create") === "Allowed" &&
+    policyFor("publickey-credentials-get") === "Allowed";
+}
+
+function requireMatch(ok) {
+  if (!ok) throw new Error("Test verification failed");
+}
+
+function equal(a, b) {
+  return a.length === b.length && a.every((byte, i) => byte === b[i]);
+}
+
+function base64url(bytes) {
+  return btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+}
+
+// WebAuthn encodes ES256 as a DER sequence of positive integers.
+// Web Crypto expects two fixed-width unsigned values.
+function signatureBytes(buffer) {
+  const der = new Uint8Array(buffer);
+  requireMatch(der.length >= 8 && der.length <= 72 && der[0] === 48 && der[1] === der.length - 2);
+  const signature = new Uint8Array(64);
+  let at = 2;
+  for (const end of [32, 64]) {
+    requireMatch(der[at++] === 2);
+    const size = der[at++];
+    requireMatch(size > 0 && size <= 33 && at + size <= der.length && der[at] < 128);
+    const value = der.subarray(at, at + size);
+    at += size;
+    const padded = value[0] === 0;
+    if (padded) requireMatch(size > 1 && value[1] >= 128);
+    const digits = padded ? value.subarray(1) : value;
+    requireMatch(digits.length <= 32);
+    signature.set(digits, end - digits.length);
+  }
+  requireMatch(at === der.length);
+  return signature;
+}
+
+async function checkCeremony(credential, challenge, rpId, creating) {
+  requireMatch(credential?.type === "public-key" && credential.rawId.byteLength > 0 &&
+    credential.rawId.byteLength <= 1023);
+  const response = credential.response;
+  const client = JSON.parse(new TextDecoder("utf-8", {fatal:true}).decode(response.clientDataJSON));
+  requireMatch(client.type === (creating ? "webauthn.create" : "webauthn.get") &&
+    client.challenge === base64url(challenge) && client.origin === window.origin &&
+    client.crossOrigin === true && client.topOrigin === chat);
+
+  const data = new Uint8Array(creating ? response.getAuthenticatorData() : response.authenticatorData);
+  requireMatch(data.length >= 37 && equal(data.subarray(0, 32), await hash(utf8.encode(rpId))));
+  const flags = data[32];
+  // Require user presence and verification, and consistent backup flags.
+  requireMatch((flags & 5) === 5 && (!(flags & 16) || (flags & 8)));
+  if (creating) {
+    const id = new Uint8Array(credential.rawId);
+    requireMatch((flags & 64) && data.length > 55 + id.length &&
+      data[53] * 256 + data[54] === id.length && equal(data.subarray(55, 55 + id.length), id));
+  } else {
+    requireMatch(!(flags & 64));
+  }
+  return data;
+}
+
+async function register(rpId, name, signal) {
+  const challenge = random();
+  const handle = random();
+  const credential = await navigator.credentials.create({signal, publicKey:{
+    rp:{id:rpId, name:"Ponsonby test"},
+    user:{id:handle, name, displayName:name},
+    challenge, pubKeyCredParams:[{type:"public-key", alg:-7}],
+    authenticatorSelection:{residentKey:"required", requireResidentKey:true, userVerification:"required"},
+    attestation:"none", timeout:60000
+  }});
+  const data = await checkCeremony(credential, challenge, rpId, true);
+  const response = credential.response;
+  requireMatch(response.getPublicKeyAlgorithm() === -7);
+  const key = await crypto.subtle.importKey("spki", response.getPublicKey(),
+    {name:"ECDSA", namedCurve:"P-256"}, false, ["verify"]);
+  return {id:new Uint8Array(credential.rawId), handle, key, backupEligible:data[32] & 8};
+}
+
+async function verify(rpId, passkey, message, signal) {
+  // A distinct purpose prevents this proof from ever representing a send.
+  const review = JSON.stringify({nonce:base64url(random()), message});
+  const challenge = await hash(utf8.encode("ponsonby/fictional-email/v1\napprove\n" + review));
+  const credential = await navigator.credentials.get({signal, publicKey:{
+    challenge, rpId, userVerification:"required", timeout:60000,
+    allowCredentials:[{type:"public-key", id:passkey.id}]
+  }});
+  const data = await checkCeremony(credential, challenge, rpId, false);
+  const response = credential.response;
+  requireMatch(equal(new Uint8Array(credential.rawId), passkey.id) &&
+    (data[32] & 8) === passkey.backupEligible &&
+    (response.userHandle === null || equal(new Uint8Array(response.userHandle), passkey.handle)));
+  const signed = new Uint8Array(data.length + 32);
+  signed.set(data);
+  signed.set(await hash(response.clientDataJSON), data.length);
+  requireMatch(await crypto.subtle.verify({name:"ECDSA", hash:"SHA-256"}, passkey.key,
+    signatureBytes(response.signature), signed));
+}
+
+function offerTest() {
+  const rpId = new URL(window.origin).hostname;
+  const name = "Ponsonby test " + base64url(random()).slice(0, 8);
+  byId("site").textContent = rpId;
+  byId("key-name").textContent = name;
+  report("result", "The frame permits a verification request. The test below is optional.");
+  byId("rehearsal").hidden = false;
+  const create = byId("register-test");
+  const approve = byId("approve-test");
+  const end = byId("end-test");
+  const status = byId("rehearsal-status");
+  // Size the card for every step before reporting its height. Changing
+  // the visible instruction or buttons must not tell the host the outcome.
+  const feedback = {
+    start:"Create a test passkey, then verify it within five minutes.",
+    expired:"Test expired. Open a new card to try again.",
+    changed:"Test ended. The card changed. Open a new card to try again.",
+    creating:"Follow your device’s instructions to create the test passkey.",
+    ready:"Test passkey ready. Review the email above, then verify with your passkey.",
+    verifying:"Verify this example with your test passkey.",
+    verified:"Test approval verified. No email was sent.",
+    canceled:"Request canceled or blocked. Nothing approved. Try again or end the test.",
+    failed:"Test ended. Setup failed. Check your password manager for a saved key.",
+    unverified:"Couldn’t verify the test approval. Try again or end the test.",
+    ended:"Test ended. Nothing was approved or sent.",
+    closed:"Test ended. Open a new card to try again."
+  };
+  for (const text of Object.values(feedback)) {
+    const size = document.createElement("p");
+    size.setAttribute("aria-hidden", "true");
+    size.textContent = text;
+    status.after(size);
+  }
+  status.textContent = feedback.start;
+
+  const preview = byId("message");
+  const message = preview.innerText;
+  const lifetime = new AbortController();
+  let timer;
+  let deadline;
+  const expire = () => finish(feedback.expired);
+  let passkey;
+  let busy = false;
+
+  function finish(text) {
+    if (lifetime.signal.aborted) return;
+    clearTimeout(timer);
+    lifetime.abort();
+    passkey = undefined;
+    create.hidden = approve.hidden = end.hidden = true;
+    status.textContent = text;
+    status.focus();
+  }
+
+  function current() {
+    if (lifetime.signal.aborted) return false;
+    if (Date.now() >= deadline.wall || performance.now() >= deadline.monotonic) expire();
+    else if (!supported() || !preview.isConnected || preview.innerText !== message)
+      finish(feedback.changed);
+    return !lifetime.signal.aborted;
+  }
+
+  async function step(event) {
+    const button = event.currentTarget;
+    if (!event.isTrusted || !navigator.userActivation?.isActive || busy ||
+        button.hidden || (button === approve) !== Boolean(passkey)) return;
+    if (!deadline) {
+      const duration = 5 * 60 * 1000;
+      deadline = {wall:Date.now() + duration, monotonic:performance.now() + duration};
+      timer = setTimeout(expire, duration);
+    }
+    if (!current()) return;
+    busy = button.disabled = true;
+    end.hidden = false;
+    try {
+      if (button === create) {
+        status.textContent = feedback.creating;
+        const key = await register(rpId, name, lifetime.signal);
+        if (!current()) return;
+        passkey = key;
+        create.hidden = true;
+        approve.hidden = approve.disabled = false;
+        status.textContent = feedback.ready;
+        approve.focus();
+      } else {
+        status.textContent = feedback.verifying;
+        await verify(rpId, passkey, message, lifetime.signal);
+        if (current()) finish(feedback.verified);
+      }
+    } catch (error) {
+      if (!current()) return;
+      if (error?.name === "NotAllowedError" || error?.name === "AbortError") {
+        status.textContent = feedback.canceled;
+      } else if (button === create) {
+        finish(feedback.failed);
+      } else {
+        status.textContent = feedback.unverified;
+      }
+    } finally {
+      busy = button.disabled = false;
+    }
+  }
+  create.addEventListener("click", step);
+  approve.addEventListener("click", step);
+  end.addEventListener("click", event => {
+    if (event.isTrusted && !end.hidden) finish(feedback.ended);
+  });
+  window.addEventListener("pagehide", () => finish(feedback.closed), {once:true});
+}
+
+if (supported()) offerTest();
+else byId("unavailable").hidden = false;
 </script>
 </body>
 </html>

@@ -148,8 +148,8 @@ Set up your notification subscriptions and pairing again.
 
 Ask the assistant to run `check_client_capabilities`. You can do this
 without granting draft access. The card checks the browser settings inside
-this chat. It never opens mail, prompts for a passkey or sends the result
-back to the assistant. Read the headline and four rows on the card.
+this chat. Opening it never prompts for a passkey. Read the headline and
+four rows on the card. The assistant can’t see your result.
 
 - **Secure context** and **Passkey API** should both say **Yes**.
 - **Passkey verification** tells you whether the chat allows a request to
@@ -158,7 +158,32 @@ back to the assistant. Read the headline and four rows on the card.
   passkey will work. **Blocked** means this chat prevents that operation.
   **Unknown** or a missing card leaves support unconfirmed.
 
-The same review lists `request_send_draft` and `decide_send_draft`.
+### Try a fictional approval
+
+If you see **Try approving a fictional email**, you can test your device.
+You don’t need a new connection or permission to read or save drafts.
+If you still see the older card, refresh the app’s tool list and ask for
+a new check. Some hosts can show the four rows but cannot run the test.
+
+1. Review **Saturday at the marina**. The addresses and message are
+   fictional. No mail will be opened or sent.
+2. Choose **Create test passkey** only if you want to save a real test
+   credential. Check the site shown in the card and the device prompt.
+   The passkey belongs to the chat app’s sandbox and may sync across devices.
+3. Within five minutes, choose **Approve test email** and verify again.
+   Look for **Test approval verified. No email was sent.** You can cancel
+   the prompt or choose **End test** instead.
+4. In your password manager, remove only the **Ponsonby test** entry
+   matching the name and site shown on this card. Do this even after an
+   interrupted test if a passkey was saved. Closing the card cannot delete it.
+
+You can share the outcome in words. Keep credential details private.
+A successful test does not link a passkey to your mailbox or let anyone
+send email.
+
+### Review future send requests
+
+The tool review also lists `request_send_draft` and `decide_send_draft`.
 Neither is available for sending yet. If you want to allow future review
 requests, choose **Check folders and calendars**, select a draft folder,
 allow both saving and reopening drafts, then select **Allow send requests**.
