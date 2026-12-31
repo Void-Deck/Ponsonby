@@ -59,9 +59,11 @@ until the operator upgrades them.
 ### Compare the installed runtimes
 
 The [Linux qualification job](../../.github/workflows/verify.yml) stages
-the Debian 13 installed image without registry credentials. It builds the
-same application with the Debian 12 recipe from v0.3.2. The staged manifest
-digest identifies the local export. Neither build publishes an image.
+the Debian 13 installed image without registry credentials. For the
+comparison build, it replaces only the runtime base with the Debian 12
+pin from v0.3.2. Both builds use the current Rust toolchain, application
+source, dependency locks and packaging steps. The staged manifest digest
+identifies the local export. Neither build publishes an image.
 
 To [compare two local builds](../../tests/compare_runtimes.sh), pass their
 full Docker image IDs in release order.

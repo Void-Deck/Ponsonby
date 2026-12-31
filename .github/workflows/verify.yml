@@ -178,7 +178,21 @@ jobs:
             rust/rust-toolchain.toml rust/mcp/Cargo.toml rust/mcp/src \
             rust/packaging/reader.Dockerfile.dockerignore | tar -x -C "$control"
           recipe=rust/packaging/reader.Dockerfile
-          cp "release-source/$recipe" "$control/$recipe"
+          # Only the runtime base comes from the release. Keep the current Rust toolchain.
+          python3 -I -B - "$recipe" "$control" <<'PY'
+          from pathlib import Path
+          import sys
+
+          def runtime_stage(text):
+              stage, = (line for line in text.splitlines()
+                        if line.startswith("FROM debian:") and line.endswith(" AS runtime"))
+              return stage
+
+          recipe, control = map(Path, sys.argv[1:])
+          current = recipe.read_text()
+          released = (Path("release-source") / recipe).read_text()
+          (control / recipe).write_text(current.replace(runtime_stage(current), runtime_stage(released)))
+          PY
           docker buildx build --platform linux/amd64 --target installed --load \
             --file "$control/$recipe" --iidfile "$RUNNER_TEMP/control-id" "$control"
           bash tests/compare_runtimes.sh "$(cat "$RUNNER_TEMP/control-id")" "$(cat "$RUNNER_TEMP/candidate/image-id")"
