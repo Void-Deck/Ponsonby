@@ -397,3 +397,9 @@ a new directory with `--decision decline` and **Decline**. That test expects
 no connection to the mail server. The host checks all displayed addresses,
 the subject, the message and the final result. The decline case includes
 a subject made up of spaces. A separate cue marks it as blank.
+
+For the optional private copy, start again with a fresh directory and
+`--decision send --sent-copy`. Check the exact folder and the notice
+that the copy includes Bcc. The host verifies that the signed review
+includes the destination. The local peers check the submitted message
+and private copy separately. A filing failure must never repeat submission.

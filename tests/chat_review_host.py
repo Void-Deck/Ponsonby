@@ -127,21 +127,11 @@ function replyMismatch(reply) {
   return null;
 }
 function sentCopyMismatch() {
-  const folder = expectedMail.sentFolder;
-  const elements = [...card.contentDocument.querySelectorAll('body *')].filter(visible);
-  if (!elements.some(element => sameText(element, folder)
-      || element.innerText?.includes(`“${folder}”`) || element.innerText?.includes(`"${folder}"`))) {
-    return 'private Sent folder';
+  const terms = detailTerms('Save a private copy with Bcc in');
+  if (sentCopy) {
+    return exactDetail(terms, expectedMail.sentFolder) ? null : 'private Sent folder and Bcc disclosure';
   }
-  const detail = 'dd, p, li, aside, div, section, small';
-  const disclosures = elements
-    .filter(element => element.matches(detail) && !element.querySelector(detail))
-    .flatMap(element => element.innerText.trim().replace(/\s+/g, ' ').split(/[.!?,;]|\bbut\b/i));
-  const retainsBcc = disclosures.some(clause => /\bbcc\b/i.test(clause)
-    && /\b(?:keep\w*|retain\w*|include\w*|stor\w*|sav\w*|preserv\w*|remain\w*|stay\w*)\b/i.test(clause)
-    && /\b(?:sent|private|copy)\b/i.test(clause)
-    && !/\b(?:no|not|never|without)\b/i.test(clause));
-  return retainsBcc ? null : 'explanation of Bcc in the private Sent copy';
+  return terms.some(visible) ? 'review without a private Sent copy' : null;
 }
 function displayMismatch() {
   if (!exactTag('h1', expectedMail.subject)) return 'subject';
@@ -154,7 +144,7 @@ function displayMismatch() {
   }
   const reply = replyMismatch(expectedMail.reply);
   if (reply !== null) return reply;
-  return sentCopy ? sentCopyMismatch() : null;
+  return sentCopyMismatch();
 }
 function verifyDisplay() {
   const mismatch = displayMismatch();
