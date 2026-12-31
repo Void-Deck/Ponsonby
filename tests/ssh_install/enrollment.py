@@ -92,7 +92,7 @@ def enrollment_failure(before, after, *, browser_status=None):
         (r"\bmailcow server name\.\s+use a separate dns name\b",
          "validate the Mailcow server name in the enrollment form"),
         (r"\btemporary setup files\b", "stage temporary enrollment files"),
-        (r"\binitial inbox permissions\b", "validate initial inbox permissions"),
+        (r"\b(?:calendar|task) storage\b", "validate calendar and task storage"),
         (r"\blocal settings\b", "verify local setup settings"),
         (r"\bprivate setup container\b", "start or check the private setup container"),
         (r"\btls certificates and private network\b", "check Mailcow provider connectivity or trust"),
@@ -176,8 +176,9 @@ def enroll_http(code, before_install):
     form = Form(body)
     fields = registration() | {"saved": "on"}
     token = form.fields.get("token")
-    require(form.action == "/install" and token and fields.keys() <= form.fields.keys(),
-            "read protected registration fields and CSRF token")
+    require(form.action == "/install" and token
+            and set(form.fields) == {*fields, "token", "history_unlimited", "zone"},
+            "read only protected server registration and DAV settings")
     status, body = browser.request("/unlock", unlock)
     require(status < 500 and "token" not in Form(body).fields, "refuse to reuse the one-time code")
     status, _ = browser.request("/install", fields | {"token": "wrong-token"})
@@ -433,7 +434,7 @@ def chrome(profile):
                     raise
 
 
-def enroll_chrome(profile: Path, code, before_install, *, allow_recovery_inbox=False):
+def enroll_chrome(profile: Path, code, before_install):
     with chrome(profile) as browser:
         with _browser_operation("open the browser setup page"):
             browser.call("POST", "/url", {"url": SETUP_URL})
@@ -446,9 +447,6 @@ def enroll_chrome(profile: Path, code, before_install, *, allow_recovery_inbox=F
         for name, value in registration().items():
             browser.fill(name, value)
         _select_enrollment_checkbox(browser, "saved")
-        if allow_recovery_inbox:
-            for option in ("listing", "body"):
-                _select_enrollment_checkbox(browser, option, must_start_unchecked=True)
         before_install()
         submit_install(browser)
 
@@ -494,7 +492,7 @@ def _wait_for_browser_unlock(browser):
             sleep(min(CONFIRMATION_POLL_INTERVAL, _time_left(deadline)))
 
 
-def _select_enrollment_checkbox(browser, name, *, must_start_unchecked=False):
+def _select_enrollment_checkbox(browser, name):
     label = f"{name} checkbox"
     selector = f'input[type="checkbox"][name="{name}"]'
     script = f"return document.querySelector({json.dumps(selector)})?.checked ?? null;"
@@ -502,8 +500,6 @@ def _select_enrollment_checkbox(browser, name, *, must_start_unchecked=False):
     with _browser_operation(read_stage):
         checked = browser.evaluate(script)
     require(isinstance(checked, bool), f"{read_stage} (unknown checkbox state)")
-    if must_start_unchecked:
-        require(not checked, f"{read_stage} (already checked)")
     if not checked:
         browser.click(selector, label=label)
     confirm_stage = f"confirm the browser {label}"

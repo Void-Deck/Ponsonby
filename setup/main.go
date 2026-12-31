@@ -21,7 +21,7 @@ const usage = `Ponsonby setup · Install, upgrade or recover on a Docker host
   ponsonby-setup apply --config FILE --approve HASH --code-file PATH
   ponsonby-setup upgrade [--directory ABS] [--plain]
   ponsonby-setup upgrade plan --directory ABS
-  ponsonby-setup upgrade apply --directory ABS --approve HASH [--adopt]
+  ponsonby-setup upgrade apply --directory ABS --approve HASH --confirm-server-wide-sign-in [--adopt]
   ponsonby-setup upgrade verify-backup --backup-file ABS --recovery-identity ABS
   ponsonby-setup restore plan --directory ABS --backup-file ABS --recovery-identity ABS
   ponsonby-setup restore apply --directory ABS --backup-file ABS --recovery-identity ABS --approve HASH
@@ -36,8 +36,9 @@ Guided setup can offer missing packages on Debian and Ubuntu. Only an
 explicit choice starts APT. Agent and recovery commands never install tools.
 Guided upgrades default to $HOME/ponsonby. Choose Encrypted backup to let
 setup prepare a recovery key and archive location with age and age-keygen.
-Review the upgrade plan before using its approval hash. Upgrade plans make
-no changes to Docker.
+Upgrade plans make no changes to Docker. Review the plan and confirm
+server-wide sign-in before applying the upgrade. Every active Mailcow
+mailbox can sign in and approve its own connection.
 For a compatible direct Compose installation, review the direct settings.
 Add --adopt to apply only when the plan requests one-time approval.
 For an encrypted backup, add --backup-file ABS and --recovery-identity ABS

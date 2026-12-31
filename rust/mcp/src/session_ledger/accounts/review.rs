@@ -10,6 +10,7 @@ use super::{
     valid_password,
 };
 use crate::{
+    account_folders::DraftCreation,
     authorization::AuthorizationRequest,
     session_ledger::{
         LedgerUnavailable, NotificationChoices,
@@ -363,6 +364,65 @@ impl Connection<'_> {
         })
     }
 
+    fn accepts_account_approval(&self, request: &Offer, approval: &AccountApproval<'_>) -> bool {
+        let permissions = &approval.permissions;
+        let alerts = approval.notifications;
+        let calendar = permissions.calendar.choice();
+        permissions.inbox(&self.grants).is_some()
+            && (!approval.renew || request.scope == crate::authorization::INTERACTIVE)
+            && self.accepts_notifications(request, approval.renew, alerts)
+            && (!alerts.inbox() || permissions.list)
+            && (!alerts.tasks() || calendar.is_some_and(|choice| choice.task_categories.is_some()))
+            && (!alerts.requires_details() || calendar.is_some_and(|choice| choice.details))
+    }
+
+    /// Order a durable local reservation with denial and other approvals.
+    /// The caller releases all locks before sending CREATE to Mailcow.
+    pub(crate) fn claim_account_draft_creation(
+        &self,
+        proof: &BrowserProof<'_>,
+        checked: &AccountReviewCheck,
+        approval: &AccountApproval<'_>,
+        requested: DraftCreation,
+        claim: impl FnOnce() -> Option<String>,
+    ) -> Result<Option<String>, LedgerUnavailable> {
+        let keys = self.account_keys()?;
+        self.ledger.file.write_request(&self.ledger.holder, |db| {
+            let state = self.state(proof.state)?;
+            let Some((offer, review_hash, expiry)) =
+                self.account_review(db, proof, &state, self.clock()?)?
+            else {
+                return Ok(None);
+            };
+            let offered = offer
+                .prepared
+                .as_ref()
+                .and_then(|review| review.mail.as_ref())
+                .and_then(|mail| mail.creation);
+            if checked.review_hash != review_hash
+                || offer.request.revision != self.revision
+                || checked.mailbox != offer.mailbox
+                || !offered.is_some_and(|choice| choice.permits(requested))
+                || approval.permissions.mail.draft.is_some()
+                || !self.accepts_account_approval(&offer.request, approval)
+            {
+                return Ok(None);
+            }
+            keys.verify_installation(db)?;
+            let prior = Account::by_mailbox(db, &keys, &offer.mailbox)?;
+            if !offer.matches_account(prior.as_ref())
+                || prior
+                    .as_ref()
+                    .is_some_and(|a| a.credential.draft_history != checked.draft_history)
+                || !approval.password.map_or(prior.is_some(), valid_password)
+                || expiry <= self.clock()?
+            {
+                return Ok(None);
+            }
+            Ok(claim())
+        })
+    }
+
     pub(crate) fn decide_account(
         &self,
         proof: &BrowserProof<'_>,
@@ -400,29 +460,9 @@ impl Connection<'_> {
 
                 let valid_review =
                     checked.review_hash == review_hash && offer.request.revision == self.revision;
-                let allowed = !approval.permissions.is_empty()
-                    && approval.permissions.inbox(&self.grants).is_some();
                 if !valid_review
-                    || !allowed
-                    || (approval.renew && offer.request.scope != crate::authorization::INTERACTIVE)
-                    || !self.accepts_notifications(
-                        &offer.request,
-                        approval.renew,
-                        approval.notifications,
-                    )
-                    || (approval.notifications.inbox() && !approval.permissions.list)
-                    || (approval.notifications.tasks()
-                        && !approval
-                            .permissions
-                            .calendar
-                            .choice()
-                            .is_some_and(|choice| choice.task_categories.is_some()))
-                    || (approval.notifications.requires_details()
-                        && !approval
-                            .permissions
-                            .calendar
-                            .choice()
-                            .is_some_and(|choice| choice.details))
+                    || approval.permissions.is_empty()
+                    || !self.accepts_account_approval(&offer.request, &approval)
                 {
                     return Ok(None);
                 }
@@ -495,8 +535,7 @@ impl Connection<'_> {
     }
 
     fn is_account_mailbox(&self, mailbox: &str) -> bool {
-        valid_mailbox(mailbox)
-            && (!self.ledger.is_migrated() || !mailbox.eq_ignore_ascii_case(&self.ledger.mailbox))
+        valid_mailbox(mailbox) && !self.ledger.uses_original_consent(mailbox)
     }
 
     fn account_review(

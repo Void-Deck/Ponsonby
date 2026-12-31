@@ -555,7 +555,7 @@ impl Endpoint {
                 Ok(None) => return denied("access_denied"),
                 Ok(Some(mailbox)) => mailbox,
             };
-            (!mailbox.eq_ignore_ascii_case(&self.config.mailbox)).then_some(mailbox)
+            (!self.sessions.uses_original_consent(&mailbox)).then_some(mailbox)
         } else {
             match tokio::runtime::Handle::current()
                 .block_on(provider.matches_holder(&code, &verifier))
@@ -1023,7 +1023,9 @@ impl Registration {
         snapshot: &'a InboxSnapshot<'_>,
         drafts: Option<DraftGrant<'a>>,
     ) -> Connection<'a> {
-        let mut grants = snapshot.permissions.clone();
+        let mut grants = endpoint
+            .sessions
+            .account_capabilities(&snapshot.permissions);
         if !endpoint.inbox().scope.has_search_identity() {
             grants = grants.without_search();
         }

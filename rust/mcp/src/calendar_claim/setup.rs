@@ -319,6 +319,27 @@ impl SetupStore {
         })
     }
 
+    /// An older picker policy may leave a fence without its raw policy.
+    /// Its authenticated target still must not be offered as unmanaged.
+    pub(crate) fn other_attempt_exists(
+        &self,
+        operation: &SetupOperation,
+        child: Option<&str>,
+    ) -> Option<bool> {
+        let target = match child {
+            Some(child) => Some(self.target(child)?),
+            None => None,
+        };
+        self.read(|db| {
+            Ok(db
+                .prepare(
+                    "SELECT 1 FROM main.note_claims
+                     WHERE scope = ?1 AND ref <> ?2 AND (?3 IS NULL OR intent = ?3)",
+                )?
+                .exists(params![self.scope, operation.reference, target])?)
+        })
+    }
+
     pub(crate) fn lock(&self) -> Option<SetupLock<'_>> {
         let lock = self.attempt_lock.connect_task_attempt_writer().ok()?;
         lock.execute_batch("BEGIN IMMEDIATE").ok()?;

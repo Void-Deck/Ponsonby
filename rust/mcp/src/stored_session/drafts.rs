@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use super::{Decision, StoredSession};
 use crate::{
-    account_folders::{AccountMailOffer, AccountMailPermissions},
+    account_folders::{AccountMailOffer, AccountMailPermissions, DraftCreation, SEPARATE_DRAFTS},
     imap::ImapAccount,
     outbox::{
         self, Access, Authority, Claim, ClaimOutcome, Draft, Grant, Outbox, Reference, SaveOutcome,
@@ -26,7 +26,7 @@ pub(crate) struct DraftSource<'a> {
 impl DraftSource<'_> {
     pub(crate) fn can_offer_account_mail(&self) -> bool {
         self.settings.account_policy().is_some_and(|(policy, _)| {
-            !policy.folders.is_empty() || !policy.drafts.folders.is_empty()
+            !policy.folders.is_empty() || !policy.drafts.folders.is_empty() || policy.drafts.create
         })
     }
 
@@ -70,7 +70,7 @@ impl DraftSource<'_> {
             return None;
         }
         let (policy, version) = self.settings.account_policy()?;
-        if version != offer.policy {
+        if version != offer.policy || policy.owner_choices != offer.owner_choices {
             return None;
         }
         if !permissions.is_empty() {
@@ -92,15 +92,29 @@ impl DraftSource<'_> {
                 return None;
             }
         }
-        if let Some(draft) = &permissions.draft
-            && (!policy.permits_draft(draft)
-                || !offer.drafts.iter().any(|option| {
-                    option.folder == draft.folder
-                        && (!draft.read || option.read)
-                        && (!draft.write || option.write)
-                }))
-        {
-            return None;
+        if let Some(draft) = &permissions.draft {
+            let offered = offer.drafts.iter().any(|option| {
+                option.folder == draft.folder
+                    && (!draft.read || option.read)
+                    && (!draft.write || option.write)
+            });
+            let created = policy.drafts.create
+                && draft.folder.path == SEPARATE_DRAFTS
+                && draft.write
+                && offer.creation.is_some_and(|permission| {
+                    !draft.read || permission == DraftCreation::OpenAndSave
+                });
+            if !policy.permits_draft(draft)
+                || !(offered || created)
+                || (policy.drafts.create
+                    && draft.folder.path == SEPARATE_DRAFTS
+                    && (created || !self.settings.can_attempt_draft_creation(mailbox)?)
+                    && !self
+                        .settings
+                        .confirms_draft_creation(mailbox, &draft.folder))
+            {
+                return None;
+            }
         }
         (self.settings.account_policy()?.1 == version).then_some(())
     }
@@ -116,7 +130,14 @@ impl DraftSource<'_> {
             let (policy, version) = self.settings.account_policy()?;
             let read_drafts = draft.read && policy.drafts.read;
             let write_drafts = draft.write && policy.drafts.write;
-            if !(read_drafts || write_drafts) || !policy.drafts.folders.contains(&draft.folder.path)
+            if !(read_drafts || write_drafts)
+                || !policy.permits_draft_path(&draft.folder.path)
+                || (policy.drafts.create
+                    && draft.folder.path == SEPARATE_DRAFTS
+                    && !self.settings.can_attempt_draft_creation(mailbox)?
+                    && !self
+                        .settings
+                        .confirms_draft_creation(mailbox, &draft.folder))
             {
                 return None;
             }

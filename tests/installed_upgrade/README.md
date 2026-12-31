@@ -168,6 +168,29 @@ inbox field search for the original holder. Use the same tool catalog in both
 builds so the test can isolate expiry from a new review requirement.
 These local clients cannot establish which scopes a hosted app requests.
 
+## Check mailbox owner activation in 0.3.1
+
+Use the absolute paths to native v0.3.0 and candidate `ponsonby-stage`
+executables. Run each command as a non-root user with the two loopback
+relay ports free. These checks use fictional mailboxes and local providers.
+
+```sh
+python3 -I -B tests/installed_upgrade/mailbox_consent.py --case draft-create --case mailbox-owners \
+  --candidate "$stage" --scratch-root /tmp
+python3 -I -B tests/installed_upgrade/mailbox_consent.py --case owner-calendars-upgrade \
+  --previous "$previous_stage" --candidate "$stage" --scratch-root /tmp
+python3 -I -B tests/installed_upgrade/original_history.py \
+  --previous "$previous_stage" --candidate "$stage" --scratch-root /tmp
+```
+
+The first command checks explicit draft creation, reuse, uncertain
+outcomes and independent permissions on fresh, single-mailbox and mixed
+installations. The next two commands create and edit a managed task on
+v0.3.0 for an additional mailbox and the original mailbox respectively.
+Check that only the same owner can reopen the original task reference,
+revision and saved progress after reconnecting and granting task access.
+Use the installer tests separately for operator confirmation and recovery.
+
 ## Check draft destinations across an upgrade
 
 Use the native installed v0.2.0 and v0.2.1 `ponsonby-stage` executables.

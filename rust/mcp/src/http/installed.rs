@@ -122,6 +122,20 @@ fn check_calendar(root: &Path, settings: &Settings, prepared: Option<&Setup>) ->
         .then_some(())
 }
 
+fn account_calendar_setup(
+    root: &Path,
+    endpoint: &Endpoint,
+    calendar: Option<&Setup>,
+) -> Option<Option<AccountSetup>> {
+    AccountSetup::installed(
+        root,
+        &endpoint.config,
+        calendar,
+        endpoint.sessions.mailbox_owners(),
+    )
+    .ok()
+}
+
 impl InstalledReader {
     pub fn prepare(root: &Path, uid: u32, pem: &[u8], now: fn() -> Option<i64>) -> Option<Self> {
         let enrollment = installed::load(root, uid).ok()?;
@@ -136,7 +150,7 @@ impl InstalledReader {
         endpoint.trial = super::dispatch::Trial::configured(uid);
         if endpoint.sessions.accepts_accounts() {
             endpoint.account_calendar_setup =
-                AccountSetup::installed(root, &endpoint.config, calendar.as_ref()).ok()?;
+                account_calendar_setup(root, &endpoint, calendar.as_ref())?;
             endpoint.account_outbox = account_outbox;
         }
         endpoint.calendar_picker = calendar.is_some();
@@ -160,19 +174,18 @@ impl InstalledReader {
                 endpoint.calendar_setup.as_ref(),
             )?;
             if endpoint.sessions.accepts_accounts() {
-                let current = AccountSetup::installed(
-                    &self.root,
-                    &endpoint.config,
-                    endpoint.calendar_setup.as_ref(),
-                )
-                .ok()?;
+                let current =
+                    account_calendar_setup(&self.root, endpoint, endpoint.calendar_setup.as_ref())?;
                 match (current, &endpoint.account_calendar_setup) {
                     (None, None) => {}
                     (Some(now), Some(prepared)) if now.same_installation(prepared) => {}
                     _ => return None,
                 }
             }
-            endpoint.sessions.verify_installation().ok()
+            endpoint
+                .sessions
+                .verify_consent(&endpoint.config.mail_key)
+                .ok()
         };
         current(&self.endpoint)?;
         Listeners::bind_private(self.endpoint, mcp, issuer, current).await
@@ -209,7 +222,8 @@ pub fn inspect_installed<T>(
     let (settings, files) = reader(root, uid, RootCertStore::empty())?;
     let current = installed::Current::pin(root, uid, &files)?;
     let calendar = calendar_setup(root, &settings)?;
-    let accounts = AccountSetup::installed(root, &settings, calendar.as_ref()).ok()?;
+    // Inspection verifies the saved policy and mounts with either OAuth profile.
+    let accounts = AccountSetup::installed(root, &settings, calendar.as_ref(), false).ok()?;
     let route = InstalledRoute {
         resource: &settings.resource,
         issuer: &settings.issuer,
@@ -257,6 +271,56 @@ pub fn enable_multi_mailbox(root: &Path, uid: u32) -> Option<()> {
         .ok()?;
     stores.verify().ok()?;
     check_calendar(root, &settings, calendar.as_ref())?;
+    current.verify()
+}
+
+/// Check the live ledger rather than inferring the sign-in mode from the image.
+/// Only expose the mode after verifying the enrolled stores and consent records.
+pub fn mailbox_owners_active(root: &Path, uid: u32) -> Option<bool> {
+    let (settings, files) = reader(root, uid, RootCertStore::empty())?;
+    let current = installed::Current::pin(root, uid, &files)?;
+    let sessions = open_grants(&settings)?
+        .open_sign_in(
+            &settings.session_dir,
+            uid,
+            &settings.session_binding,
+            &settings.mailbox,
+        )
+        .ok()?;
+    sessions.verify_consent(&settings.mail_key).ok()?;
+    current.verify()?;
+    Some(sessions.mailbox_owners())
+}
+
+/// Change the OAuth profile on a stopped installation. Return success only
+/// after the activated profile and its consent records can be read back.
+pub fn activate_mailbox_owners(root: &Path, uid: u32) -> Option<()> {
+    let (settings, files) = reader(root, uid, RootCertStore::empty())?;
+    let current = installed::Current::pin(root, uid, &files)?;
+    let grants = open_grants(&settings)?;
+    let mut sessions = grants
+        .open_sign_in(
+            &settings.session_dir,
+            uid,
+            &settings.session_binding,
+            &settings.mailbox,
+        )
+        .ok()?;
+    grants
+        .activate_mailbox_owners(&mut sessions, &settings.mail_key, &current)
+        .ok()?;
+    let reopened = grants
+        .open_sign_in(
+            &settings.session_dir,
+            uid,
+            &settings.session_binding,
+            &settings.mailbox,
+        )
+        .ok()?;
+    if !reopened.mailbox_owners() {
+        return None;
+    }
+    reopened.verify_consent(&settings.mail_key).ok()?;
     current.verify()
 }
 

@@ -4,6 +4,9 @@
 
 use std::sync::{Arc, Weak};
 
+use ring::hmac;
+use serde::Serialize;
+
 use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, TransactionBehavior, params};
 
 use super::setup::{SetupLock, SetupStore};
@@ -85,6 +88,44 @@ impl Record {
             .valid()
             .then_some(record)
             .ok_or(rusqlite::Error::InvalidQuery)
+    }
+}
+
+// Retain the property order in legacy authenticated inputs.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CalendarReferenceScope<'a> {
+    pub(crate) owner_id: &'a str,
+    pub(crate) connection_id: &'a str,
+    pub(crate) mailbox_id: &'a str,
+}
+
+pub(crate) struct CalendarAttemptIdentity<'a> {
+    pub(crate) scope: CalendarReferenceScope<'a>,
+    pub(crate) principal: &'a str,
+}
+
+impl CalendarAttemptIdentity<'_> {
+    pub(crate) fn key(
+        &self,
+        reference_key: &[u8; 32],
+        origin: &str,
+        collection: &str,
+    ) -> Option<hmac::Key> {
+        let path = format!("{}/Calendar/{collection}/", self.principal);
+        let bytes = serde_json::to_vec(&(
+            "ponsonby/calendar/v1",
+            &self.scope,
+            origin,
+            path,
+            "references",
+        ))
+        .ok()?;
+        let key = hmac::Key::new(hmac::HMAC_SHA256, reference_key);
+        Some(hmac::Key::new(
+            hmac::HMAC_SHA256,
+            hmac::sign(&key, &bytes).as_ref(),
+        ))
     }
 }
 

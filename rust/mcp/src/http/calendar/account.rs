@@ -13,13 +13,18 @@ use std::{
 use ring::hmac;
 use rustls::RootCertStore;
 
-use super::{mac, setup::authenticated};
+use super::{
+    mac,
+    setup::{LegacyCalendar, authenticated},
+};
 use crate::{
     caldav::{CalDavAccount, DiscoveryPolicy, encoded_principal},
     calendar_claim::{
         CalendarChecks, CalendarClaim,
         attempts::Record,
-        setup::{AttemptState, ExistingAuthority, ExistingPolicy, Files, SetupStore},
+        setup::{
+            AttemptState, ExistingAuthority, ExistingPolicy, Files, SetupOperation, SetupStore,
+        },
     },
     session_ledger::{
         calendar_consent::{AccountCalendarGrant, AccountSelection, CalendarPermissions},
@@ -51,7 +56,9 @@ pub(in crate::http) struct AccountSetup {
     zone: String,
     limits: CalendarPermissions,
     allows_creation: bool,
+    mailbox_owners: bool,
     storage: Option<SetupStore>,
+    legacy: Option<LegacyCalendar>,
     // Concurrent sessions for one managed collection must share its observation gate.
     claims: Mutex<BTreeMap<String, Weak<CalendarClaim>>>,
 }
@@ -63,18 +70,67 @@ struct Account<'a> {
     principal: String,
     key: [u8; 32],
     store: Option<SetupStore>,
+    legacy: Option<LegacyAccount<'a>>,
+}
+
+struct LegacyAccount<'a> {
+    calendar: &'a LegacyCalendar,
+    store: SetupStore,
+}
+
+struct LegacyAttempt<'a> {
+    account: &'a LegacyAccount<'a>,
+    operation: SetupOperation,
+    state: AttemptState,
+    has_other_attempts: bool,
+}
+
+struct ManagedAttempts<'a> {
+    current: Option<(&'a SetupStore, AttemptState)>,
+    legacy: Option<LegacyAttempt<'a>>,
+}
+
+enum ManagedClaim {
+    Account(Arc<CalendarClaim>),
+    Legacy(Arc<CalendarClaim>),
+}
+
+impl ManagedClaim {
+    fn claim(&self) -> &CalendarClaim {
+        match self {
+            Self::Account(claim) | Self::Legacy(claim) => claim,
+        }
+    }
 }
 
 pub(in crate::http) struct AccountCalendarAccess<'a> {
     account: Account<'a>,
     target: &'a AccountSelection,
-    claim: Option<Arc<CalendarClaim>>,
+    claim: Option<ManagedClaim>,
     tasks: Option<TaskIdentity>,
 }
 
 const MANAGED_SETUP: &str = "ponsonby/account-calendar-setup/v1";
 
 impl AccountSetup {
+    /// The verified DAV profile supplies the timezone and history guarantees.
+    /// Editing and task receipts also require the paired private stores.
+    fn use_mailbox_permissions(&mut self) {
+        let has_receipt_storage = self.storage.is_some();
+        self.limits = CalendarPermissions {
+            availability: true,
+            details: true,
+            location: true,
+            write: has_receipt_storage,
+            delete: has_receipt_storage,
+            task_read: has_receipt_storage,
+            task_categories: has_receipt_storage,
+            task_write: has_receipt_storage,
+            task_delete: has_receipt_storage,
+        };
+        self.allows_creation = has_receipt_storage;
+    }
+
     pub(super) fn calendar_checks(&self) -> Option<CalendarChecks> {
         self.storage.as_ref().map(|store| store.checks.clone())
     }
@@ -98,6 +154,28 @@ impl AccountSetup {
             Some(storage) => Some(storage.for_mailbox(&key, mailbox)?),
             None => None,
         };
+        // Every caller supplies the verified account's mailbox. The legacy
+        // scope was keyed with the original installation's spelling.
+        let legacy = if let Some(calendar) = self
+            .legacy
+            .as_ref()
+            .filter(|calendar| calendar.identity.mailbox.eq_ignore_ascii_case(mailbox))
+        {
+            if !calendar.is_current() {
+                return None;
+            }
+            let original = &calendar.identity;
+            let storage = self.storage.as_ref()?;
+            if storage.store_id() != calendar.store_id || original.reference_key != *reference_key {
+                return None;
+            }
+            Some(LegacyAccount {
+                calendar,
+                store: storage.for_mailbox(reference_key, &original.mailbox)?,
+            })
+        } else {
+            None
+        };
         Some(Account {
             setup: self,
             mailbox,
@@ -105,6 +183,7 @@ impl AccountSetup {
             principal,
             key,
             store,
+            legacy,
         })
     }
 
@@ -139,16 +218,22 @@ impl AccountSetup {
         {
             return None;
         }
-        let claim = account.target_claim(&target.collection)?;
-        let tasks = if target.combined {
-            let claim = claim.as_deref()?;
-            self.limits
-                .task_read
-                .then(|| account.task_identity(claim, target))
-                .flatten()
-        } else {
-            None
-        };
+        let attempts = account.attempts()?;
+        let claim = account.target_claim(&attempts, &target.collection)?;
+        let tasks =
+            if target.combined {
+                match claim.as_ref()? {
+                    ManagedClaim::Account(claim) => account.task_identity(claim, target),
+                    ManagedClaim::Legacy(claim) => account.legacy.as_ref()?.calendar.tasks(
+                        &target.collection,
+                        claim,
+                        self.limits,
+                    ),
+                }
+                .filter(|_| self.limits.task_read)
+            } else {
+                None
+            };
         Some(AccountCalendarAccess {
             account,
             target,
@@ -159,6 +244,14 @@ impl AccountSetup {
 }
 
 impl Account<'_> {
+    fn is_current(&self) -> bool {
+        self.setup.policy.is_current()
+            && self
+                .legacy
+                .as_ref()
+                .is_none_or(|legacy| legacy.calendar.is_current())
+    }
+
     fn provider(&self) -> CalDavAccount<'_> {
         CalDavAccount {
             origin: &self.setup.origin,
@@ -187,11 +280,48 @@ impl Account<'_> {
         store.status(&store.operation(MANAGED_SETUP, self.password)?)
     }
 
+    fn attempts(&self) -> Option<ManagedAttempts<'_>> {
+        let current = match &self.store {
+            Some(store) => Some((store, self.status(store)?)),
+            None => None,
+        };
+        let legacy = match &self.legacy {
+            Some(account) => {
+                let store = &account.store;
+                let operation = account.calendar.operation(store, self.password)?;
+                let state = store.status(&operation)?;
+                let has_other_attempts = store.other_attempt_exists(&operation, None)?;
+                Some(LegacyAttempt {
+                    account,
+                    operation,
+                    state,
+                    has_other_attempts,
+                })
+            }
+            None => None,
+        };
+        Some(ManagedAttempts { current, legacy })
+    }
+
+    fn legacy_allows_creation(&self) -> Option<bool> {
+        let Some(legacy) = &self.legacy else {
+            return Some(true);
+        };
+        let store = &legacy.store;
+        let operation = legacy.calendar.operation(store, self.password)?;
+        Some(
+            legacy.calendar.is_current()
+                && matches!(store.status(&operation)?, AttemptState::Unused)
+                && !store.other_attempt_exists(&operation, None)?,
+        )
+    }
+
     fn claim(
         &self,
         store: &SetupStore,
         record: &Record,
         child: &str,
+        legacy: Option<&LegacyCalendar>,
     ) -> Option<Arc<CalendarClaim>> {
         let mut claims = self.setup.claims.lock().ok()?;
         if let Some(claim) = claims.get(&record.reference).and_then(Weak::upgrade) {
@@ -199,13 +329,22 @@ impl Account<'_> {
         }
         claims.retain(|_, claim| claim.strong_count() != 0);
         let policy = self.setup.policy.clone();
+        let legacy_is_current = legacy.map(LegacyCalendar::current_check);
+        let (key, mailbox) = legacy.map_or((&self.key, self.mailbox), |calendar| {
+            (
+                &calendar.identity.reference_key,
+                calendar.identity.mailbox.as_str(),
+            )
+        });
         let claim = Arc::new(store.claim(
             record,
             child,
             self.setup.uid,
-            &self.key,
-            self.mailbox,
-            Arc::new(move || policy.is_current()),
+            key,
+            mailbox,
+            Arc::new(move || {
+                policy.is_current() && legacy_is_current.as_ref().is_none_or(|check| check())
+            }),
         )?);
         if !store.is_current() {
             return None;
@@ -214,23 +353,42 @@ impl Account<'_> {
         Some(claim)
     }
 
-    fn target_claim(&self, child: &str) -> Option<Option<Arc<CalendarClaim>>> {
-        let Some(store) = &self.store else {
+    fn target_claim(
+        &self,
+        attempts: &ManagedAttempts<'_>,
+        child: &str,
+    ) -> Option<Option<ManagedClaim>> {
+        if let Some(legacy) = &attempts.legacy {
+            let store = &legacy.account.store;
+            if legacy.has_other_attempts
+                && store.other_attempt_exists(&legacy.operation, Some(child))?
+            {
+                return None;
+            }
+            if let Some(record) = Self::target_record(store, &legacy.state, child)? {
+                return self
+                    .claim(store, record, child, Some(legacy.account.calendar))
+                    .map(|claim| Some(ManagedClaim::Legacy(claim)));
+            }
+        }
+        let Some((store, state)) = &attempts.current else {
             return Some(None);
         };
-        self.claim_in_attempt(store, &self.status(store)?, child)
+        match Self::target_record(store, state, child)? {
+            Some(record) => self
+                .claim(store, record, child, None)
+                .map(|claim| Some(ManagedClaim::Account(claim))),
+            None => Some(None),
+        }
     }
 
-    fn claim_in_attempt(
-        &self,
+    fn target_record<'a>(
         store: &SetupStore,
-        attempt: &AttemptState,
+        attempt: &'a AttemptState,
         child: &str,
-    ) -> Option<Option<Arc<CalendarClaim>>> {
+    ) -> Option<Option<&'a Record>> {
         match attempt {
-            AttemptState::Confirmed(record) if store.matches(record, child) => {
-                self.claim(store, record, child).map(Some)
-            }
+            AttemptState::Confirmed(record) if store.matches(record, child) => Some(Some(record)),
             AttemptState::Interrupted(record)
             | AttemptState::Retired(record)
             | AttemptState::Finished(record)
@@ -238,7 +396,11 @@ impl Account<'_> {
             {
                 None
             }
-            _ => Some(None),
+            AttemptState::Unused
+            | AttemptState::Confirmed(_)
+            | AttemptState::Interrupted(_)
+            | AttemptState::Retired(_)
+            | AttemptState::Finished(_) => Some(None),
         }
     }
 
@@ -273,7 +435,7 @@ impl AccountCalendarAccess<'_> {
     pub(in crate::http) fn source(&self) -> CalendarSource<'_> {
         let setup = self.account.setup;
         let target = self.target;
-        let claim = self.claim.as_deref();
+        let claim = self.claim.as_ref().map(ManagedClaim::claim);
         let authority = match claim.filter(|_| target.combined) {
             Some(claim) => CalendarAuthority::Combined(claim),
             None => CalendarAuthority::Existing {
@@ -300,6 +462,11 @@ impl AccountCalendarAccess<'_> {
             location: setup.limits.location,
             write: setup.limits.write,
             tasks: self.tasks.as_ref(),
+            legacy_write_identity: self
+                .account
+                .legacy
+                .as_ref()
+                .map(|legacy| legacy.calendar.identity.attempt_identity()),
         }
     }
 }

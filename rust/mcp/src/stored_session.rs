@@ -321,7 +321,11 @@ impl Request<'_> {
                                         return binding_mismatched();
                                     }
                                 };
-                                let permissions = rights.inbox(&snapshot.permissions)?;
+                                let capabilities = self
+                                    .inbox
+                                    .sessions
+                                    .account_capabilities(&snapshot.permissions);
+                                let permissions = rights.inbox(&capabilities)?;
                                 let folders = self
                                     .drafts
                                     .and_then(|source| {
