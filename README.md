@@ -31,9 +31,13 @@ before opening it. For scripts, use the [checked download](setup/README.md#check
 For v0.3.2, wait for both `ponsonby-setup` and `SHA256SUMS` on
 [GitHub Releases](https://github.com/Void-Deck/Ponsonby/releases).
 
-[Finish setup in your own browser](setup/README.md#finish-in-your-own-browser).
-The server needs no browser. You can also [delegate host setup to an agent](setup/README.md#instructions-for-an-installation-agent)
-and enter credentials yourself.
+With v0.3.2, [finish setup in your own browser](https://github.com/Void-Deck/Ponsonby/blob/v0.3.2/setup/README.md#finish-in-your-own-browser).
+The server needs no browser.
+
+**In development.** Finish [in your SSH terminal](setup/README.md#finish-in-your-ssh-terminal)
+or [delegate installation to an agent](setup/README.md#instructions-for-an-installation-agent).
+The operator can supply the Mailcow registration privately. Each mailbox
+holder signs in and approves access separately.
 
 ### Upgrade an existing installation
 

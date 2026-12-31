@@ -13,6 +13,7 @@ import shlex
 import signal
 import struct
 import subprocess
+import sys
 import termios
 from time import monotonic, sleep
 
@@ -118,6 +119,30 @@ def recorded_command(login, pid_path, *arguments, stderr=subprocess.DEVNULL, tra
                 with idle_installation(transaction_directory):
                     pass
             pid_path.unlink(missing_ok=True)
+
+
+@contextmanager
+def guarded_apply(login, control, *arguments, stderr=subprocess.DEVNULL):
+    control.mkdir(mode=0o700)
+    (control / "lease").touch(mode=0o600, exist_ok=False)
+    helper = Path(__file__).with_name("apply_session.py").resolve()
+    command = ("python3", "-I", "-B", helper)
+    try:
+        with running(login.command(*command, "run", control, *arguments),
+                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr) as process:
+            yield process
+            require(process.returncode == 0 and (control / "settled").exists(),
+                    "finish the remote installer and its helpers")
+    except BaseException:
+        # The local SSH command may already be gone. Settle over a fresh pinned connection.
+        try:
+            run(login.command(*command, "settle", control),
+                "settle the exact remote installer and helpers", timeout=55)
+        except RehearsalError:
+            if not (control / "settled").exists():
+                print("SSH installer cleanup remains unconfirmed. Retaining its private fixture state.",
+                      file=sys.stderr, flush=True)
+        raise
 
 
 @dataclass(frozen=True)

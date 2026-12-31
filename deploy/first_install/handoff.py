@@ -159,11 +159,18 @@ def run_install(host: Host, ssh: str = "", code_file: Path | str | None = None, 
         raise SetupError("Choose a new directory. Setup cannot replace an installation.")
     if not all(shutil.which(tool) for tool in ("docker", "openssl")):
         raise SetupError("Install Docker with Compose and OpenSSL on this host first.")
-    os.umask(0o077)
+    with installation_signals():
+        _serve_setup(host, ssh, code_file, wizard_options)
+
+
+@contextmanager
+def installation_signals():
+    previous_umask = os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     handlers = {sig: signal.signal(sig, _cancel_setup) for sig in _CANCEL_SIGNALS}
     try:
-        _serve_setup(host, ssh, code_file, wizard_options)
+        yield
     finally:
         for sig, previous in handlers.items():
             signal.signal(sig, previous)
+        os.umask(previous_umask)

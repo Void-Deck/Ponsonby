@@ -65,13 +65,14 @@ def settings(data):
     return config
 
 
-def build_plan(config, image):
+def build_plan(config, image, enrollment=None):
     host = Host(directory=Path(config["directory"]), project=config["project"], image=image,
                 mcp=config["mcp"], issuer=config["issuer"], proxy_network=config["proxyNetwork"],
                 mail_network=config["mailNetwork"], event_network=config["eventNetwork"],
                 imaps=config["imaps"], https=config["https"], entrypoint=config["entrypoint"],
-                resolver=config["resolver"], mailcow="")
-    host.validate(system_only=True)
+                resolver=config["resolver"], mailcow=enrollment.mailcow if enrollment else "",
+                calendar_storage=enrollment.dav.history_unlimited if enrollment else False)
+    host.validate(system_only=enrollment is None)
     prerequisites()
     if os.path.lexists(host.directory):
         raise SetupError("This folder already exists. Keep existing installations for an upgrade. Choose a new folder to install.")
@@ -81,11 +82,17 @@ def build_plan(config, image):
     client = Stack(host)
     networks = client.preflight()
     engine_id = docker_engine_id()
-    # This digest correlates review with apply. Authorization comes from the
-    # local operator and the one-time browser code, never from a hash alone.
-    reviewed = json.dumps([engine_id, networks, image, config], sort_keys=True, separators=(",", ":"))
+    # Authorization comes from the operator. The digest binds that review to
+    # the configuration and observations, including the server settings.
+    evidence = [engine_id, networks, image, config]
+    enrollment_review = enrollment.review(host.issuer) if enrollment else None
+    if enrollment_review is not None:
+        evidence.append(enrollment_review)
+    reviewed = json.dumps(evidence, sort_keys=True, separators=(",", ":"))
     approval = sha256(reviewed.encode()).hexdigest()
     warnings = ["Check that both public names point to Traefik. Setup checks public sign-in after activation."]
+    if enrollment is not None:
+        warnings.append("All active Mailcow users can sign in. They approve access to their own mailboxes.")
     if config["eventNetwork"]:
         warnings.append("Each mailbox still needs to approve notifications and subscribe in its assistant.")
     services = ["ponsonby", "mail-link", "mcp", "sign-in"]
@@ -94,4 +101,8 @@ def build_plan(config, image):
     storage = "Save compose.yaml in the new folder. Keep settings, keys and mailbox access in private Docker volumes."
     plan = dict(status="ready", config=config, approval=approval, image=image,
                 services=services, storage=storage, warnings=warnings)
+    if enrollment_review is not None:
+        plan["enrollment"] = enrollment_review
+        if host.calendar_storage:
+            plan["storage"] += " Calendar and task state uses separate private Docker volumes."
     return host, plan, engine_id, networks

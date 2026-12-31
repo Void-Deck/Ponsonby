@@ -94,6 +94,7 @@ from pathlib import Path
 import runpy
 import socket
 import sys
+import time
 
 arguments = sys.argv[1:]
 entry_index = next((index for index, value in enumerate(arguments) if value not in ("-I", "-B")), len(arguments))
@@ -119,6 +120,13 @@ def fixture_lookup(host, port, family=0, type=0, proto=0, flags=0):
     }
     with (root / "dns.calls").open("a", encoding="utf-8") as log:
         print(json.dumps(observation), file=log)
+    stall = root / "stall-dns"
+    if stall.exists() and stall.read_text(encoding="utf-8") == host:
+        pid = root / "stalled-dns.pid"
+        pending = pid.with_suffix(".pending")
+        pending.write_text(str(os.getpid()), encoding="ascii")
+        pending.replace(pid)
+        time.sleep(20)
     answers = json.loads((root / "dns.json").read_text(encoding="utf-8")).get(host)
     if answers is None:
         raise socket.gaierror(socket.EAI_NONAME, "PRIVATE-FIXTURE-RESOLVER-DIAGNOSTIC")
@@ -404,7 +412,23 @@ TERMINAL_CSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 TERMINAL_SGR = re.compile(rb"\x1b\[([\d;:]*)m")
 SAFE_MAIL_CHOICE = "I still need to check"
 SETUP_CODE = re.compile(r"(?m)^[ \t]*([A-Za-z0-9_-]{32})[ \t]*\r?$")
-TIME_LEFT = re.compile(r"(?i)\b(\d+) minutes? left to finish setup in your browser\b")
+CHATGPT_CALLBACK = "https://chatgpt.com/connector_platform_oauth_redirect"
+MAILCOW_NAME = "mailcow.example.invalid"
+MAILCOW_CLIENT_ID = "fictional-terminal-mailcow-client"
+MAILCOW_CLIENT_SECRET = "fictional-terminal-mailcow-secret-with-@-and-!"
+TERMINAL_PLAN_APPROVAL = "Approve and install"
+CALENDAR_HISTORY_OFF = "Leave tasks and appointments off"
+CALENDAR_HISTORY_VERIFIED = "I verified that CalDAV history has no cutoff"
+CALENDAR_ZONE = "Pacific/Auckland"
+MAILBOX_SIGN_IN = re.compile(
+    r"(?i)\b(?:mailbox(?:es)?|users?|owners?)\b.{0,160}\b(?:sign.in|signing in)\b"
+    r"|\b(?:sign.in|signing in)\b.{0,160}\b(?:mailbox(?:es)?|users?|owners?)\b",
+)
+MAILBOX_APPROVAL = re.compile(
+    r"(?i)\b(?:approve|approval|consent)\b.{0,80}\b(?:own|individually|themselves)\b"
+    r"|\b(?:own|individually|themselves)\b.{0,80}\b(?:approve|approval|consent)\b",
+)
+BROWSER_SETUP_DETAILS = ("127.0.0.1:8766", "ssh -N", "SSH destination")
 
 
 def terminal_text(content):
@@ -530,6 +554,9 @@ class SetupCLI(unittest.TestCase):
         self.private = self.root / "private"
         self.private.mkdir(mode=0o700)
         self.code = self.private / "setup-code"
+        self.limits_file = self.private / "limits.json"
+        self.registration_file = self.private / "registration.json"
+        self.credentials_file = self.private / "assistant.json"
         self.config = {
             "location": "local",
             "directory": str(self.installation),
@@ -1325,6 +1352,225 @@ class SetupCLI(unittest.TestCase):
         self.assertEqual(self.plan(remote)["config"]["eventNetwork"], "events-client")
         self.assert_public_dns_checks(self.dns_lookups(), hosts=(config["mcp"], config["issuer"]))
 
+    def write_private_json(self, path, payload, *, mode=0o600):
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        path.chmod(mode)
+
+    def prepare_terminal_enrollment(self):
+        self.write_private_json(self.limits_file, {"mailcow": MAILCOW_NAME, "history_unlimited": True})
+        self.write_private_json(self.registration_file, {
+            "client_id": MAILCOW_CLIENT_ID,
+            "client_secret": MAILCOW_CLIENT_SECRET,
+        })
+
+    def enrollment_plan(self, limits_file=None, *, error=False):
+        if limits_file is None:
+            limits_file = self.limits_file
+        result = self.command(
+            "plan", "--config", "-", "--limits-file", str(limits_file), input=json.dumps(self.config),
+        )
+        self.assert_no_terminal_credentials(result.stdout + result.stderr)
+        self.assertNotIn(b"PRIVATE-FIXTURE-LIMIT", result.stdout + result.stderr)
+        self.assertFalse(self.installation.exists())
+        self.assertFalse(self.credentials_file.exists())
+        return self.machine_response(result, error=error)
+
+    def terminal_apply_args(self, approval):
+        settings_file = self.root / "setup.json"
+        settings_file.write_text(json.dumps(self.config), encoding="utf-8")
+        return [
+            "apply", "--config", str(settings_file), "--limits-file", str(self.limits_file),
+            "--registration-file", str(self.registration_file), "--approve", approval,
+            "--credentials-file", str(self.credentials_file),
+        ]
+
+    def assert_no_terminal_credentials(self, output):
+        for value in (MAILCOW_CLIENT_ID, MAILCOW_CLIENT_SECRET):
+            self.assertFalse(value.encode() in output, "A Mailcow credential escaped into CLI output")
+
+    def assert_no_browser_setup(self, transcript):
+        for text in BROWSER_SETUP_DETAILS:
+            self.assertNotIn(text, transcript)
+        self.assertIsNone(SETUP_CODE.search(transcript), "The terminal displayed a setup code")
+
+    def assert_terminal_apply_refused(self, *arguments, existing=None):
+        result = self.command(*arguments)
+        self.assert_no_terminal_credentials(result.stdout + result.stderr + self.docker_log())
+        self.assertNotIn(b"PRIVATE-FIXTURE-LIMIT", result.stdout + result.stderr)
+        self.machine_response(result, error=True)
+        self.assertFalse(self.installation.exists())
+        self.assertFalse(self.code.exists())
+        if existing is None:
+            self.assertFalse(self.credentials_file.exists())
+        else:
+            self.assertEqual(self.credentials_file.read_bytes(), existing)
+
+    def test_terminal_plan_reports_exact_callbacks_and_effective_limits(self):
+        self.write_private_json(self.limits_file, {"mailcow": MAILCOW_NAME}, mode=0o400)
+        defaults = self.enrollment_plan()
+        self.assertEqual(defaults["status"], "ready")
+        self.assertRegex(defaults["approval"], r"^[a-f0-9]{64}$")
+        for field in ("config", "image", "services", "storage", "warnings"):
+            self.assertIn(field, defaults, "Terminal plan lost an existing review field")
+        enrollment = defaults["enrollment"]
+        self.assertEqual(enrollment["mailcow"], MAILCOW_NAME)
+        self.assertEqual(enrollment["mailcowCallback"], f"https://{self.config['issuer']}/callback")
+        self.assertEqual(enrollment["assistantCallback"], CHATGPT_CALLBACK)
+        self.assertEqual(set(enrollment["limits"]), {"history_unlimited", "zone"})
+        self.assertIs(enrollment["limits"]["history_unlimited"], False)
+        self.assertEqual(enrollment["limits"]["zone"], "UTC")
+        warnings = " ".join(" ".join(defaults["warnings"]).split())
+        self.assertRegex(warnings, MAILBOX_SIGN_IN)
+        self.assertRegex(warnings, MAILBOX_APPROVAL)
+
+        callback = "https://assistant.example.invalid:8443/Accounts/MailCallback"
+        chosen = {"mailcow": MAILCOW_NAME, "redirect": callback, "history_unlimited": True, "zone": CALENDAR_ZONE}
+        self.limits_file.chmod(0o600)
+        self.write_private_json(self.limits_file, chosen)
+        explicit = self.enrollment_plan()
+        enrollment = explicit["enrollment"]
+        self.assertEqual(enrollment["assistantCallback"], callback)
+        self.assertEqual(set(enrollment["limits"]), {"history_unlimited", "zone"})
+        self.assertIs(enrollment["limits"]["history_unlimited"], True)
+        self.assertEqual(enrollment["limits"]["zone"], CALENDAR_ZONE)
+        self.write_private_json(self.limits_file, dict(reversed(list(chosen.items()))))
+        self.assertEqual(self.enrollment_plan()["approval"], explicit["approval"])
+
+    def test_terminal_plan_rejects_untrusted_limits_files(self):
+        self.enrollment_plan(error=True)
+        cases = {
+            "missing mailcow": {"history_unlimited": False},
+            "string flag": {"mailcow": MAILCOW_NAME, "history_unlimited": "PRIVATE-FIXTURE-LIMIT"},
+            "numeric flag": {"mailcow": MAILCOW_NAME, "history_unlimited": 1},
+            "invalid zone": {"mailcow": MAILCOW_NAME, "zone": "PRIVATE-FIXTURE-LIMIT"},
+            "unknown field": {"mailcow": MAILCOW_NAME, "extra": "PRIVATE-FIXTURE-LIMIT"},
+            "private field": {"mailcow": MAILCOW_NAME, "client_secret": MAILCOW_CLIENT_SECRET},
+            "non-HTTPS callback": {"mailcow": MAILCOW_NAME, "redirect": "http://assistant.example.invalid/cb"},
+        }
+        for label, payload in cases.items():
+            with self.subTest(case=label):
+                self.write_private_json(self.limits_file, payload)
+                self.enrollment_plan(error=True)
+
+        self.limits_file.write_text('{"mailcow":', encoding="utf-8")
+        self.enrollment_plan(error=True)
+        self.write_private_json(self.limits_file, {"mailcow": MAILCOW_NAME}, mode=0o644)
+        self.enrollment_plan(error=True)
+        self.limits_file.chmod(0o600)
+        self.enrollment_plan(self.limits_file.relative_to(self.root), error=True)
+        shared = self.root / "shared"
+        shared.mkdir()
+        shared.chmod(0o755)
+        outside = shared / "limits.json"
+        self.write_private_json(outside, {"mailcow": MAILCOW_NAME})
+        self.enrollment_plan(outside, error=True)
+
+    def test_terminal_plan_and_apply_refuse_per_mailbox_settings(self):
+        self.prepare_terminal_enrollment()
+        approved = self.enrollment_plan()["approval"]
+        arguments = self.terminal_apply_args(approved)
+        for field, value in (
+            ("listing", True),
+            ("body", False),
+            ("search", True),
+            ("archive_path", "PRIVATE-FIXTURE-LIMIT"),
+            ("draft_path", "PRIVATE-FIXTURE-LIMIT"),
+            ("tasks", True),
+            ("drafts", True),
+        ):
+            with self.subTest(field=field):
+                self.write_private_json(self.limits_file, {
+                    "mailcow": MAILCOW_NAME, "history_unlimited": True, field: value,
+                })
+                self.assertNotIn("approval", self.enrollment_plan(error=True))
+                self.assert_terminal_apply_refused(*arguments)
+
+    def test_terminal_apply_requires_approval_for_exact_enrollment_and_host(self):
+        self.prepare_terminal_enrollment()
+        approved = self.enrollment_plan()["approval"]
+        baseline = {"mailcow": MAILCOW_NAME, "history_unlimited": True}
+        for changed in (
+            {"mailcow": "replacement.example.invalid"},
+            {"redirect": "https://another-assistant.example.invalid/callback"},
+            {"history_unlimited": False},
+            {"zone": CALENDAR_ZONE},
+        ):
+            with self.subTest(changed_field=next(iter(changed))):
+                self.write_private_json(self.limits_file, baseline | changed)
+                self.assertNotEqual(self.enrollment_plan()["approval"], approved)
+                self.assert_terminal_apply_refused(*self.terminal_apply_args(approved))
+
+        self.write_private_json(self.limits_file, baseline)
+        self.assert_terminal_apply_refused(*self.terminal_apply_args(self.plan()["approval"]))
+        former_daemon = self.observations["machine"]
+        self.observations["machine"] = "3da7e8de-6c67-445f-81b9-a58ed5590287"
+        self.save_docker_observations()
+        self.assertNotEqual(self.enrollment_plan()["approval"], approved)
+        self.assert_terminal_apply_refused(*self.terminal_apply_args(approved))
+        self.observations["machine"] = former_daemon
+        self.observations["networks"]["mail-client"]["Id"] = "f" * 64
+        self.save_docker_observations()
+        self.assertNotEqual(self.enrollment_plan()["approval"], approved)
+        self.assert_terminal_apply_refused(*self.terminal_apply_args(approved))
+
+    def test_terminal_apply_rejects_missing_or_malformed_credentials_before_creation(self):
+        self.prepare_terminal_enrollment()
+        arguments = self.terminal_apply_args(self.enrollment_plan()["approval"])
+        for flag in ("--limits-file", "--registration-file", "--credentials-file", "--approve"):
+            index = arguments.index(flag)
+            with self.subTest(missing=flag):
+                self.assert_terminal_apply_refused(*(arguments[:index] + arguments[index + 2:]))
+
+        self.registration_file.unlink()
+        self.assert_terminal_apply_refused(*arguments)
+        for label, payload in (
+            ("missing secret", {"client_id": MAILCOW_CLIENT_ID}),
+            ("non-string secret", {"client_id": MAILCOW_CLIENT_ID, "client_secret": False}),
+            ("unknown field", {"client_id": MAILCOW_CLIENT_ID, "client_secret": MAILCOW_CLIENT_SECRET, "saved": True}),
+        ):
+            with self.subTest(case=label):
+                self.write_private_json(self.registration_file, payload)
+                self.assert_terminal_apply_refused(*arguments)
+        self.registration_file.write_text('{"client_id":', encoding="utf-8")
+        self.assert_terminal_apply_refused(*arguments)
+        duplicate = '{"client_id": "fictional", "client_id": "duplicate", "client_secret": "fake-secret"}'
+        self.registration_file.write_text(duplicate, encoding="utf-8")
+        self.assert_terminal_apply_refused(*arguments)
+
+        payload = {"client_id": MAILCOW_CLIENT_ID, "client_secret": MAILCOW_CLIENT_SECRET}
+        self.write_private_json(self.registration_file, payload, mode=0o644)
+        self.assert_terminal_apply_refused(*arguments)
+        self.registration_file.chmod(0o600)
+        relative = str(self.registration_file.relative_to(self.root))
+        altered = [relative if arg == str(self.registration_file) else arg for arg in arguments]
+        self.assert_terminal_apply_refused(*altered)
+
+    def test_terminal_apply_never_replaces_an_existing_credentials_path(self):
+        self.prepare_terminal_enrollment()
+        arguments = self.terminal_apply_args(self.enrollment_plan()["approval"])
+        original = b"independent existing credential file"
+        self.credentials_file.write_bytes(original)
+        self.credentials_file.chmod(0o600)
+        original_inode = self.credentials_file.stat().st_ino
+        self.assert_terminal_apply_refused(*arguments, existing=original)
+        self.assertEqual(self.credentials_file.stat().st_ino, original_inode)
+        self.credentials_file.unlink()
+
+        missing_target = self.private / "no-such-file"
+        self.credentials_file.symlink_to(missing_target)
+        self.assert_terminal_apply_refused(*arguments)
+        self.assertTrue(self.credentials_file.is_symlink())
+        self.assertFalse(missing_target.exists())
+        self.credentials_file.unlink()
+
+        shared = self.root / "shared"
+        shared.mkdir()
+        shared.chmod(0o755)
+        for path in (shared / "assistant.json", self.credentials_file.relative_to(self.root)):
+            with self.subTest(destination=path):
+                self.assert_terminal_apply_refused(*arguments[:-1], str(path))
+                self.assertFalse((self.root / path).exists())
+
     def test_plan_rejects_invalid_config_without_echoing_it(self):
         cases = {
             "unknown field": {"unknown": "PRIVATE-FIXTURE-VALUE"},
@@ -1646,24 +1892,68 @@ class SetupCLI(unittest.TestCase):
         notifications = plain_setup_prompt(terminal, "Notification network", option=skip)
         choose_setup_option(terminal, notifications, skip)
 
+    def enter_plain_enrollment_choices(self, terminal, *, zone=None):
+        certificate = plain_setup_prompt(terminal, "Mailcow certificate name")
+        os.write(terminal, MAILCOW_NAME.encode() + b"\r")
+        callback = plain_setup_prompt(terminal, "Assistant callback")
+        self.assertIn(CHATGPT_CALLBACK, callback)
+        os.write(terminal, b"\r")
+        calendar = plain_setup_prompt(terminal, "Calendar history", option=CALENDAR_HISTORY_VERIFIED)
+        self.assertRegex(calendar, rf"(?m)^\s*1[.)]\s+{re.escape(CALENDAR_HISTORY_OFF)}(?:\s|$)")
+        self.assertRegex(calendar, rf"(?m)^\s*2[.)]\s+{re.escape(CALENDAR_HISTORY_VERIFIED)}(?:\s|$)")
+        if zone is None:
+            os.write(terminal, b"\r")
+            zone_prompt = ""
+        else:
+            choose_setup_option(terminal, calendar, CALENDAR_HISTORY_VERIFIED)
+            zone_prompt = plain_setup_prompt(terminal, "Calendar and task time zone")
+            self.assertIn("UTC", zone_prompt)
+            os.write(terminal, zone.encode() + b"\r")
+        credentials = plain_setup_prompt(terminal, "Private assistant credentials file")
+        os.write(terminal, os.fsencode(self.credentials_file) + b"\r")
+        prompts = certificate + callback + calendar + zone_prompt + credentials
+        self.assert_no_browser_setup(prompts)
+        self.assertNotIn("Allowed permissions", prompts)
+
+    def read_terminal_enrollment_review(self, terminal, *, zone="UTC"):
+        review = plain_setup_prompt(terminal, "Review setup", option=TERMINAL_PLAN_APPROVAL)
+        for value in (
+            MAILCOW_NAME, f"https://{self.config['issuer']}/callback", CHATGPT_CALLBACK,
+            f"https://{self.config['mcp']}/mcp", f"https://{self.config['issuer']}",
+            self.config["proxyNetwork"], self.config["mailNetwork"], zone,
+        ):
+            self.assertIn(value, review)
+        for label in ("services", "storage", "calendar"):
+            self.assertRegex(review, re.compile(rf"\b{label}\b", re.I))
+        if zone == "UTC":
+            self.assertRegex(review, r"(?i)\b(?:off|disabled|unavailable)\b")
+        else:
+            self.assertRegex(review, r"(?i)\b(?:verified|unlimited|no cutoff)\b")
+        normalized = " ".join(review.split())
+        self.assertRegex(normalized, MAILBOX_SIGN_IN)
+        self.assertRegex(normalized, MAILBOX_APPROVAL)
+        self.assertNotIn("Allowed permissions", review)
+        self.assertNotIn("Mailcow OAuth client secret", review)
+        self.assert_no_browser_setup(review)
+        return review
+
     def test_guided_dns_retry_retains_settings(self):
         blocked = ["93.184.215.14", "fd12::8"]
         self.set_dns_answers(**{self.config["issuer"]: blocked})
         with self.start_interactive("--plain") as (terminal, process):
             self.enter_plain_setup_settings(terminal)
+            self.enter_plain_enrollment_choices(terminal)
             attention = plain_setup_prompt(terminal, "Settings need attention", option="Check again")
             self.assert_safe_dns_error(attention, "issuer", *blocked)
             failed_lookups = self.dns_lookups()
             self.assertIn(self.config["issuer"], {item["host"] for item in failed_lookups})
             self.assert_dns_checked_before_setup(failed_lookups)
-            self.assertIsNone(SETUP_CODE.search(attention), "The terminal displayed a code before DNS passed")
+            self.assert_no_browser_setup(attention)
             self.assert_setup_not_started()
 
             self.set_dns_answers()
             choose_setup_option(terminal, attention, "Check again")
-            review = plain_setup_prompt(terminal, "Review setup", option="Continue to browser setup")
-            for field in ("mcp", "issuer", "proxyNetwork", "mailNetwork"):
-                self.assertIn(self.config[field], review)
+            self.read_terminal_enrollment_review(terminal)
             self.assert_public_dns_checks(
                 self.dns_lookups()[len(failed_lookups):], hosts=(self.config["mcp"], self.config["issuer"]),
             )
@@ -1672,19 +1962,19 @@ class SetupCLI(unittest.TestCase):
             process.wait(timeout=5)
             self.assert_setup_not_started()
 
-    def test_guided_dns_drift_requires_fresh_review_before_browser_setup(self):
+    def test_guided_dns_drift_requires_fresh_review_before_installing(self):
         with self.start_interactive("--plain") as (terminal, process):
             self.enter_plain_setup_settings(terminal)
-            proceed = "Continue to browser setup"
-            review = plain_setup_prompt(terminal, "Review setup", option=proceed)
+            self.enter_plain_enrollment_choices(terminal, zone=CALENDAR_ZONE)
+            review = self.read_terminal_enrollment_review(terminal, zone=CALENDAR_ZONE)
             planned_lookups = len(self.dns_lookups())
 
             self.set_dns_answers(**{self.config["mcp"]: ["10.7.1.8"]})
-            choose_setup_option(terminal, review, proceed)
+            choose_setup_option(terminal, review, TERMINAL_PLAN_APPROVAL)
             attention = plain_setup_prompt(terminal, "Settings need attention", option="Check again")
             self.assert_safe_dns_error(attention, "mcp", "10.7.1.8")
             self.assertRegex(attention, r"(?im)^[ \t]*\d+[.)]\s+Edit\b")
-            self.assertIsNone(SETUP_CODE.search(attention), "DNS drift exposed a browser setup code")
+            self.assert_no_browser_setup(attention)
             observed = self.dns_lookups()[planned_lookups:]
             self.assertIn(self.config["mcp"], {item["host"] for item in observed})
             self.assert_dns_checked_before_setup(observed)
@@ -1692,46 +1982,87 @@ class SetupCLI(unittest.TestCase):
 
             self.set_dns_answers()
             choose_setup_option(terminal, attention, "Check again")
-            revised = plain_setup_prompt(terminal, "Review setup", option=proceed)
-            for field in ("mcp", "issuer", "proxyNetwork", "mailNetwork"):
-                self.assertIn(self.config[field], revised)
+            self.read_terminal_enrollment_review(terminal, zone=CALENDAR_ZONE)
             self.assert_setup_not_started()
             os.write(terminal, b"\x03")
             process.wait(timeout=5)
             self.assert_setup_not_started()
 
-    def test_guided_browser_wait_reports_time_left_without_repeating_code(self):
+    @contextmanager
+    def stalled_public_resolution(self):
+        stall = self.root / "stall-dns"
+        pid_file = self.root / "stalled-dns.pid"
+        stall.write_text(self.config["mcp"], encoding="utf-8")
+        try:
+            yield pid_file
+        finally:
+            stall.unlink(missing_ok=True)
+            pid_file.unlink(missing_ok=True)
+
+    def wait_for_stalled_resolver(self, pid_file, process):
+        deadline = time.monotonic() + 5
+        while not pid_file.exists() and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(pid_file.exists(), "Setup did not reach the stalled DNS check")
+        return int(pid_file.read_text(encoding="ascii"))
+
+    def assert_stalled_guided_plan_cancels(self, signum, stage):
         with self.start_interactive("--plain") as (terminal, process):
             self.enter_plain_setup_settings(terminal)
-            proceed = "Continue to browser setup"
-            review = plain_setup_prompt(terminal, "Review setup", option=proceed)
-            planned_lookups = len(self.dns_lookups())
-            choose_setup_option(terminal, review, proceed)
-            waiting = terminal_text(read_terminal(
-                terminal, ready=lambda content: SETUP_CODE.search(terminal_text(content)),
-                expected="a one-time code for the browser",
-            ))
-            waiting_since = time.monotonic()
-            code, = SETUP_CODE.findall(waiting)
-            self.assert_public_dns_checks(
-                self.dns_lookups()[planned_lookups:], hosts=(self.config["mcp"], self.config["issuer"]),
-            )
-            connect_prompt = f"Connect to https://{self.config['mcp']}/mcp with OAuth"
+            if stage == "approval recheck":
+                self.enter_plain_enrollment_choices(terminal)
+                review = self.read_terminal_enrollment_review(terminal)
+            with self.stalled_public_resolution() as pid_file:
+                if stage == "approval recheck":
+                    choose_setup_option(terminal, review, TERMINAL_PLAN_APPROVAL)
+                else:
+                    self.enter_plain_enrollment_choices(terminal)
+                resolver = self.wait_for_stalled_resolver(pid_file, process)
+                if signum == signal.SIGINT:
+                    os.write(terminal, b"\x03")
+                else:
+                    process.send_signal(signum)
+                self.assertNotEqual(process.wait(timeout=4), 0, "Interrupted setup reported success")
+                output = read_terminal(terminal, timeout=2)
+                screen = terminal_text(output)
+                for prompt in ("Review setup", "Settings need attention", TERMINAL_PLAN_APPROVAL,
+                               "Mailcow OAuth client ID", "Mailcow OAuth client secret"):
+                    self.assertNotIn(prompt, screen, "Cancelled setup opened a new prompt")
+                self.assert_no_browser_setup(screen)
+                # The fixture has its own deadline if a regression leaves it running.
+                with self.assertRaises(ProcessLookupError, msg="Setup left the DNS check running"):
+                    os.kill(resolver, 0)
+            self.assert_setup_not_started()
 
-            quiet = terminal_text(read_terminal(terminal, timeout=45))
-            self.assertIsNone(TIME_LEFT.search(quiet), "The countdown repeated before the first minute")
-            progress = terminal_text(read_terminal(
-                terminal, ready=lambda content: TIME_LEFT.search(terminal_text(content)),
-                expected="the first minute's browser setup countdown", timeout=30,
-            ))
-            self.assertIn(TIME_LEFT.findall(progress), (["14"], ["13"]))
-            self.assertGreaterEqual(time.monotonic() - waiting_since, 53)
-            self.assertFalse(code in quiet + progress, "The countdown repeated the one-time code")
-            self.assertNotIn(connect_prompt, review + waiting + quiet + progress)
-            self.assertIsNone(process.poll(), "The countdown interrupted the browser wizard")
-            self.assertEqual(setup_page()[0], 200)
-            os.write(terminal, b"\x03")
-            process.wait(timeout=8)
+    def test_guided_stalled_planning_cancels_without_prompts_or_changes(self):
+        for stage in ("initial plan", "approval recheck"):
+            for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                with self.subTest(stage=stage, signum=signum):
+                    self.assert_stalled_guided_plan_cancels(signum, stage)
+
+    def test_guided_hides_registration_input_and_cancels_at_the_secret_prompt(self):
+        with self.start_interactive("--plain") as (terminal, process):
+            self.enter_plain_setup_settings(terminal)
+            self.enter_plain_enrollment_choices(terminal)
+            review = self.read_terminal_enrollment_review(terminal)
+            self.assert_setup_not_started()
+
+            choose_setup_option(terminal, review, TERMINAL_PLAN_APPROVAL)
+            client_id = plain_setup_prompt(terminal, "Mailcow OAuth client ID")
+            self.assertFalse(termios.tcgetattr(terminal)[3] & termios.ECHO, "The client ID prompt echoes")
+            os.write(terminal, MAILCOW_CLIENT_ID.encode() + b"\r")
+            secret = plain_setup_prompt(terminal, "Mailcow OAuth client secret")
+            self.assertFalse(termios.tcgetattr(terminal)[3] & termios.ECHO, "The secret prompt echoes")
+            self.assert_setup_not_started()
+
+            # Enter text without submitting it, then cancel via the terminal's interrupt key.
+            os.write(terminal, MAILCOW_CLIENT_SECRET.encode() + b"\x03")
+            cancelled = read_terminal(terminal, expected="the secret prompt to close after Ctrl+C")
+            self.assertNotEqual(process.wait(timeout=5), 0)
+            transcript = (client_id + secret).encode() + cancelled
+            self.assert_no_terminal_credentials(transcript)
+            self.assert_no_browser_setup(terminal_text(transcript))
+            self.assertTrue(termios.tcgetattr(terminal)[3] & termios.ECHO, "Cancellation left terminal echo disabled")
             self.assert_setup_not_started()
 
     def test_plain_setup_displays_ingress_guidance_and_accepts_the_first_answer(self):
@@ -1810,6 +2141,38 @@ class SetupCLI(unittest.TestCase):
                         "NO_COLOR allowed ANSI foreground or background color",
                     )
                 self.assert_setup_not_started()
+
+    def test_styled_setup_offers_calendar_history_and_zone(self):
+        with self.start_interactive() as (terminal, process):
+            def prompt(*labels):
+                return terminal_text(read_terminal(
+                    terminal, ready=lambda content: all(label in terminal_text(content) for label in labels),
+                    expected=" and ".join(labels),
+                ))
+
+            prompt("Ponsonby name")
+            os.write(terminal, self.config["mcp"].encode() + b"\r")
+            prompt("Sign-in name")
+            os.write(terminal, self.config["issuer"].encode() + b"\r")
+            prompt("Mail safety", "I verified that sending mail requires sign-in")
+            os.write(terminal, b"\x1b[B")
+            prompt("I verified that sending mail requires sign-in")
+            os.write(terminal, b"\r")
+            prompt("Notification network", "Leave notifications off")
+            os.write(terminal, b"\r")
+            prompt("Mailcow certificate name")
+            os.write(terminal, MAILCOW_NAME.encode() + b"\r")
+            prompt("Assistant callback", CHATGPT_CALLBACK)
+            os.write(terminal, b"\r")
+            calendar = prompt("Calendar history", CALENDAR_HISTORY_OFF, CALENDAR_HISTORY_VERIFIED)
+            self.assertNotIn("Allowed permissions", calendar)
+            os.write(terminal, b"\x1b[B")
+            prompt(CALENDAR_HISTORY_VERIFIED)
+            os.write(terminal, b"\r")
+            prompt("Calendar and task time zone", "UTC")
+            os.write(terminal, b"\x03")
+            self.assertNotEqual(process.wait(timeout=5), 0)
+            self.assert_setup_not_started()
 
     def assert_plain_prompt_and_cancellation(self, *args, columns, rows=24):
         with self.start_interactive(*args, columns=columns, rows=rows) as (terminal, process):

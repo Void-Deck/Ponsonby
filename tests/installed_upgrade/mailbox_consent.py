@@ -1212,7 +1212,8 @@ def main():
     parser.add_argument("--previous", help="absolute previous native ponsonby-stage for the chosen upgrade case")
     parser.add_argument("--case", action="append",
                         choices=("fresh", "limits", "folders", "draft-denial", "upgrade", "upgrade-calendar",
-                                 "draft-create", "draft-history-upgrade", "mailbox-owners", "owner-calendars-upgrade"),
+                                 "draft-create", "draft-history-upgrade", "mailbox-owners", "owner-inbox-recovery",
+                                 "owner-calendars-upgrade"),
                         help="run only the named case; repeat to select several")
     parser.add_argument("--scratch-root", type=Path, default=Path("/tmp"), help="short path for private Unix sockets")
     options = parser.parse_args()
@@ -1231,6 +1232,11 @@ def main():
                  ("folders", exercise_folders, (stage,)), ("draft-denial", exercise_draft_denial, (stage,)),
                  ("draft-create", partial(exercise_draft_creation, install_runtime=install_runtime), (stage,)),
                  ("mailbox-owners", partial(exercise_mailbox_owners, install_runtime=install_runtime), (stage,)))
+        if not options.case or "owner-inbox-recovery" in options.case:
+            from owner_inbox_recovery import exercise_owner_inbox_recovery
+
+            scenario = partial(exercise_owner_inbox_recovery, install_runtime=install_runtime)
+            cases += (("owner-inbox-recovery", scenario, (stage,)),)
         if previous is not None:
             cases += (("upgrade", exercise_upgrade, (previous, stage)),
                       ("upgrade-calendar", exercise_calendar_upgrade, (previous, stage)))
