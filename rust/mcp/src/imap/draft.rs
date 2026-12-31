@@ -26,7 +26,7 @@ use crate::{
     },
 };
 
-const HEADERS: [&str; 13] = [
+const HEADERS: [&str; 14] = [
     "From",
     "To",
     "Cc",
@@ -36,6 +36,7 @@ const HEADERS: [&str; 13] = [
     "In-Reply-To",
     "References",
     "X-Ponsonby-Reply",
+    "X-Ponsonby-Forward",
     "MIME-Version",
     "Content-Type",
     "Content-Transfer-Encoding",

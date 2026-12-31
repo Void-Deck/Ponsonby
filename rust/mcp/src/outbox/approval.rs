@@ -13,8 +13,8 @@ use std::fmt;
 use ring::hmac;
 
 use super::{
-    Draft, Reference, ReplyContext, Scope, is_lowercase_hex, message, valid_enrollment,
-    valid_request_id,
+    Draft, DraftAssociation, Reference, ReplyContext, Scope, is_lowercase_hex, message,
+    valid_enrollment, valid_request_id,
 };
 
 /// Exact managed Outbox source and its canonical, reviewable contents.
@@ -39,7 +39,13 @@ impl<'a> SavedDraft<'a> {
         if !valid_request_id(root_reference) || !reference.is_valid() {
             return None;
         }
-        let (draft, reply) = message::decode_version(sender, message_id, source)?;
+        let (draft, association) = message::decode_version(sender, message_id, source)?;
+        let reply = match association {
+            DraftAssociation::Standalone => None,
+            DraftAssociation::Reply(reply) => Some(reply),
+            // A forward's lineage must be part of owner review before it can be sent.
+            DraftAssociation::Forward(_) => return None,
+        };
         let has_recipients = [&draft.to, &draft.cc, &draft.bcc]
             .iter()
             .any(|addresses| !addresses.is_empty());

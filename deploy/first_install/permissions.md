@@ -118,6 +118,10 @@ change the recipients, including Bcc, before saving. Ponsonby never copies
 the original Bcc list or sends the draft. Review the addresses in your
 drafts folder before sending it yourself.
 
+To [save a forward](../../rust/README.md#forward-a-message-as-an-unsent-draft),
+allow opening the original and listing its subject. Supply the recipients
+and the text to save. Review the completed draft in your chosen folder.
+
 The review checks up to 12 draft destinations and 12 mail folders.
 Previously used draft destinations take priority. New folder discovery
 currently supports plain ASCII paths without an ampersand. Creating
