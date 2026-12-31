@@ -158,9 +158,12 @@ Run `cargo test --frozen --release --lib storage_tests` for the migration,
 integrity and interrupted write cases. The Linux image check runs the
 upgrade journey with the published v0.2.1 executable. To repeat it locally,
 build the `ponsonby-stage` binary from the `v0.2.1` tag in a separate
-checkout and set `previous_stage` to its absolute path. The following
-journey starts two mailbox subscriptions, loses the delivery receipt,
-switches readers and checks retry identity and acknowledgment after restart.
+checkout and set `previous_stage` to its absolute path. The journey checks that
+v0.2.1 retries an interrupted delivery after a restart. When the tool
+catalog changes, the same delivery must stop. Both mailbox holders sign
+in again, approve alerts and register new subscriptions. The new reader
+must retry a fresh interrupted delivery with its original event ID and
+retain the acknowledgment after a restart.
 
 ```sh
 python3 -I -B ../tests/installed_upgrade/live_events.py \

@@ -490,11 +490,13 @@ Both check that the new tool requires fresh approval on each mailbox.
 They check access after review, expand permissions on the candidate and
 restore a stopped backup on rc.3. The fresh enrollment also checks that
 rc.3 accepts the original credentials and can renew them after restoration.
-A separate [notification rehearsal](../README.md) starts two mailbox
-subscriptions on the published v0.2.1 executable. It loses one receipt,
-switches to the candidate and checks that the same event retries and stays
-acknowledged after restart. The script pins the old image by digest and
-checks its source revision before use.
+A separate [inbox rehearsal](../../tests/installed_upgrade/README.md)
+starts two mailbox subscriptions on v0.2.1 and interrupts a delivery.
+It checks that v0.2.1 retries the pending event after a restart. The
+candidate requires fresh approval and registration because the available
+tools changed. It must leave the old delivery silent and retry a new
+interrupted delivery after a restart. The script pins the old image by
+digest and checks its source revision before use.
 
 These tests use disposable directories. They do not exercise a live
 Mailcow server or restore production Docker volumes.

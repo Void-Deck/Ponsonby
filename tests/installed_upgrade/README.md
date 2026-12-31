@@ -401,6 +401,24 @@ python3 -I -B tests/installed_upgrade/task_progress.py --candidate "$stage" --sc
 python3 -I -B tests/installed_upgrade/unavailable_records.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 ```
 
+To check inbox delivery across the change in available tools, set
+`previous` to the absolute path of the native v0.2.1 stage executable.
+Keep `stage` set to the current build.
+
+```sh
+python3 -I -B tests/installed_upgrade/live_events.py --previous "$previous" --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
+```
+
+The v0.2.1 reader retries an unacknowledged arrival after a restart.
+The new reader converts the notification store to SQLite. It refuses
+previous credentials and pairings. Neither pending nor new alerts may
+reach the receiver before both approval and registration. Each mailbox
+approves access and registers again. The new reader must retry a fresh
+pending arrival with the same event ID after a restart.
+Use `--same-catalog` with `--previous` only when testing a historical
+upgrade that preserved the tool catalog. That path requires the same
+pending arrival to survive the upgrade.
+
 The task progress check saves single- and multi-sentence notes with monitoring
 active. It also holds a calendar read open during a save. It verifies that the
 writer waits, sends one conditional update and can reopen the revision from the
@@ -645,13 +663,34 @@ images must be available by the exact public digest in the workflow.
 The test creates two fictional connections on v0.2.1. It reopens drafts
 and checks inbox delivery as the installed reader moves to a pinned
 development image. That version adopts a separate read-only copy of
-the original key. The test takes a stopped backup of the active data
-without the key. It then changes the image while the key stays external,
-restarts the reader and switches back to the retained managed key.
+the original key. The same sessions and subscriptions remain usable after
+adoption. The test takes a stopped backup of the active data without the key.
+
+The candidate opens that layout and rejects both mailboxes' old access and
+renewal credentials. Arrivals through the old subscriptions stay quiet.
+Each mailbox holder reviews access using the saved mailbox credentials and
+reopens the same unsent draft before pairing a new subscription. The new
+subscriptions have distinct IDs. They retain their permissions and delivery
+state when the candidate restarts and when the key returns to managed storage.
 Each mailbox receives a separate message while the other stays unchanged.
 Local peers stand in for the mail server and event receiver.
 
-The test compares image identities and source revisions. Two builds
-can contain the same reader code when only the installer or tests
-changed. A switch back to managed storage keeps the candidate image.
-This rehearsal does not roll back the notification database to v0.2.1.
+For a candidate with the same historical catalog as the pinned development
+image, pass `--historical-catalog`. This mode requires the original credentials
+and subscriptions to work on every image and after key changes. The Docker
+rehearsal compares image identities and source revisions. Returning to managed
+storage keeps the candidate image and its notification database.
+
+For supplemental native evidence on macOS or Linux, use the same source
+revisions for all three stage executables and pass their absolute paths:
+
+```sh
+python3.12 -I -B tests/installed_upgrade/installation_key_upgrade.py \
+  --native-stages "$stage_021" "$stage_f7df179" --candidate "$stage"
+```
+
+Run with both loopback relay ports free for the fictional peers. The native
+rehearsal uses the managed key throughout. It checks the stopped backup, draft
+references, catalog review, pairing and restart. It cannot verify container
+mounts, image metadata, external key adoption or the switch back to managed
+storage.

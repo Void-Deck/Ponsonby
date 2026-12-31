@@ -37,6 +37,7 @@ from protocol import (
     redirect, request, require,
 )
 from renewable_access import CheckFailed, INTERACTIVE, request_refresh, require_renewable, token_request
+from renewal_upgrade import require_invalid_grant
 
 EVENT = "ponsonby.inbox.arrived"
 ACTION = "notifyInbox"
@@ -45,6 +46,7 @@ POLL_WINDOW = 17
 MAX_FRAME = 64 * 1024
 UID_EPOCH = 5_318_641
 BASELINE_UID = 8_831_023
+UPGRADED_BASELINE_UID = BASELINE_UID + 3
 CHAT = "fictional-inbox-conversation"
 OTHER_CHAT = "fictional-other-inbox-conversation"
 EXPIRY_CHAT = "fictional-expiring-inbox-conversation"
@@ -357,7 +359,7 @@ def validate_notice(frame, response, began):
         require(isinstance(value, str) and value, "arrival lacked an opaque identity or reference")
         private = (HOLDER.address, mail.BOB.address, HOLDER.subject, mail.BOB.subject,
                    HOLDER.body, mail.BOB.body, HOLDER.password, mail.BOB.password, trial.SECRET,
-                   str(UID_EPOCH), *(str(uid) for uid in range(BASELINE_UID, BASELINE_UID + 6)))
+                   str(UID_EPOCH), *(str(uid) for uid in range(BASELINE_UID, UPGRADED_BASELINE_UID + 8)))
         require(not any(marker in value for marker in private),
                 "arrival disclosed a fictional provider coordinate, credential or message")
     return notice
@@ -638,7 +640,7 @@ def require_connection_registration(states, *, acknowledged):
 
 
 
-def check_holder_listing_withdrawal(reader, worker, listener):
+def check_holder_listing_withdrawal(reader, worker, listener, baseline_uid):
     initial_review = inbox_review(reader, HOLDER)
     before = require_renewable(
         exchange_rendered_approval(reader, initial_review, {"listing": True, "renew": True, ACTION: True}),
@@ -649,7 +651,7 @@ def check_holder_listing_withdrawal(reader, worker, listener):
                   "_meta": {"openai/session": CHAT}}
     receipt = subscribe(client, worker, listener, before, parameters)
     began = unix_ms()
-    reader.peers.add(HOLDER, BASELINE_UID + 6)
+    reader.peers.add(HOLDER, baseline_uid + 6)
     with next_notify(listener, parameters) as (channel, frame):
         notice = validate_notice(frame, receipt, began)
         authorize_delivery(channel)
@@ -692,7 +694,7 @@ def check_holder_listing_withdrawal(reader, worker, listener):
                     for row in denied_rows for item in row),
             "the withdrawn listing grant still presented an enabled or ready New mail feed")
 
-    next_uid = BASELINE_UID + 7
+    next_uid = baseline_uid + 7
     reader.peers.add(HOLDER, next_uid)
     expect_no_delivery(listener, POLL_WINDOW, "arrival after the original holder withdrew listing")
     with reader.peers.changed:
@@ -723,7 +725,7 @@ def check_status_before_subscription(client, listener, holder, other, old, holde
     trial.require_error(client.rpc(other, "events/subscribe", forged), "inbox foreign pairing")
     trial.no_callback(listener, "status with no registration or rejected foreign pairing")
     require(not client.reader.peers.observations, "status or a refused pairing started mailbox monitoring")
-    return holder_origin, private
+    return holder_origin, other_origin, private
 
 
 def check_mixed_registrations(client, worker, listener, session, paired, *, private):
@@ -762,8 +764,110 @@ def observe_expiry(client, session, deadline, private):
     inbox_status(client, session, EXPIRY_CHAT, "missing", stage="expired unpaired registration", private=private)
 
 
-def exercise(candidate, work, *, previous=None):
+def hold_arrival(peers, listener, holder, receipt, uid):
+    began = unix_ms()
+    peers.add(holder.account, uid)
+    with next_notify(listener, holder.parameters) as (connection, frame):
+        notice = validate_notice(frame, receipt, began)
+        authorize_delivery(connection)
+        # Drop the channel after authorization without acknowledging delivery.
+        connection.sendall(b"?")
+    peers.require_arrival_search(holder.account, uid)
+    return began, notice
+
+
+def require_outdated_inbox_authority(client, connection):
+    session, parameters = connection.session, connection.parameters
+    client.rpc(session, "tools/list", authenticated=False)
+    client.rpc(session, "events/list", authenticated=False)
+    client.rpc(session, "events/subscribe", parameters, authenticated=False)
+    client.rpc(session, "events/unsubscribe", trial.cancellation(parameters), authenticated=False)
+    client.rpc(session, "tools/call", status.tool_request(CHAT), authenticated=False)
+    client.rpc(session, "tools/call", {
+        "name": status.PAIRING_TOOL, "arguments": {}, "_meta": {"openai/session": CHAT},
+    }, authenticated=False)
+    http_code, response = request_refresh(client.reader, session.refresh)
+    require_invalid_grant(http_code, response, "Previous inbox notification renewal")
+
+
+def review_inbox(reader, connection, *, notification_selected):
+    is_holder = connection.account == HOLDER
+    role = "holder" if is_holder else "additional mailbox"
+    review = inbox_review(reader, connection.account)
+    form = review.controls.form
+    listing, renewal, alerts = (form.control(field, "checkbox") for field in ("listing", "renew", ACTION))
+    listing_is_selected = listing.default() is not None
+    renewal_is_selected = renewal.default() is not None
+    alerts_are_selected = alerts.default() is not None
+    print(f"CHECK {role} catalog review listing={listing_is_selected} renew={renewal_is_selected} "
+          f"notifyInbox={alerts_are_selected}", flush=True)
+    require(all(control.edited(True) == "on" for control in (listing, renewal, alerts)),
+            f"{role} catalog review could not explicitly grant listing, renewal and alerts")
+    if is_holder:
+        require(renewal_is_selected, f"{role} catalog review did not remember approved renewal")
+    require(alerts_are_selected == notification_selected,
+            f"{role} catalog review did not remember the inbox alert choice")
+
+    session = forms.approve_interactive_renewal(reader, review, {"listing": True, "renew": True, ACTION: True})
+    require(session.access != connection.session.access and session.refresh != connection.session.refresh,
+            f"{role} catalog review reused previous inbox credentials")
+    refreshed = rotate(reader, session)
+    require(refreshed.access != connection.session.access and refreshed.refresh != connection.session.refresh,
+            f"{role} catalog review renewal restored previous inbox credentials")
+    return replace(connection, session=refreshed)
+
+
+def reconnect_inbox_after_catalog_review(client, listener, holder, other, private):
+    previous = (holder, other)
+    reader = client.reader
+    for connection in previous:
+        require_outdated_inbox_authority(client, connection)
+        reader.peers.add(connection.account, UPGRADED_BASELINE_UID - 1)
+    expect_no_delivery(listener, POLL_WINDOW, "pending and fresh arrivals before catalog review")
+    reader.peers.require_healthy()
+
+    # Bob cleared the saved inbox choice on a separate grant before the upgrade.
+    reviewed = (review_inbox(reader, holder, notification_selected=True),
+                review_inbox(reader, other, notification_selected=False))
+    first, second = (connection.session for connection in reviewed)
+    require(first.access != second.access and first.refresh != second.refresh,
+            "mailbox catalog reviews shared credentials")
+    new_client = trial.TrialClient(reader, first, second)
+    for outdated, current in zip(previous, reviewed, strict=True):
+        require_outdated_inbox_authority(client, outdated)
+        discover(new_client, current.session, expected=True)
+        inbox_status(new_client, current.session, CHAT, "missing", stage="reviewed inbox before registering",
+                     private=private)
+        trial.require_error(new_client.rpc(current.session, "events/subscribe", outdated.parameters),
+                            "previous inbox pairing under reviewed authority")
+        reader.peers.add(current.account, UPGRADED_BASELINE_UID)
+    expect_no_delivery(listener, POLL_WINDOW, "pending and fresh arrivals after review without new registrations")
+    reader.peers.require_healthy()
+
+    old_origins = {connection.parameters["arguments"]["origin"] for connection in previous}
+    new_origins = tuple(status.pairing(new_client, connection.session, CHAT) for connection in reviewed)
+    require(new_origins[0] != new_origins[1] and old_origins.isdisjoint(new_origins),
+            "catalog review inherited or shared an inbox pairing")
+    paired = tuple(replace(connection, parameters={**connection.parameters, "arguments": {"origin": origin}})
+                   for connection, origin in zip(reviewed, new_origins, strict=True))
+    return new_client, paired, (*private, *new_origins)
+
+
+def require_notification_store(path, *, pre_sqlite):
+    require(path.is_file(), "installed reader did not leave the notification store at its original path")
+    with path.open("rb") as state:
+        prefix = state.read(LEGACY_MINIMUM_SIZE if pre_sqlite else len(SQLITE_HEADER))
+    if pre_sqlite:
+        require(len(prefix) == LEGACY_MINIMUM_SIZE and not prefix.startswith(SQLITE_HEADER),
+                "previous reader did not leave a complete pre-SQLite notification store")
+    else:
+        require(prefix == SQLITE_HEADER, "candidate did not convert the notification store in place")
+
+
+def exercise(candidate, work, *, previous=None, same_catalog=False):
     initial = previous or candidate
+    requires_catalog_review = previous is not None and not same_catalog
+    baseline_uid = BASELINE_UID
     runtime, reader = mail.install_runtime(work, initial, legacy=True, peer_type=ArrivalPeers)
     activation = runtime.installed(initial, "enable-multi-mailbox")
     require(activation.get("status") == "multi-mailbox-enabled", "could not activate synthetic second mailbox")
@@ -796,7 +900,7 @@ def exercise(candidate, work, *, previous=None):
                 discover(client, holder, expected=True)
                 discover(client, other, expected=True)
                 require_ineligible(client, listener, old, "portion of a new grant added to an old session")
-                holder_origin, private = check_status_before_subscription(
+                holder_origin, other_origin, private = check_status_before_subscription(
                     client, listener, holder, other, old, holder_parameters, other_parameters,
                 )
                 require(subscribe(client, worker, listener, holder, holder_parameters, challenge=False) is None,
@@ -805,7 +909,10 @@ def exercise(candidate, work, *, previous=None):
                 inbox_status(client, holder, CHAT, "missing", stage="after a rejected webhook challenge",
                              private=private)
                 holder_parameters["arguments"]["origin"] = holder_origin
-                other_parameters["_meta"] = {"openai/session": CHAT}
+                if requires_catalog_review:
+                    other_parameters["arguments"]["origin"] = other_origin
+                else:
+                    other_parameters["_meta"] = {"openai/session": CHAT}
                 holder_connection = InboxConnection(HOLDER, holder, holder_parameters)
                 other_connection = InboxConnection(mail.BOB, other, other_parameters)
                 holder_receipt, other_receipt = register_pair(
@@ -839,25 +946,57 @@ def exercise(candidate, work, *, previous=None):
                 deadlines = trial.inactivity_deadlines(runtime)
                 sleep(1.1)  # Make a same-second deadline write observable.
 
-                first_arrival = unix_ms()
-                peers.add(HOLDER, BASELINE_UID + 1)
-                with next_notify(listener, holder_parameters) as (connection, frame):
-                    pending_notice = validate_notice(frame, holder_receipt, first_arrival)
-                    authorize_delivery(connection)
-                    connection.sendall(b"?")
+                first_arrival, pending_notice = hold_arrival(
+                    peers, listener, holder_connection, holder_receipt, baseline_uid + 1,
+                )
 
+            notification_store = runtime.install.data / "sessions" / "notifications.v1"
             if previous is not None:
-                notification_store = runtime.install.data / "sessions" / "notifications.v1"
-                require(notification_store.is_file(), "previous reader did not leave a notification store")
-                with notification_store.open("rb") as state:
-                    prefix = state.read(LEGACY_MINIMUM_SIZE)
-                require(len(prefix) == LEGACY_MINIMUM_SIZE, "previous reader left an incomplete notification store")
-                require(not prefix.startswith(SQLITE_HEADER), "previous reader did not leave a pre-SQLite store")
+                require_notification_store(notification_store, pre_sqlite=True)
+
+            if requires_catalog_review:
+                # Prove the old reader could still retry the undelivered event from disk.
+                with runtime.listening(previous):
+                    with next_notify(listener, holder_parameters) as (connection, frame):
+                        retry = validate_notice(frame, holder_receipt, first_arrival)
+                        require(retry == pending_notice, "previous reader did not persist the pending inbox delivery")
+                        authorize_delivery(connection)
+                require_notification_store(notification_store, pre_sqlite=True)
+                print("PASS previous reader retried a real pending delivery from its pre-SQLite store", flush=True)
+
+                outdated_receipts = {holder_receipt["id"], other_receipt["id"]}
+                private = (*private, pending_notice["event_id"], pending_notice["reference"],
+                           holder.access, holder.refresh, other.access, other.refresh)
+                with runtime.listening(candidate):
+                    client, (holder_connection, other_connection), private = reconnect_inbox_after_catalog_review(
+                        client, listener, holder_connection, other_connection, private,
+                    )
+                    holder, other = holder_connection.session, other_connection.session
+                    holder_parameters, other_parameters = holder_connection.parameters, other_connection.parameters
+                    holder_receipt, other_receipt = register_pair(
+                        client, worker, listener, holder_connection, other_connection,
+                        order="reviewed catalog, holder first", private=private,
+                    )
+                    require(outdated_receipts.isdisjoint((holder_receipt["id"], other_receipt["id"])),
+                            "reviewed registrations reused a previous receipt")
+                    private = (*private, holder_receipt["id"], other_receipt["id"])
+                    baseline_uid = UPGRADED_BASELINE_UID
+                    deadlines = trial.inactivity_deadlines(runtime)
+                    sleep(1.1)  # Make a same-second deadline write observable.
+                    obsolete_notice = pending_notice
+                    first_arrival, pending_notice = hold_arrival(
+                        peers, listener, holder_connection, holder_receipt, baseline_uid + 1,
+                    )
+                    require(all(pending_notice[field] != obsolete_notice[field] for field in ("event_id", "reference")),
+                            "a reviewed registration received the previous pending delivery")
+                print("PASS old inbox authority stayed withdrawn and two reviewed registrations started fresh",
+                      flush=True)
 
             with runtime.listening(candidate):
                 with next_notify(listener, holder_parameters) as (connection, frame):
                     retry = validate_notice(frame, holder_receipt, first_arrival)
                     require(retry == pending_notice, "reader assigned a new event identity after restart")
+                    # The following foreground status tool can extend inactivity.
                     require(trial.inactivity_deadlines(runtime) == deadlines,
                             "arrival observation and retry renewed a session's inactivity deadline")
                     entry = holder_status()
@@ -873,8 +1012,9 @@ def exercise(candidate, work, *, previous=None):
                                    old.access, old.refresh)
                 holder_states = connection_feed_states(reader, HOLDER, private=browser_private)
                 require_connection_registration(holder_states, acknowledged=True)
-                require(any("Permission off" in row for row in holder_states),
-                        "connection overview showed notification permission on an older unapproved connection")
+                if not requires_catalog_review:
+                    require(any("Permission off" in row for row in holder_states),
+                            "connection overview showed notification permission on an older unapproved connection")
                 require_connection_registration(
                     connection_feed_states(reader, mail.BOB, private=browser_private),
                     acknowledged=False,
@@ -887,15 +1027,15 @@ def exercise(candidate, work, *, previous=None):
                 holder_connection = InboxConnection(HOLDER, holder, holder_parameters)
                 holder_notice, other_notice = check_pair_arrivals(
                     client, listener,
-                    (holder_connection, holder_receipt, BASELINE_UID + 2),
-                    (other_connection, other_receipt, BASELINE_UID + 1),
+                    (holder_connection, holder_receipt, baseline_uid + 2),
+                    (other_connection, other_receipt, baseline_uid + 1),
                     order="holder first", private=private, first_delivery="acknowledged",
                 )
                 require(other_notice["event_id"] != pending_notice["event_id"]
                         and other_notice["reference"] != pending_notice["reference"],
                         "identical provider coordinates crossed the mailbox boundary")
                 independent_arrival = unix_ms()
-                peers.add(mail.BOB, BASELINE_UID + 2, BASELINE_UID + 3)
+                peers.add(mail.BOB, baseline_uid + 2, baseline_uid + 3)
                 distinct = set()
                 for _ in range(2):
                     with next_notify(listener, other_parameters) as (connection, frame):
@@ -923,16 +1063,13 @@ def exercise(candidate, work, *, previous=None):
                 expires, expiry_private = expiry_subscription(client, worker, listener, other)
 
             if previous is not None:
-                require(notification_store.is_file(), "candidate did not leave the notification store at its original path")
-                with notification_store.open("rb") as state:
-                    require(state.read(len(SQLITE_HEADER)) == SQLITE_HEADER,
-                            "candidate did not convert the notification store in place")
+                require_notification_store(notification_store, pre_sqlite=False)
 
             with runtime.listening(candidate):
                 require(holder_status()["delivery"] == "acknowledged",
                         "clean restart lost the original registration's persisted acknowledgment")
                 live_arrival = unix_ms()
-                peers.add(HOLDER, BASELINE_UID + 3)
+                peers.add(HOLDER, baseline_uid + 3)
                 with next_notify(listener, holder_parameters) as (connection, frame):
                     notice = validate_notice(frame, holder_receipt, live_arrival)
                     require(notice["event_id"] != pending_notice["event_id"],
@@ -941,7 +1078,7 @@ def exercise(candidate, work, *, previous=None):
                     connection.sendall(b"+")
                 observe_expiry(client, other, expires, (*private, *expiry_private))
                 inbox_status(client, other, CHAT, "missing", stage="withdrawn chat after restart", private=private)
-                peers.add(mail.BOB, BASELINE_UID + 4)
+                peers.add(mail.BOB, baseline_uid + 4)
                 expect_no_delivery(listener, POLL_WINDOW, "status after unsubscribe and expiration")
 
                 unsubscribe(client, holder, holder_parameters)
@@ -956,13 +1093,13 @@ def exercise(candidate, work, *, previous=None):
                 private = (*private, other_receipt["id"], holder_receipt["id"])
                 check_pair_arrivals(
                     client, listener,
-                    (other_connection, other_receipt, BASELINE_UID + 5),
-                    (holder_connection, holder_receipt, BASELINE_UID + 4),
+                    (other_connection, other_receipt, baseline_uid + 5),
+                    (holder_connection, holder_receipt, baseline_uid + 4),
                     order="additional mailbox first", private=private,
                 )
 
                 final_arrival = unix_ms()
-                peers.add(HOLDER, BASELINE_UID + 5)
+                peers.add(HOLDER, baseline_uid + 5)
                 with next_notify(listener, holder_parameters) as (connection, frame):
                     validate_notice(frame, holder_receipt, final_arrival)
                     revoke_while_waiting(client, holder, connection)
@@ -970,13 +1107,15 @@ def exercise(candidate, work, *, previous=None):
                 require(other_status()["delivery"] == "acknowledged",
                         "withdrawing one mailbox lost the other mailbox's acknowledged registration")
                 unsubscribe(client, other, other_parameters)
-                check_holder_listing_withdrawal(reader, worker, listener)
+                check_holder_listing_withdrawal(reader, worker, listener, baseline_uid)
 
 
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", required=True, type=Path, help="Absolute installed stage executable path")
-    parser.add_argument("--previous", type=Path, help="Absolute previous installed executable for the upgrade case")
+    parser.add_argument("--previous", type=Path, help="Absolute installed v0.2.1 executable for catalog review")
+    parser.add_argument("--same-catalog", action="store_true",
+                        help="Use --previous for a pre-SQLite upgrade with an unchanged tool catalog")
     parser.add_argument("--scratch-root", required=True, type=Path, help="Canonical temporary parent directory")
     options = parser.parse_args()
     if os.geteuid() == 0:
@@ -985,13 +1124,15 @@ def main():
         parser.error("--candidate must name an existing binary by absolute path")
     if options.previous is not None and (not options.previous.is_absolute() or not options.previous.is_file()):
         parser.error("--previous must name an existing binary by absolute path")
+    if options.same_catalog and options.previous is None:
+        parser.error("--same-catalog requires --previous")
     scratch = options.scratch_root
     if not scratch.is_absolute() or scratch.resolve() != scratch or not scratch.is_dir():
         parser.error("--scratch-root must be an existing canonical absolute directory")
     os.umask(0o077)
     try:
         with TemporaryDirectory(prefix="pnav-", dir=scratch) as work:
-            exercise(options.candidate, Path(work), previous=options.previous)
+            exercise(options.candidate, Path(work), previous=options.previous, same_catalog=options.same_catalog)
     except (RehearsalError, forms.JourneyFailure, CheckFailed) as failure:
         print(f"Installed INBOX events failed: {failure}", file=sys.stderr)
         return 1
