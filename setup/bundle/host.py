@@ -59,6 +59,14 @@ def options(args):
 
 
 def execute(command, args):
+    if command in ("status", "doctor"):
+        from status import inspect_installation
+        if args.keys() != {"--directory"}:
+            report_status("error", check="installation")
+            return 0
+        image = (ROOT / "image").read_text().strip()
+        report_status(**inspect_installation(args["--directory"], image, route if command == "doctor" else None))
+        return 0
     if command in ("upgrade-plan", "upgrade-interactive", "upgrade-apply", "upgrade-verify-backup"):
         from upgrade import run_upgrade
         return run_upgrade(command, args, (ROOT / "image").read_text().strip(), route)
@@ -147,6 +155,9 @@ if __name__ == "__main__":
             status = execute(mode, args)
         sys.exit(status)
     except (SetupError, KeyboardInterrupt, OSError, ValueError, KeyError, TypeError) as error:
+        if mode in ("status", "doctor"):
+            report_status("error", check="installation")
+            sys.exit(0)
         if isinstance(error, SetupError):
             message = str(error)
         elif isinstance(error, KeyboardInterrupt):

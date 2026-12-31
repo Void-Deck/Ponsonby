@@ -86,9 +86,10 @@ func hostCommand(script string, args []string, input []byte) (*exec.Cmd, error) 
 		return nil, pythonRequired
 	}
 	cmd := exec.Command(python, append([]string{"-I", "-B", script}, args...)...)
-	cmd.Stdin = os.Stdin
 	if input != nil {
 		cmd.Stdin = bytes.NewReader(input)
+	} else if args[0] != "status" && args[0] != "doctor" {
+		cmd.Stdin = os.Stdin
 	}
 	return cmd, nil
 }

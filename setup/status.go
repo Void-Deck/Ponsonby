@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+)
+
+type installationReport struct {
+	Status           string   `json:"status"`
+	Services         []string `json:"services"`
+	CurrentImage     string   `json:"currentImage"`
+	InstallerImage   string   `json:"installerImage"`
+	MatchesInstaller bool     `json:"matchesInstaller"`
+	Route            string   `json:"route"`
+}
+
+// Only report a failing role when the host identified a known service.
+type installationProblem struct {
+	Status  string `json:"status"`
+	Check   string `json:"check"`
+	Role    string `json:"role,omitempty"`
+	Message string `json:"message"`
+}
+
+func (p *installationProblem) Error() string { return p.Message }
+
+func runManagement(command string, args []string) error {
+	var directory string
+	var plain bool
+	for len(args) > 0 {
+		switch {
+		case args[0] == "--directory" && len(args) >= 2 && directory == "" && validUpgradePath(args[1]):
+			directory, args = args[1], args[2:]
+		case args[0] == "--plain" && !plain && command == "manage":
+			plain, args = true, args[1:]
+		default:
+			return errors.New("Check the options. Use --directory once with an absolute installation path.")
+		}
+	}
+	if directory == "" {
+		directory = defaultInstallDirectory()
+	}
+	if directory == "" || directory == "/" || filepath.Clean(directory) != directory {
+		return errors.New("Use --directory with the full path to the installation folder.")
+	}
+	if command == "manage" {
+		if !privateTerminal() {
+			return errors.New("Open the menu in a private terminal. For JSON, run ponsonby-setup status or doctor.")
+		}
+		if !hasComposeFile(directory) {
+			return errors.New("No installation found. Choose the directory containing compose.yaml.")
+		}
+		return manageInstallation(directory, plain || os.Getenv("TERM") == "dumb")
+	}
+	report, err := checkInstallation(command, directory)
+	if err != nil {
+		var problem *installationProblem
+		if errors.As(err, &problem) {
+			_ = json.NewEncoder(os.Stdout).Encode(problem)
+			return reportedFailure
+		}
+		return err
+	}
+	if json.NewEncoder(os.Stdout).Encode(report) != nil {
+		return reportedFailure
+	}
+	return nil
+}
+
+var imagePin = regexp.MustCompile(`^(ghcr\.io/void-deck/ponsonby-server@)?sha256:[a-f0-9]{64}$`)
+
+// Only the two supported service sets and image pins may reach either display.
+// Never relay a Docker diagnostic or a host-supplied service name verbatim.
+func checkInstallation(command, directory string) (installationReport, error) {
+	var result struct {
+		installationReport
+		Check   string
+		Service string
+	}
+	var empty installationReport
+	unverified := errors.New("Could not verify this installation. Check the installation folder and Docker access.")
+	if err := runHost([]string{command, "--directory", directory}, nil, &result); err != nil {
+		if errors.Is(err, pythonRequired) {
+			return empty, err
+		}
+		return empty, unverified
+	}
+	roles := []string{"event-delivery", "mail-link", "mcp", "ponsonby", "sign-in"}
+	if result.Status == "error" {
+		problem := &installationProblem{Status: "error", Check: result.Check}
+		switch result.Check {
+		case "installation":
+			problem.Message = "Check the private installation folder, its owner and the supported Compose files."
+		case "docker":
+			problem.Message = "Check access to local Docker and the system-wide Compose plugin."
+		case "services":
+			problem.Message = "Check that all expected services are running and match the installation."
+			if slices.Contains(roles, result.Service) {
+				problem.Role = result.Service
+				problem.Message = "Check the health and configuration of the " + result.Service + " service."
+			}
+		case "route":
+			problem.Message = "Public HTTPS checks failed. Check DNS, certificates and proxy routing."
+		default:
+			return empty, unverified
+		}
+		return empty, problem
+	}
+	route := "unchecked"
+	if command == "doctor" {
+		route = "verified"
+	}
+	if result.Status != "healthy" || result.Route != route || result.Check != "" || result.Service != "" ||
+		!imagePin.MatchString(result.CurrentImage) || !imagePin.MatchString(result.InstallerImage) ||
+		result.MatchesInstaller != (result.CurrentImage == result.InstallerImage) ||
+		(!slices.Equal(result.Services, roles) && !slices.Equal(result.Services, roles[1:])) {
+		return empty, unverified
+	}
+	return result.installationReport, nil
+}

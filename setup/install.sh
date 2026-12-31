@@ -423,7 +423,7 @@ launch_setup() {
     guided=yes
     if [ "$#" -gt 0 ]; then
         case "$1" in
-            --plain) ;;
+            --plain|manage) ;;
             upgrade)
                 case "${2-}" in
                     plan|apply|verify-backup) guided=no ;;

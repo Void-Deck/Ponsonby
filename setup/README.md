@@ -93,6 +93,53 @@ MCP behavior and upgrades that preserve the chosen mode, addresses and
 installation state. Use the standard HTTPS port until a hosted client and
 its OAuth flow have been verified with another port.
 
+## Check an existing installation
+
+These controls are in development for 0.4. The v0.3.1 installer does
+not include them. Use a downloaded build that lists `manage` in `--help`.
+
+Run `./ponsonby-setup` in a private terminal on the Docker host. If
+`$HOME/ponsonby/compose.yaml` exists, the installer opens **Manage Ponsonby**.
+Otherwise it starts the setup guide. To open only the menu for a specific
+installation, run `./ponsonby-setup manage --directory /srv/ponsonby`.
+Add `--plain` for numbered prompts. Choose **Done** to exit after a check.
+
+| Menu choice | Agent command | What it does |
+| --- | --- | --- |
+| System status | `./ponsonby-setup status` | Checks local services and compares the running image with this installer’s image. |
+| Run diagnostics | `./ponsonby-setup doctor` | Also checks the public MCP challenge and sign-in discovery over HTTPS, then checks the installation again. |
+| Upgrade existing installation | `upgrade plan`, then `upgrade apply` | [Review the plan and approve the exact upgrade](#upgrade-with-an-agent). |
+| Start a new installation | `inspect`, `plan`, then `apply` | Prepare a separate installation and follow the setup instructions. |
+
+Use the same account that owns the installation. Both checks support
+wizard installations and [compatible direct installations](#which-direct-projects-can-use-the-installer).
+They leave containers, files and grants in place. For direct installations
+they ask the running MCP proxy to confirm its public address locally.
+If a service restarts during the HTTPS checks, diagnostics fail. Wait
+until the services are healthy and run the check again. Neither check
+signs in to a mailbox or tests notification delivery.
+
+For an agent, pass the full directory path or omit it for `$HOME/ponsonby`.
+Neither check needs a terminal, input or an approval code.
+
+```sh
+./ponsonby-setup status --directory /srv/ponsonby </dev/null
+./ponsonby-setup doctor --directory /srv/ponsonby </dev/null
+```
+
+Read the exit code and the single JSON object on standard output.
+
+- Exit 0 means `status` is `healthy`. The `services` list includes
+  `event-delivery` when enabled. The `route` field is `unchecked` for
+  local status and `verified` for successful diagnostics.
+- `matchesInstaller` compares `currentImage` with `installerImage` exactly.
+  A difference says nothing about which is newer. The check never looks
+  up a release, pulls an image or starts an upgrade.
+- On failure, expect a nonzero exit and `status` set to `error` with a
+  `message`. When known, `check` identifies `installation`, `docker`,
+  `services` or `route`, and `role` names the affected service. Stop and
+  review the cause before making any changes.
+
 ## Start with one command
 
 In a private SSH terminal on the prepared host, run this command as the
