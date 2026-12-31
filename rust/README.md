@@ -269,23 +269,50 @@ another draft.
 
 ## Threaded Outbox drafts in Rust
 
-The Outbox library can prepare an unsent reply from a trusted original
-identity and its selected headers. The caller must first resolve the original
-under the current mailbox's message-read permission and check that permission
-again before saving. The assistant must never supply the original headers.
-The MCP tool still accepts standalone drafts only.
+Use `save_draft` with `mode` set to `reply` or `replyAll`. Pass the
+original message's opaque reference from listing or search as
+`originalReference`. The connection needs permission to open the original,
+list its sender and subject, and save drafts. Ponsonby checks the source and
+destination again before writing. It reads only the threading and addressing
+headers and subject, leaving the original unread if it was unread.
+After inspecting the draft folder and any previous draft, Ponsonby reopens
+the original before reserving the save. It then verifies the destination
+again. A change after the last check can still race the save because IMAP
+cannot lock both folders together.
+
+For example, replace the placeholder reference with the result from the
+connected mailbox and choose a fresh request ID.
+
+```json
+{
+  "requestId": "first-reply",
+  "mode": "reply",
+  "originalReference": "MESSAGE_REFERENCE",
+  "draft": { "body": "Thanks for the update." }
+}
+```
+
+Omit the subject to use the reply subject. Omit all three recipient lists
+to use reply defaults. To replace them, supply all three arrays inside
+`draft`, including empty arrays for recipients to clear. For a standalone
+draft, omit the original, use `new` or omit the mode, and supply all five
+fields as before.
 
 A reply starts with the original Reply-To address, falling back to From.
 Explicit reply-all also includes visible To and Cc recipients. Ponsonby removes
 the configured sender and duplicates and never copies Bcc. Review the bare
 addresses before saving. Replace any of To, Cc or Bcc, including clearing all
-three. An edit must present the same source and mode and the last saved
-revision. To start a different thread, create a new draft.
+three. For an edit, provide all five draft fields, the same mode and original,
+and the draft's own `reference` and `expectedRevision`. With permission
+to reopen drafts, `get_draft` returns the actual saved recipients and,
+for replies, `mode`, `inReplyTo` and `references`. Keep the original
+reference or look it up again before editing. To start a different thread,
+create a new draft.
 
 The saved draft contains In-Reply-To, References and a keyed source marker.
 It contains no original access reference. This first version requires one
 sender, at most one Reply-To mailbox and simple message identifiers.
-Reply-all requires individual addresses in To and Cc. An address group in
-either field prevents reply-all, even if the group is empty.
-This version supports plain text only. Run the offline checks with
+Reply-all defaults require individual addresses in To and Cc. If the
+original uses an address group, even an empty one, supply all three
+recipient lists explicitly. This version supports plain text only. Run the offline checks with
 `cargo test --frozen --release --test outbox_replies --test outbox`.

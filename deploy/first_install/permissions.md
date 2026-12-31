@@ -111,6 +111,13 @@ recovery action. Never delete a folder or retry creation to test ownership.
 An earlier draft reference requires the same verified destination.
 Selecting another destination leaves old messages in Mailcow.
 
+For a reply, also allow the assistant to open the original message and
+see its sender and subject. The assistant can save a reply to the reply
+address or include the other visible recipients with reply-all. It can
+change the recipients, including Bcc, before saving. Ponsonby never copies
+the original Bcc list or sends the draft. Review the addresses in your
+drafts folder before sending it yourself.
+
 The review checks up to 12 draft destinations and 12 mail folders.
 Previously used draft destinations take priority. New folder discovery
 currently supports plain ASCII paths without an ampersand. Creating
