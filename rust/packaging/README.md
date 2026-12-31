@@ -45,6 +45,12 @@ GitHub-hosted Linux. Building and testing need no registry login or live mailbox
 
 ## Compare the installed runtimes
 
+This branch is a qualification candidate. Keep it in draft until the
+maintainer selects the runtime. Merging this recipe would also switch
+[automatic development builds](../../.github/workflows/publish-image.yml)
+after a successful push to main. A release and deployment need separate
+decisions.
+
 The [Linux qualification job](../../.github/workflows/verify.yml) stages
 the Debian 13 installed image without registry credentials. It builds the
 same application with the Debian 12 recipe from v0.3.2. The staged manifest
@@ -67,7 +73,9 @@ v0.3.2 server and matching installer source for the starting installation.
 Both images receive the same temporary test CA. The rehearsal upgrades
 the event-enabled installation, restores the encrypted backup while stopped
 and starts the original image again. Run it only on the disposable hosted
-runner described in the workflow.
+runner described in the workflow. The service checks cover health and
+the event trial lifecycle. The separate notification journeys use local
+peers. These checks do not establish delivery to an external webhook.
 
 ## Limits
 

@@ -913,7 +913,7 @@ def read_waiting(process):
     raise RehearsalError(stage)
 
 
-def enroll_legacy_browser(login, fixture, binary, root):
+def enroll_legacy_browser(login, fixture, binary, root, *, calendar_storage=False):
     project, directory = legacy_installation(root)
     private = root / "legacy-enrollment"
     private.mkdir(mode=0o700)
@@ -942,7 +942,7 @@ def enroll_legacy_browser(login, fixture, binary, root):
         assert_private_listener(login, fixture)
         with forward(login, waiting["forward"]) as connection:
             wait_for_setup(connection)
-            enroll_http(code, before_install)
+            enroll_http(code, before_install, calendar_storage=calendar_storage)
         stdout, _ = process.communicate(timeout=45)
         output = pending + stdout
         require(process.returncode == 0 and len(output) <= OUTPUT_LIMIT and code.encode() not in output,
@@ -1142,10 +1142,12 @@ def rehearse_release_upgrade(login, fixture, release_setup, candidate_setup, roo
     project, directory = legacy_installation(root)
     require(edge_networks(login, fixture.edge_container) == {fixture.proxy_network},
             "keep the fixture HTTPS ingress confined to its private proxy network")
-    original_doctor = enroll_legacy_browser(login, fixture, release_setup, root)
+    original_doctor = enroll_legacy_browser(login, fixture, release_setup, root, calendar_storage=True)
     require_mail_handshakes(Path(fixture.observations), expected=3)
-    seed_recovery_accounts(login, directory, project, fixture.image, expect_calendar_discovery=True)
     original = compose_config(login, directory, project)
+    require({"task-state", "task-anchor"} <= durable_roles(original),
+            "provision both durable calendar storage volumes during release enrollment")
+    seed_recovery_accounts(login, directory, project, fixture.image, expect_calendar_discovery=True)
     runtime = release_runtime_boundaries(login, directory, project, original)
     storage = release_storage_identity(login, directory, project)
 
