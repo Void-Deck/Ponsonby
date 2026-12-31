@@ -536,10 +536,12 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
                                         fixture.failure_image, failed, description, private_values)
         records = apply_upgrade(login, failure_binary, directory, failed_approval, failed, private_values, adopt=True,
                                 expected="error", stage="refuse the failing target after the direct backup")
+        require(all(isinstance(item.get("status"), str) for item in records),
+                "report a string status in each failed direct upgrade receipt")
         outcome = records[-1]
         backups = [item.get("backup") for item in records if item.get("status") == "backedUp"]
         expected_backup = backups == [str(failed.backup)]
-        switched = any(item.get("status") in {"installed", "verified"} for item in records)
+        switched = any(item.get("status") in ("installed", "verified") for item in records)
         require(outcome.get("stage") == "targetEnrollment" and outcome.get("recovery") == "originalVerified"
                 and expected_backup and not switched,
                 "show the stopped backup and failed target check before the direct image switch "
