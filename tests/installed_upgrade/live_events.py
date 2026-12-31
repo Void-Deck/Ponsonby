@@ -36,7 +36,8 @@ from protocol import (
     Account, HOLDER, ISSUER, MAILCOW, REDIRECT, RehearsalError, Session, basic, cookie, form_query,
     redirect, request, require,
 )
-from renewable_access import CheckFailed, INTERACTIVE, request_refresh, require_renewable, token_request
+from rehearsal_diagnostics import Operation, Rehearsal, rehearsal_case, rehearsal_operation, report_failure
+from renewable_access import INTERACTIVE, request_refresh, require_renewable, token_request
 from renewal_upgrade import require_invalid_grant
 
 EVENT = "ponsonby.inbox.arrived"
@@ -169,22 +170,24 @@ def read_exact(connection, length):
 
 @contextmanager
 def notification_frame(listener):
-    try:
-        connection, _ = listener.accept()
-    except TimeoutError:
-        raise RehearsalError("no notification exchange reached the local peer") from None
-    with connection:
-        connection.settimeout(WAIT)
-        length, = unpack(">I", read_exact(connection, 4))
-        require(0 < length <= MAX_FRAME, "invalid notification frame length")
+    with rehearsal_operation(Operation.NOTIFICATION_ACCEPT):
         try:
-            message = json.loads(read_exact(connection, length))
-        except (ValueError, UnicodeError):
-            raise RehearsalError("notify peer did not receive JSON") from None
-        require(isinstance(message, dict) and set(message) == {"subscription", "url", "secret", "notice"},
-                "notification exchange omitted or disclosed extra fields")
-        require(isinstance(message["subscription"], str) and message["subscription"],
-                "notification exchange omitted its subscription identity")
+            connection, _ = listener.accept()
+        except TimeoutError:
+            raise RehearsalError("no notification exchange reached the local peer") from None
+    with connection:
+        with rehearsal_operation(Operation.NOTIFICATION_FRAME):
+            connection.settimeout(WAIT)
+            length, = unpack(">I", read_exact(connection, 4))
+            require(0 < length <= MAX_FRAME, "invalid notification frame length")
+            try:
+                message = json.loads(read_exact(connection, length))
+            except (ValueError, UnicodeError):
+                raise RehearsalError("notify peer did not receive JSON") from None
+            require(isinstance(message, dict) and set(message) == {"subscription", "url", "secret", "notice"},
+                    "notification exchange omitted or disclosed extra fields")
+            require(isinstance(message["subscription"], str) and message["subscription"],
+                    "notification exchange omitted its subscription identity")
         yield connection, message
 
 
@@ -207,7 +210,8 @@ def subscribe(client, worker, listener, session, parameters, *, challenge=True):
     with next_notify(listener, parameters) as (connection, frame):
         require(frame["notice"] is None, "verification included arrival data")
         require(not pending.done(), "subscribe completed before the challenge outcome")
-        connection.sendall(b"+" if challenge else b"-")
+        with rehearsal_operation(Operation.NOTIFICATION_CHALLENGE):
+            connection.sendall(b"+" if challenge else b"-")
     envelope = pending.result(timeout=WAIT)
     if not challenge:
         trial.require_error(envelope, "failed live challenge")
@@ -369,9 +373,15 @@ def unix_ms():
     return time_ns() // 1_000_000
 
 
+@rehearsal_operation(Operation.NOTIFICATION_AUTHORIZE)
 def authorize_delivery(connection):
     connection.sendall(b"?")
     require(connection.recv(1) == b"+", "reader withheld a currently authorized arrival")
+
+
+@rehearsal_operation(Operation.NOTIFICATION_ACKNOWLEDGMENT)
+def acknowledge_delivery(connection):
+    connection.sendall(b"+")
 
 
 def expect_no_delivery(listener, wait, operation):
@@ -393,14 +403,15 @@ def revoke_while_waiting(client, session, connection):
                            form={"token": session.refresh, "token_type_hint": "refresh_token"})
     require(status == 200, "session withdrawal did not succeed")
     client.rpc(session, "events/list", authenticated=False)
-    try:
-        connection.sendall(b"?")
-        answer = connection.recv(1)
-    except OSError as error:
-        if error.errno not in {errno.EPIPE, errno.ECONNRESET}:
-            raise
-        return
-    require(answer in {b"", b"-"}, "reader authorized a delivery after its OAuth grant was revoked")
+    with rehearsal_operation(Operation.NOTIFICATION_WITHDRAWAL):
+        try:
+            connection.sendall(b"?")
+            answer = connection.recv(1)
+        except OSError as error:
+            if error.errno not in {errno.EPIPE, errno.ECONNRESET}:
+                raise
+            return
+        require(answer in {b"", b"-"}, "reader authorized a delivery after its OAuth grant was revoked")
 
 
 def inbox_status(client, session, hint, registration, *, stage, private=(), arguments=status.OMITTED):
@@ -479,7 +490,7 @@ def check_pair_arrivals(client, listener, first, second, *, order, private, firs
                                 stage=f"{order}: awaiting the arrival acknowledgment", private=private)
             require(entry["delivery"] == previous_delivery, f"{order}: pending arrival changed delivery status")
             authorize_delivery(channel)
-            channel.sendall(b"+")
+            acknowledge_delivery(channel)
         peers.require_arrival_search(connection.account, uid)
         notices.append(notice)
 
@@ -655,7 +666,7 @@ def check_holder_listing_withdrawal(reader, worker, listener, baseline_uid):
     with next_notify(listener, parameters) as (channel, frame):
         notice = validate_notice(frame, receipt, began)
         authorize_delivery(channel)
-        channel.sendall(b"+")
+        acknowledge_delivery(channel)
     private = (before.access, before.refresh, parameters["delivery"]["url"], receipt["id"],
                notice["event_id"], notice["reference"], mail.BOB.address,
                HOLDER.body, HOLDER.subject, mail.BOB.body, mail.BOB.subject)
@@ -771,7 +782,8 @@ def hold_arrival(peers, listener, holder, receipt, uid):
         notice = validate_notice(frame, receipt, began)
         authorize_delivery(connection)
         # Drop the channel after authorization without acknowledging delivery.
-        connection.sendall(b"?")
+        with rehearsal_operation(Operation.NOTIFICATION_DROP):
+            connection.sendall(b"?")
     peers.require_arrival_search(holder.account, uid)
     return began, notice
 
@@ -1003,7 +1015,7 @@ def exercise(candidate, work, *, previous=None, same_catalog=False):
                     require(entry["delivery"] == "unverified",
                             "a pending or retried notification was reported as acknowledged")
                     authorize_delivery(connection)
-                    connection.sendall(b"+")
+                    acknowledge_delivery(connection)
                 private = (*private, pending_notice["event_id"], pending_notice["reference"])
                 status.await_observation(holder_status, monitoring="ready", delivery="acknowledged")
                 require(other_status()["delivery"] == "unverified",
@@ -1045,7 +1057,7 @@ def exercise(candidate, work, *, previous=None, same_catalog=False):
                                 "identical provider coordinates crossed the mailbox boundary")
                         distinct.add((notice["event_id"], notice["reference"]))
                         authorize_delivery(connection)
-                        connection.sendall(b"+")
+                        acknowledge_delivery(connection)
                 require(len({event for event, _ in distinct}) == 2
                         and len({reference for _, reference in distinct}) == 2,
                         "a burst lost a distinct arrival or repeated an existing notice")
@@ -1075,7 +1087,7 @@ def exercise(candidate, work, *, previous=None, same_catalog=False):
                     require(notice["event_id"] != pending_notice["event_id"],
                             "acknowledged arrival survived restart as pending work")
                     authorize_delivery(connection)
-                    connection.sendall(b"+")
+                    acknowledge_delivery(connection)
                 observe_expiry(client, other, expires, (*private, *expiry_private))
                 inbox_status(client, other, CHAT, "missing", stage="withdrawn chat after restart", private=private)
                 peers.add(mail.BOB, baseline_uid + 4)
@@ -1130,14 +1142,15 @@ def main():
     if not scratch.is_absolute() or scratch.resolve() != scratch or not scratch.is_dir():
         parser.error("--scratch-root must be an existing canonical absolute directory")
     os.umask(0o077)
+    scenario = "fresh"
+    if options.previous is not None:
+        scenario = "same-catalog-upgrade" if options.same_catalog else "upgrade"
     try:
         with TemporaryDirectory(prefix="pnav-", dir=scratch) as work:
-            exercise(options.candidate, Path(work), previous=options.previous, same_catalog=options.same_catalog)
-    except (RehearsalError, forms.JourneyFailure, CheckFailed) as failure:
-        print(f"Installed INBOX events failed: {failure}", file=sys.stderr)
-        return 1
+            with rehearsal_case(scenario):
+                exercise(options.candidate, Path(work), previous=options.previous, same_catalog=options.same_catalog)
     except Exception as failure:
-        print(f"Installed INBOX event fixture failed ({type(failure).__name__})", file=sys.stderr)
+        report_failure(Rehearsal.LIVE_EVENTS, failure)
         return 1
     print("Installed INBOX event consent, two-mailbox delivery, retry, restart and withdrawal passed")
     return 0

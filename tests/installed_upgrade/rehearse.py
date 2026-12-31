@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Rehearse rc.1 to rc.3 and rollback with an already-issued fictional OAuth session."""
 from argparse import ArgumentParser
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from http.client import HTTPException
 import importlib
 import json
@@ -21,7 +21,10 @@ from uuid import uuid4
 SOURCE = Path(__file__).resolve().parent
 sys.path.insert(0, str(SOURCE))
 
-from protocol import ConsentFlow, HOLDER, MAILCOW, OTHER, TOOLS, Reader, RehearsalError, SyntheticPeers, require
+from protocol import (
+    ConsentFlow, HOLDER, MAILCOW, OTHER, TOOLS, Reader, ReaderLifetime, RehearsalError, SyntheticPeers, require,
+)
+from rehearsal_diagnostics import Operation, rehearsal_cleanup, rehearsal_operation
 
 WORK_DATA = "/var/lib/ponsonby"
 STAGE = "/opt/ponsonby/ponsonby-stage"
@@ -70,6 +73,7 @@ class Execution:
     def __init__(self, install, native):
         self.install = install
         self.native = native
+        self.diagnostic_peers = None
         self.work = install.work
         self.mcp = self.work / "mcp"
         self.oauth = self.work / "oauth"
@@ -91,8 +95,9 @@ class Execution:
             self.remove_owned_container(name)
 
     def installed(self, image, operation, *args, writable=()):
-        result = self.command(image, "owner-installed", self.install.stage_root, operation, *args, writable=writable)
-        return json.loads(result_stdout(result, operation))
+        with rehearsal_operation(Operation.OWNER_COMMAND):
+            result = self.command(image, "owner-installed", self.install.stage_root, operation, *args, writable=writable)
+            return json.loads(result_stdout(result, operation))
 
     def docker_options(self, name, writable):
         args = ["--name", name, "--label", f"{REHEARSAL_LABEL}={name}",
@@ -148,6 +153,34 @@ class Execution:
 
     @contextmanager
     def listening(self, image, *, environment=None, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL):
+        peers = self.diagnostic_peers
+        number = peers.reader_lifetime.number + 1 if peers is not None else 0
+
+        def track(phase):
+            if peers is not None:
+                peers.reader_lifetime = ReaderLifetime(number, phase)
+
+        track("starting")
+        try:
+            with ExitStack() as reader:
+                with rehearsal_operation(Operation.READER_STARTUP):
+                    running = reader.enter_context(self._listening(image, environment, stdout, stderr))
+                track("running")
+                try:
+                    with rehearsal_operation(Operation.READER_EXCHANGE):
+                        yield running
+                finally:
+                    track("stopping")
+                with rehearsal_operation(Operation.READER_SHUTDOWN):
+                    reader.close()
+        except BaseException:
+            track("unverified-stop")
+            raise
+        else:
+            track("stopped")
+
+    @contextmanager
+    def _listening(self, image, environment, stdout, stderr):
         for path in (self.mcp_socket, self.oauth_socket):
             if path.exists():
                 require(stat.S_ISSOCK(path.lstat().st_mode), "unexpected prior listener path")
@@ -156,16 +189,18 @@ class Execution:
             process = subprocess.Popen((image, "serve-installed", self.install.stage_root,
                                         str(self.ca), str(self.mcp_socket), str(self.oauth_socket), str(self.relay)),
                                        env=environment, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr)
-            try:
+
+            def kill_if_running():
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
+
+            with rehearsal_cleanup(kill_if_running, Operation.READER_CLEANUP):
                 self.wait_ready(lambda: process.poll() is None)
                 yield
                 require(process.poll() is None, "native reader stopped before shutdown")
                 process.terminate()
                 require(process.wait(timeout=10) == 0, "native reader did not stop cleanly")
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                    process.wait(timeout=5)
             return
 
         require(environment is None and stdout == stderr == subprocess.DEVNULL,
@@ -175,7 +210,7 @@ class Execution:
         mounts = self.mount(self.mcp, INGRESS, read_only=False)
         mounts += self.mount(self.oauth, SIGN_IN, read_only=False)
         mounts += self.mount(self.relay, RELAY, read_only=True)
-        try:
+        with rehearsal_cleanup(lambda: self.remove_owned_container(name), Operation.READER_CLEANUP):
             result_stdout(docker("run", "--detach", *mounts, *options, *self.docker_reader_options(),
                                  image, "serve-installed",
                                  WORK_DATA, REHEARSAL_CA, INGRESS + "/mcp.sock", SIGN_IN + "/oauth.sock", RELAY),
@@ -188,8 +223,6 @@ class Execution:
             result_stdout(docker("container", "stop", "--timeout", "10", row["Id"]), "stop installed reader")
             state = self.container_status(name)["State"]
             require(not state["Running"] and state["ExitCode"] == 0, "installed reader did not stop cleanly")
-        finally:
-            self.remove_owned_container(name)
 
     def wait_ready(self, running):
         deadline = monotonic() + 12

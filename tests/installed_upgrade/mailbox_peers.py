@@ -35,11 +35,13 @@ class MailboxPeers(SyntheticPeers):
     capabilities = "IMAP4rev1"
 
     def imaps(self, tls):
+        self.exchange_phase("imap-greeting")
         tls.sendall(f"* OK [CAPABILITY {self.capabilities}] synthetic mailbox ready\r\n".encode("ascii"))
         account = None
         selection = None
         with tls.makefile("rb") as stream:
             for _ in range(64):
+                self.exchange_phase("imap-command")
                 line = stream.readline(4097)
                 if not line:
                     return
@@ -59,6 +61,7 @@ class MailboxPeers(SyntheticPeers):
                     reply = self.select_folder(account, verb, mailbox, tag, selection)
                     selection = (verb, mailbox)
                 elif verb == "LOGOUT":
+                    self.exchange_phase("imap-logout")
                     tls.sendall(f"* BYE done\r\n{tag} OK LOGOUT\r\n".encode("ascii"))
                     return
                 elif verb == "NOOP" and account is not None:
@@ -68,6 +71,7 @@ class MailboxPeers(SyntheticPeers):
                     reply = self.mailbox_command(tls, stream, account, selection, tag, verb, argument)
                     if reply is None:
                         return
+                self.exchange_phase("imap-reply")
                 tls.sendall(reply.encode("ascii"))
         require(False, "too many commands in a consent fixture IMAP exchange")
 

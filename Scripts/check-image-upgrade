@@ -7,6 +7,7 @@ set -euo pipefail
     exit 2
 }
 candidate=$1
+python3 -I -B tests/installed_upgrade/check_rehearsal_diagnostics.py
 previous=ghcr.io/void-deck/ponsonby-server@sha256:9d4217aa0527396a2753504859aed7eaea51af7c2372c5847dffcc5c65ae6eeb
 scratch=$(mktemp -d)
 container=
@@ -28,16 +29,24 @@ extract_stage() {
     container=
 }
 
+# Only fixed rehearsal names and immutable image identities belong in the log.
+rehearse() {
+    local name=$1 baseline=$2 status=0
+    shift 2
+    printf 'START rehearsal=%s candidate=%s baseline=%s\n' "$name" "$candidate" "$baseline"
+    python3 -I -B "tests/installed_upgrade/${name//-/_}.py" --candidate "$scratch/candidate" "$@" || status=$?
+    printf 'END rehearsal=%s exit=%d\n' "$name" "$status"
+    return "$status"
+}
+
 export DOCKER_CONFIG="$scratch/anonymous"
 mkdir -m 700 "$DOCKER_CONFIG"
 docker pull --platform linux/amd64 "$previous"
 extract_stage "$previous" "$scratch/previous"
 extract_stage "$candidate" "$scratch/candidate"
-python3 -I -B tests/installed_upgrade/mailbox_consent.py \
-    --previous "$scratch/previous" --candidate "$scratch/candidate"
-python3 -I -B tests/installed_upgrade/account_calendar.py --candidate "$scratch/candidate"
-python3 -I -B tests/installed_upgrade/fresh_rc3_upgrade.py \
-    --previous "$scratch/previous" --candidate "$scratch/candidate" --scratch-root "$scratch"
+rehearse mailbox-consent "$previous" --previous "$scratch/previous"
+rehearse account-calendar none
+rehearse fresh-rc3-upgrade "$previous" --previous "$scratch/previous" --scratch-root "$scratch"
 
 # Keep the last pre-SQLite release as the source of real pending deliveries.
 stable=ghcr.io/void-deck/ponsonby-server@sha256:a4c082a6a765b573ef8f862efe04ff29269e6a68f2cd68a98ce441696d611f2f
@@ -47,6 +56,5 @@ docker pull --platform linux/amd64 "$stable"
     exit 1
 }
 extract_stage "$stable" "$scratch/previous-notifications"
-python3 -I -B tests/installed_upgrade/live_events.py \
-    --previous "$scratch/previous-notifications" --candidate "$scratch/candidate" \
+rehearse live-events "$stable" --previous "$scratch/previous-notifications" \
     --scratch-root "$(cd /tmp && pwd -P)"

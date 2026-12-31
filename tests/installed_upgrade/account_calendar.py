@@ -4,14 +4,12 @@
 
 from argparse import ArgumentParser
 from dataclasses import replace
-from http.client import HTTPException
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import stat
-import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from urllib.parse import parse_qs, urlsplit
@@ -24,7 +22,8 @@ from account_calendar_peers import (
 )
 from mailbox_consent import LIST, LISTING, MailConsent, binary_path, install_runtime
 from mailbox_peers import ALICE, BOB
-from protocol import RehearsalError, cookie, require
+from protocol import cookie, require
+from rehearsal_diagnostics import Rehearsal, rehearsal_case, report_failure
 
 
 PROFILE = {
@@ -555,17 +554,17 @@ def main():
     with TemporaryDirectory(prefix="pon-calendar-", dir=options.scratch_root) as temporary:
         root = Path(temporary)
         for name in options.case or cases:
-            work = root / name
-            require(len(os.fsencode(work / "relay" / "https.sock")) < 104,
-                    "socket path too long; use a short scratch root")
-            work.mkdir(mode=0o700)
-            cases[name](stage, work)
+            with rehearsal_case(name):
+                work = root / name
+                require(len(os.fsencode(work / "relay" / "https.sock")) < 104,
+                        "socket path too long; use a short scratch root")
+                work.mkdir(mode=0o700)
+                cases[name](stage, work)
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (RehearsalError, OSError, HTTPException, ValueError, AttributeError, TypeError, KeyError, ImportError,
-            subprocess.SubprocessError) as error:
-        reason = str(error) if isinstance(error, RehearsalError) else type(error).__name__
-        raise SystemExit(f"FAIL: {reason}") from None
+    except Exception as failure:
+        report_failure(Rehearsal.ACCOUNT_CALENDAR, failure)
+        raise SystemExit(1) from None
