@@ -194,17 +194,26 @@ def perform(fd, installed, target, observed, notify, route, encrypted=None):
         # Neither the requested image nor the backup has had writable access.
         # Restart only the original containers if their identity still matches.
         reason = str(failure) if isinstance(failure, SetupError) else "Could not verify the stopped installation."
+        recovery_check = "configuration"
         try:
             unchanged()
+            recovery_check = "stopped"
             installed.check_stopped(observed)
+            recovery_check = "restart"
             installed.restart_reviewed(observed)
-            if installed.observe() != observed or not route(installed.host):
+            recovery_check = "installation"
+            if installed.observe() != observed:
                 raise SetupError("Check the original services.")
+            recovery_check = "discovery"
+            if not route(installed.host):
+                raise SetupError("Check public sign-in.")
         except (SetupError, OSError, ValueError, KeyError, TypeError):
-            raise UpgradeFailure(
+            error = UpgradeFailure(
                 f"{reason} Check Compose and the original services before retrying. Check the {backup_kind} at {backup}.",
                 stage, "checkOriginal", backup,
-            ) from None
+            )
+            error.outcome["recoveryCheck"] = recovery_check
+            raise error from None
         raise UpgradeFailure(
             f"{reason} The original services restarted and passed the public checks.",
             stage, "originalVerified", backup,

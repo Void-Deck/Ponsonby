@@ -683,10 +683,21 @@ is complete.
 | Recovery result | Next step |
 | --- | --- |
 | `originalVerified` | The original services passed the checks. Resolve the reported issue before trying again. |
-| `checkOriginal` | Check the original Compose file and each service. A restart could not be confirmed. |
+| `checkOriginal` | The installer could not verify recovery of the original installation. Inspect the failed check below. |
 | `stopped` | Keep the project stopped. Check the backup and the activation result before retrying or recovering. |
 | `isolated` | Verify public access and notifications are stopped. Review the backup before recovery. |
 | `isolateNow` | Immediately isolate public access and notifications. The installer could not confirm shutdown. |
+
+For `checkOriginal`, read `recoveryCheck` to find where verification stopped.
+The separate `stage` field still identifies the original upgrade failure.
+
+| Recovery check | What to inspect |
+| --- | --- |
+| `configuration` | Compare the installation files with the reviewed plan. |
+| `stopped` | Check that the original containers stopped and their storage and network identities still match. |
+| `restart` | Check startup and health for the original services. |
+| `installation` | Compare the running installation with its state before the upgrade. |
+| `discovery` | Check the public sign-in endpoints, HTTPS certificate and routing. |
 
 ### Make an encrypted upgrade backup
 

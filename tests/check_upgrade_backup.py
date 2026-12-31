@@ -320,11 +320,29 @@ class UpgradeBackupCLI(unittest.TestCase):
         self.assertEqual(set(self.host.root.rglob("*")), before)
 
     def test_backup_failure_after_clean_stop_preserves_original_installation(self):
+        self.assert_original_recovery_after_backup_failure("verified", None)
+
+    def test_backup_failure_reports_the_first_unsuccessful_original_recovery_check(self):
+        for scenario, check in (
+            ("configuration changed", "configuration"),
+            ("stopped check refused", "stopped"),
+            ("restart failed", "restart"),
+            ("observe failed", "installation"),
+            ("observed engine changed", "installation"),
+            ("discovery returned false", "discovery"),
+            ("discovery raised", "discovery"),
+        ):
+            with self.subTest(scenario=scenario):
+                self.assert_original_recovery_after_backup_failure(scenario, check)
+
+    def assert_original_recovery_after_backup_failure(self, scenario, check):
         encrypted, upgrade, setup_error = self.upgrade_modules()
-        directory = self.host.installation
+        directory = self.host.root / scenario.replace(" ", "-")
         directory.mkdir(mode=0o700)
         compose = directory / "compose.yaml"
         original = b"name: recovery-fixture\nservices: {mcp: {image: original}}\n"
+        changed = b"name: operator-change\nservices: {}\n"
+        private_detail = "fixture-recovery.example.invalid\n::error::FICTIONAL DOCKER OUTPUT"
         compose.write_bytes(original)
         compose.chmod(0o600)
         before = set(self.host.root.rglob("*"))
@@ -338,26 +356,47 @@ class UpgradeBackupCLI(unittest.TestCase):
             "containers": {"mcp": "c" * 64},
         }
         running = True
+        events = []
+
+        def observe():
+            if "backup" in events:
+                events.append("installation")
+                self.assertTrue(running)
+                if scenario == "observe failed":
+                    raise KeyError(private_detail)
+                if scenario == "observed engine changed":
+                    return observed | {"engine": private_detail}
+            return observed
 
         def stop(reviewed):
             nonlocal running
             self.assertEqual(reviewed, observed)
             self.assertTrue(running)
+            events.append("stop")
             running = False
 
         def verify_shutdown(reviewed):
             self.assertEqual(reviewed, observed)
             self.assertFalse(running)
+            if "backup" in events:
+                events.append("stopped")
+                if scenario == "stopped check refused":
+                    raise setup_error(private_detail)
+            else:
+                events.append("initial stopped check")
 
         def restart(reviewed):
             nonlocal running
             self.assertEqual(reviewed, observed)
             self.assertFalse(running)
+            events.append("restart")
+            if scenario == "restart failed":
+                raise OSError(private_detail)
             running = True
 
         current = SimpleNamespace(
             host=SimpleNamespace(**host, image="fixture@sha256:" + "a" * 64),
-            _compose_bytes=original, observe=Mock(return_value=observed),
+            _compose_bytes=original, observe=Mock(side_effect=observe),
             owner_checks=Mock(return_value={"owner": "fixture"}), check_image=Mock(),
             stop_reviewed=Mock(side_effect=stop), check_stopped=Mock(side_effect=verify_shutdown),
             restart_reviewed=Mock(side_effect=restart),
@@ -373,13 +412,26 @@ class UpgradeBackupCLI(unittest.TestCase):
             self.assertIsNotNone(staged)
             current.check_stopped.assert_called_with(observed)
             self.assertFalse(running)
+            events.append("backup")
+            if scenario == "configuration changed":
+                compose.write_bytes(changed)
             raise setup_error("fixture backup write failure")
 
-        route = Mock(return_value=True)
+        def check_routes(host):
+            self.assertIs(host, current.host)
+            self.assertTrue(running)
+            if "backup" in events:
+                events.append("discovery")
+                if scenario == "discovery raised":
+                    raise ValueError(private_detail)
+                return scenario != "discovery returned false"
+            return True
+
+        route = Mock(side_effect=check_routes)
         notify = Mock()
-        for kind in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
-            self.addCleanup(signal.signal, kind, signal.getsignal(kind))
         with ExitStack() as cleanup:
+            for kind in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+                cleanup.callback(signal.signal, kind, signal.getsignal(kind))
             directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
             cleanup.callback(os.close, directory_fd)
             recovery = self.reviewed_destination(encrypted, directory, directory_fd)
@@ -387,17 +439,31 @@ class UpgradeBackupCLI(unittest.TestCase):
             with self.assertRaises(upgrade.UpgradeFailure) as failure:
                 upgrade.perform(directory_fd, current, target, observed, notify, route, encrypted=recovery)
 
-        self.assertEqual(failure.exception.outcome["stage"], "backup")
-        self.assertEqual(failure.exception.outcome["recovery"], "originalVerified")
+        outcome = failure.exception.outcome
+        self.assertEqual(outcome["stage"], "backup")
+        self.assertEqual(outcome["backup"], str(self.backup))
+        if check is None:
+            self.assertEqual(outcome["recovery"], "originalVerified")
+            self.assertNotIn("recoveryCheck", outcome)
+        else:
+            self.assertEqual(outcome["recovery"], "checkOriginal")
+            self.assertEqual(outcome.get("recoveryCheck"), check)
+        for fragment in ("fixture-recovery.example.invalid", "::error::", "FICTIONAL DOCKER OUTPUT"):
+            self.assertNotIn(fragment, json.dumps(outcome))
+            self.assertNotIn(fragment, str(failure.exception))
         save.assert_called_once()
         current.stop_reviewed.assert_called_once_with(observed)
-        current.restart_reviewed.assert_called_once_with(observed)
-        self.assertTrue(running)
-        route.assert_called_with(current.host)
+        expected_recovery = ("stopped", "restart", "installation", "discovery")
+        attempted_count = 0 if check == "configuration" else len(expected_recovery)
+        if check in expected_recovery:
+            attempted_count = expected_recovery.index(check) + 1
+        self.assertEqual(events, ["stop", "initial stopped check", "backup", *expected_recovery[:attempted_count]])
+        self.assertEqual(running, check in (None, "installation", "discovery"))
+        self.assertEqual(route.call_count, 2 if check in (None, "discovery") else 1)
         self.assertIn("stopping", [report.args[0] for report in notify.call_args_list])
         self.assertNotIn("backedUp", [report.args[0] for report in notify.call_args_list])
         target._installed_compose.assert_not_called()
-        self.assertEqual(compose.read_bytes(), original)
+        self.assertEqual(compose.read_bytes(), changed if check == "configuration" else original)
         self.assertEqual(compose.stat().st_ino, compose_inode)
         self.assertEqual(set(self.host.root.rglob("*")), before)
 
@@ -1069,6 +1135,35 @@ class StandaloneBackupSafetyTests(fixture.RestartSimulation, unittest.TestCase):
                         self.assertEqual(
                             self.backup_path.read_bytes(), foreign_bytes if change == "replaced" else self.ciphertext,
                         )
+
+
+class SSHUpgradeSummary(unittest.TestCase):
+    def test_reports_only_fixed_original_recovery_checks_and_preserves_legacy_summary(self):
+        receipt = {
+            "status": "error", "stage": "targetEnrollment", "recovery": "checkOriginal",
+            "backup": "/fictional/private-installation/backup.age",
+        }
+        names = ("configuration", "stopped", "restart", "installation", "discovery")
+        invalid = (
+            "discovery\n::error::FICTIONAL HOST OUTPUT", "other", "", None, ["restart"], {"restart": True},
+        )
+        records = [receipt] + [receipt | {"recoveryCheck": value} for value in (*names, *invalid)]
+        worker = (
+            "import json, sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from upgrade import machine_summary\n"
+            "print(json.dumps([machine_summary([record]) for record in json.load(sys.stdin)]))\n"
+        )
+        fixture_path = Path(__file__).resolve().parent / "ssh_install"
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", worker, str(fixture_path)],
+            input=json.dumps(records), capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        legacy = "records=1, statuses=[error], stage=targetEnrollment, recovery=checkOriginal"
+        checks = names + ("unknown",) * len(invalid)
+        self.assertEqual(json.loads(result.stdout), [legacy] + [f"{legacy}, recoveryCheck={name}" for name in checks])
+        self.assertEqual(result.stderr, "")
 
 
 class WizardRestoreLayout(unittest.TestCase):
