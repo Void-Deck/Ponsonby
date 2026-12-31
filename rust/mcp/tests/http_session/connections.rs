@@ -70,8 +70,8 @@ async fn connections_counts_current_sessions_for_the_verified_mailbox_only() {
             let response = complete(&fixture, &proof, MAILBOX).await;
             assert_overview(&response, &proof, MAILBOX, 0, 0, &[]);
 
-            let overview = private_document(&response);
-            let mut test_links = overview
+            let connections_page = private_document(&response);
+            let mut test_links = connections_page
                 .select(&links)
                 .filter(|link| link.value().attr("href") == Some("/authorize?view=passkey-test"));
             let test_link = test_links.next().expect("public passkey test link");
