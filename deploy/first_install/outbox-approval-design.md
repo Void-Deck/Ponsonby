@@ -17,7 +17,10 @@ subject and body as plain text and show the sending mailbox and every To, Cc and
 Bcc address. Keep review URLs, proofs, recipients and content out of diagnostics.
 
 The offline component verifies the canonical saved source against the draft
-revision. It accepts only managed plain-text drafts with at least one recipient.
+revision. It accepts only standalone, managed plain-text drafts with at
+least one recipient. It refuses threaded replies, even when their contents
+are plain text. The approval record cannot represent a reply until its
+review includes the thread and checks the exact saved headers.
 It compares the approval with a fresh observation of the holder, connection,
 session, grant, mailbox, qualified folder and UIDVALIDITY, enrollment, managed
 root, draft UID, revision, sender and exact persisted bytes. The bytes include
