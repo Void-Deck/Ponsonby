@@ -133,10 +133,12 @@ impl Endpoint {
         let calendar = calendar::request(&mut fields, decision == "checkAccess")?;
         let offer = prepared.and_then(|p| p.mail.as_ref());
         let (mail, draft_creation) = match offer {
-            Some(offer) if offer.owner_choices => match owner_mail::select(offer, &mut fields) {
-                Ok(choices) => choices,
-                Err(message) => return super::page::account_error(message),
-            },
+            Some(offer) if offer.owner_choices => {
+                match owner_mail::select(offer, &mut fields, decision == "allow") {
+                    Ok(choices) => choices,
+                    Err(message) => return super::page::account_error(message),
+                }
+            }
             Some(offer) => folders::select(offer, &mut fields).ok_or(Invalid)?,
             None => Default::default(),
         };

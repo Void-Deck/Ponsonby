@@ -32,6 +32,7 @@ fn checked(fields: &mut Fields<'_>, name: &str) -> Result<bool, &'static str> {
 pub(super) fn select(
     offer: &AccountMailOffer,
     fields: &mut Fields<'_>,
+    approving: bool,
 ) -> Result<(AccountMailPermissions, Option<DraftCreation>), &'static str> {
     if !folders::bounded(offer) {
         return Err(RECHECK);
@@ -41,7 +42,10 @@ pub(super) fn select(
         let list = checked(fields, &format!("folder-{index}-list"))?;
         let read = checked(fields, &format!("folder-{index}-read"))?;
         let search = fields.remove(format!("folder-{index}-search").as_str());
+        // Rechecking discards edits. Consume the offered controls but only
+        // require complete permission combinations on Allow access.
         let mode = match (list, read, search.as_deref().unwrap_or("off")) {
+            (_, _, "off" | "search" | "full") if !approving => continue,
             (false, false, "off") => continue,
             (false, _, _) => {
                 return Err("Select List messages in each folder you want to read or search.");
@@ -61,7 +65,7 @@ pub(super) fn select(
             ..folder.clone()
         });
     }
-    let creation = select_draft(offer, fields, &mut result)?;
+    let creation = select_draft(offer, fields, &mut result, approving)?;
     if !result.is_valid() {
         return Err(
             "Choose a separate folder for drafts or clear its mail permissions. The two folders must have distinct mailbox identities.",
@@ -74,15 +78,19 @@ fn select_draft(
     offer: &AccountMailOffer,
     fields: &mut Fields<'_>,
     result: &mut AccountMailPermissions,
+    approving: bool,
 ) -> Result<Option<DraftCreation>, &'static str> {
     let write = checked(fields, "draft-save")?;
     let read = checked(fields, "draft-open")?;
     let destination = fields.remove("draft-destination");
     match destination.as_deref() {
-        None if !write && !read => Ok(None),
+        None if !approving || (!write && !read) => Ok(None),
         None => Err("Choose a folder for drafts or clear both draft permissions."),
         Some("create") => {
             let offered = offer.creation.ok_or(RECHECK)?;
+            if !approving {
+                return Ok(None);
+            }
             if !write {
                 return if read {
                     Err(
@@ -108,6 +116,9 @@ fn select_draft(
                 return Err(RECHECK);
             }
             let target = offer.drafts.get(index).ok_or(RECHECK)?;
+            if !approving {
+                return Ok(None);
+            }
             if write && !target.write {
                 return Err("Choose a writable drafts folder or clear Save drafts.");
             }

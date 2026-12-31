@@ -3,7 +3,7 @@
 
 import json
 import re
-from hashlib import sha256
+from dataclasses import replace
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -16,7 +16,7 @@ from mailbox_owner_peers import (
     ManyPrivateOwnerFolderPeers, PrivateOwnerFolderPeers,
 )
 from mailbox_peers import ALICE, BOB
-from protocol import ConsentFlow, HOLDER, ISSUER, REDIRECT, TOOLS, basic, form_query, redirect, request, require
+from protocol import ConsentFlow, HOLDER, ISSUER, REDIRECT, TOOLS, basic, cookie, form_query, redirect, request, require
 
 BODY = {"body": "on"}
 PREVIEW = {"inboxPreview": "on"}
@@ -383,9 +383,13 @@ def owner_consent_html(reader, account, *, password=None):
 
 
 def owner_folder_review(reader, account, *, password=None):
+    review, raw_page = owner_consent_html(reader, account, password=password)
+    return review, rendered_folder_slots(raw_page)
+
+
+def rendered_folder_slots(raw_page):
     from unified_consent import ConsentPage, normalized
 
-    review, raw_page = owner_consent_html(reader, account, password=password)
     page = ConsentPage(raw_page)
     page.assert_allow_screen()
     names = {normalized(element.text()) for element in page.elements
@@ -429,7 +433,7 @@ def owner_folder_review(reader, account, *, password=None):
             folders[labels[0]] = folder
             break
     require(set(folders) == set(PRIVATE_FOLDERS), "the rendered permissions did not identify both private folders")
-    return review, folders
+    return folders
 
 
 def private_modes(review, folders):
@@ -444,15 +448,38 @@ def private_choices(folders):
             f"{notes}-list": "on", f"{notes}-read": "on", f"{notes}-search": "full"}
 
 
-def private_folder_key(path):
-    # Discovered private folder keys are stable across reviews and sessions.
-    return "folder-" + sha256(path.encode("ascii")).hexdigest()[:24]
+def discover_private_folder_ids(reader, session, account, paths):
+    subjects = {reader.peers.private_message(account, path).subject: path for path in paths}
+    request = {"folder": "all", "field": "subject", "query": "Fictional", "limit": 1}
+    ids = {}
+    seen_cursors = set()
+    cursor = None
+    for _ in subjects:
+        response = reader.call_json(session, "search_messages", request)
+        rows = response.get("messages")
+        folder_id = response.get("folder")
+        require(isinstance(rows, list) and len(rows) == 1 and isinstance(folder_id, str) and folder_id,
+                "all-folders search did not return the folder ID for its matched message")
+        path = subjects.get(rows[0].get("subject"))
+        require(path is not None and path not in ids and folder_id not in ids.values(),
+                "all-folders search returned an unexpected subject or reused a folder ID")
+        ids[path] = folder_id
+        cursor = response.get("nextCursor")
+        if cursor is None:
+            break
+        require(isinstance(cursor, str) and cursor and cursor not in seen_cursors,
+                "all-folders search repeated or returned an invalid cursor")
+        seen_cursors.add(cursor)
+        request = {**request, "cursor": cursor}
+    require(cursor is None and set(ids) == set(subjects.values()),
+            "all-folders search did not return exactly the approved private folders")
+    return ids
 
 
-def check_private_projection(reader, session, account, path, *, search_field=None):
+def check_private_projection(reader, session, account, path, folder_id, *, search_field=None):
     peer_message = reader.peers.private_message(account, path)
     start = len(reader.peers.events)
-    arguments = {"folder": private_folder_key(path), "limit": 1}
+    arguments = {"folder": folder_id, "limit": 1}
     if search_field:
         search_value = peer_message.body if search_field == "body" else peer_message.subject
         response = reader.call_json(session, "search_messages",
@@ -476,14 +503,15 @@ def check_private_projection(reader, session, account, path, *, search_field=Non
 
 def check_independent_folders(reader, session):
     reader.check_tools(session.access, LIST | FIELD_SEARCH_TOOLS | {"get_message"})
-    archive = check_private_projection(reader, session, ALICE, ARCHIVE)
-    notes = check_private_projection(reader, session, ALICE, NOTES)
+    ids = discover_private_folder_ids(reader, session, ALICE, PRIVATE_FOLDERS)
+    archive = check_private_projection(reader, session, ALICE, ARCHIVE, ids[ARCHIVE])
+    notes = check_private_projection(reader, session, ALICE, NOTES, ids[NOTES])
     require(archive != notes, "two private folders shared a message reference")
-    check_private_projection(reader, session, ALICE, ARCHIVE, search_field="subject")
-    check_private_projection(reader, session, ALICE, NOTES, search_field="body")
+    check_private_projection(reader, session, ALICE, ARCHIVE, ids[ARCHIVE], search_field="subject")
+    check_private_projection(reader, session, ALICE, NOTES, ids[NOTES], search_field="body")
     reader.denied_body(session.access, archive)
     reader.denied_call(session, "search_messages",
-                       {"folder": private_folder_key(ARCHIVE), "field": "body", "query": "violet compass", "limit": 1})
+                       {"folder": ids[ARCHIVE], "field": "body", "query": "violet compass", "limit": 1})
     start = len(reader.peers.events)
     body = reader.rpc(session.access, "tools/call", {"name": "get_message", "arguments": {"reference": notes}})
     expected = reader.peers.private_message(ALICE, NOTES).body
@@ -492,6 +520,58 @@ def check_independent_folders(reader, session):
     require((f"imap-examine:{NOTES}", ALICE.address) in events and ("imap-body", ALICE.address) in events and
             all(address == ALICE.address for _, address in events),
             "opening Notes fetched text outside the approved mailbox and folder")
+    return ids
+
+
+def recheck_owner_folders(reader, review, unsaved):
+    start = len(reader.peers.events)
+    response = reader.submit(review, unsaved, decision="checkAccess")
+    require_no_code(response, "checking resources with unsaved choices")
+    status, headers, page = response
+    require(status == 200 and ALICE.address.encode("ascii") in page,
+            "checking resources did not redisplay the verified owner")
+    controls = type(review.controls)(page)
+    refreshed = replace(review, cookie=cookie(headers), state=controls.hidden("state"), csrf=controls.hidden("csrf"),
+                        controls=controls)
+    require(refreshed.state == review.state and refreshed.csrf != review.csrf and refreshed.cookie != review.cookie,
+            "recheck did not rotate the browser proofs for the same transaction")
+    events = reader.peers.checked_events(start)
+    require(("imap-personal-list", ALICE.address) in events and
+            all(address == ALICE.address and verb not in {"imap-create", "imap-append-draft", "imap-body",
+                                                         "imap-subject", "imap-draft-text", "imap-mark-read"}
+                for verb, address in events),
+            "recheck did not rediscover the owner's metadata or attempted an approved operation")
+    return refreshed, rendered_folder_slots(page)
+
+
+def exercise_rechecking_unsaved_choices(reader, granted):
+    for case in ("read without listing", "reopen without save for dedicated creation"):
+        review, folders = owner_folder_review(reader, ALICE)
+        notes = folders[NOTES]
+        archive = folders[ARCHIVE]
+        destination = existing_draft_choice(review, NOTES, offers_creation=True)
+        rendered_destination = [field["value"] for field in draft_radios(review) if "checked" in field]
+        if case == "read without listing":
+            unsaved = {**LISTING, f"{archive}-list": "on", f"{archive}-search": "off",
+                       f"{notes}-read": "on", f"{notes}-search": "off", DRAFT_DESTINATION: destination}
+        else:
+            unsaved = {**LISTING, **private_choices(folders), **DRAFT_OPEN, DRAFT_DESTINATION: "create"}
+        refreshed, refreshed_folders = recheck_owner_folders(reader, review, unsaved)
+        require(private_modes(refreshed, refreshed_folders) == granted,
+                f"recheck did not reload the saved private-folder choices after {case}")
+        draft_checks_off(refreshed)
+        require([field["value"] for field in draft_radios(refreshed) if "checked" in field] == rendered_destination,
+                f"recheck kept an unsaved draft destination for {case}")
+
+        if case == "read without listing":
+            destination = existing_draft_choice(refreshed, NOTES, offers_creation=True)
+            notes = refreshed_folders[NOTES]
+            archive = refreshed_folders[ARCHIVE]
+            unsaved = {**LISTING, f"{archive}-list": "on", f"{archive}-search": "off",
+                       f"{notes}-read": "on", f"{notes}-search": "off", DRAFT_DESTINATION: destination}
+        else:
+            unsaved = {**LISTING, **private_choices(refreshed_folders), **DRAFT_OPEN, DRAFT_DESTINATION: "create"}
+        refuse_owner(reader, refreshed, unsaved, f"Allow after recheck with {case}")
 
 
 def exercise_private_folders(stage, work, install_runtime):
@@ -505,19 +585,20 @@ def exercise_private_folders(stage, work, install_runtime):
             review, folders = owner_folder_review(reader, ALICE, password=ALICE.password)
             require(private_modes(review, folders) == off, "a new private-folder permission was selected")
             alice = reader.finish_prepared(ALICE, review, {**LISTING, **private_choices(folders)})
-            check_independent_folders(reader, alice)
+            alice_folders = check_independent_folders(reader, alice)
 
             review, folders = owner_folder_review(reader, BOB, password=BOB.password)
             require(private_modes(review, folders) == off, "Alice's private-folder choices appeared for Bob")
             draft_checks_off(review)
             bob = reader.finish_prepared(BOB, review, LISTING)
-            reader.denied_call(bob, "list_messages", {"folder": private_folder_key(NOTES), "limit": 1})
+            reader.denied_call(bob, "list_messages", {"folder": alice_folders[NOTES], "limit": 1})
 
         with runtime.listening(stage):
             review, folders = owner_folder_review(reader, ALICE)
             require(private_modes(review, folders) == granted, "the exact private-folder settings did not survive restart")
             alice_again = reader.finish_prepared(ALICE, review, {**LISTING, **private_choices(folders)})
             check_independent_folders(reader, alice_again)
+            exercise_rechecking_unsaved_choices(reader, granted)
 
             for suffix, value, case in (
                 ("read", "on", "private read without listing"),
@@ -545,7 +626,8 @@ def exercise_private_folders(stage, work, install_runtime):
                                           f"{notes}-list": "on", f"{notes}-read": "on"},
                          "one folder granted for both private reading and drafts")
             require_create_attempts(peers)
-    print("PASS independent private-folder permissions, exact saved choices, and mailbox isolation", flush=True)
+    print("PASS independent private-folder permissions, saved choices, rechecking, and mailbox isolation",
+          flush=True)
 
 
 def exercise_many_private_folders(stage, work, install_runtime):
@@ -568,7 +650,9 @@ def exercise_many_private_folders(stage, work, install_runtime):
                 choices.update({f"{name}-list": "on", f"{name}-read": "on", f"{name}-search": "full"})
             require(len(review.form(choices, "allow")) > 32, "the large browser submission was too small")
             session = reader.finish_prepared(ALICE, review, choices)
-            check_private_projection(reader, session, ALICE, peers.last_folder, search_field="body")
+            ids = discover_private_folder_ids(reader, session, ALICE, peers.folder_flags)
+            check_private_projection(reader, session, ALICE, peers.last_folder, ids[peers.last_folder],
+                                     search_field="body")
             require_create_attempts(peers)
     print("PASS browser approval with more than 32 consent fields", flush=True)
 

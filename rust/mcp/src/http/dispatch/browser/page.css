@@ -98,8 +98,8 @@ main a:focus-visible, .mail-choice summary:focus-visible { outline: .2rem solid 
     .consent fieldset { padding: .5rem .75rem .75rem; }
     .consent button { padding-inline: .625rem; }
 }
-/* Keep an incompatible checked permission visible until the owner clears it. */
-.drafts:has([data-writable=no]:checked) .flag-choice:has([name=draft-save]:not(:checked)),
-.drafts:has([value=create]:checked):has([name=draft-save]:not(:checked)) .flag-choice:has([name=draft-open]:not(:checked)),
+/* A keyboard user clearing a conflict keeps focus until they move on. */
+.drafts:has([data-writable=no]:checked) .flag-choice:not(:focus-within):has([name=draft-save]:not(:checked)),
+.drafts:has([value=create]:checked):has([name=draft-save]:not(:checked)) .flag-choice:not(:focus-within):has([name=draft-open]:not(:checked)),
 .read-only { display: none; }
 .drafts:has([data-writable=no]:checked):has([name=draft-save]:checked) .read-only { display: block; color: #813a15; }
