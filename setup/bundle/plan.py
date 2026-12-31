@@ -65,14 +65,19 @@ def settings(data):
     return config
 
 
-def build_plan(config, image, enrollment=None):
-    host = Host(directory=Path(config["directory"]), project=config["project"], image=image,
-                mcp=config["mcp"], issuer=config["issuer"], proxy_network=config["proxyNetwork"],
-                mail_network=config["mailNetwork"], event_network=config["eventNetwork"],
-                imaps=config["imaps"], https=config["https"], entrypoint=config["entrypoint"],
-                resolver=config["resolver"], mailcow=enrollment.mailcow if enrollment else "",
-                calendar_storage=enrollment.dav.history_unlimited if enrollment else False)
-    host.validate(system_only=enrollment is None)
+def new_host(config, image, enrollment=None):
+    return Host(
+        directory=Path(config["directory"]), project=config["project"], image=image,
+        mcp=config["mcp"], issuer=config["issuer"], proxy_network=config["proxyNetwork"],
+        mail_network=config["mailNetwork"], event_network=config["eventNetwork"],
+        imaps=config["imaps"], https=config["https"], entrypoint=config["entrypoint"],
+        resolver=config["resolver"], mailcow=enrollment.mailcow if enrollment else "",
+        calendar_storage=enrollment.dav.history_unlimited if enrollment else False,
+    )
+
+
+def preflight_new_host(host, *, system_only):
+    host.validate(system_only=system_only)
     prerequisites()
     if os.path.lexists(host.directory):
         raise SetupError("This folder already exists. Keep existing installations for an upgrade. Choose a new folder to install.")
@@ -80,7 +85,12 @@ def build_plan(config, image, enrollment=None):
         if not os.access(".", os.W_OK | os.X_OK, dir_fd=parent):
             raise SetupError("Choose a parent folder you can write to.")
     client = Stack(host)
-    networks = client.preflight()
+    return client, client.preflight()
+
+
+def build_plan(config, image, enrollment=None):
+    host = new_host(config, image, enrollment)
+    _, networks = preflight_new_host(host, system_only=enrollment is None)
     engine_id = docker_engine_id()
     # Authorization comes from the operator. The digest binds that review to
     # the configuration and observations, including the server settings.

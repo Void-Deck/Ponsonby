@@ -59,6 +59,10 @@ def options(args):
 
 
 def execute(command, args):
+    if command == "proxy-plan":
+        from proxy_plan import plan_proxy
+        report_status(**plan_proxy(args, (ROOT / "image").read_text().strip(), check_public_names))
+        return 0
     if command in ("restart-plan", "restart-apply", "backup-plan", "backup-apply"):
         from restart import restart
         report_status(**restart(command, args, route))

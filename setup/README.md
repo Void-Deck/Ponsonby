@@ -84,14 +84,71 @@ standalone HTTPS or checking the host further. The installer supports
 Traefik only, as shown in `ingress.supportedModes`. Proceed when you
 have a Traefik route for both names. Otherwise pause setup.
 
-[Planned work](https://github.com/Void-Deck/Ponsonby/issues/75) will add
-private upstreams and route examples for Caddy and Nginx, including OAuth
-log controls. Standalone HTTPS will need trusted certificate issuance and
-renewal, durable certificate state, and checks for address conflicts and
-failed issuance. Before those choices can be used, verify public OAuth and
-MCP behavior and upgrades that preserve the chosen mode, addresses and
-installation state. Use the standard HTTPS port until a hosted client and
-its OAuth flow have been verified with another port.
+A [Caddy or Nginx route plan](#plan-routes-for-an-existing-proxy) is available
+for review in a terminal or by an agent. [Standalone HTTPS](https://github.com/Void-Deck/Ponsonby/issues/75)
+still needs trusted certificate issuance, renewal, durable certificate storage
+and conflict handling. Use standard TCP 443 for hosted clients and OAuth.
+
+### Plan routes for an existing proxy
+
+Use an installer that lists `proxy plan` in its help. Run it in a terminal on
+the Docker host, or use the same command with an agent. The proxy must be a
+running Caddy or Nginx container that already publishes TCP 443 to its own
+port 443 on a non-loopback address. Keep the proxy attached to its
+existing non-internal Docker bridge for that publication. Docker's built-in
+`bridge` is acceptable for this connection. For the two private upstreams,
+use a separate user-defined Docker bridge created with `--internal`. Leave
+traffic between containers enabled on this bridge. Only the proxy may
+already be attached to it. Keep the proxy and these frontends off the
+separate Mailcow and event bridges.
+
+Save the `config` object from `inspect` in `settings.json`. Fill in the same
+fresh project, folder, names and checked Mailcow settings used for
+[planning an installation](#instructions-for-an-installation-agent).
+For this command set `proxyNetwork` to the dedicated internal bridge.
+Leave the Traefik entry point and resolver at their defaults.
+
+```sh
+./ponsonby-setup proxy plan --config settings.json --proxy caddy --proxy-container edge
+```
+
+For Nginx change `--proxy` to `nginx`. Replace `edge` with the exact
+container name. The command reads Docker and DNS without changing the
+host. A successful JSON response has `status: "planned"`. Read
+`httpsBindings` for the proxy's observed Docker bindings, `compose` for
+the upstream network layout, and `proxyConfig` for the two HTTPS virtual
+hosts. To read the configuration as plain text, save the JSON to a file
+and run `jq -er .proxyConfig proxy-plan.json` if jq is available.
+
+Docker bindings and DNS answers do not prove that traffic reaches the
+intended proxy or that the certificates match. The layout connects only
+the MCP and sign-in frontends to the internal bridge. It publishes no
+upstream host ports. The virtual hosts forward the public MCP, discovery
+and OAuth routes, and leave private enrollment and administration offline.
+The Compose section shows the complete desired network attachments and
+Traefik labels for these two frontends. Use it to review the layout.
+Passing it as a second Compose file may retain old network attachments
+and labels. Keep guided setup and upgrades on the supported Traefik route.
+
+- **Caddy 2.8 or newer.** The sites skip access logging. In your existing
+  global logging options, set `exclude http.log http.handlers.reverse_proxy`
+  on the default runtime logger and any additional loggers. Leave debug off.
+  Check Caddy's certificate and HTTP redirect behavior against your
+  existing ports. Preserve the other sites' routing and certificates.
+  [Caddy logging options](https://caddyserver.com/docs/caddyfile/options#log)
+- **Nginx.** Use the existing HTTPS listen addresses and substitute the
+  real certificate and key paths. The sites disable access and error
+  logging, upstream retries, request buffering and response caching.
+  Keep request logging off at the default host and other layers that
+  might handle these names. Check that no inherited location or error
+  handler overrides these controls.
+  [Nginx proxy directives](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)
+
+Keep OAuth queries, headers and bodies out of logs, tracing and capture at
+each forwarding layer.
+Before giving any assistant credentials, verify trusted TLS on both public names,
+the anonymous MCP challenge, both discovery documents and Mailcow sign-in. The
+command performs no enrollment and does not issue installation approval.
 
 ## Check an existing installation
 
