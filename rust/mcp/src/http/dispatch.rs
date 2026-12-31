@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod browser;
+pub use browser::send_review;
 mod events;
 mod notification_access;
 pub(super) use events::Trial;
