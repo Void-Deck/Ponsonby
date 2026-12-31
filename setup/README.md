@@ -611,10 +611,14 @@ If the installer stops at `mailboxOwners` or `compose`, keep the project
 stopped. The ledger may have changed even if Compose still shows the old
 image. Never start the older image on that database.
 
-Verify the stopped backup, keys, volumes and **all** image pins. If the
-approved switch can be completed, follow the [offline steps](../rust/packaging/README.md#upgrade-a-direct-rc3-installation)
-with the approved target image and original project settings. Repeating
-activation checks a completed transition without revoking newer sessions.
+Verify the stopped backup, keys, volumes and **all** image pins. If you can
+complete the approved switch, use the backup that setup already verified.
+Resume at **step 3** of the [offline upgrade](../rust/packaging/README.md#upgrade-a-direct-rc3-installation).
+Skip the old image's checks in step 2. They can reject the converted database.
+Keep the original project settings and switch all image references to the
+approved target while offline. Repeat activation and run the owner checks
+with the target image before starting services. Repeating activation preserves
+newer sessions.
 Otherwise keep the project offline and [recover the matching backup](#recover-a-stopped-installation).
 Never substitute just the previous Compose files or just the session store.
 

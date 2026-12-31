@@ -23,12 +23,12 @@ from installed import lock_installation, read_compose
 
 
 _SERVER_WIDE_WARNING = (
-    "Every active mailbox on this Mailcow server can sign in separately. "
-    "Each mailbox owner chooses what their own assistant may access."
+    "Server-wide sign-in will let every active Mailcow mailbox connect to Ponsonby. "
+    "Each owner approves their own connection and chooses what their assistant may access."
 )
 _RECONNECT_WARNING = (
-    "Every mailbox must reconnect after switching to mailbox-owner access. "
-    "Review your permissions and check your alert subscriptions after reconnecting."
+    "Every mailbox must reconnect after the switch. "
+    "Ask owners to review permissions and check their alert subscriptions."
 )
 
 
