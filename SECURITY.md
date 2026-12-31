@@ -91,12 +91,14 @@ Use a fresh, complete clone with all branch heads and tags. Record the
 reviewed refs and commit IDs privately. Use Git 2.31 or newer. Verify the
 release archive checksum for [Gitleaks 8.30.1](https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1).
 Set `GITLEAKS` to the absolute path of that executable and export it.
-Run the [history check](Scripts/check-secret-history) from the clone root
-in a private terminal.
+In a private terminal, save the absolute path to the
+[history check](Scripts/check-secret-history) from the trusted clone root.
+The script scans the repository in your current working directory.
 
 ```sh
 export GITLEAKS
-sh Scripts/check-secret-history
+history_check="$PWD/Scripts/check-secret-history"
+sh "$history_check"
 ```
 
 The script uses the default rules for committed changes across all local
@@ -105,8 +107,10 @@ means no matches, 42 requires private review, and 2 means the check was
 unavailable. Investigate matches only under private access. This check
 cannot attest to GitHub's own scans.
 
-Use a disposable Git repository without remotes for these controls. Run the
-script after each step. Only the status line should appear.
+In the same terminal, change to a disposable Git repository without
+remotes. Keep the script in the trusted clone. Run `sh "$history_check"`
+from the disposable repository after each step. Only the status line
+should appear.
 
 1. Commit `fictional.conf` containing `api_key = "example"`. Expect exit 0.
 2. Replace the example with a fictional value. In Python, use
