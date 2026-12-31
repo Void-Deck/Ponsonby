@@ -45,9 +45,11 @@ boundary. Revisit the decision if the input or packaging changes.
    source package versions against the distribution's security tracker for
    that release. Include bundled SQLite separately. Record fixes available
    for the distribution and any unresolved matches for private review.
-3. Confirm CodeQL uploaded analyses for the expected languages and revision.
-   Check pull request, default branch push and scheduled runs separately.
-   Check secret scanning and push protection settings. An empty alert queue
+3. Check GitHub's CodeQL default setup. Expect uploaded analyses for Rust,
+   Go, Python, C/C++ and GitHub Actions on the reviewed revision. Check pull
+   requests, pushes to `main` and weekly scans separately. Treat a missing
+   analysis as unknown coverage.
+4. Check secret scanning and push protection settings. An empty alert queue
    alone cannot establish that the history scan finished.
 
 ### Check Git history privately
@@ -86,7 +88,15 @@ esac
 
 This checks committed changes against the default rules. It cannot attest
 to GitHub's own scans. For a match, investigate locally under private access.
-To verify the procedure, use a disposable repository without remotes.
-Confirm a clean commit returns 0. Add a fictional detector fixture and expect
-42, including after a later commit deletes it. Point `GITLEAKS` at a missing
-file and expect 2. Only the status line should appear in each case.
+
+Use a disposable Git repository without remotes for these controls. Run the
+script after each step. Only the status line should appear.
+
+1. Commit `fictional.conf` containing `api_key = "example"`. Expect exit 0.
+2. Replace the example with a fictional value. In Python, use
+   `random.SystemRandom().sample(string.ascii_letters + string.digits, 40)`
+   and join the characters without separators. Write the quoted assignment
+   directly to the file without printing it. Commit the file and expect exit 42.
+3. Delete the file and commit the deletion. Expect exit 42 again, including
+   when you switch to a branch created from the clean commit.
+4. Set `GITLEAKS` to a missing executable and expect exit 2.
