@@ -7,6 +7,9 @@ from Cargo metadata. A dash indicates no enabled features or no listed
 build hook. The ring build script compiles C and assembly. The libsqlite3-sys build
 script compiles the bundled SQLite C source.
 
+See the [Chrono migration plan](CHRONO-MIGRATION.md) for the application
+inventory and the upstream IMAP follow-up.
+
 Regenerate the inputs from this directory after any dependency change.
 
 ```sh
