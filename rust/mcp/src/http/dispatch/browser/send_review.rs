@@ -7,7 +7,7 @@ mod document;
 
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use hyper::{Method, Request, Response, header};
-use ring::rand::{SecureRandom, SystemRandom};
+use ring::rand::{self, SystemRandom};
 use std::fmt::Write;
 use subtle::ConstantTimeEq;
 
@@ -83,10 +83,9 @@ impl SendReview {
             Some(live)
         })?;
         let (saved, opened) = shown.ok_or(ApprovalError::Changed)?;
-        let mut random = [0; 32];
-        SystemRandom::new()
-            .fill(&mut random)
-            .map_err(|_| ApprovalError::Unavailable)?;
+        let random = rand::generate::<[u8; 32]>(&SystemRandom::new())
+            .map_err(|_| ApprovalError::Unavailable)?
+            .expose();
         let mut proof = String::with_capacity(64);
         for byte in random {
             write!(proof, "{byte:02x}").map_err(|_| ApprovalError::Unavailable)?;
