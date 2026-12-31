@@ -28,6 +28,7 @@ ERROR_STAGES = (
     "stop", "backup", "originalEnrollment", "targetEnrollment", "mailboxOwners", "compose", "start", "health", "discovery",
 )
 RECOVERY_OUTCOMES = ("originalVerified", "checkOriginal", "stopped", "isolated", "isolateNow")
+RECOVERY_CHECKS = ("configuration", "stopped", "restart", "installation", "discovery")
 CONFIRM_SERVER_WIDE_SIGN_IN = "--confirm-server-wide-sign-in"
 ADMISSION_CHECKS = (
     "recipe", "configuration", "runtime", "restart", "limits", "mounts", "identity", "labels",
@@ -108,7 +109,7 @@ def error_outcome(receipt):
     fields = (
         ("preflight", PREFLIGHT_CHECKS), ("check", ADMISSION_CHECKS),
         ("stage", ERROR_STAGES), ("recovery", RECOVERY_OUTCOMES),
-        ("service", KNOWN_SERVICES),
+        ("recoveryCheck", RECOVERY_CHECKS), ("service", KNOWN_SERVICES),
     )
     return ", ".join(
         f"{field}={known_value(receipt[field], allowed)}" for field, allowed in fields if field in receipt
