@@ -2,6 +2,8 @@
 
 //! Claims written in the Outbox ledger format.
 
+mod discovery;
+
 use std::{
     fmt::Write,
     fs::{File, OpenOptions},

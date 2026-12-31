@@ -2,6 +2,7 @@
 
 //! Authorize native drafts against the active operator, holder and destination.
 
+mod discovery;
 mod thread;
 
 use serde_json::{Value, json};
@@ -306,6 +307,15 @@ impl Authority for DraftAuthority<'_> {
                 .with_head(root_request_id, |head| head)
                 .flatten()
         })
+    }
+
+    fn discovery_heads(
+        &self,
+        grant: &Grant,
+        before: Option<std::num::NonZeroU32>,
+        limit: usize,
+    ) -> Option<Vec<outbox::discovery::DraftCandidate>> {
+        self.with_grant(grant, || self.ledger.discovery_heads(before, limit).ok())
     }
 
     fn confirmed_revision(
