@@ -32,7 +32,10 @@ class ReplyDraftPeers(PrivateOwnerFolderPeers):
         super().__init__(context)
         self.source_fetches = []
         self.absent_sources = set()
+        self.lose_append_receipt = set()
         self.absent_message_ids = set()
+        self.source_subjects = {}
+        self.changed_source_epochs = set()
         self.source_to_remove_during_draft_check = None
         self.draft_check_fetch_count = None
 
@@ -60,6 +63,12 @@ class ReplyDraftPeers(PrivateOwnerFolderPeers):
             self.absent_sources.add(source)
             self.source_to_remove_during_draft_check = None
             self.draft_check_fetch_count = len(self.source_fetches)
+
+    def folder_identity(self, account, mailbox):
+        epoch, identifier = super().folder_identity(account, mailbox)
+        if (account.address, mailbox) in self.changed_source_epochs:
+            epoch += 1000
+        return epoch, identifier
 
     def select_folder(self, account, verb, mailbox, tag, previous):
         if mailbox == INBOX:
@@ -121,6 +130,12 @@ class ReplyDraftPeers(PrivateOwnerFolderPeers):
         if inbox and account.address == HOLDER.address:
             headers["TO"] = ",\r\n ".join(LARGE_TO)
             headers["SUBJECT"] = LONG_SUBJECT
+        if (account.address, path) in self.source_subjects:
+            subject = self.source_subjects[account.address, path]
+            if subject is None:
+                del headers["SUBJECT"]
+            else:
+                headers["SUBJECT"] = subject
         if (account.address, path) in self.absent_message_ids:
             del headers["MESSAGE-ID"]
         names = fields[1].split()
@@ -135,10 +150,13 @@ class ReplyDraftPeers(PrivateOwnerFolderPeers):
 
     def append_draft(self, tls, stream, account, tag, argument):
         saved = self.drafts.setdefault(account.address, {})
-        require(len(saved) < 8, "reply exercise exceeded its draft literal budget")
+        require(len(saved) < 16, "compose exercise exceeded its draft literal budget")
         uid = MESSAGE_UID + len(saved)
         saved[uid] = self.read_draft_literal(tls, stream, argument)
         self.events.append(("imap-append-draft", account.address))
+        if account.address in self.lose_append_receipt:
+            self.lose_append_receipt.remove(account.address)
+            return None
         return f"{tag} OK [APPENDUID {DRAFTS_EPOCH} {uid}] draft stored\r\n"
 
     def fetch_draft(self, account, tag, argument):

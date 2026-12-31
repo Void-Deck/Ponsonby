@@ -8,18 +8,53 @@ route, MCP send tool, submission permission or configured SMTP transport.
 ## Approval boundary
 
 A future assistant request can name only a saved managed draft and its expected
-revision. Live opt-in will be per connection and off by default. A review URL
-can locate a request. Its holder must sign in with Mailcow before viewing the
-message or acting. A GET, preview, link visit or automated fetch cannot claim
-approval. The explicit browser action will need protection against cross-site
-requests and must carry the proof for the exact rendered review. Treat the
-subject and body as plain text and show the sending mailbox and every To, Cc and
-Bcc address. Keep review URLs, proofs, recipients and content out of diagnostics.
+revision. Live opt-in will be per connection and off by default.
+
+Prefer a review card inside the conversation. The mailbox holder makes the
+decision. The assistant may request review and report the result. A chat
+reply, tool call or automation alone cannot approve a message.
+
+Show the sending mailbox, all To, Cc and Bcc addresses, the subject, the
+entire plain-text body and any reply context before offering **Send this
+message** or **Decline**. Do not let the assistant supply replacement fields
+at approval. Reopen a changed message for a new decision. Both review paths
+must claim the same pending request so only one can submit it.
+
+### In-chat review proposal
+
+Some hosts [allow tools to run without a prompt](https://help.openai.com/en/articles/20001495-managing-app-permissions-in-chatgpt).
+A generic host confirmation cannot establish that the holder saw these
+exact bytes. For ChatGPT, evaluate an [embedded component](https://developers.openai.com/plugins/build/chatgpt-ui)
+with an [app-only action and component-only result metadata](https://developers.openai.com/plugins/reference).
+Keep the proof out of the transcript, model-visible fields and tool arguments
+the model can supply. Never treat a visibility flag or a conversation ID
+as authentication.
+
+Before enabling that path, establish which authenticated host can keep the
+decision separate from the assistant. Bind a fresh one-use proof to that
+holder, connection, review surface and exact saved snapshot. Check it on
+the server. Test a preview without interaction, a forged tool call, copied
+proof, account switch, edit, withdrawal, expiry and simultaneous decisions
+from the card and browser. Use two fictional accounts and a captured sink.
+Only an explicit holder action may submit, at most once. The installed
+service does not support this card yet.
+
+### Browser fallback
+
+Use the browser when the host cannot establish the required separation or
+cannot display the entire review. A private link can locate a pending request.
+The holder must sign in with Mailcow before viewing the message or acting.
+A GET, preview, link visit or automated fetch cannot approve it. Protect
+the decision against cross-site requests. Keep review URLs, proofs,
+recipients and content out of diagnostics.
+
+### Shared checks
 
 The approval component verifies the canonical saved source against the draft
 revision. It accepts only managed plain-text drafts with at least one
 recipient. For a reply the review must show the reply mode, the parent
 message identifier and the thread references from that exact source.
+Forward drafts are ineligible until the review can show their source lineage.
 It compares the approval with a fresh observation of the holder, connection,
 session, grant, mailbox, qualified folder and UIDVALIDITY, enrollment, managed
 root, draft UID, revision, sender and exact persisted bytes. The bytes include
@@ -102,6 +137,27 @@ Before enabling delivery, update the [permissions guide](permissions.md) and
 exercise two fictional mailboxes with a captured mail sink. Verify the explicit
 holder action, exact content and recipients, withdrawal and stale draft races,
 an interrupted submission, restart behavior, and private-data handling.
+
+## Browser review component
+
+`http::send_review::SendReview` renders the pending plain-text message after
+the caller verifies a Mailcow browser sign-in. It shows the sender, each
+recipient list, the subject, the complete message and any reply headers.
+Each preview has its own form proof. Keep its state in memory for less than
+five minutes and discard it when the browser session ends. Reloading a
+preview does not reserve or submit the message.
+
+Decline closes the request and keeps the draft. Sending requires both the
+confirmation box and the **Send this message** button. The component checks
+the same holder, browser session, configured HTTPS origin and form proof
+before calling the guarded submission. The caller must authenticate again
+on each request, supply a fresh secret per login, cap the form at 256 bytes
+before buffering, and recheck live authority and the exact saved message
+at the claim. Keep the browser session secret on the server.
+
+This component has no installed HTTP route. Before enabling it, bind the
+request to the authenticated mailbox owner, bound the number of pending
+views, and check the complete browser and proxy path with a mail sink.
 
 ## Run the offline checks
 

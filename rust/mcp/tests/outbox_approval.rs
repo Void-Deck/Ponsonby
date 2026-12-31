@@ -858,6 +858,42 @@ fn saved_snapshot_rejects_invalid_identity_revision_and_message_shape() {
     }
 }
 
+#[test]
+fn saved_snapshot_rejects_canonical_forward_with_recipients() {
+    let draft = draft();
+    let snapshot = MailSnapshot::new("forward-admission", &draft);
+    let saved = snapshot.saved();
+    assert_eq!(saved.draft().to, draft.to);
+    assert_eq!(saved.draft().cc, draft.cc);
+    assert_eq!(saved.draft().bcc, draft.bcc);
+
+    let source = std::str::from_utf8(&snapshot.source).unwrap();
+    let (preceding_headers, subject_and_body) = source
+        .split_once("\r\nSubject: ")
+        .expect("canonical fixture places Subject after recipients");
+    let lineage = "a".repeat(64);
+    let forward_source = format!(
+        "{preceding_headers}\r\nX-Ponsonby-Forward: {lineage}\r\nSubject: {subject_and_body}"
+    );
+    let forward_source = forward_source.as_bytes();
+    let reference = Reference {
+        request_id: snapshot.reference.request_id.clone(),
+        uid: snapshot.reference.uid,
+        revision: revision(forward_source),
+    };
+    assert!(
+        SavedDraft::new(
+            &snapshot.root,
+            &reference,
+            SENDER,
+            &snapshot.message_id,
+            forward_source
+        )
+        .is_none(),
+        "admitted a canonical forward to send approval"
+    );
+}
+
 fn existing_approval_table(connection: &Connection) -> String {
     let name: String = connection
         .query_row(

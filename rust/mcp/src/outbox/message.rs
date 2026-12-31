@@ -1,13 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::{collections::BTreeMap, fmt::Write};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
 
 use base64::prelude::*;
+use mailparse::MailHeader;
 use ring::{digest, hmac};
 
-use super::{Draft, ReplyContext, Scope, valid_enrollment, valid_request_id, valid_revision};
+use super::{
+    Draft, DraftAssociation, ReplyContext, Scope, valid_enrollment, valid_request_id,
+    valid_revision,
+};
 
 pub const MAX_MESSAGE_BYTES: usize = 80 * 1024;
+pub(crate) const MAX_ORIGINAL_HEADERS: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 32 * 1024;
 const MAX_SUBJECT_BYTES: usize = 998;
 pub(super) const MAX_RECIPIENTS: usize = 25;
@@ -39,6 +47,70 @@ pub(crate) fn valid_address(address: &str) -> bool {
                     .iter()
                     .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
         })
+}
+
+pub(super) fn prefixed_subject(field: Option<&MailHeader<'_>>, prefix: &str) -> Option<String> {
+    let subject = field
+        .map(MailHeader::get_value_utf8)
+        .transpose()
+        .ok()?
+        .unwrap_or_default();
+    let subject = subject.trim();
+    Some(
+        if subject
+            .get(..prefix.len())
+            .is_some_and(|value| value.eq_ignore_ascii_case(prefix))
+        {
+            subject.to_owned()
+        } else if subject.is_empty() {
+            prefix.to_owned()
+        } else {
+            format!("{prefix} {subject}")
+        },
+    )
+}
+
+pub(super) fn unique_recipients(draft: &mut Draft, exclude: Option<&str>) -> Option<()> {
+    let mut seen: BTreeSet<_> = exclude.into_iter().map(str::to_ascii_lowercase).collect();
+    for list in [&mut draft.to, &mut draft.cc, &mut draft.bcc] {
+        if !list.iter().all(|addr| valid_address(addr)) {
+            return None;
+        }
+        list.retain(|addr| seen.insert(addr.to_ascii_lowercase()));
+        if list.len() > MAX_RECIPIENTS {
+            return None;
+        }
+    }
+    Some(())
+}
+
+pub(super) fn original_fields(bytes: &[u8]) -> Option<Vec<MailHeader<'_>>> {
+    if bytes.len() > MAX_ORIGINAL_HEADERS || !bytes.ends_with(b"\r\n\r\n") {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    for line in text.split("\r\n") {
+        if line.len() > 998 || line.chars().any(|c| c.is_control() && c != '\t') {
+            return None;
+        }
+        if !line.is_empty() && !line.starts_with([' ', '\t']) {
+            let (name, _) = line.split_once(':')?;
+            if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_graphic()) {
+                return None;
+            }
+        }
+    }
+    let (headers, end) = mailparse::parse_headers(bytes).ok()?;
+    if end != bytes.len() {
+        return None;
+    }
+    let mut names = BTreeSet::new();
+    for field in &headers {
+        if !names.insert(field.get_key_raw().to_ascii_lowercase()) {
+            return None;
+        }
+    }
+    Some(headers)
 }
 
 /// The base key is the qualified Outbox key, after qualification key derivation.
@@ -157,7 +229,7 @@ fn encode_with_format(
     message_id: &str,
     draft: &Draft,
     format: SubjectFormat,
-    reply: Option<&ReplyContext>,
+    association: &DraftAssociation,
 ) -> Option<Vec<u8>> {
     if !valid_address(from) || !valid_message_id(message_id) || !valid_subject(&draft.subject) {
         return None;
@@ -176,8 +248,12 @@ fn encode_with_format(
             let _ = write!(wire, "{name}: {}{LINE}", addresses.join(",\r\n "));
         }
     }
-    if let Some(reply) = reply {
-        reply.write_headers(&mut wire);
+    match association {
+        DraftAssociation::Standalone => {}
+        DraftAssociation::Reply(reply) => reply.write_headers(&mut wire),
+        DraftAssociation::Forward(binding) => {
+            let _ = write!(wire, "X-Ponsonby-Forward: {binding}{LINE}");
+        }
     }
     append_subject(&mut wire, &draft.subject, format);
     let _ = write!(
@@ -197,16 +273,16 @@ fn encode_with_format(
 
 /// Encode the canonical RFC 5322 source, including CRLF.
 pub fn encode(from: &str, message_id: &str, draft: &Draft) -> Option<Vec<u8>> {
-    encode_version(from, message_id, draft, None)
+    encode_version(from, message_id, draft, &DraftAssociation::Standalone)
 }
 
 pub(super) fn encode_version(
     from: &str,
     message_id: &str,
     draft: &Draft,
-    reply: Option<&ReplyContext>,
+    association: &DraftAssociation,
 ) -> Option<Vec<u8>> {
-    encode_with_format(from, message_id, draft, SubjectFormat::Folded, reply)
+    encode_with_format(from, message_id, draft, SubjectFormat::Folded, association)
 }
 
 fn decode_utf8_base64(base64: &str) -> Option<String> {
@@ -226,15 +302,15 @@ fn decode_subject(header: &str) -> Option<String> {
 
 /// Accept only canonical source in either stored format for this sender and marker.
 pub fn decode(from: &str, message_id: &str, source: &[u8]) -> Option<Draft> {
-    let (draft, reply) = decode_version(from, message_id, source)?;
-    reply.is_none().then_some(draft)
+    let (draft, association) = decode_version(from, message_id, source)?;
+    matches!(association, DraftAssociation::Standalone).then_some(draft)
 }
 
 pub(super) fn decode_version(
     from: &str,
     message_id: &str,
     source: &[u8],
-) -> Option<(Draft, Option<ReplyContext>)> {
+) -> Option<(Draft, DraftAssociation)> {
     if source.len() > MAX_MESSAGE_BYTES || !source.is_ascii() {
         return None;
     }
@@ -265,22 +341,30 @@ pub(super) fn decode_version(
         cc: addresses("Cc"),
         bcc: addresses("Bcc"),
     };
-    let reply = match headers.get("X-Ponsonby-Reply") {
-        Some(marker) => Some(ReplyContext::read_headers(
+    let association = match (
+        headers.get("X-Ponsonby-Reply"),
+        headers.get("X-Ponsonby-Forward"),
+    ) {
+        (None, None) => DraftAssociation::Standalone,
+        (Some(marker), None) => DraftAssociation::Reply(ReplyContext::read_headers(
             marker,
             headers.get("In-Reply-To")?,
             headers.get("References")?,
         )?),
-        None => None,
+        (None, Some(binding)) if super::is_lowercase_hex(binding, 64) => {
+            DraftAssociation::Forward((*binding).into())
+        }
+        _ => return None,
     };
     let matches = [SubjectFormat::Folded, SubjectFormat::Legacy]
         .into_iter()
         .any(|format| {
-            (reply.is_none() || matches!(format, SubjectFormat::Folded))
-                && encode_with_format(from, message_id, &draft, format, reply.as_ref()).as_deref()
+            (matches!(association, DraftAssociation::Standalone)
+                || matches!(format, SubjectFormat::Folded))
+                && encode_with_format(from, message_id, &draft, format, &association).as_deref()
                     == Some(source)
         });
-    matches.then_some((draft, reply))
+    matches.then_some((draft, association))
 }
 
 pub fn legacy_revision(from: &str, message_id: &str, source: &[u8]) -> Option<String> {
@@ -298,6 +382,6 @@ pub(super) fn revision_in_legacy_format(
         message_id,
         draft,
         SubjectFormat::Legacy,
-        None,
+        &DraftAssociation::Standalone,
     )?))
 }

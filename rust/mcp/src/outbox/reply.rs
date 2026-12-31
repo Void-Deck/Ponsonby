@@ -2,15 +2,13 @@
 
 //! Compose an unsent reply from headers selected by an authorized mail reader.
 
-use std::{collections::BTreeSet, fmt::Write};
+use std::fmt::Write;
 
 use mailparse::MailHeader;
 use ring::hmac;
 
 use super::{Draft, Mailbox, Outbox, SaveOutcome, Scope, is_lowercase_hex, message, valid_address};
 use crate::mail_headers;
-
-pub(crate) const MAX_REPLY_HEADERS: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReplyMode {
@@ -122,7 +120,7 @@ impl Outbox<'_> {
         {
             return None;
         }
-        let fields = selected_fields(headers)?;
+        let fields = message::original_fields(headers)?;
         let lookup = |name: &str| {
             fields
                 .iter()
@@ -164,7 +162,7 @@ impl Outbox<'_> {
             }
         }
         let subject = if defaults.subject {
-            reply_subject(lookup("Subject"))?
+            message::prefixed_subject(lookup("Subject"), "Re:")?
         } else {
             String::new()
         };
@@ -178,7 +176,7 @@ impl Outbox<'_> {
             subject,
             body: String::new(),
         };
-        unique_recipients(&mut draft, Some(&self.from))?;
+        message::unique_recipients(&mut draft, Some(&self.from))?;
 
         // Bind even two copies with the same Message-ID to their own source.
         // The saved message must never carry a reusable message reference.
@@ -232,82 +230,18 @@ impl Outbox<'_> {
             return SaveOutcome::Unavailable;
         }
         let mut draft = reply.draft.clone();
-        if unique_recipients(&mut draft, None).is_none() {
+        if message::unique_recipients(&mut draft, None).is_none() {
             return SaveOutcome::Unavailable;
         }
         self.save_version(
             mailbox,
             request_key,
             &draft,
-            Some(&reply.context),
+            &super::DraftAssociation::Reply(reply.context.clone()),
             reference,
             expected_revision,
         )
     }
-}
-
-fn reply_subject(field: Option<&MailHeader<'_>>) -> Option<String> {
-    let subject = field
-        .map(MailHeader::get_value_utf8)
-        .transpose()
-        .ok()?
-        .unwrap_or_default();
-    let subject = subject.trim();
-    Some(
-        if subject
-            .get(..3)
-            .is_some_and(|p| p.eq_ignore_ascii_case("Re:"))
-        {
-            subject.to_owned()
-        } else if subject.is_empty() {
-            "Re:".to_owned()
-        } else {
-            format!("Re: {subject}")
-        },
-    )
-}
-
-fn unique_recipients(draft: &mut Draft, exclude: Option<&str>) -> Option<()> {
-    let mut seen: BTreeSet<_> = exclude.into_iter().map(str::to_ascii_lowercase).collect();
-    for list in [&mut draft.to, &mut draft.cc, &mut draft.bcc] {
-        if !list.iter().all(|addr| valid_address(addr)) {
-            return None;
-        }
-        list.retain(|addr| seen.insert(addr.to_ascii_lowercase()));
-        if list.len() > message::MAX_RECIPIENTS {
-            return None;
-        }
-    }
-    Some(())
-}
-
-fn selected_fields(bytes: &[u8]) -> Option<Vec<MailHeader<'_>>> {
-    if bytes.len() > MAX_REPLY_HEADERS || !bytes.ends_with(b"\r\n\r\n") {
-        return None;
-    }
-    let text = std::str::from_utf8(bytes).ok()?;
-    for line in text.split("\r\n") {
-        if line.len() > 998 || line.chars().any(|c| c.is_control() && c != '\t') {
-            return None;
-        }
-        if !line.is_empty() && !line.starts_with([' ', '\t']) {
-            let (name, _) = line.split_once(':')?;
-            if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_graphic()) {
-                return None;
-            }
-        }
-    }
-    let (headers, end) = mailparse::parse_headers(bytes).ok()?;
-    if end != bytes.len() {
-        return None;
-    }
-    let mut names = BTreeSet::new();
-    for field in &headers {
-        if !names.insert(field.get_key_raw().to_ascii_lowercase()) {
-            return None;
-        }
-    }
-    Some(headers)
 }
 
 fn addresses(field: &MailHeader<'_>) -> Option<Vec<String>> {

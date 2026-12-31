@@ -7,6 +7,7 @@ mod account;
 mod calendar;
 mod controls;
 mod page;
+pub mod send_review;
 
 use super::{
     Endpoint,

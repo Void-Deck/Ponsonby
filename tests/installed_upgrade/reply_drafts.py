@@ -8,6 +8,10 @@ import json
 import re
 
 from draft_creation import DRAFT_TOOLS, LIST, LISTING
+from forward_drafts import (
+    exercise_forward_edit, exercise_forward_refusals, exercise_forward_subject_defaults,
+    exercise_lost_forward_receipt, forward_arguments, require_forward_discovery, require_forward_refused,
+)
 from mailbox_owner_peers import ARCHIVE, NOTES
 from mailbox_owners import (
     BODY, DRAFT_DESTINATION, DRAFT_SAVE, FIELD_SEARCH_TOOLS, activate, check_inbox_projection,
@@ -352,6 +356,7 @@ def exercise_reply_drafts(stage, work, install_runtime):
             review, folders = owner_folder_review(reader, ALICE, password=ALICE.password)
             alice = reader.finish_prepared(ALICE, review, {**draft_grant("create"), **BODY, **private_choices(folders)})
             require_reply_discovery(reader, alice)
+            require_forward_discovery(reader, alice)
 
             review = prepare_owner(reader, BOB, password=BOB.password)
             bob = reader.finish_prepared(BOB, review, draft_grant("create", DRAFT_SAVE))
@@ -370,6 +375,11 @@ def exercise_reply_drafts(stage, work, install_runtime):
             exercise_reply_access(reader, alice, bob, inbox, archive, bob_inbox)
             exercise_large_source_overrides(reader)
 
+            forwarded = exercise_forward_edit(reader, alice, inbox, notes)
+            exercise_forward_subject_defaults(reader, alice, ids[NOTES], notes)
+            exercise_forward_refusals(reader, alice, bob, inbox, archive, notes, ids[NOTES], bob_inbox, forwarded)
+            exercise_lost_forward_receipt(reader, alice, inbox)
+
             review = prepare_owner(reader, BOB)
             selected = [field["value"] for field in draft_radios(review) if "checked" in field]
             require(len(selected) == 1 and selected[0] != "create",
@@ -379,6 +389,8 @@ def exercise_reply_drafts(stage, work, install_runtime):
             reader.message_body(body_only.access, bob_inbox, BOB)
             arguments = reply_arguments("reply-no-list-fields", bob_inbox)
             require_acl_denial(reader, body_only, arguments, "body access without listed From and Subject")
+            require_forward_refused(reader, body_only, forward_arguments("forward-no-list-fields", bob_inbox),
+                                    "body access without listed Subject", no_provider=True)
 
             review = prepare_owner(reader, BOB)
             no_save = reader.finish_prepared(BOB, review, {**LISTING, **BODY})
@@ -386,6 +398,8 @@ def exercise_reply_drafts(stage, work, install_runtime):
             no_save_inbox = check_inbox_projection(reader, no_save, BOB)
             arguments = reply_arguments("reply-no-save", no_save_inbox)
             require_acl_denial(reader, no_save, arguments, "missing draft-save permission")
+            require_forward_refused(reader, no_save, forward_arguments("forward-no-save", no_save_inbox),
+                                    "missing forward draft-save permission", no_provider=True)
 
             reader.revoke(alice)
             start = len(peers.events)
@@ -396,3 +410,4 @@ def exercise_reply_drafts(stage, work, install_runtime):
                     all(event != "imap-mark-read" for event, _ in peers.checked_events(0)),
                     "reply exercise changed the original message's read state")
     print("PASS installed threaded reply drafts, recipient defaults, editing, retry and source access", flush=True)
+    print("PASS installed unsent forward drafts, explicit recipients, source lineage and access", flush=True)

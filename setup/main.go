@@ -27,6 +27,7 @@ const usage = `Ponsonby setup · Install, upgrade or recover on a Docker host
   ponsonby-setup backup apply --directory ABS --backup-file ABS --recovery-identity ABS --approve HASH
   ponsonby-setup restart plan --directory ABS
   ponsonby-setup restart apply --directory ABS --approve HASH
+  ponsonby-setup proxy plan --config FILE --proxy caddy|nginx --proxy-container NAME
   ponsonby-setup inspect         Show detected settings as JSON
   ponsonby-setup plan --config FILE --limits-file ABS
   ponsonby-setup apply --config FILE --limits-file ABS --registration-file ABS
@@ -116,6 +117,11 @@ func run(args []string, machine bool) error {
 			return runBackup(args[1:])
 		case "restart":
 			return runRestart(args[1:])
+		case "proxy":
+			if len(args) < 2 || args[1] != "plan" {
+				return errors.New("Use proxy plan --config FILE --proxy caddy|nginx --proxy-container NAME.")
+			}
+			return runSetupAgent(append([]string{"proxy-plan"}, args[2:]...))
 		case "settings":
 			if len(args) < 2 || args[1] != "show" {
 				return errors.New("Use settings show to check server settings.")
@@ -139,20 +145,24 @@ func run(args []string, machine bool) error {
 	}
 	if machine {
 		if args[0] != "inspect" && args[0] != "plan" && args[0] != "apply" {
-			return errors.New("Choose manage, status, doctor, check-updates, restart, backup, inspect, plan, apply, upgrade, recovery, restore or recover. See --help.")
+			return errors.New("Choose manage, status, doctor, check-updates, restart, backup, inspect, plan, apply, proxy plan, upgrade, recovery, restore or recover. See --help.")
 		}
-		for i := 1; i+1 < len(args); i += 2 {
-			if args[i] == "--config" && args[i+1] == "-" && term.IsTerminal(0) {
-				return errors.New("Pipe settings into setup or pass the name of a JSON file.")
-			}
-		}
-		return runHost(args, nil, nil)
+		return runSetupAgent(args)
 	}
 	plain := len(args) == 1 || os.Getenv("TERM") == "dumb"
 	if directory := defaultInstallDirectory(); hasComposeFile(directory) {
 		return manageInstallation(directory, plain)
 	}
 	return startInstallation(plain)
+}
+
+func runSetupAgent(args []string) error {
+	for i := 1; i+1 < len(args); i += 2 {
+		if args[i] == "--config" && args[i+1] == "-" && term.IsTerminal(0) {
+			return errors.New("Pipe settings into setup or pass the name of a JSON file.")
+		}
+	}
+	return runHost(args, nil, nil)
 }
 
 func startInstallation(plain bool) error {

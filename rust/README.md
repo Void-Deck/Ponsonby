@@ -267,6 +267,13 @@ draft access, ask the mailbox holder to check the draft instead. For a
 conflicting draft creation, check the original request before creating
 another draft.
 
+## Review one message for submission
+
+The Rust browser component can present a pending draft and consume a
+holder decision. It is not connected to the installed router or exposed
+as an MCP tool. See the [review boundary and offline checks](../deploy/first_install/outbox-approval-design.md#browser-review-component)
+before integrating the mailbox sign-in and submission grant.
+
 ## Threaded Outbox drafts in Rust
 
 Use `save_draft` with `mode` set to `reply` or `replyAll`. Pass the
@@ -316,3 +323,41 @@ Reply-all defaults require individual addresses in To and Cc. If the
 original uses an address group, even an empty one, supply all three
 recipient lists explicitly. This version supports plain text only. Run the offline checks with
 `cargo test --frozen --release --test outbox_replies --test outbox`.
+
+## Forward a message as an unsent draft
+
+Use `save_draft` with `mode` set to `forward` and the original message's
+opaque `originalReference` from listing or search. The connection needs
+permission to open that message, list its subject and save drafts.
+Ponsonby checks the message and its subject again before reserving the save.
+
+```json
+{
+  "requestId": "first-forward",
+  "mode": "forward",
+  "originalReference": "MESSAGE_REFERENCE",
+  "draft": {
+    "to": ["colleague@example.com"],
+    "cc": [],
+    "bcc": [],
+    "body": "Can you review the notes we discussed?"
+  }
+}
+```
+
+Supply all three recipient arrays, using empty arrays for any list you want
+to leave empty. Ponsonby removes duplicate addresses, keeping the first
+occurrence in To, Cc, then Bcc. Omit the subject on creation to use the
+original subject with `Fwd:`, or supply your own. Ponsonby saves the plain
+text you supply as the entire body. Include any quotation you want to
+save in that text. The forward contains no automatically copied text,
+recipients, attachments or reply-thread headers. The original keeps its
+read state.
+
+`get_draft` returns the saved content, revision, `mode: "forward"` and
+an opaque `originalBinding` for comparing the saved draft's lineage. To
+edit, supply the draft's `reference`, `expectedRevision`, all five draft
+fields and a message reference for the same original. Obtain a fresh
+reference from listing or search if needed. The binding itself grants no
+access to the original. Create a separate draft to change the source or
+mode. Saving and reopening do not send mail.

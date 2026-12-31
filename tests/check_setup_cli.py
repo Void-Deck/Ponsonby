@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import contextmanager
+from copy import deepcopy
 import errno
 import fcntl
 from html.parser import HTMLParser
@@ -61,6 +62,43 @@ elif args[:4] == ["network", "inspect", "--format", "{{json .}}"] and len(args) 
         (root / "docker.json").write_text(json.dumps(state))
         replacement.unlink()
     print(json.dumps(network))
+elif args[:2] == ["container", "inspect"] or args[:1] == ["inspect"]:
+    options = args[2:] if args[0] == "container" else args[1:]
+    format_value = None
+    if options[:1] == ["--type"]:
+        if options[1] != "container":
+            sys.exit("Fixture only inspects containers")
+        options = options[2:]
+    elif options[:1] == ["--type=container"]:
+        options = options[1:]
+    if options[:1] in (["--format"], ["-f"]):
+        format_value, *options = options[1:]
+    elif options and options[0].startswith("--format="):
+        format_value, *options = [options[0].split("=", 1)[1], *options[1:]]
+    if options[:1] == ["--"]:
+        options = options[1:]
+    if len(options) != 1 or options[0].startswith("-"):
+        (root / "unsupported.docker").write_text(json.dumps(args))
+        sys.exit("Docker container inspect outside fixture contract")
+    name = options[0]
+    container = state.get("containerInspect", {}).get(name)
+    if container is None:
+        sys.exit("PRIVATE-FIXTURE-DOCKER-STDERR")
+    if container == "malformed":
+        print("PRIVATE-FIXTURE-DOCKER-STDOUT")
+    elif format_value == "{{json .}}":
+        print(json.dumps(container))
+    elif format_value is None:
+        print(json.dumps([container]))
+    else:
+        fields = {
+            "id": container["Id"], "name": container["Name"], "running": container["State"]["Running"],
+            "image": container["Config"]["Image"], "networks": container["NetworkSettings"]["Networks"],
+            "https": container["NetworkSettings"]["Ports"].get("443/tcp"),
+        }
+        if ".State.Status" in format_value:
+            fields["status"] = container["State"].get("Status")
+        print(json.dumps(fields))
 elif args[:2] in (["container", "ls"], ["volume", "ls"]) or args[:1] == ["ps"]:
     filters = []
     for index, option in enumerate(args[:-1]):
@@ -75,9 +113,20 @@ elif args[:2] in (["container", "ls"], ["volume", "ls"]) or args[:1] == ["ps"]:
         for owned in state["projects"].get(project, {}).get(kind, []):
             print(owned)
     elif networks:
-        for network in networks:
-            if network in state["networks"]:
-                print(*state["networks"][network]["Containers"], sep="\n", end="")
+        include_created = any(flag in args for flag in ("--all", "-a"))
+        for selector in networks:
+            for name, network in state["networks"].items():
+                if selector in {name, network["Id"]}:
+                    members = state.get("networkContainerIDs", {}).get(selector, network["Containers"])
+                    if members is None:
+                        sys.exit("PRIVATE-FIXTURE-DOCKER-INVENTORY-STDERR")
+                    for identifier in members:
+                        print(identifier)
+            if include_created:
+                for identifier, attachments in state.get("createdContainerNetworks", {}).items():
+                    if any(selector in {attached_name, endpoint["NetworkID"]}
+                           for attached_name, endpoint in attachments.items()):
+                        print(identifier)
     elif args[0] != "volume":
         for container in state["containers"]:
             print(json.dumps(container))
@@ -188,6 +237,8 @@ def docker_observations():
             "Driver": "overlay" if name == "overlay-test" else "bridge",
             "Scope": "swarm" if name == "overlay-test" else "local",
             "Internal": False,
+            "Ingress": False,
+            "Options": {},
             "Containers": {},
             "Labels": {"fixture-private": "PRIVATE-DOCKER-METADATA"},
         }
@@ -631,8 +682,8 @@ class SetupCLI(unittest.TestCase):
                 args[:1] in (["version"], ["info"], ["ps"])
                 or args[:2] in (
                     ["compose", "version"], ["network", "ls"], ["network", "inspect"],
-                    ["container", "ls"], ["volume", "ls"],
-                ),
+                    ["container", "ls"], ["container", "inspect"], ["volume", "ls"],
+                ) or args[:1] == ["inspect"],
                 "The CLI attempted a Docker mutation",
             )
 
@@ -685,6 +736,301 @@ class SetupCLI(unittest.TestCase):
                 if process.poll() is None:
                     os.killpg(process.pid, signal.SIGKILL)
                     process.wait(timeout=5)
+
+    def existing_proxy_observation(self, proxy="caddy", *, name="fixture-existing-edge", image=None):
+        identifier = "a" * 64
+        network = self.observations["networks"]["ingress-client"]
+        frontend = self.observations["networks"]["bridge"]
+        network["Internal"] = True
+        network["Containers"] = {}
+        frontend["Containers"] = {
+            member_id: member for member_id, member in frontend["Containers"].items()
+            if member["Name"] != "fixture-edge"
+        }
+        attachments = {}
+        for bridge, endpoint in ((network, "8" * 64), (frontend, "9" * 64)):
+            bridge["Containers"][identifier] = {"Name": name, "EndpointID": endpoint}
+            attachments[bridge["Name"]] = {
+                "NetworkID": bridge["Id"], "EndpointID": endpoint, "Aliases": [name], "DNSNames": [name],
+            }
+        self.observations["containers"] = [
+            container for container in self.observations["containers"] if container["Names"] not in {
+                "fixture-edge", "fixture-existing-edge", name,
+            }
+        ]
+        binding = [
+            {"HostIp": "::", "HostPort": "443"},
+            {"HostIp": "0.0.0.0", "HostPort": "443"},
+        ]
+        image = image or f"{proxy}:fixture"
+        self.observations["containers"].append({
+            "Names": name, "Image": image, "Networks": "ingress-client,bridge", "ID": identifier,
+        })
+        inspection = {
+            "Id": identifier,
+            "Name": f"/{name}",
+            "State": {"Status": "running", "Running": True},
+            "Config": {"Image": image, "Labels": {"fixture-private": "PRIVATE-DOCKER-METADATA"}},
+            "HostConfig": {"PortBindings": {"443/tcp": binding}},
+            "NetworkSettings": {
+                "Ports": {"443/tcp": binding},
+                "Networks": attachments,
+            },
+        }
+        self.observations["containerInspect"] = {name: inspection}
+        return name, network, inspection
+
+    def proxy_plan(self, name, *, proxy="caddy", config=None, from_file=False):
+        self.save_docker_observations()
+        config_text = json.dumps(self.config if config is None else config)
+        source = "-"
+        if from_file:
+            config_file = self.root / "proxy-plan.json"
+            config_file.write_text(config_text, encoding="utf-8")
+            source = str(config_file)
+        result = self.command("proxy", "plan", "--config", source, "--proxy", proxy, "--proxy-container", name,
+                              input=None if from_file else config_text)
+        self.assertFalse(self.installation.exists(), "Proxy planning wrote an installation")
+        self.assertFalse((self.root / "home" / "ponsonby").exists())
+        self.assertEqual(list(self.private.iterdir()), [], "Proxy planning produced private material")
+        return result
+
+    def assert_proxy_plan_refused(self, result, *private_values):
+        response = self.machine_response(result, error=True)
+        self.assertNotIn("proxyConfig", response)
+        self.assertNotIn("compose", response)
+        self.assertNotIn("approval", response)
+        output = (result.stdout + result.stderr).decode()
+        for private in ("PRIVATE-FIXTURE-DOCKER", "PRIVATE-DOCKER-METADATA", *private_values):
+            self.assertNotIn(private, output)
+
+    def test_proxy_plan_isolates_frontends_with_explicit_tls_routes(self):
+        routes = (
+            "/mcp", "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp",
+            "/.well-known/oauth-authorization-server", "/callback", "/authorize", "/token", "/revoke",
+        )
+        for proxy in ("caddy", "nginx"):
+            with self.subTest(proxy=proxy):
+                name, network, _ = self.existing_proxy_observation(proxy)
+                if proxy == "nginx":
+                    network["Options"]["com.docker.network.bridge.enable_icc"] = "true"
+                earlier_lookups = len(self.dns_lookups())
+                result = self.proxy_plan(name, proxy=proxy, from_file=proxy == "nginx")
+                plan = self.machine_response(result)
+                self.assertEqual(plan["status"], "planned")
+                self.assertEqual(plan["proxy"], proxy)
+                self.assertEqual(plan["proxyContainer"], name)
+                self.assertEqual(plan["proxyNetwork"], self.config["proxyNetwork"])
+                self.assertEqual(plan["httpsBindings"], ["0.0.0.0", "::"])
+                self.assertNotIn("approval", plan)
+                self.assert_public_dns_checks(self.dns_lookups()[earlier_lookups:],
+                                              hosts=(self.config["mcp"], self.config["issuer"]))
+
+                compose = plan["compose"]
+                self.assertEqual(compose["networks"]["edge"],
+                                 {"external": True, "name": self.config["proxyNetwork"]})
+                attached = {name: service for name, service in compose["services"].items()
+                            if "edge" in service.get("networks", {})}
+                self.assertEqual(set(attached), {"mcp", "sign-in"})
+                for role, service in attached.items():
+                    self.assertEqual(set(service["networks"]), {"edge"})
+                    self.assertEqual(service["networks"]["edge"]["aliases"], [f"ponsonby-private-{role}"])
+                    self.assertEqual(service["labels"]["traefik.enable"], "false")
+                    self.assertFalse(service.get("ports"), f"{role} published an ingress port")
+                    self.assertNotRegex(json.dumps(service), r"(?i)enrollment|setup[-_]code|client[-_]secret")
+
+                rendered = plan["proxyConfig"]
+                for field in ("mcp", "issuer"):
+                    self.assertIn(self.config[field], rendered)
+                for route in routes:
+                    path_pattern = re.escape(route).replace(r"\.", r"(?:\\?\.|\[\.\])")
+                    self.assertRegex(rendered, path_pattern + r'(?=[\s"\x27;{}|$)])')
+                for role in ("mcp", "sign-in"):
+                    self.assertIn(f"ponsonby-private-{role}:8080", rendered)
+                self.assertRegex(rendered, r"\b404\b")
+                self.assertRegex(rendered, r"\bGET\b")
+                self.assertRegex(rendered, r"\bPOST\b")
+                self.assertNotRegex(rendered, r"(?i)enroll|request_body|\$request_(?:body|headers?)")
+                if proxy == "nginx":
+                    self.assertRegex(rendered, r"(?m)^\s*listen\s+[^;]*\b443\b[^;]*\bssl\b")
+                    self.assertNotRegex(rendered, r"(?m)^\s*listen\s+[^;]*\b80\b")
+                    self.assertRegex(rendered, r"\baccess_log\s+off\s*;")
+                    self.assertRegex(rendered, r"\berror_log\s+/dev/null\b")
+                requirements = json.dumps(plan["requirements"]).lower()
+                self.assertRegex(requirements, r"\b(?:tls|certificat\w*)\b")
+                self.assertRegex(requirements, r"\b(?:logs?|logging)\b")
+                self.assertRegex(requirements, r"\b(?:live|reach(?:es|able|ability)?|routing|routes?|discovery)\b")
+                self.assertNotIn("PRIVATE-DOCKER-METADATA", result.stdout.decode())
+
+    def test_proxy_plan_refuses_wrong_publish_port_and_network_topology(self):
+        self.existing_proxy_observation()
+        original = deepcopy(self.observations)
+        container_name = "fixture-existing-edge"
+        for problem in (
+            "stopped", "loopback only", "IPv6 loopback only", "wrong host port", "wrong container port",
+            "incorrect network id", "missing attachment", "non-internal bridge", "Swarm bridge", "Docker ingress",
+            "another connected member", "another stopped member", "mail attachment", "event attachment",
+            "reserved alias", "Mailcow nginx", "disagreeing identity", "malformed inspect", "missing inspect",
+        ):
+            with self.subTest(problem=problem):
+                self.observations = deepcopy(original)
+                network = self.observations["networks"]["ingress-client"]
+                observations = self.observations["containerInspect"]
+                inspected = observations[container_name]
+                networks = inspected["NetworkSettings"]["Networks"]
+                ports = inspected["NetworkSettings"]["Ports"]
+                config = self.config
+                if problem == "stopped":
+                    inspected["State"].update(Running=False, Status="exited")
+                elif problem == "loopback only":
+                    ports["443/tcp"] = [{"HostIp": "127.0.0.2", "HostPort": "443"}]
+                elif problem == "IPv6 loopback only":
+                    ports["443/tcp"] = [{"HostIp": "::1", "HostPort": "443"}]
+                elif problem == "wrong host port":
+                    ports["443/tcp"] = [{"HostIp": "0.0.0.0", "HostPort": "8443"}]
+                elif problem == "wrong container port":
+                    ports["8443/tcp"] = ports.pop("443/tcp")
+                elif problem == "incorrect network id":
+                    networks["ingress-client"]["NetworkID"] = "f" * 64
+                elif problem == "missing attachment":
+                    del networks["ingress-client"]
+                elif problem == "non-internal bridge":
+                    network["Internal"] = False
+                elif problem == "Swarm bridge":
+                    network["Scope"] = "swarm"
+                elif problem == "Docker ingress":
+                    network["Ingress"] = True
+                elif problem == "another connected member":
+                    network["Containers"]["c" * 64] = {"Name": "fixture-other"}
+                elif problem == "another stopped member":
+                    listed = [inspected["Id"], "b" * 64]
+                    self.observations["networkContainerIDs"] = {network["Name"]: listed, network["Id"]: listed}
+                elif problem == "mail attachment":
+                    networks["mail-client"] = {"NetworkID": self.observations["networks"]["mail-client"]["Id"]}
+                elif problem == "event attachment":
+                    config = dict(self.config, eventNetwork="events-client", eventsChecked=True)
+                    networks["events-client"] = {"NetworkID": self.observations["networks"]["events-client"]["Id"]}
+                elif problem == "reserved alias":
+                    networks["ingress-client"]["Aliases"].append("ponsonby-private-sign-in")
+                elif problem == "Mailcow nginx":
+                    name, _, _ = self.existing_proxy_observation(
+                        "nginx", name="mailcowdockerized-nginx-mailcow-1", image="mailcow/nginx:fixture",
+                    )
+                    self.assert_proxy_plan_refused(self.proxy_plan(name, proxy="nginx"))
+                    continue
+                elif problem == "disagreeing identity":
+                    inspected["Id"] = "d" * 64
+                elif problem == "malformed inspect":
+                    observations[container_name] = "malformed"
+                elif problem == "missing inspect":
+                    del observations[container_name]
+                self.assert_proxy_plan_refused(self.proxy_plan(container_name, config=config))
+
+    def test_proxy_plan_requires_complete_name_and_id_membership_inventories(self):
+        name, network, inspection = self.existing_proxy_observation()
+        bridge_name, bridge_id = network["Name"], network["Id"]
+        baseline = deepcopy(self.observations)
+
+        planned = self.machine_response(self.proxy_plan(name))
+        self.assertEqual(planned["status"], "planned")
+
+        for membership, attachments in (
+            ("name only", {bridge_name: {"NetworkID": ""}}),
+            ("ID only", {"fixture-former-bridge-name": {"NetworkID": bridge_id}}),
+        ):
+            with self.subTest(extra_created_member=membership):
+                self.observations = deepcopy(baseline)
+                # A created container can have network configuration without a live endpoint.
+                self.observations["createdContainerNetworks"] = {"b" * 64: attachments}
+                self.assert_proxy_plan_refused(self.proxy_plan(name), "b" * 64)
+
+        for selector_type, selector in (("name", bridge_name), ("ID", bridge_id)):
+            for evidence, members in (
+                ("missing proxy", []),
+                ("failed command", None),
+                ("invalid identifier", [inspection["Id"], "PRIVATE-FIXTURE-BAD-MEMBER-ID"]),
+            ):
+                with self.subTest(selector=selector_type, evidence=evidence):
+                    self.observations = deepcopy(baseline)
+                    self.observations["networkContainerIDs"] = {selector: members}
+                    self.assert_proxy_plan_refused(self.proxy_plan(name), "PRIVATE-FIXTURE-BAD-MEMBER-ID")
+
+    def test_proxy_plan_requires_live_proxy_matching_endpoint_and_peer_traffic(self):
+        name, _, _ = self.existing_proxy_observation()
+        baseline = deepcopy(self.observations)
+        option = "com.docker.network.bridge.enable_icc"
+        for problem in (
+            "paused while running", "restarting while running", "missing lifecycle status",
+            "member name mismatch", "member endpoint mismatch", "both endpoints truncated",
+            "member is not an object", "missing member endpoint", "options are not an object",
+            "missing options", "peer traffic disabled", "peer traffic setting is not a string",
+            "no frontend attached", "only an internal frontend attached",
+        ):
+            with self.subTest(problem=problem):
+                self.observations = deepcopy(baseline)
+                networks = self.observations["networks"]
+                edge = networks["ingress-client"]
+                proxy = self.observations["containerInspect"][name]
+                identifier = proxy["Id"]
+                edge_member = edge["Containers"][identifier]
+                attachments = proxy["NetworkSettings"]["Networks"]
+                edge_endpoint = attachments["ingress-client"]
+                if problem == "paused while running":
+                    proxy["State"]["Status"] = "paused"
+                elif problem == "restarting while running":
+                    proxy["State"]["Status"] = "restarting"
+                elif problem == "missing lifecycle status":
+                    del proxy["State"]["Status"]
+                elif problem == "member name mismatch":
+                    edge_member["Name"] = "PRIVATE-FIXTURE-MEMBER-NAME"
+                elif problem == "member endpoint mismatch":
+                    edge_member["EndpointID"] = "7" * 64
+                elif problem == "both endpoints truncated":
+                    edge_member["EndpointID"] = edge_endpoint["EndpointID"] = "8" * 12
+                elif problem == "member is not an object":
+                    edge["Containers"][identifier] = ["PRIVATE-FIXTURE-MALFORMED-MEMBER"]
+                elif problem == "missing member endpoint":
+                    del edge_member["EndpointID"]
+                elif problem == "options are not an object":
+                    edge["Options"] = ["PRIVATE-FIXTURE-MALFORMED-OPTIONS"]
+                elif problem == "missing options":
+                    del edge["Options"]
+                elif problem == "peer traffic disabled":
+                    edge["Options"][option] = "false"
+                elif problem == "peer traffic setting is not a string":
+                    edge["Options"][option] = True
+                elif problem == "no frontend attached":
+                    del attachments["bridge"]
+                    del networks["bridge"]["Containers"][identifier]
+                    next(row for row in self.observations["containers"] if row.get("ID") == identifier)["Networks"] = (
+                        "ingress-client"
+                    )
+                elif problem == "only an internal frontend attached":
+                    networks["bridge"]["Internal"] = True
+                self.assert_proxy_plan_refused(
+                    self.proxy_plan(name), "PRIVATE-FIXTURE-MEMBER-NAME", "PRIVATE-FIXTURE-MALFORMED-MEMBER",
+                    "PRIVATE-FIXTURE-MALFORMED-OPTIONS",
+                )
+
+    def test_proxy_plan_rechecks_setup_preconditions_and_rejects_unsafe_names(self):
+        name, _, _ = self.existing_proxy_observation()
+        self.set_dns_answers(**{self.config["issuer"]: ["93.184.215.14", "127.0.0.8"]})
+        self.assert_proxy_plan_refused(self.proxy_plan(name), "127.0.0.8")
+        self.set_dns_answers()
+        for changes in (
+            {"issuer": self.config["mcp"]},
+            {"mailNetwork": self.config["proxyNetwork"]},
+            {"directory": str(self.root / "absent-parent" / "install")},
+            {"relayChecked": False},
+        ):
+            with self.subTest(config=next(iter(changes))):
+                self.assert_proxy_plan_refused(self.proxy_plan(name, config=dict(self.config, **changes)))
+
+        sentinel = self.root / "unexpected-shell-command"
+        for unsafe in ("--PRIVATE-FIXTURE-OPTION", f"edge;touch ${{PWD}}/{sentinel.name}"):
+            with self.subTest(name=unsafe):
+                self.assert_proxy_plan_refused(self.proxy_plan(unsafe), unsafe)
+                self.assertFalse(sentinel.exists())
 
     def test_help_and_noninteractive_default(self):
         help_result = self.command("--help")

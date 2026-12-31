@@ -4,14 +4,19 @@
 
 #[cfg(unix)]
 pub mod approval;
+pub mod discovery;
+#[cfg(test)]
+mod discovery_tests;
 #[cfg(unix)]
 pub(crate) mod enrollment;
+mod forward;
 #[cfg(unix)]
 pub(crate) mod ledger;
 mod message;
 mod reply;
 
-pub(crate) use reply::{MAX_REPLY_HEADERS, ReplyDefaults};
+pub(crate) use message::MAX_ORIGINAL_HEADERS;
+pub(crate) use reply::ReplyDefaults;
 pub use reply::{ReplyContext, ReplyDraft, ReplyMode};
 
 use std::num::NonZeroU32;
@@ -133,6 +138,19 @@ pub trait Authority {
     /// A pending head hides all earlier versions until reconciliation.
     fn head(&self, grant: &Grant, root_request_id: &str) -> Option<Reference>;
 
+    /// Read at most `limit` settled candidates in descending UID order,
+    /// strictly below `before`. If there are `limit` rows, the last is UID-only
+    /// lookahead. A failed or unsupported read returns None.
+    fn discovery_heads(
+        &self,
+        grant: &Grant,
+        before: Option<NonZeroU32>,
+        limit: usize,
+    ) -> Option<Vec<discovery::DraftCandidate>> {
+        let _ = (grant, before, limit);
+        None
+    }
+
     /// An exact historical predecessor is needed to replay a settled edit.
     fn confirmed_revision(
         &self,
@@ -185,6 +203,13 @@ pub trait Mailbox {
     /// Fetch only the managed draft header fields, SIZE and flags using PEEK.
     fn headers(&mut self, uid: NonZeroU32) -> Option<DraftHeaders>;
 
+    /// Fetch just Subject, Message-ID and flags for the requested UID.
+    /// None reports a failed or unsupported operation.
+    fn discovery_metadata(&mut self, uid: NonZeroU32) -> Option<discovery::DraftMetadata> {
+        let _ = uid;
+        None
+    }
+
     /// Fetch the single partial BODY.PEEK[TEXT] literal at origin zero.
     /// Verify selection, effective rights and capabilities at completion
     /// on this connection. Never echo the earlier EXAMINE as evidence.
@@ -193,6 +218,13 @@ pub trait Mailbox {
     /// Append once to the examined folder with \\Draft. Return only a tagged
     /// success containing one APPENDUID. Never retry an interrupted APPEND.
     fn append_draft(&mut self, source: &[u8]) -> Option<AppendUid>;
+}
+
+#[derive(PartialEq, Eq)]
+enum DraftAssociation {
+    Standalone,
+    Reply(ReplyContext),
+    Forward(String),
 }
 
 pub struct OpenedDraft {
@@ -253,7 +285,7 @@ impl<'a> Outbox<'a> {
             mailbox,
             request_key,
             draft,
-            None,
+            &DraftAssociation::Standalone,
             reference,
             expected_revision,
         )
@@ -264,7 +296,7 @@ impl<'a> Outbox<'a> {
         mailbox: &mut dyn Mailbox,
         request_key: &str,
         draft: &Draft,
-        reply: Option<&ReplyContext>,
+        association: &DraftAssociation,
         reference: Option<&str>,
         expected_revision: Option<&str>,
     ) -> SaveOutcome {
@@ -300,7 +332,7 @@ impl<'a> Outbox<'a> {
         let Some(marker) = message_id(&self.marker_key, &self.scope, &request_id) else {
             return SaveOutcome::Unavailable;
         };
-        let Some(source) = message::encode_version(&self.from, &marker, draft, reply) else {
+        let Some(source) = message::encode_version(&self.from, &marker, draft, association) else {
             return SaveOutcome::Unavailable;
         };
         let Some(selected) = self.select(mailbox, Access::Write) else {
@@ -318,7 +350,7 @@ impl<'a> Outbox<'a> {
                 }
                 if self
                     .read_at(mailbox, &grant, ReadPurpose::Predecessor, previous)
-                    .is_none_or(|(_, prior)| prior.as_ref() != reply)
+                    .is_none_or(|(_, prior)| &prior != association)
                 {
                     return self.authorized(&grant, SaveOutcome::Conflict);
                 }
@@ -342,7 +374,7 @@ impl<'a> Outbox<'a> {
                 if had_claim
                     || previous.as_ref().is_some_and(|previous| {
                         self.read_at(mailbox, &grant, ReadPurpose::Predecessor, previous)
-                            .is_none_or(|(_, prior)| prior.as_ref() != reply)
+                            .is_none_or(|(_, prior)| &prior != association)
                     })
                 {
                     return self.authorized(&grant, SaveOutcome::Unknown);
@@ -366,7 +398,7 @@ impl<'a> Outbox<'a> {
             ClaimOutcome::Conflict => {
                 // Creates made before the folding change may have the old byte revision.
                 // Find can locate the original receipt but cannot authorize a new append.
-                if previous.is_some() || reply.is_some() {
+                if previous.is_some() || !matches!(association, DraftAssociation::Standalone) {
                     return self.authorized(&grant, SaveOutcome::Conflict);
                 }
                 let legacy = message::revision_in_legacy_format(&self.from, &marker, draft);
@@ -403,6 +435,15 @@ impl<'a> Outbox<'a> {
     }
 
     pub fn open(&self, mailbox: &mut dyn Mailbox, reference: &str) -> Option<OpenedDraft> {
+        self.open_with_forward_binding(mailbox, reference)
+            .map(|(opened, _)| opened)
+    }
+
+    pub(crate) fn open_with_forward_binding(
+        &self,
+        mailbox: &mut dyn Mailbox,
+        reference: &str,
+    ) -> Option<(OpenedDraft, Option<String>)> {
         if !valid_request_id(reference) {
             return None;
         }
@@ -410,13 +451,21 @@ impl<'a> Outbox<'a> {
         // Resolve the reference within this mailbox before contacting IMAP.
         let head = self.authority.head(&grant, reference)?;
         self.select(mailbox, Access::Read)?;
-        let (draft, reply) = self.read_at(mailbox, &grant, ReadPurpose::Open, &head)?;
+        let (draft, association) = self.read_at(mailbox, &grant, ReadPurpose::Open, &head)?;
+        let (reply, forward_binding) = match association {
+            DraftAssociation::Standalone => (None, None),
+            DraftAssociation::Reply(reply) => (Some(reply), None),
+            DraftAssociation::Forward(binding) => (None, Some(binding)),
+        };
         let current = self.authority.head(&grant, reference)?;
-        (head == current && self.still_authorized(&grant, Access::Read)).then_some(OpenedDraft {
-            draft,
-            reply,
-            revision: head.revision,
-        })
+        (head == current && self.still_authorized(&grant, Access::Read)).then_some((
+            OpenedDraft {
+                draft,
+                reply,
+                revision: head.revision,
+            },
+            forward_binding,
+        ))
     }
 
     fn grant(&self, access: Access) -> Option<Grant> {
@@ -445,7 +494,7 @@ impl<'a> Outbox<'a> {
         grant: &Grant,
         purpose: ReadPurpose,
         reference: &Reference,
-    ) -> Option<(Draft, Option<ReplyContext>)> {
+    ) -> Option<(Draft, DraftAssociation)> {
         let access = match purpose {
             ReadPurpose::Open => Access::Read,
             ReadPurpose::Predecessor | ReadPurpose::Reconcile => Access::Write,

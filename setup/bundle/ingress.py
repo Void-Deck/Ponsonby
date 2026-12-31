@@ -164,8 +164,8 @@ def ingress_guidance(proxies, listeners, addresses, address_status, listener_sta
     if "traefik" in proxies:
         return ("traefik", "Review the observed bindings and confirm Traefik serves both public names.")
     if {"caddy", "nginx"}.intersection(proxies):
-        return ("existing-proxy", "Consider reusing the detected proxy. This installer supports Traefik only. "
-                "Pause setup if you intend to use a different proxy.")
+        return ("existing-proxy", "Use proxy plan to review private routes for a Docker proxy. "
+                "Guided installation requires Traefik.")
     if listeners or "mailcow" in proxies:
         return ("investigate", "Keep existing services running. Check whether you can use another address or an existing proxy. "
                 "Continue only if you have configured Traefik.")
