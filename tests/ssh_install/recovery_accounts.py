@@ -19,8 +19,8 @@ SOURCE = Path(__file__).resolve().parent
 sys.path[:0] = [str(SOURCE), str(SOURCE.parent), str(SOURCE.parent / "installed_upgrade")]
 
 import mailbox_consent as mail
-from mailbox_owners import MailboxOwnerPeers, picked, prepare_owner
 from mailbox_peers import ALICE, BOB
+from owner_inbox_recovery import OwnerInboxDiscoveryPeers, approve_owner_inbox
 import protocol
 from restore import role_mounts
 from ssh_session import OUTPUT_LIMIT, RehearsalError, require, run
@@ -308,7 +308,7 @@ def offline_reader(volumes, mounts, project, image):
                          stage="give the disposable reader its private listener directories")
             root_command("/usr/bin/chmod", "2750", "--", ingress, signin,
                          stage="allow the fixture client to enter the socket directories")
-            with MailboxOwnerPeers(context).serve(relay) as peers:
+            with OwnerInboxDiscoveryPeers(context).serve(relay) as peers:
                 endpoints = tuple(relay / name for name in ("https.sock", "imaps.sock"))
                 for endpoint in endpoints:
                     info = endpoint.lstat()
@@ -434,7 +434,7 @@ def account_stage(stage):
         raise RehearsalError(f"{stage} ({type(error).__name__})") from None
 
 
-def connect_recovery_accounts(volumes, mounts, project, image):
+def connect_recovery_accounts(volumes, mounts, project, image, *, expect_calendar_discovery):
     upstream_secret = read_private(mounts["reader"] / "mailcow-client-secret").decode("ascii").strip()
     with offline_reader(volumes, mounts, project, image) as reader:
         provider = {"ISSUER": ISSUER, "RESOURCE": RESOURCE, "MAILCOW": MAILCOW, "UPSTREAM_ID": MAILCOW_CLIENT_ID}
@@ -443,8 +443,7 @@ def connect_recovery_accounts(volumes, mounts, project, image):
             clients = []
             for index, account in enumerate(ACCOUNTS, start=1):
                 with account_stage(f"approve fictional mailbox {index} through the installed OAuth issuer"):
-                    review = prepare_owner(reader, account, password=account.password)
-                    session = reader.finish_prepared(account, review, {**picked("off"), **mail.BODY})
+                    session = approve_owner_inbox(reader, account, expect_calendar_discovery=expect_calendar_discovery)
                 with account_stage(f"list fictional mailbox {index} before taking the backup"):
                     reference = reader.list_message(session.access, account)
                 clients.append(MailboxClient(session, reference))
@@ -453,12 +452,13 @@ def connect_recovery_accounts(volumes, mounts, project, image):
             return clients
 
 
-def seed_recovery_accounts(login, directory, project, image, client_file=None):
+def seed_recovery_accounts(login, directory, project, image, client_file=None, *, expect_calendar_discovery):
     with account_stage("connect and verify the two original fictional mailboxes"):
         volumes, _ = role_mounts(login, directory, project)
         mounts = volume_mounts(volumes)
         with stopped_wizard_reader(login, directory, project, image):
-            clients = connect_recovery_accounts(volumes, mounts, project, image)
+            clients = connect_recovery_accounts(volumes, mounts, project, image,
+                                                expect_calendar_discovery=expect_calendar_discovery)
         if client_file is not None:
             write_clients(client_file, clients)
     print("Both fictional mailboxes approved their own access and stayed isolated.", flush=True)

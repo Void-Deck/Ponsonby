@@ -405,7 +405,8 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
         upstream_secret = enroll_direct(login, fixture, directory, project, volumes)
         durable_volumes = {role: volumes[role] for role in DURABLE}
         mounts = volume_mounts(durable_volumes)
-        clients = connect_recovery_accounts(durable_volumes, mounts, project, fixture.image)
+        clients = connect_recovery_accounts(durable_volumes, mounts, project, fixture.image,
+                                            expect_calendar_discovery=True)
     mailbox_values = [value for account in ACCOUNTS for value in account]
     client_proofs = [value for client in clients for value in (*client.session, client.reference)]
     private_values = (upstream_secret, *(value.encode("ascii") for value in mailbox_values + client_proofs))

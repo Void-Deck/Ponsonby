@@ -681,7 +681,8 @@ def isolated():
                           failure_binary=failure_binary)
         guided_project, guided_directory = guided
         account_proof = None if recovery_root is None else Path(recovery_root) / "mailbox-clients.json"
-        seed_recovery_accounts(login, guided_directory, guided_project, fixture.upgrade_image, account_proof)
+        seed_recovery_accounts(login, guided_directory, guided_project, fixture.upgrade_image, account_proof,
+                               expect_calendar_discovery=False)
         guided_backup = exercise_guided_encrypted_upgrade(login, fixture, binary, guided_directory, guided_project)
         if recovery_root is not None:
             capture_backup(Path(recovery_root), "clean", guided_backup, upgrade_binary,
@@ -701,7 +702,7 @@ def isolated():
         doctor = exercise_remote(login, fixture, binary, root)
         check_operator_reports(login, upgrade_binary, remote, fixture.image, fixture.upgrade_image,
                                with_events=True)
-        seed_recovery_accounts(login, remote[1], remote[0], fixture.image)
+        seed_recovery_accounts(login, remote[1], remote[0], fixture.image, expect_calendar_discovery=True)
         remote_backup = upgrade_installed(login, fixture, upgrade_binary, remote, doctor, with_events=True,
                                           failure_binary=failure_binary)
         print("Machine terminal installation, encrypted backup and upgrade passed over SSH with event delivery enabled.",
