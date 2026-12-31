@@ -391,6 +391,12 @@ fn tool_discovery_and_static_resource_keep_authority_out_of_the_model_schema() {
             assert!(properties.contains_key(*field), "tool must declare {field}");
         }
     }
+    let database = TemporaryDirectory::new();
+    let mut ledger = database.ledger();
+    let (card, result) = request(&mut ledger, &snapshot, &paired_key);
+    let review_nonce = nonce(review_text(&result));
+    assert_state(&ledger, card.id(), ApprovalState::Pending);
+
     assert!(resource("ui://ponsonby/send-review-v1.html?preview=true").is_none());
     let static_resource = resource(REVIEW_URI).expect("registered app resource");
     let content = static_resource["contents"]
@@ -402,7 +408,11 @@ fn tool_discovery_and_static_resource_keep_authority_out_of_the_model_schema() {
     let html = content[0]["text"].as_str().expect("static HTML app");
     assert!(!html.trim().is_empty());
     assert_mail_absent(html);
-    assert_private_values_absent(html, &snapshot, "fictional-private-challenge");
+    assert_private_values_absent(html, &snapshot, &review_nonce);
+    assert!(
+        !html.contains(card.id().as_str()),
+        "static resource contains a pending approval identifier"
+    );
 }
 
 #[test]
