@@ -1,18 +1,19 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Exercise calendar continuity when an installed service activates mailbox owners."""
 
+from contextlib import contextmanager
 from unittest.mock import patch
 
 from account_calendar import (
-    APPOINTMENT_WINDOW, DETAILS, INITIALIZE, LIST_EVENTS, PROFILE, STORAGE_DIRECTORIES, TASKS,
-    configure, create_task_calendar, grant, item_revision, native_task_list_ref, prepare, prepare_read_only,
-    read_empty_calendar, refuse,
+    APPOINTMENT_WINDOW, CALENDAR_FLAGS, DETAILS, INITIALIZE, LIST_EVENTS, PROFILE, STORAGE_DIRECTORIES, TASKS,
+    checkbox_offered, configure, create_task_calendar, grant, item_revision, native_task_list_ref, prepare,
+    read_empty_calendar, refuse, selectable,
 )
-from account_calendar_peers import OWN_CALENDAR, READ
+from account_calendar_peers import FOREIGN_TITLE, OWN_CALENDAR, READ
 from mailbox_owners import activate
 from mailbox_peers import BOB
 from protocol import HOLDER, require
-from unavailable_records import TaskAccessPeers
+from unavailable_records import TaskAccessPeers, expect_unavailable
 
 LISTING = {"listing": "on"}
 LIST = {"list_messages"}
@@ -28,6 +29,14 @@ SAVE_EVENT_ID = "0a52e9c9-b790-4470-9076-e4e99977ca14"
 class OwnerCalendarPeers(TaskAccessPeers):
     capabilities = "IMAP4rev1 NAMESPACE SPECIAL-USE LIST-EXTENDED"
     appointment_privileges = READ
+
+    def __init__(self, context):
+        super().__init__(context)
+        self.https_connections = 0
+
+    def https(self, tls):
+        self.https_connections += 1
+        super().https(tls)
 
     def mailbox_command(self, tls, stream, account, selection, tag, verb, argument):
         if verb == "NAMESPACE":
@@ -76,24 +85,61 @@ def reopen_task(reader, session, list_ref, task):
             "opening the saved task did not stay within the owning calendar provider")
 
 
+@contextmanager
+def without_provider_contact(reader, tool):
+    peers = reader.peers
+    start = len(peers.events)
+    connections = (peers.https_connections, peers.imap_connections)
+    yield
+    require(peers.checked_events(start) == [] and (peers.https_connections, peers.imap_connections) == connections,
+            f"denied {tool} contacted the provider")
+
+
+def deny_task_read(reader, session, arguments):
+    private = (TASK_TITLE, PROGRESS, BOB.address, BOB.password, arguments["listRef"], arguments["reference"])
+    with without_provider_contact(reader, "get_task"):
+        expect_unavailable(reader, session, "get_task", arguments, "Task unavailable.", private_text=private)
+
+
+def deny_calendar_write(reader, session, tool, arguments):
+    with without_provider_contact(reader, tool):
+        reader.denied_call(session, tool, arguments, unavailable_status=True)
+
+
+def prepare_holder_read_only(reader):
+    _, review, page = prepare(reader, HOLDER, first=True, password=HOLDER.password)
+    controls = review.controls
+    own_choice = controls.choice_for(HOLDER_CALENDAR[1])
+    require(selectable(controls) == {own_choice} and FOREIGN_TITLE.encode("ascii") not in page,
+            "calendar discovery exposed a calendar outside the verified owner's account")
+
+    read_permissions = {"calendarAvailability", "calendarDetails", "calendarLocation"}
+    offered = {flag for flag in CALENDAR_FLAGS if checkbox_offered(controls, flag)}
+    require(read_permissions <= offered, "read-only calendar omitted a separate availability, details, or location choice")
+    require(offered <= read_permissions, "read-only appointment calendar offered an edit or task permission")
+    require(controls.defaults_off("calendarChoice") and all(controls.defaults_off(flag) for flag in read_permissions),
+            "the former holder's calendar or a read permission was already selected")
+    return review, own_choice
+
+
 def approve_holder_read_only(reader, foreign_choice, task_list, task):
-    _, review, _ = prepare_read_only(reader, HOLDER, first=True, password=HOLDER.password)
+    review, _ = prepare_holder_read_only(reader)
     refuse(reader, review, {"calendarChoice": foreign_choice, "calendarDetails": "on"},
            "another owner's managed calendar on the former holder's approval")
 
-    _, review, own_choice = prepare_read_only(reader, HOLDER, first=True, password=HOLDER.password)
+    review, own_choice = prepare_holder_read_only(reader)
     holder = grant(reader, HOLDER, review, own_choice, {"calendarDetails": "on"})
     reader.check_tools(holder.access, LIST | DETAILS)
     read_empty_calendar(reader, holder, HOLDER, LIST_EVENTS, {"status": "listed", "events": []})
-    reader.denied_call(holder, "save_calendar_event", {
+    deny_calendar_write(reader, holder, "save_calendar_event", {
         **APPOINTMENT_WINDOW, "title": "Fictional unauthorized appointment", "requestId": SAVE_EVENT_ID,
-    }, unavailable_status=True)
-    reader.denied_call(holder, "get_task", {
+    })
+    deny_task_read(reader, holder, {
         "listRef": task_list, "reference": task["reference"],
-    }, unavailable_status=True)
-    reader.denied_call(holder, "update_task", {
+    })
+    deny_calendar_write(reader, holder, "update_task", {
         "listRef": task_list, **task, "change": {"progress": "Fictional cross-mailbox change."},
-    }, unavailable_status=True)
+    })
 
 
 def exercise_owner_calendar_upgrade(previous, candidate, work, *, install_runtime):
@@ -110,7 +156,7 @@ def exercise_owner_calendar_upgrade(previous, candidate, work, *, install_runtim
             (runtime.install.data / name).mkdir(mode=0o700)
         storage = runtime.installed(previous, INITIALIZE)
         configure(runtime, {**PROFILE, "write": True, "allowCreation": True, "taskRead": True,
-                            "taskWrite": True, "storeId": storage["storeId"]})
+                            "taskWrite": True, "taskDelete": True, "storeId": storage["storeId"]})
 
         with runtime.listening(previous):
             reader.message_body(old_holder.access, holder_reference, HOLDER)
@@ -128,7 +174,7 @@ def exercise_owner_calendar_upgrade(previous, candidate, work, *, install_runtim
             _, review, _ = prepare(reader, BOB)
             no_calendar = reader.finish_prepared(BOB, review, {**LISTING, "calendarChoice": "off"})
             reader.check_tools(no_calendar.access, LIST)
-            reader.denied_call(no_calendar, "get_task", task_args, unavailable_status=True)
+            deny_task_read(reader, no_calendar, task_args)
 
             _, review, _ = prepare(reader, BOB)
             managed_choice = review.controls.choice_for("Ponsonby")
@@ -138,10 +184,10 @@ def exercise_owner_calendar_upgrade(previous, candidate, work, *, install_runtim
             require(native_task_list_ref(reader, owner) == list_ref,
                     "reapproval returned a different identity for the managed task list")
             reopen_task(reader, owner, list_ref, task)
-            reader.denied_call(owner, "update_task", {
+            deny_calendar_write(reader, owner, "update_task", {
                 "listRef": list_ref, **task, "change": {"progress": "Fictional unauthorized change."},
-            }, unavailable_status=True)
-            reader.denied_call(no_calendar, "get_task", task_args, unavailable_status=True)
+            })
+            deny_task_read(reader, no_calendar, task_args)
 
         with runtime.listening(candidate):
             reopen_task(reader, reader.refresh(owner), list_ref, task)
