@@ -9,6 +9,7 @@ pub mod diagnostics;
 mod dispatch;
 pub use dispatch::send_review;
 mod installed;
+pub mod passkey_enrollment;
 pub mod trial_callback;
 pub use installed::{
     InstalledReader, InstalledRoute, MailcowCheck, activate_mailbox_owners, enable_multi_mailbox,

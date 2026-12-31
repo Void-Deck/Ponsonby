@@ -419,3 +419,6 @@ permission and interface for finding drafts in a future release.
 [Outbox send approval](outbox-approval-design.md) describes how a future
 request would let you review one saved draft. No current permission allows
 an assistant to send mail.
+
+[Mailbox passkey enrollment](passkey-enrollment.md) describes the browser
+component planned for approving an individual draft.

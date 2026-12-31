@@ -1,7 +1,7 @@
 # Rust application dependency inventory
 
-The [review](README.md#dependency-review) covers 153 active registry packages
-on Linux AMD64. The [lockfile](Cargo.lock) contains 170 registry entries.
+The [review](README.md#dependency-review) covers 154 active registry packages
+on Linux AMD64. The [lockfile](Cargo.lock) contains 171 registry entries.
 This table records the normal and build graph. License expressions come
 from Cargo metadata. A dash indicates no enabled features or no listed
 build hook. The ring build script compiles C and assembly. The libsqlite3-sys build
@@ -84,6 +84,7 @@ cargo metadata --frozen --format-version 1 --filter-platform x86_64-unknown-linu
 | markup5ever 0.40.0 | – | MIT OR Apache-2.0 | – |
 | memchr 2.8.4 | alloc, default, std | Unlicense OR MIT | – |
 | mime 0.3.18 | – | MIT OR Apache-2.0 | – |
+| minicbor 2.3.1 | – | BlueOak-1.0.0 | – |
 | minimal-lexical 0.2.1 | – | MIT/Apache-2.0 | – |
 | mio 1.2.6 | net, os-ext, os-poll | MIT | – |
 | multiversion_no_op 1.0.0 | – | Apache-2.0 OR MIT | proc-macro |

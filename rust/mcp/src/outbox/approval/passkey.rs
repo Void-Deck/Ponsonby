@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! A deliberately narrow WebAuthn assertion profile for a previously enrolled
-//! ES256 passkey. Enrollment, attestation and device management live outside MCP.
+//! ES256 passkey. Enrollment and device management live outside MCP.
 
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD as URL64, Engine as _};
 use ring::{
@@ -49,7 +49,7 @@ impl Passkey<'_> {
     }
 }
 
-fn dns_host(origin: &str) -> Option<String> {
+pub(crate) fn dns_host(origin: &str) -> Option<String> {
     if origin.len() > 267 {
         return None;
     }
@@ -119,8 +119,28 @@ impl Registration {
             "decline" => Choice::Decline,
             _ => return Err(ApprovalError::Denied),
         };
-        if proof.nonce != nonce
-            || proof.credential_id != URL64.encode(&self.id)
+        if proof.nonce != nonce {
+            return Err(ApprovalError::Denied);
+        }
+        self.verify_assertion(
+            &review.challenge(choice),
+            CredentialAssertion {
+                credential_id: proof.credential_id,
+                user_handle: proof.user_handle,
+                authenticator_data: proof.authenticator_data,
+                client_data_json: proof.client_data_json,
+                signature: proof.signature,
+            },
+        )?;
+        Ok(choice)
+    }
+
+    pub(crate) fn verify_assertion(
+        &self,
+        challenge: &str,
+        proof: CredentialAssertion,
+    ) -> Result<(), ApprovalError> {
+        if proof.credential_id != URL64.encode(&self.id)
             || proof
                 .user_handle
                 .is_some_and(|handle| handle != URL64.encode(&self.handle))
@@ -128,18 +148,13 @@ impl Registration {
             return Err(ApprovalError::Denied);
         }
         let raw = decode(proof.client_data_json)?;
-        if !object(&raw, 2048) {
-            return Err(ApprovalError::Denied);
-        }
-        let client: ClientData = serde_json::from_slice(&raw).map_err(|_| ApprovalError::Denied)?;
-        if client.ceremony != "webauthn.get"
-            || client.origin != self.origin
-            || client.cross_origin != self.top.is_some()
-            || client.top_origin != self.top
-            || client.challenge != review.challenge(choice)
-        {
-            return Err(ApprovalError::Denied);
-        }
+        check_client_data(
+            &raw,
+            "webauthn.get",
+            challenge,
+            &self.origin,
+            self.top.as_deref(),
+        )?;
         let auth = decode(proof.authenticator_data)?;
         self.check_authenticator(&auth)?;
         let mut signed = auth;
@@ -147,8 +162,7 @@ impl Registration {
         let signature = decode(proof.signature)?;
         UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &self.key)
             .verify(&signed, &signature)
-            .map_err(|_| ApprovalError::Denied)?;
-        Ok(choice)
+            .map_err(|_| ApprovalError::Denied)
     }
 
     fn check_authenticator(&self, auth: &[u8]) -> Result<(), ApprovalError> {
@@ -176,6 +190,28 @@ impl Registration {
         }
         Ok(())
     }
+}
+
+pub(crate) fn check_client_data(
+    raw: &[u8],
+    ceremony: &str,
+    challenge: &str,
+    origin: &str,
+    top: Option<&str>,
+) -> Result<(), ApprovalError> {
+    if !object(raw, 2048) {
+        return Err(ApprovalError::Denied);
+    }
+    let client: ClientData = serde_json::from_slice(raw).map_err(|_| ApprovalError::Denied)?;
+    if client.ceremony != ceremony
+        || client.origin != origin
+        || client.cross_origin != top.is_some()
+        || client.top_origin.as_deref() != top
+        || client.challenge != challenge
+    {
+        return Err(ApprovalError::Denied);
+    }
+    Ok(())
 }
 
 // Serde also accepts positional arrays for structs. Require named arguments.
@@ -232,6 +268,17 @@ impl Review<'_> {
 struct Assertion {
     nonce: String,
     decision: String,
+    credential_id: String,
+    user_handle: Option<String>,
+    authenticator_data: String,
+    #[serde(rename = "clientDataJSON")]
+    client_data_json: String,
+    signature: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct CredentialAssertion {
     credential_id: String,
     user_handle: Option<String>,
     authenticator_data: String,
