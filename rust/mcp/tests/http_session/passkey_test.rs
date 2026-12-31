@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use ring::digest::{SHA256, digest};
 use scraper::{Html, Selector};
 use serde_json::json;
@@ -13,11 +16,20 @@ use tokio::net::TcpStream;
 use tokio::task::LocalSet;
 use tokio::time::timeout;
 
-use super::browser::{approve, exchange, verified_profile};
-use super::browser_fixture::{BrowserFixture, ISSUER, MAILBOX, MAILCOW, RESOURCE};
+use super::browser::{
+    SCOPE, STATE, approve, browser_cookie, exchange, form, redirect, verified_profile,
+};
+use super::browser_fixture::{
+    BrowserFixture, CLIENT, ISSUER, MAILBOX, MAILCOW, REDIRECT, RESOURCE,
+};
 use super::client::{CLIENT_CAPABILITIES, Response, receive, rpc};
 
 const TARGET: &str = "/authorize?view=passkey-test";
+const V2_CARD_URI: &str = "ui://ponsonby/client-capabilities-v2.html";
+const V2_CARD_SHA256: [u8; 32] = [
+    0x3d, 0xa3, 0xf0, 0x1b, 0xf7, 0xb4, 0x7b, 0xf9, 0x68, 0x9b, 0x14, 0xd7, 0x20, 0x85, 0x28, 0x86,
+    0x16, 0x89, 0xaf, 0x20, 0xca, 0x62, 0x4f, 0xa0, 0x34, 0x11, 0x91, 0x7f, 0x45, 0x00, 0x18, 0xbb,
+];
 
 #[tokio::test(flavor = "current_thread")]
 async fn issuer_serves_the_same_passive_passkey_test_with_or_without_cookies() {
@@ -122,17 +134,67 @@ async fn passkey_test_refuses_other_routes_and_requests_that_carry_data() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn passkey_test_refuses_to_start_even_an_otherwise_valid_oauth_sign_in() {
+    LocalSet::new()
+        .run_until(async {
+            let fixture = BrowserFixture::launch().await;
+            let verifier = URL_SAFE_NO_PAD.encode([83; 32]);
+            let challenge = URL_SAFE_NO_PAD.encode(digest(&SHA256, verifier.as_bytes()));
+            let oauth = form(&[
+                ("response_type", "code"),
+                ("client_id", CLIENT),
+                ("redirect_uri", REDIRECT),
+                ("resource", RESOURCE),
+                ("scope", SCOPE),
+                ("code_challenge", &challenge),
+                ("code_challenge_method", "S256"),
+                ("state", STATE),
+            ]);
+            let (first, remaining) = oauth.split_once('&').expect("multiple OAuth parameters");
+            let host = issuer_host();
+            for view in [
+                "view=passkey-test",
+                "v%69ew=passkey-test",
+                "view=passkey%2Dtest",
+                "v%69ew=%70asskey-test",
+            ] {
+                for query in [
+                    format!("{view}&{oauth}"),
+                    format!("{first}&{view}&{remaining}"),
+                    format!("{oauth}&{view}"),
+                ] {
+                    let path = format!("/authorize?{query}");
+                    let reply = request(fixture.issuer, "GET", host, &path, "", "").await;
+                    assert!(
+                        (400..500).contains(&reply.status),
+                        "{view} mixed with valid OAuth must be refused locally, received {}",
+                        reply.status
+                    );
+                    assert_no_browser_transaction(&reply);
+                    fixture.mailcow.assert_no_connection();
+                    fixture.assert_no_imap();
+                }
+            }
+
+            let path = format!("/authorize?{oauth}");
+            let sign_in = request(fixture.issuer, "GET", host, &path, "", "").await;
+            let location = redirect(&sign_in);
+            assert_eq!(location.origin().ascii_serialization(), MAILCOW);
+            assert_eq!(location.path(), "/oauth/authorize");
+            assert!(browser_cookie(&sign_in).starts_with("__Host-ponsonby-signin-"));
+            fixture.mailcow.assert_no_connection();
+            fixture.assert_no_imap();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn authenticated_capabilities_offer_the_same_relative_browser_route_without_private_data() {
     LocalSet::new()
         .run_until(async {
             let fixture = BrowserFixture::launch().await;
-            let (review, _) = verified_profile(&fixture, 81, MAILBOX).await;
-            let code = approve(fixture.issuer, &review, false).await;
-            let tokens = exchange(fixture.issuer, &code, &review.verifier).await;
-            assert_eq!(tokens.status, 200);
-            let tokens = tokens.json();
-            let access = tokens["access_token"].as_str().expect("fixture credential");
-            let bearer = format!("Bearer {access}");
+            let bearer = fixture_bearer(&fixture).await;
+            let access = bearer.strip_prefix("Bearer ").expect("fixture credential");
 
             let plain = receive(
                 rpc(
@@ -180,10 +242,46 @@ async fn authenticated_capabilities_offer_the_same_relative_browser_route_withou
                     "instruction exposed a fixture value"
                 );
             }
+            read_v2_card(fixture.mcp, &bearer).await;
             fixture.assert_no_imap();
             fixture.mailcow.assert_no_connection();
         })
         .await;
+}
+
+async fn fixture_bearer(fixture: &BrowserFixture) -> String {
+    let (review, _) = verified_profile(fixture, 81, MAILBOX).await;
+    let code = approve(fixture.issuer, &review, false).await;
+    let tokens = exchange(fixture.issuer, &code, &review.verifier).await;
+    assert_eq!(tokens.status, 200);
+    let tokens = tokens.json();
+    let access = tokens["access_token"].as_str().expect("fixture credential");
+    format!("Bearer {access}")
+}
+
+async fn read_v2_card(port: u16, bearer: &str) -> String {
+    let resource = receive(
+        rpc(
+            port,
+            Some(bearer),
+            "resources/read",
+            Some(json!({"uri": V2_CARD_URI})),
+        )
+        .await,
+    )
+    .await
+    .rpc_result();
+    let contents = resource["contents"].as_array().expect("resource contents");
+    assert_eq!(contents.len(), 1);
+    assert_eq!(contents[0]["uri"], V2_CARD_URI);
+    assert_eq!(contents[0]["mimeType"], "text/html;profile=mcp-app");
+    let html = contents[0]["text"].as_str().expect("v2 card HTML");
+    assert_eq!(
+        digest(&SHA256, html.as_bytes()).as_ref(),
+        &V2_CARD_SHA256,
+        "authenticated resource serves the original v2 card bytes"
+    );
+    html.to_owned()
 }
 
 fn issuer_host() -> &'static str {
@@ -364,12 +462,17 @@ async fn capture_browser_passkey_response() {
                         .map(move |value| json!({"name": name, "value": value}))
                 })
                 .collect();
+            let bearer = fixture_bearer(&fixture).await;
+            let card = read_v2_card(fixture.mcp, &bearer).await;
+            fixture.mailcow.assert_no_connection();
+            fixture.assert_no_imap();
             let files = [
                 ("response.html", page.body),
                 (
                     "headers.json",
                     serde_json::to_vec(&headers).expect("encode fixture headers"),
                 ),
+                ("card.html", card.into_bytes()),
             ];
             use std::io::Write as _;
             for (name, bytes) in files {

@@ -77,6 +77,12 @@ impl<'a> BrowserClient<'a> {
             .and_then(parameters)
             .ok_or(Local)?;
         let field = |name: &str| fields.get(name).map(|v| v.as_ref());
+        // The exact rehearsal URL is served before OAuth dispatch. A
+        // decoded rehearsal selector here must never start a sign-in,
+        // even alongside a complete authorization request.
+        if field("view") == Some("passkey-test") {
+            return Err(Local);
+        }
         let state = field("state");
         if field("client_id") != Some(self.issuer.client_id)
             || field("redirect_uri") != Some(self.redirect_uri)

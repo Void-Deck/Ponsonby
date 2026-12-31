@@ -142,7 +142,9 @@ An ended or expired test cannot accept a late result.
 
 The sign-in site also serves the fictional test directly at
 `GET /authorize?view=passkey-test`. The issuer must receive its configured
-Host. The page ignores cookies, uses no login transaction and requests no
+Host. The issuer rejects the decoded test selector mixed with OAuth
+parameters before it can begin sign-in or set a cookie.
+The page ignores cookies, uses no login transaction and requests no
 mailbox data. The response forbids framing and network connections, pins
 inline scripts and styles by hash and permits passkey operations only on
 the site itself. This route works independently of the chat host’s frame

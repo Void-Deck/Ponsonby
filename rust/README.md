@@ -297,8 +297,9 @@ a bad signature and a late result cannot approve. No mailbox, personal
 browser profile or hardware passkey is needed. A real device in the
 deployed chat still needs a separate check.
 
-To test the top-level page in the same offline browser, capture the fictional
-issuer response in a new directory. From the repository root, run
+To test both surfaces in the same offline browser, capture the fictional
+issuer response and the card returned by an authenticated MCP request.
+From the repository root, run
 
 ```sh
 capture=$(mktemp -d)
@@ -306,12 +307,14 @@ capture=$(mktemp -d)
   -p ponsonby-mcp --test http_session passkey_test::capture_browser_passkey_response \
   -- --ignored --exact)
 node tests/browser_passkey_test.mjs "$capture/response.html" "$capture/headers.json"
+node tests/passkey_rehearsal.mjs "$capture/card.html"
 ```
 
 The test uses the captured page and response headers with a virtual
 authenticator. It also checks that an insecure page, an IP address or a
-missing passkey API cannot start the test. Remove the two fictional
-fixture files and the temporary directory afterwards.
+missing passkey API cannot start the test. The second command tests the
+verified v2 card bytes returned by `resources/read` in place of the local
+template. Remove the three fixture files and temporary directory afterwards.
 
 ## Review one message for submission
 

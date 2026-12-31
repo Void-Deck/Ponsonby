@@ -593,7 +593,7 @@ async function unavailableReviewStaysPassive(card, options, label) {
     console.log("PASS " + label + " stays passive");
 }
 
-async function readV2Card() {
+async function composeV2Card() {
     const discovery = "rust/mcp/src/discovery";
     const [template, ceremony] = await Promise.all([
         readFile(join(discovery, "client_capabilities.html"), "utf8"),
@@ -604,15 +604,15 @@ async function readV2Card() {
     assert.equal(templateParts.length, 2, "one v2 card ceremony slot");
     assert.equal(ceremonyParts.length, 2, "one v2 card context slot");
     const context = "client.crossOrigin === true && client.topOrigin === chat";
-    const html = templateParts.join(ceremonyParts.join(context));
-    const digest = createHash("sha256").update(html, "utf8").digest("hex");
-    assert.equal(digest, "3da3f01bf7b47bf9689b14d7208528861689af20ca624fa03411917f450018bb",
-        "the assembled v2 card matches its published bytes");
-    return html;
+    return Buffer.from(templateParts.join(ceremonyParts.join(context)), "utf8");
 }
 
-async function main() {
-    const html = await readV2Card();
+async function main(capturedCard) {
+    const cardBytes = capturedCard ? await readFile(capturedCard) : await composeV2Card();
+    const digest = createHash("sha256").update(cardBytes).digest("hex");
+    assert.equal(digest, "3da3f01bf7b47bf9689b14d7208528861689af20ca624fa03411917f450018bb",
+        "the v2 card matches its published bytes");
+    const html = cardBytes.toString("utf8");
     await withOfflineChrome(async devtools => {
         const card = new OfflineCard(devtools, html);
         await approvalWithBadSignatureControl(card);
@@ -625,4 +625,4 @@ async function main() {
     });
 }
 
-await main();
+await main(process.argv[2]);
