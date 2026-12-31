@@ -134,7 +134,7 @@ footer .brand{font-size:24px;color:var(--ink)}
   <div class="frame">
     <section class="hero" aria-labelledby="headline">
       <div>
-        <p class="status">Mailcow MCP · v0.3.1</p>
+        <p class="status">Mailcow MCP · v0.3.2</p>
         <h1 id="headline">Your inbox,<br><em>meet your AI.</em></h1>
         <p class="lede">Connect your AI assistant to your own Mailcow server. Search mail, draft replies and get reminders for your SOGo appointments. You choose what your assistant can see and change.</p>
         <div class="actions">
@@ -270,7 +270,7 @@ footer .brand{font-size:24px;color:var(--ink)}
     </section>
     <section id="install" aria-labelledby="install-title">
       <div>
-        <p class="status">Setup · v0.3.1</p>
+        <p class="status">Setup · v0.3.2</p>
         <h2 id="install-title">Install over SSH.</h2>
         <p>Start on your server and finish in your own browser. You’ll need Linux AMD64, Docker Compose, Traefik and a private route to Mailcow.</p>
         <p><a href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/README.md#prepare-the-host">Prepare your server</a> or <a href="https://github.com/Void-Deck/Ponsonby/blob/main/deploy/first_install/README.md">build from source</a>.</p>
@@ -279,9 +279,9 @@ footer .brand{font-size:24px;color:var(--ink)}
         <h3>First installation</h3>
         <p>Run this command in a private SSH terminal with curl and Python 3.11 or newer. The <a href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/install.sh">launcher</a> will verify the latest stable installer against <code>SHA256SUMS</code> before running it.</p>
         <code class="command">curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh</code>
-        <p>For v0.3.1, wait until both <code>ponsonby-setup</code> and <code>SHA256SUMS</code> appear on <a href="https://github.com/Void-Deck/Ponsonby/releases">GitHub Releases</a>. You can also <a href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/README.md#start-with-one-command">choose an exact version</a>.</p>
+        <p>For v0.3.2, wait until both <code>ponsonby-setup</code> and <code>SHA256SUMS</code> appear on <a href="https://github.com/Void-Deck/Ponsonby/releases">GitHub Releases</a>. You can also <a href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/README.md#start-with-one-command">choose an exact version</a>.</p>
         <h3>Already running Ponsonby?</h3>
-        <p><a href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/README.md#upgrade-to-v031-over-ssh">Start the v0.3.1 upgrade</a> on the Docker host. Confirm that every active Mailcow mailbox may sign in. Each mailbox owner must reconnect and approve access after the upgrade. The wizard can also <a href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/README.md#upgrade-an-existing-direct-installation">recognize supported direct Compose projects</a>.</p>
+        <p><a href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/README.md#upgrade-to-v032-over-ssh">Start the v0.3.2 upgrade</a> on the Docker host. Confirm that every active Mailcow mailbox may sign in. Connections from v0.3.1 stay active. From earlier versions, each owner must reconnect and approve access. The wizard can also <a href="https://github.com/Void-Deck/Ponsonby/blob/main/setup/README.md#upgrade-an-existing-direct-installation">recognize supported direct Compose projects</a>.</p>
         <p>Choose an encrypted backup. Save the recovery key separately off the server before approving the upgrade. Keep the previous image and verified backup for rollback.</p>
       </div>
     </section>
@@ -307,7 +307,7 @@ footer .brand{font-size:24px;color:var(--ink)}
         </details>
         <details>
           <summary>Where do my drafts and tasks live?</summary>
-          <p>Choose an eligible private folder or create Ponsonby Drafts when you connect. Saved drafts stay in that mailbox. Tasks and appointments live in the dedicated calendar you approve in SOGo. Ponsonby also stores local access and operation records to check permissions and track changes.</p>
+          <p>Choose an existing private folder or create Ponsonby Drafts, then choose whether the app can save or reopen drafts. Saved drafts stay in that mailbox. Tasks and appointments live in the dedicated calendar you approve in SOGo. Ponsonby also stores local access and operation records to check permissions and track changes.</p>
         </details>
         <details>
           <summary>Can my assistant send mail or invitations?</summary>

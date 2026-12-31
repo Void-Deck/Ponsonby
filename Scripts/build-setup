@@ -56,7 +56,7 @@ def main():
         for rel in [
             "deploy/first_install/handoff.py", "deploy/first_install/wizard.py",
             "deploy/first_install/enrollment.py", "deploy/first_install/limits.py",
-            "deploy/first_install/pages.py", "deploy/first_install/stack.py",
+            "deploy/first_install/pages.py", "deploy/first_install/stack.py", "deploy/first_install/terminal.py",
             "deploy/install-project.py", "deploy/doctor-route.py", "deploy/upgrade-install.py",
             "rust/packaging/compose.direct-calendar.yaml", "rust/packaging/direct_layout.py",
             "rust/packaging/compose.direct.yaml", "rust/packaging/compose.direct-events.yaml",

@@ -10,6 +10,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -409,7 +410,7 @@ def _report_mail_peers(observations, bridge_preflight_passed):
 
 
 @contextmanager
-def environment(root: Path, image: str, traefik: str, peer_image: str):
+def environment(root: Path, image: str, traefik: str, peer_image: str, *, retain):
     if (
         platform.system() != "Linux" or platform.machine() != "x86_64"
         or os.environ.get("GITHUB_ACTIONS") != "true"
@@ -436,8 +437,9 @@ def environment(root: Path, image: str, traefik: str, peer_image: str):
     event_bridge = f"ps-{identifier[:12]}"
     user = f"{os.getuid()}:{os.getgid()}"
 
-    with tempfile.TemporaryDirectory(prefix="fixture-", dir=root.resolve()) as private:
-        directory = Path(private)
+    with ExitStack() as files:
+        directory = Path(tempfile.mkdtemp(prefix="fixture-", dir=root.resolve()))
+        files.callback(shutil.rmtree, directory)
         ca = _make_certificates(directory)
         with ExitStack() as firewall, ExitStack() as docker:
             docker.callback(_remove_networks, label)
@@ -496,7 +498,18 @@ def environment(root: Path, image: str, traefik: str, peer_image: str):
                     proxy_network, mail_network, event_network, observations, direct_network, edge_container,
                     edge / "dynamic",
                 )
-                require_mail_handshakes(observations, expected=4)
+                # Two fixture bridge checks and one check per successful enrollment.
+                require_mail_handshakes(observations, expected=5)
             except BaseException:
                 _report_mail_peers(observations, bridge_preflight_passed)
+                if retain():
+                    # The invocation could still need its peers and private installation files.
+                    for cleanup in (docker, firewall, files):
+                        cleanup.pop_all()
+                else:
+                    for cleanup in (docker, firewall, files):
+                        try:
+                            cleanup.close()
+                        except (OSError, RuntimeError):
+                            print("SSH peer fixture cleanup failed.", file=sys.stderr, flush=True)
                 raise

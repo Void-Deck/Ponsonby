@@ -19,14 +19,14 @@ func mailcowLocation(config Config) string {
 	return "On a different host"
 }
 
-func (p setupPrompt) review(plan Plan, ingress IngressObservation) {
+func (p setupPrompt) review(plan Plan, ingress IngressObservation, credentialsFile string) {
 	p.reviewHeading("Review setup")
-	p.line("Services start only after you finish setup in your browser.")
+	p.line("Review the installation before allowing setup to start services.")
 	p.reviewIngress(ingress)
 	config := plan.Config
 	p.heading("Public addresses")
 	p.row("Assistant", "https://"+config.MCP+"/mcp")
-	p.row("Sign-in host", config.Issuer)
+	p.row("Sign-in", "https://"+config.Issuer)
 	p.row("Traefik entry point", config.Entrypoint)
 	if config.Resolver == "" {
 		p.row("Certificates", "Use existing Traefik certificates")
@@ -53,16 +53,21 @@ func (p setupPrompt) review(plan Plan, ingress IngressObservation) {
 	p.row("Compose project", config.Project)
 	p.row("Services", strings.Join(plan.Services, ", "))
 	p.row("Ponsonby image", plan.Image)
-	p.line(plan.Storage)
+	p.row("Storage", plan.Storage)
 
-	p.heading("Browser setup")
-	p.row("On this host", "127.0.0.1:8766")
-	if config.SSH != "" {
-		p.row("SSH destination", config.SSH)
-		p.line("Continue to see the SSH forwarding command.")
+	p.heading("OAuth registration")
+	p.row("Mailcow certificate name", plan.Enrollment.Mailcow)
+	p.row("Mailcow callback", plan.Enrollment.MailcowCallback)
+	p.row("Assistant callback", plan.Enrollment.AssistantCallback)
+	p.row("Private assistant credentials file", credentialsFile)
+
+	p.heading("Server settings")
+	if plan.Enrollment.Limits.HistoryUnlimited {
+		p.row("Calendar history", "No cutoff verified")
 	} else {
-		p.line("For a remote host, use SSH port forwarding to open setup on your computer.")
+		p.row("Tasks and appointments", "Off")
 	}
+	p.row("Calendar and task time zone", plan.Enrollment.Limits.Zone)
 	for _, warning := range plan.Warnings {
 		p.line("• " + warning)
 	}

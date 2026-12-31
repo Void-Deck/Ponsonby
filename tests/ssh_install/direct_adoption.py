@@ -380,7 +380,8 @@ def archive_hash(recovery):
         return file_digest(source, "sha256").hexdigest()
 
 
-def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_binary, root, verify_public):
+def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_binary, root, verify_public,
+                             *, check_operator):
     from recovery_accounts import (
         ACCOUNTS, MailboxClient, account_stage, assert_mailbox_access, connect_recovery_accounts, offline_reader,
         volume_mounts,
@@ -404,7 +405,8 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
         upstream_secret = enroll_direct(login, fixture, directory, project, volumes)
         durable_volumes = {role: volumes[role] for role in DURABLE}
         mounts = volume_mounts(durable_volumes)
-        clients = connect_recovery_accounts(durable_volumes, mounts, project, fixture.image)
+        clients = connect_recovery_accounts(durable_volumes, mounts, project, fixture.image,
+                                            expect_calendar_discovery=True)
     mailbox_values = [value for account in ACCOUNTS for value in account]
     client_proofs = [value for client in clients for value in (*client.session, client.reference)]
     private_values = (upstream_secret, *(value.encode("ascii") for value in mailbox_values + client_proofs))
@@ -436,6 +438,7 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
         volume_metadata = read_volumes(login, project, original)
         grants = check_direct_runtime(login, directory, project, fixture.image, original, volume_metadata,
                                       verify_public, clients, "before direct adoption")
+        check_operator((project, directory), private_values)
         enrollment = enrollment_hashes(login, project, fixture.image, volumes["config"])
         before = project_snapshot(login, directory, project)
         approval = adoption_plan(login, upgrade_binary, directory, project, fixture.image, fixture.upgrade_image,

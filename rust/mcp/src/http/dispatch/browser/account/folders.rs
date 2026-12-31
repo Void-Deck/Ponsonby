@@ -287,7 +287,7 @@ pub(super) fn create(
     })
 }
 
-fn bounded(offer: &AccountMailOffer) -> bool {
+pub(super) fn bounded(offer: &AccountMailOffer) -> bool {
     offer.is_valid() && serde_json::to_vec(offer).is_ok_and(|bytes| bytes.len() <= MAX_OFFER_BYTES)
 }
 
@@ -346,9 +346,6 @@ pub(super) fn render(offer: &AccountMailOffer, saved: Option<&MailSuggestions>) 
     let mut html = String::new();
     if !offer.folders.is_empty() {
         html.push_str(r#"<fieldset class="mail-choice"><legend>Private mail folders</legend>"#);
-        if offer.owner_choices {
-            html.push_str("<p>Choose separate folders for reading mail and saving drafts. A folder used for drafts stays out of mail search.</p>");
-        }
         for (index, option) in offer.folders.iter().enumerate() {
             let id = format!("account-folder-{index}");
             let path = text(&option.folder.path);

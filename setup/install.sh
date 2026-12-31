@@ -193,7 +193,7 @@ api = f"https://api.github.com/repos/{repository}"
 installer_limit = 64 * 1024 * 1024
 stable = re.compile(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
 if requested and not stable.fullmatch(requested):
-    stop("Choose a stable release tag such as v0.3.1.")
+    stop("Choose a stable release tag such as v0.3.2.")
 if expected and not re.fullmatch(r"[0-9a-f]{64}", expected):
     stop("Use the 64 lowercase hexadecimal digits of the installer SHA-256.")
 
@@ -423,7 +423,7 @@ launch_setup() {
     guided=yes
     if [ "$#" -gt 0 ]; then
         case "$1" in
-            --plain) ;;
+            --plain|manage) ;;
             upgrade)
                 case "${2-}" in
                     plan|apply|verify-backup) guided=no ;;

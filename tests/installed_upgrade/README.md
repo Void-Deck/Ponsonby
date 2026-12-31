@@ -191,6 +191,23 @@ Check that only the same owner can reopen the original task reference,
 revision and saved progress after reconnecting and granting task access.
 Use the installer tests separately for operator confirmation and recovery.
 
+## Check the 0.3.2 consent screen
+
+Run the mailbox-owner rehearsal above with the candidate. It also exercises
+different permissions for Archive and Notes, a choice of draft destination
+before permissions, denial, saved choices and a form with more than 32 fields.
+
+For existing owner connections, set `stage_031` to the absolute path of the
+native v0.3.1 stage. Use the same relay ports and an empty scratch directory.
+
+```sh
+python3 -I -B tests/installed_upgrade/owner_consent_continuity.py \
+  --previous "$stage_031" --candidate "$stage" --scratch-root /tmp
+```
+
+This check keeps the original approval through activation, reads the same
+message and draft, renews the connection and checks the new form's defaults.
+
 ## Check draft destinations across an upgrade
 
 Use the native installed v0.2.0 and v0.2.1 `ponsonby-stage` executables.

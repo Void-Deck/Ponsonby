@@ -15,7 +15,7 @@ pub use browser::{
     MailcowReply, consent,
 };
 pub use issuer_request::IssuerRequest as RevocationRequest;
-pub(crate) use issuer_request::{IssuerRequest, form_fields, is_refresh};
+pub(crate) use issuer_request::{IssuerRequest, form_fields, is_refresh, owner_consent_fields};
 pub use revocation::RevocationReply;
 pub(crate) use signed_access::AccessValidity;
 pub(crate) use signing::{SigningKey, fresh_id};

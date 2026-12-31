@@ -1,8 +1,9 @@
 # Install or upgrade Ponsonby over SSH
 
 Use this guide on Linux AMD64. The installer includes
-the exact Docker image address, Compose templates and a private setup page.
-The server needs no browser, Go compiler or source checkout.
+the exact Docker image address and Compose templates. With the development
+installer, the operator completes enrollment in the terminal. The server
+needs no browser, Go compiler or source checkout.
 Already running Ponsonby? Choose [a wizard installation](#upgrade-a-wizard-installation)
 or [an existing direct installation](#upgrade-an-existing-direct-installation).
 
@@ -14,7 +15,7 @@ launcher and setup require Python 3.11 or newer as `python3`. The launcher
 also needs curl. Setup uses OpenSSL.
 Anyone with Docker access can read installed secrets.
 
-The v0.3.1 wizard checks for missing tools before asking for settings.
+The v0.3.2 wizard checks for missing tools before asking for settings.
 On Debian and Ubuntu it can install OpenSSL. A downloaded installer can
 also offer the system Python package on Debian 12 or later and Ubuntu
 24.04 or later. If your server offers a version older than 3.11, choose
@@ -58,7 +59,7 @@ You will need access to register a sign-in client in Mailcow.
 ## Review HTTPS options
 
 Run `./ponsonby-setup inspect` on the Docker host. The interactive setup
-also reviews the observations before opening the browser. The check reads
+also reviews the observations before starting services. The check reads
 local addresses and TCP listeners with `ip` and `ss` when those tools are
 available. It also checks running Docker services and their published ports.
 Docker and host networking stay as they were.
@@ -81,8 +82,7 @@ Ask whether an existing proxy can serve both names.
 `ingress.recommendation` may suggest Traefik, reusing another proxy,
 standalone HTTPS or checking the host further. The installer supports
 Traefik only, as shown in `ingress.supportedModes`. Proceed when you
-have a Traefik route for both names. Otherwise pause setup. Keep the
-one-time setup page on loopback.
+have a Traefik route for both names. Otherwise pause setup.
 
 [Planned work](https://github.com/Void-Deck/Ponsonby/issues/75) will add
 private upstreams and route examples for Caddy and Nginx, including OAuth
@@ -92,6 +92,53 @@ failed issuance. Before those choices can be used, verify public OAuth and
 MCP behavior and upgrades that preserve the chosen mode, addresses and
 installation state. Use the standard HTTPS port until a hosted client and
 its OAuth flow have been verified with another port.
+
+## Check an existing installation
+
+These controls are in development for 0.4. The v0.3.2 installer does
+not include them. Use a downloaded build that lists `manage` in `--help`.
+
+Run `./ponsonby-setup` in a private terminal on the Docker host. If
+`$HOME/ponsonby/compose.yaml` exists, the installer opens **Manage Ponsonby**.
+Otherwise it starts the setup guide. To open only the menu for a specific
+installation, run `./ponsonby-setup manage --directory /srv/ponsonby`.
+Add `--plain` for numbered prompts. Choose **Done** to exit after a check.
+
+| Menu choice | Agent command | What it does |
+| --- | --- | --- |
+| System status | `./ponsonby-setup status` | Checks local services and compares the running image with this installer’s image. |
+| Run diagnostics | `./ponsonby-setup doctor` | Also checks the public MCP challenge and sign-in discovery over HTTPS, then checks the installation again. |
+| Upgrade existing installation | `upgrade plan`, then `upgrade apply` | [Review the plan and approve the exact upgrade](#upgrade-with-an-agent). |
+| Start a new installation | `inspect`, `plan`, then `apply` | Prepare a separate installation and follow the setup instructions. |
+
+Use the same account that owns the installation. Both checks support
+wizard installations and [compatible direct installations](#which-direct-projects-can-use-the-installer).
+They leave containers, files and grants in place. For direct installations
+they ask the running MCP proxy to confirm its public address locally.
+If a service restarts during the HTTPS checks, diagnostics fail. Wait
+until the services are healthy and run the check again. Neither check
+signs in to a mailbox or tests notification delivery.
+
+For an agent, pass the full directory path or omit it for `$HOME/ponsonby`.
+Neither check needs a terminal, input or an approval code.
+
+```sh
+./ponsonby-setup status --directory /srv/ponsonby </dev/null
+./ponsonby-setup doctor --directory /srv/ponsonby </dev/null
+```
+
+Read the exit code and the single JSON object on standard output.
+
+- Exit 0 means `status` is `healthy`. The `services` list includes
+  `event-delivery` when enabled. The `route` field is `unchecked` for
+  local status and `verified` for successful diagnostics.
+- `matchesInstaller` compares `currentImage` with `installerImage` exactly.
+  A difference says nothing about which is newer. The check never looks
+  up a release, pulls an image or starts an upgrade.
+- On failure, expect a nonzero exit and `status` set to `error` with a
+  `message`. When known, `check` identifies `installation`, `docker`,
+  `services` or `route`, and `role` names the affected service. Stop and
+  review the cause before making any changes.
 
 ## Start with one command
 
@@ -119,29 +166,34 @@ with `SHA256SUMS`. These checks detect mismatched files. Both files and the
 metadata come from GitHub. For an independent comparison, pass
 `--sha256` with the installer digest you already trust.
 
-[Finish setup in your own browser](#finish-in-your-own-browser). For a wizard
-project at `$HOME/ponsonby`, choose **Upgrade existing installation**.
-For other directories, [start an upgrade with the installation path](#upgrade-to-v031-over-ssh).
+With the development installer, [finish in your SSH terminal](#finish-in-your-ssh-terminal).
+For v0.3.2, [finish in your own browser](https://github.com/Void-Deck/Ponsonby/blob/v0.3.2/setup/README.md#finish-in-your-own-browser).
+For a wizard project at `$HOME/ponsonby`, choose **Upgrade existing installation**.
+For other directories, [start an upgrade with the installation path](#upgrade-to-v032-over-ssh).
 
-To request **only v0.3.1**, use the following command. If the release or its
+To request **only v0.3.2**, use the following command. If the release or its
 assets are missing, setup stops. Wait for publication or use the manual
 instructions if GitHub limits API requests.
 
 ```sh
-curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh -s -- --release v0.3.1
+curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh -s -- --release v0.3.2
 ```
 
-### Upgrade to v0.3.1 over SSH
+### Upgrade to v0.3.2 over SSH
 
-**All mailbox owners must reconnect once.** Review this change before
-scheduling downtime. Every active Mailcow mailbox can sign in through the
+**From v0.3.1**, approved connections stay active. To see the new
+folder and permission controls, start a new connection from the assistant.
+Existing sessions keep their own permissions.
+
+**From an earlier version**, all mailbox owners must reconnect once.
+Review this change before scheduling downtime. Every active Mailcow mailbox can sign in through the
 existing OAuth registration. Only its owner can approve access to that
 mailbox. Upgrade stops before making changes if you decline server-wide
 sign-in. No folder names or permissions are needed from the operator.
 
 Keep the previous image and a verified backup of the stopped installation.
 The installer checks both enrollments and activates mailbox-owner access
-before starting the new image. Activation invalidates old sessions, refresh
+before starting the new image. First activation invalidates old sessions, refresh
 tokens, unused codes and incomplete approvals. Running activation again
 preserves connections made since the first successful activation.
 
@@ -150,7 +202,7 @@ owner. Replace `/srv/ponsonby` with the absolute path to the directory that
 contains your active Compose file.
 
 ```sh
-curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh -s -- --release v0.3.1 -- upgrade --directory /srv/ponsonby
+curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh -s -- --release v0.3.2 -- upgrade --directory /srv/ponsonby
 ```
 
 Check the target image before approving. The wizard can install an older
@@ -194,12 +246,14 @@ replace `inspect` with `plan --config settings.json` or
 `upgrade plan --directory "$HOME/ponsonby"`. Use a settings file because
 the launcher gives agent commands an empty input stream. Keep the same tag
 and checksum for every step.
-[Review the exact plan](#instructions-for-an-installation-agent) before
-applying changes. For offline recovery keep a verified local installer.
+For v0.3.2, follow the [released agent instructions](https://github.com/Void-Deck/Ponsonby/blob/v0.3.2/setup/README.md#instructions-for-an-installation-agent).
+The [terminal enrollment instructions](#instructions-for-an-installation-agent)
+use a matching development build. Only that build accepts `--limits-file`.
+For offline recovery keep a verified local installer.
 
 ## Download a release over SSH
 
-Find `v0.3.1` in [GitHub Releases](https://github.com/Void-Deck/Ponsonby/releases).
+Find `v0.3.2` in [GitHub Releases](https://github.com/Void-Deck/Ponsonby/releases).
 Wait until **Assets** lists both `ponsonby-setup` and `SHA256SUMS`. The
 installer uses the verified Docker image for that release. You do not need
 a GitHub login or Go. Releases through `v0.1.0-rc.3` have no installer.
@@ -209,7 +263,7 @@ change `VERSION` to its exact tag first. The commands download both files
 into a private directory and verify the checksum. Stop if any command fails.
 
 ```sh
-VERSION='v0.3.1'
+VERSION='v0.3.2'
 URL="https://github.com/Void-Deck/Ponsonby/releases/download/$VERSION"
 mkdir -m 700 ponsonby-download &&
   cd ponsonby-download &&
@@ -222,7 +276,7 @@ mkdir -m 700 ponsonby-download &&
 The checksum detects a damaged download. To verify the file independently,
 compare it with the checksum in the **Publish the versioned installer**
 job summary for the trusted commit. Run `./ponsonby-setup` in the download
-directory and [finish in your own browser](#finish-in-your-own-browser).
+directory and [finish in your own browser](https://github.com/Void-Deck/Ponsonby/blob/v0.3.2/setup/README.md#finish-in-your-own-browser).
 
 ## Download the development build
 
@@ -313,8 +367,8 @@ Already running Ponsonby behind your own HTTPS proxy? Check the running
 installation first. You can keep the project, proxy address, networks,
 mailboxes and storage without repeating browser setup.
 
-Use the [v0.3.1 upgrade command](#upgrade-to-v031-over-ssh)
-or [download the v0.3.1 installer](#download-a-release-over-ssh).
+Use the [v0.3.2 upgrade command](#upgrade-to-v032-over-ssh)
+or [download the v0.3.2 installer](#download-a-release-over-ssh).
 The v0.2.1 installer cannot do this. The guided upgrade starts with a
 read-only check. To inspect the plan separately, run the following command
 from a separate folder on the Docker host as the installation owner.
@@ -399,7 +453,7 @@ Replacement-host recovery is limited to wizard installations.
 ## Upgrade a wizard installation
 
 Use the **new version's installer** on the same host and as the same operator.
-[Start the v0.3.1 upgrade over SSH](#upgrade-to-v031-over-ssh) or
+[Start the v0.3.2 upgrade over SSH](#upgrade-to-v032-over-ssh) or
 [try a development build](#upgrade-directly-on-the-server).
 For a manual download, verify the [release](#download-a-release-over-ssh) or
 [development build](#download-from-github-yourself) in a separate private folder.
@@ -501,7 +555,7 @@ is complete.
 ### Make an encrypted upgrade backup
 
 Both encrypted options need [age](https://age-encryption.org/) and
-`age-keygen` on the Docker host. The v0.3.1 wizard shows missing tools
+`age-keygen` on the Docker host. The v0.3.2 wizard shows missing tools
 before you choose a backup. On [supported hosts](#prepare-the-host), select
 either encrypted option and choose **Install packages** to get both tools
 from the `age` package. This does not approve the upgrade. If you decline,
@@ -509,7 +563,7 @@ installation fails or either tool is still missing, setup stops before
 preparing keys or applying the upgrade. For agent upgrades, install both tools
 from a trusted source first.
 
-**Let setup prepare the backup.** In the v0.3.1 installer, choose
+**Let setup prepare the backup.** In the v0.3.2 installer, choose
 **Encrypted backup (recommended)**. Setup creates a private folder for
 `before.age` and a new, separate recovery key file in your home folder.
 It shows both paths and the public recipient. Copy the key file to protected
@@ -889,61 +943,62 @@ do not open drafts. After restart, have the mailbox holder confirm access
 to a previously saved draft. A restore cannot undo mail or calendar changes
 made while the new version was running.
 
-## Finish in your own browser
+## Finish in your SSH terminal
 
-Run `./ponsonby-setup` in a terminal for guided setup. The step count follows
-the options available on this host. Use the arrow keys and Enter to choose.
-Press Ctrl+C to cancel before browser setup. For simple prompts, use
-`./ponsonby-setup --plain`. Setup uses simple prompts automatically on very small
-terminals or when a compact menu cannot fit a network name.
+Run `./ponsonby-setup` in a private SSH terminal on the Docker host.
+Use the arrow keys and Enter, or start with `./ponsonby-setup --plain` for
+numbered choices. Press Ctrl+C or choose **Cancel setup** before installation.
 
-Enter both public names without `https://`. Both guided and automated setup
-check DNS when you review the plan and again before opening the setup page.
-If either name is missing or returns a private address on this server,
-correct the name or DNS and review the plan again. No services start during
-this check. Setup checks HTTPS separately once the services are running.
+1. Enter both public names without `https://`. Review the Mailcow location,
+   Docker networks and relay safety. Setup checks public DNS during planning
+   and again before starting services. If a name fails to resolve or returns
+   a private address, correct it and review the plan again.
+2. Enter the Mailcow certificate name and the callback supplied by your
+   assistant. Keep the default for ChatGPT. Leave tasks and appointments off
+   unless you have verified that Mailcow keeps CalDAV history without a
+   cutoff. If you verified it, confirm that setting and choose a time zone.
+   Every active Mailcow mailbox can sign in. Each mailbox holder chooses
+   [what to allow](../deploy/first_install/permissions.md).
+   Choose an unused assistant credentials file in an existing private
+   directory. For example, first run `mktemp -d "$HOME/ponsonby-oauth.XXXXXXXX"`
+   and use `assistant.json` inside the directory it prints.
+3. At **Review setup**, check both public addresses, the two OAuth
+   callbacks, Docker services, storage and server settings. Register the
+   Mailcow client separately with the exact **Mailcow callback** shown,
+   for example `https://login.example.org/callback`. Use the assistant
+   callback for the assistant registration. Choose **Approve and install**
+   and enter the Mailcow OAuth client ID and secret when prompted. The
+   installer hides both entries. Use a terminal without input recording.
+4. Wait for both public checks to pass. Retrieve the assistant client ID
+   and secret from the private file in your own trusted session and save
+   them in a password manager. Keep this file outside source checkouts,
+   shared locations and transcripts. [Connect your assistant](../deploy/first_install/README.md#connect-and-check)
+   using the MCP URL printed by setup.
 
-Check the Mailcow location and
-network names beside the mail safety question. Verify the mail policy yourself.
-Scroll up at **Review setup** to check all the settings. Choose an edit option
-to correct an answer, or **Edit advanced settings** to change the folder,
-project name or Traefik settings. Choose **Continue to browser setup** when ready.
+The operator finishes in SSH without signing in to Ponsonby. Each mailbox
+holder signs in through Mailcow and approves their own access when
+connecting an assistant. Setup checks the private Mailcow routes and
+public OAuth discovery without starting a mailbox session.
 
-1. Leave the installer running. Give it the SSH nickname or `user@host` you
-   use from your computer. If setup missed your SSH connection, choose
-   **Edit browser connection** at review. Leave this blank for an existing tunnel.
-2. Run the displayed command in a second terminal on **your computer**.
-   For example, `ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8766:127.0.0.1:8766 operator@server.example.org`.
-   If the forward fails, check the destination and port. Use only your own
-   verified tunnel. Keep port 8766 private and off Traefik.
-3. Open [the setup page](http://127.0.0.1:8766/). Enter the one-time code
-   from the first terminal. [Complete enrollment](../deploy/first_install/README.md#complete-enrollment)
-   within 15 minutes. While waiting for your input, the terminal updates
-   the time left once a minute without repeating the code. Enter credentials
-   and verify the global DAV history setting and time zone.
-   Each mailbox owner chooses permissions when connecting an assistant.
-4. After you submit the page, setup checks the image and Mailcow connections,
-   starts the services and checks both public addresses. Close the tunnel
-   with Ctrl+C. Wait for both public checks to pass in the installer
-   terminal. [Connect your assistant](../deploy/first_install/README.md#connect-and-check)
-   using the address the installer prints. The public checks do not sign
-   in to a mailbox or test your assistant. Each mailbox needs its own consent.
-   [Subscribe to alerts](../deploy/notifications.md) separately for each mailbox.
-
-If you cancel or the code expires before submitting, restart for a new code.
-If you already submitted, keep any new folder, Compose file and Docker volumes.
-Check their state before retrying. A failed public check after installation
-means you should check DNS, certificates and Traefik. Keep the installation.
+If settings or approval are refused before installation, correct the
+problem and review a new plan. If setup began creating resources, keep
+any new folder, Compose file, Docker volumes and private credentials file.
+Check their state before trying again. If services started but a public
+check failed, keep the installation and fix DNS, certificates or Traefik.
 
 ## Instructions for an installation agent
 
 For an existing wizard installation, use only step 1 below, then switch to
 [the agent upgrade commands](#upgrade-with-an-agent).
 
+For a new installation, use the development build for the terminal steps
+below. With v0.3.2, use the [v0.3.2 agent instructions](https://github.com/Void-Deck/Ponsonby/blob/v0.3.2/setup/README.md#instructions-for-an-installation-agent).
+
 Give the agent this guide, the exact release tag and trusted installer
 checksum. For a development build, give the run ID and exact artifact name
-instead of a release tag. Keep setup codes, browser credentials, logs and mailbox
-data out of chat. Use a trusted account. The agent needs Docker access.
+instead of a release tag. Use a trusted account. The agent needs Docker access.
+Keep the Mailcow registration, assistant credentials and mailbox data out of
+agent commands, environment variables, logs and chat.
 
 1. For a release, use [the SSH download commands](#download-a-release-over-ssh)
    and compare `sha256sum ponsonby-setup` with the supplied checksum.
@@ -977,8 +1032,7 @@ data out of chat. Use a trusted account. The agent needs Docker access.
      "issuer": "login.example.org",
      "proxyNetwork": "traefik-apps",
      "mailNetwork": "mail-client",
-     "relayChecked": true,
-     "ssh": "operator@server.example.org"
+     "relayChecked": true
    }
    ```
 
@@ -987,34 +1041,64 @@ data out of chat. Use a trusted account. The agent needs Docker access.
    `directory` (default `$HOME/ponsonby`), `project` (`ponsonby`), `entrypoint`
    (`websecure`) and `resolver` (empty). Use a new directory under a trusted parent.
 
-3. Run `./ponsonby-setup plan --config settings.json`. Both inspect and plan
-   leave Docker unchanged. Show the operator the proposed services, storage,
-   public names, networks, image and warnings. Resolve any errors and get
-   approval for this exact plan. The `approval` value links the two steps.
-   Knowing the value does not authorize installation.
+3. Ask the operator to provide a private installation limits file. Put it
+   in an existing directory owned by the installation account with mode
+   `0700`. The file must be a regular file owned by that account with one
+   link and mode `0400` or `0600`. This example leaves tasks and appointments off.
 
-4. Set `APPROVAL` to the reviewed plan’s value. Use a private directory
-   the operator can access through a separate session as the same host user.
-
-   ```sh
-   private="$(mktemp -d "$HOME/ponsonby-code.XXXXXXXX")" &&
-     printf 'Operator code file: %s/code\n' "$private" >&2 &&
-     ./ponsonby-setup apply --config settings.json --approve "$APPROVAL" --code-file "$private/code"
+   ```json
+   {
+     "mailcow": "mail.example.org",
+     "history_unlimited": false,
+     "zone": "UTC"
+   }
    ```
 
-   Both commands accepting `--config` also accept `-` for piped JSON.
-   Read one JSON result per line. On `waiting`, leave the process running.
-   Give the operator the path, `forward` command if present, `url` and
-   `expiresInSeconds`. **Never read or relay the code.** The operator reads
-   the private file directly in their own SSH session and completes the
-   browser steps. The installer removes the file on normal exit or cancellation.
-   Remove the empty private directory afterwards.
+   `mailcow` is the Mailcow certificate name. Set `redirect` if the assistant
+   uses a different exact HTTPS callback from ChatGPT. Set `history_unlimited`
+   to true only after verifying that CalDAV history has no cutoff. It defaults
+   to false. The optional IANA time zone `zone` defaults to `UTC`.
+   Every active Mailcow mailbox can sign in and approve its own access.
+   Omit mailbox permissions and folder names. Setup rejects unknown fields.
+
+   Run `./ponsonby-setup plan --config settings.json --limits-file "$private/limits.json"`,
+   using the absolute path to the operator’s directory. Both inspect and plan
+   leave Docker unchanged. Review the public names, exact callbacks, services,
+   storage, image, server settings and warnings with the operator. Resolve any
+   errors and get approval for this exact plan. The `approval` value binds
+   the checks and settings to the apply command.
+
+4. Have the operator register the client separately in Mailcow using
+   the exact `mailcowCallback` from the plan. In their own trusted SSH
+   session or secret manager, have them create an owner-only registration
+   file under the same file and directory rules as the limits file. The
+   JSON has exactly two string keys, `client_id` and `client_secret`. The
+   agent receives only the path. It must not read, copy or log the file
+   itself. Choose a new file in the private directory for the generated
+   assistant credentials. `APPROVAL` is the reviewed plan’s approval hash.
+
+   ```sh
+   ./ponsonby-setup apply --config settings.json --limits-file "$private/limits.json" \
+     --registration-file "$private/registration.json" --approve "$APPROVAL" \
+     --credentials-file "$private/assistant.json"
+   ```
+
+   Both commands accepting `--config` also accept `-` for piped settings
+   when run directly. The installer never prints either client’s credentials.
+   Only the operator opens `assistant.json` through their private channel
+   and moves the client ID and secret into their password manager.
+   Remove the temporary registration file when it is no longer needed.
 
 5. `installed` means the stack started. Wait for `verified` and exit zero
-   before reporting successful public checks. On `error` or interrupted
-   output, stop and preserve any created resources. If the plan went stale,
-   review a fresh plan before retrying. Check for a leftover code file after
-   a forced termination.
+   before reporting successful public checks. Use the reported `mcp` URL
+   with OAuth when [connecting an assistant](../deploy/first_install/README.md#connect-and-check).
+   On an error or interruption, preserve any installation files, volumes
+   and private credential file. If the plan went stale, review a fresh
+   plan before retrying.
+
+Earlier automation can still explicitly use the legacy `apply --code-file`
+form with its matching plan. Use the terminal flow above for new automation.
+
 
 ## Build from source
 
@@ -1040,10 +1124,9 @@ when invoked with `--docker` and a local `--image` ID.
 
 The [First installation job](../.github/workflows/verify.yml) runs the
 [SSH rehearsal](../tests/ssh_install/rehearse.py) on a disposable
-GitHub-hosted Linux machine. It separates the browser and installer on
-different virtual networks. The operator starts setup over SSH, then opens
-a second connection to reach the setup page. The job also exercises the
-agent commands with explicit addresses for a remote mail server.
+GitHub-hosted Linux machine. It covers guided installation over SSH
+and agent commands with explicit addresses for a remote mail server.
+The tests use fictional credentials.
 
 The upgrade rehearsal uses distinct local image IDs, checks the private backup
 and inspects the original storage after switching. It exercises both the
@@ -1082,20 +1165,6 @@ Only then does the test start a separate network-isolated reader.
 It renews the two fictional clients established before backup. Each
 can reopen its own message and must be denied the other's reference.
 Local TLS peers stand in for Mailcow.
-
-The browser submits the setup code once. Before it enters registration
-details, the rehearsal waits up to 12 seconds for the protected form on
-the local unlock page. It checks the response status, form destination
-and hidden token. If setup stops, the report distinguishes a refused
-unlock, an unexpected page and a failed field or checkbox operation.
-It omits field values, page contents, URLs and raw browser errors.
-
-The browser submits the installation once and waits for confirmation
-within the same 155-second limit. Run
-`python3 -I -B tests/ssh_install/check_confirmation.py` from the repository
-root on Linux or macOS. The check simulates WebDriver responses and
-navigation timing and uses a local server for slow replies. It needs
-neither Docker nor a browser.
 
 After enrollment, the rehearsal checks the anonymous MCP challenge and
 both OAuth discovery documents over HTTPS. Each probe sends its result
