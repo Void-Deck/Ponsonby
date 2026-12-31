@@ -1,7 +1,7 @@
 # Receive mail, task and appointment notifications
 
 Enable the optional [event delivery service](event-trial.md#enable-the-delivery-service-once)
-when installing Ponsonby 0.3.1.
+when installing Ponsonby 0.3.2.
 Upgrade the reader and delivery service together. Four-service installations
 continue to work without notifications. No new port, scheduled host job or
 Mailcow setting is required. After the service starts, monitoring still needs
@@ -105,9 +105,10 @@ conversation information on the tool call itself.
 
 ## After an upgrade adds tools
 
-**The first upgrade to 0.3.1 requires fresh approval for every connection.**
-This also applies when the tool list stays the same. Reconnect and check
-subscriptions in each conversation after activating mailbox-owner sign-in.
+**The first activation of mailbox-owner sign-in requires fresh approval
+for every connection.** Upgrading from 0.3.1 to 0.3.2 preserves existing
+owner approvals.
+Reconnect and check subscriptions in each conversation after first activation.
 
 Each mailbox and app must reconnect once when Ponsonby adds tools to the
 catalog. Refresh discovery after reviewing the additions on **Allow access**.

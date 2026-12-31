@@ -50,7 +50,7 @@ BODY = {"body": "on"}
 FIELD_SEARCH = {"mail-INBOX": "search"}
 FULL_SEARCH = {"mail-INBOX": "full"}
 READ_STATE = {"inboxReadState": "on"}
-CURRENT_VERSION = "0.3.1"
+CURRENT_VERSION = "0.3.2"
 PREVIOUS_DRAFT_HISTORY_VERSION = "0.2.0"
 MIGRATED_DRAFT_HISTORY_VERSION = "0.2.1"
 
