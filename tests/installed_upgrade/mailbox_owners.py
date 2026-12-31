@@ -883,8 +883,11 @@ def exercise_mixed(stage, work, install_runtime):
 
 
 def exercise_mailbox_owners(stage, work, *, install_runtime):
+    from reply_drafts import exercise_reply_drafts
+
     for name, exercise in (("fresh", exercise_fresh), ("single", exercise_single), ("mixed", exercise_mixed),
-                           ("folders", exercise_private_folders), ("many", exercise_many_private_folders)):
+                           ("folders", exercise_private_folders), ("many", exercise_many_private_folders),
+                           ("replies", exercise_reply_drafts)):
         profile = work / name
         profile.mkdir(mode=0o700)
         exercise(stage, profile, install_runtime)

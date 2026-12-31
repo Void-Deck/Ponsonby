@@ -10,12 +10,20 @@ use ring::hmac;
 use super::{Draft, Mailbox, Outbox, SaveOutcome, Scope, is_lowercase_hex, message, valid_address};
 use crate::mail_headers;
 
-const MAX_HEADERS: usize = 16 * 1024;
+pub(crate) const MAX_REPLY_HEADERS: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReplyMode {
     Reply,
     ReplyAll,
+}
+
+/// Generate only the defaults the caller will keep. The original can
+/// contain more recipients or a longer subject than a managed draft.
+#[derive(Clone, Copy)]
+pub(crate) struct ReplyDefaults {
+    pub subject: bool,
+    pub recipients: bool,
 }
 
 /// Only the editable content is exposed. The relationship is fixed at preparation.
@@ -92,6 +100,24 @@ impl Outbox<'_> {
         original: &str,
         headers: &[u8],
     ) -> Option<ReplyDraft> {
+        self.prepare_reply_with_defaults(
+            mode,
+            original,
+            headers,
+            ReplyDefaults {
+                subject: true,
+                recipients: true,
+            },
+        )
+    }
+
+    pub(crate) fn prepare_reply_with_defaults(
+        &self,
+        mode: ReplyMode,
+        original: &str,
+        headers: &[u8],
+        defaults: ReplyDefaults,
+    ) -> Option<ReplyDraft> {
         if !(1..=1024).contains(&original.len()) || !original.bytes().all(|b| b.is_ascii_graphic())
         {
             return None;
@@ -123,9 +149,13 @@ impl Outbox<'_> {
             Some(header) => single_address(header)?,
             None => from,
         };
-        let mut to = vec![target];
+        let mut to = if defaults.recipients {
+            vec![target]
+        } else {
+            Vec::new()
+        };
         let mut cc = Vec::new();
-        if mode == ReplyMode::ReplyAll {
+        if defaults.recipients && mode == ReplyMode::ReplyAll {
             if let Some(header) = lookup("To") {
                 to.extend(addresses(header)?);
             }
@@ -133,21 +163,10 @@ impl Outbox<'_> {
                 cc = addresses(header)?;
             }
         }
-        let subject = lookup("Subject")
-            .map(MailHeader::get_value_utf8)
-            .transpose()
-            .ok()?
-            .unwrap_or_default();
-        let subject = subject.trim();
-        let subject = if subject
-            .get(..3)
-            .is_some_and(|p| p.eq_ignore_ascii_case("Re:"))
-        {
-            subject.to_owned()
-        } else if subject.is_empty() {
-            "Re:".to_owned()
+        let subject = if defaults.subject {
+            reply_subject(lookup("Subject"))?
         } else {
-            format!("Re: {subject}")
+            String::new()
         };
         if !message::valid_subject(&subject) {
             return None;
@@ -227,6 +246,27 @@ impl Outbox<'_> {
     }
 }
 
+fn reply_subject(field: Option<&MailHeader<'_>>) -> Option<String> {
+    let subject = field
+        .map(MailHeader::get_value_utf8)
+        .transpose()
+        .ok()?
+        .unwrap_or_default();
+    let subject = subject.trim();
+    Some(
+        if subject
+            .get(..3)
+            .is_some_and(|p| p.eq_ignore_ascii_case("Re:"))
+        {
+            subject.to_owned()
+        } else if subject.is_empty() {
+            "Re:".to_owned()
+        } else {
+            format!("Re: {subject}")
+        },
+    )
+}
+
 fn unique_recipients(draft: &mut Draft, exclude: Option<&str>) -> Option<()> {
     let mut seen: BTreeSet<_> = exclude.into_iter().map(str::to_ascii_lowercase).collect();
     for list in [&mut draft.to, &mut draft.cc, &mut draft.bcc] {
@@ -242,7 +282,7 @@ fn unique_recipients(draft: &mut Draft, exclude: Option<&str>) -> Option<()> {
 }
 
 fn selected_fields(bytes: &[u8]) -> Option<Vec<MailHeader<'_>>> {
-    if bytes.len() > MAX_HEADERS || !bytes.ends_with(b"\r\n\r\n") {
+    if bytes.len() > MAX_REPLY_HEADERS || !bytes.ends_with(b"\r\n\r\n") {
         return None;
     }
     let text = std::str::from_utf8(bytes).ok()?;

@@ -535,8 +535,8 @@ impl Endpoint {
                         ))
                         .map_err(|_| Failure::Invalid)
                 }
-                Some("get_draft" | "save_draft") => session
-                    .draft_tool(drafts.as_ref(), &provider, version, &route, deliver)
+                Some("get_draft" | "save_draft") => search
+                    .draft_tool(version, &route, deliver)
                     .ok_or(Failure::Invalid),
                 Some("set_read_state") => session
                     .set_read_state(&provider, version, &route, enqueue)

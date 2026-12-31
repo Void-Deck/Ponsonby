@@ -243,6 +243,17 @@ impl ImapAccount<'_> {
         provider_id: Option<&'a str>,
         current: impl Fn() -> bool,
     ) -> Result<(SelectedSection<'a>, MessageBody), MessageUnavailable> {
+        let (session, proof) = self.select_private(key, folder, provider_id, &current)?;
+        SelectedSection::select(session, key, Some(proof), &current)
+    }
+
+    fn select_private<'a>(
+        &'a self,
+        key: MessageKey,
+        folder: Folder<'a>,
+        provider_id: Option<&'a str>,
+        current: &dyn Fn() -> bool,
+    ) -> Result<(Session, PrivateSelection<'a>), MessageUnavailable> {
         if folder.epoch() != Some(key.uid_validity) || !current() {
             return Err(MessageUnavailable);
         }
@@ -252,7 +263,7 @@ impl ImapAccount<'_> {
             owner: self.username,
             provider_id,
         };
-        let namespace = private.verify(&mut session, folder, &current)?;
+        let namespace = private.verify(&mut session, folder, current)?;
         current().then_some(()).ok_or(MessageUnavailable)?;
         examine_folder(
             &mut session,
@@ -266,7 +277,40 @@ impl ImapAccount<'_> {
             private,
             namespace,
         };
-        SelectedSection::select(session, key, Some(proof), &current)
+        Ok((session, proof))
+    }
+
+    pub(crate) fn reply_headers(
+        &self,
+        key: MessageKey,
+        folder: Folder<'_>,
+        provider_id: Option<&str>,
+        current: impl Fn() -> bool,
+    ) -> Option<Vec<u8>> {
+        current().then_some(())?;
+        let (mut session, private) = match folder {
+            Folder::Inbox => {
+                let mut session = self.login().ok()?;
+                examine_inbox(&mut session, Some(key.uid_validity), Examination::Initial).ok()?;
+                (session, None)
+            }
+            Folder::Private { .. } => {
+                let (session, proof) = self
+                    .select_private(key, folder, provider_id, &current)
+                    .ok()?;
+                (session, Some(proof))
+            }
+        };
+        let before_fetch = || {
+            current()
+                .then_some(())
+                .ok_or(body::BodyFailure::Unavailable)
+        };
+        let bytes = BodyReader::authorized(&mut session, key.uid, &before_fetch)
+            .reply_headers()
+            .ok()?;
+        confirm_read(&mut session, private.as_ref(), key, &current)?;
+        current().then_some(bytes)
     }
 }
 
@@ -360,39 +404,46 @@ impl InboxSection for SelectedSection<'_> {
         let bytes = BodyReader::open(&mut session, uid)
             .read(&self.target)
             .ok()?;
-        // Confirm the epoch with the same server before accepting the literal.
-        let (path, provider_id) = match &self.private {
-            Some(proof) => {
-                let namespace = proof
-                    .private
-                    .verify(&mut session, proof.folder, &|| true)
-                    .ok()?;
-                if namespace != proof.namespace {
-                    return None;
-                }
-                (proof.folder.path(), proof.private.provider_id)
-            }
-            None => ("INBOX", None),
-        };
-        examine_folder(
-            &mut session,
-            path,
-            Some(self.key.uid_validity),
-            provider_id,
-            Examination::AfterRead {
-                minimum_count: None,
-            },
-        )
-        .ok()?;
-        if self.private.is_some() {
-            session.require_no_pending_response().ok()?;
-        }
+        confirm_read(&mut session, self.private.as_ref(), self.key, &|| true)?;
         self.state = SectionState::Confirmed;
         Some(SectionResponse {
             key: self.key,
             bytes,
         })
     }
+}
+
+fn confirm_read(
+    session: &mut Session,
+    private: Option<&PrivateSelection<'_>>,
+    key: MessageKey,
+    current: &dyn Fn() -> bool,
+) -> Option<()> {
+    // Confirm the epoch with the same server before accepting the literal.
+    let (path, provider_id) = match private {
+        Some(proof) => {
+            let namespace = proof.private.verify(session, proof.folder, current).ok()?;
+            if namespace != proof.namespace {
+                return None;
+            }
+            (proof.folder.path(), proof.private.provider_id)
+        }
+        None => ("INBOX", None),
+    };
+    examine_folder(
+        session,
+        path,
+        Some(key.uid_validity),
+        provider_id,
+        Examination::AfterRead {
+            minimum_count: None,
+        },
+    )
+    .ok()?;
+    if private.is_some() {
+        session.require_no_pending_response().ok()?;
+    }
+    Some(())
 }
 
 enum Examination {

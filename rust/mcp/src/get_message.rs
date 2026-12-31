@@ -16,6 +16,7 @@ use std::fmt;
 
 /// Snapshot from a verified reference in a single session. The revision
 /// must change on any grant change, including withdrawal followed by renewal.
+#[derive(PartialEq, Eq)]
 pub struct BodyGrant {
     pub mailbox_id: String,
     pub revision: String,

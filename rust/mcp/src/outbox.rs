@@ -11,6 +11,7 @@ pub(crate) mod ledger;
 mod message;
 mod reply;
 
+pub(crate) use reply::{MAX_REPLY_HEADERS, ReplyDefaults};
 pub use reply::{ReplyContext, ReplyDraft, ReplyMode};
 
 use std::num::NonZeroU32;

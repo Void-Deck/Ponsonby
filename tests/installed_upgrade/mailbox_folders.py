@@ -104,27 +104,34 @@ class FolderPeers(MailboxPeers):
         return super().mailbox_command(tls, stream, account, selection, tag, verb, argument)
 
     def append_draft(self, tls, stream, account, tag, argument):
+        require(account.address not in self.drafts, "APPEND duplicated the fixture's one stored draft")
+        self.drafts[account.address] = self.read_draft_literal(tls, stream, argument)
+        self.events.append(("imap-append-draft", account.address))
+        return f"{tag} OK [APPENDUID {DRAFTS_EPOCH} {MESSAGE_UID}] draft stored\r\n"
+
+    def read_draft_literal(self, tls, stream, argument):
         sized = re.fullmatch(r'(?:"([^"]+)"|([^ ]+)) \(\\Draft\) \{(\d+)\}', argument, re.IGNORECASE)
         require(sized is not None and (sized[1] or sized[2]) == self.draft_path and
-                0 < int(sized[3]) <= 4096 and account.address not in self.drafts,
-                "APPEND did not aim one bounded draft at the configured folder")
+                0 < int(sized[3]) <= 4096,
+                "APPEND did not aim a bounded draft at the configured folder")
         tls.sendall(b"+ send fictional draft\r\n")
         data = stream.read(int(sized[3]))
         require(len(data) == int(sized[3]) and stream.read(2) == b"\r\n",
                 "draft source did not match its IMAP literal framing")
         require(b"\r\n\r\n" in data, "fixture APPEND did not retain a complete message")
-        self.drafts[account.address] = data
-        self.events.append(("imap-append-draft", account.address))
-        return f"{tag} OK [APPENDUID {DRAFTS_EPOCH} {MESSAGE_UID}] draft stored\r\n"
+        return data
 
     def fetch_draft(self, account, tag, argument):
         selector, items = argument.split(" ", 1)
         source = self.drafts.get(account.address)
         if selector != str(MESSAGE_UID) or source is None:
             return f"{tag} OK FETCH\r\n"
+        return self.draft_fetch_reply(account, tag, items, MESSAGE_SEQUENCE, MESSAGE_UID, source)
+
+    def draft_fetch_reply(self, account, tag, items, sequence, uid, source):
         header, body = source.split(b"\r\n\r\n", 1)
         items = items.removeprefix("(").removesuffix(")")
-        data = [f"UID {MESSAGE_UID}"]
+        data = [f"UID {uid}"]
         while items:
             section = re.match(r"BODY\.PEEK\[(HEADER(?:\.FIELDS \(([^()]*)\))?|TEXT)\](?:<0\.(\d+)>)?", items)
             if section:
@@ -147,7 +154,7 @@ class FolderPeers(MailboxPeers):
                 data.append(f"RFC822.SIZE {len(source)}")
             else:
                 require(item == "UID", "unexpected draft FETCH projection")
-        return f"* {MESSAGE_SEQUENCE} FETCH ({' '.join(data)})\r\n{tag} OK FETCH\r\n"
+        return f"* {sequence} FETCH ({' '.join(data)})\r\n{tag} OK FETCH\r\n"
 
     @staticmethod
     def draft_headers(header, fields):

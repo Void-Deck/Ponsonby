@@ -191,6 +191,14 @@ Check that only the same owner can reopen the original task reference,
 revision and saved progress after reconnecting and granting task access.
 Use the installer tests separately for operator confirmation and recovery.
 
+The mailbox-owner rehearsal also saves an unsent reply from the inbox and
+a reply-all from an approved private folder. It checks the native thread
+headers, recipient changes, reopening and exact retries. The two fictional
+accounts try stale, cross-account and unauthorized references. The IMAP
+peer records the header requests and draft appends. It provides no delivery
+route. This check exercises the installed MCP service with simulated mail
+providers. It does not establish compatibility with a particular mail client.
+
 ## Check the 0.3.2 consent screen
 
 Run the mailbox-owner rehearsal above with the candidate. It also exercises

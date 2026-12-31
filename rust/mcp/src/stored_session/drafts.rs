@@ -2,12 +2,14 @@
 
 //! Authorize native drafts against the active operator, holder and destination.
 
-use serde_json::{Value, json};
+mod thread;
 
-use super::{Decision, StoredSession};
+use serde_json::{Value, json};
+use thread::{Original, ReplyOptions};
+
+use super::{Decision, StoredSearch, StoredSession};
 use crate::{
     account_folders::{AccountMailOffer, AccountMailPermissions, DraftCreation, SEPARATE_DRAFTS},
-    imap::ImapAccount,
     outbox::{
         self, Access, Authority, Claim, ClaimOutcome, Draft, Grant, Outbox, Reference, SaveOutcome,
         enrollment::{Enrollment, Settings},
@@ -206,6 +208,7 @@ struct DraftAuthority<'a> {
     ledger: Ledger,
     initial: Grant,
     access: Access,
+    original: Option<Original<'a>>,
 }
 
 impl DraftAuthority<'_> {
@@ -214,8 +217,12 @@ impl DraftAuthority<'_> {
             return None;
         }
         self.session.with_decision(|decision| {
+            let decision = decision?;
+            if let Some(original) = &self.original {
+                original.check(&decision)?;
+            }
             self.source
-                .with_grant(self.session, &decision?, |current, grant| {
+                .with_grant(self.session, &decision, |current, grant| {
                     let original = &self.enrollment;
                     let same_destination = current.directory == original.directory
                         && current.key == original.key
@@ -263,7 +270,17 @@ impl Authority for DraftAuthority<'_> {
         revision: &str,
         previous: Option<&Reference>,
     ) -> ClaimOutcome {
-        if self.access != Access::Write {
+        if self.access != Access::Write || grant != &self.initial {
+            return ClaimOutcome::Unavailable;
+        }
+        // The destination and any predecessor have been inspected. Recheck
+        // the original before making a durable reservation. After the claim
+        // the final predecessor PEEK must lead directly to the guarded APPEND.
+        if let Some(original) = &self.original
+            && original
+                .recheck_headers(|| self.current_grant().is_some())
+                .is_none()
+        {
             return ClaimOutcome::Unavailable;
         }
         self.with_grant(grant, || {
@@ -306,6 +323,7 @@ impl Authority for DraftAuthority<'_> {
 struct Save {
     request_id: String,
     draft: Draft,
+    thread: Option<ReplyOptions>,
     reference: Option<String>,
     expected_revision: Option<String>,
 }
@@ -343,15 +361,21 @@ impl Call {
                 if fields.keys().all(|key| {
                     matches!(
                         key.as_str(),
-                        "requestId" | "draft" | "reference" | "expectedRevision"
+                        "requestId"
+                            | "draft"
+                            | "reference"
+                            | "expectedRevision"
+                            | "mode"
+                            | "originalReference"
                     )
                 }) =>
             {
-                let input = fields.get("draft")?;
+                let mut input = fields.get("draft")?.clone();
                 if !input.is_object() {
                     return None;
                 }
-                let draft: Draft = serde_json::from_value(input.clone()).ok()?;
+                let thread = ReplyOptions::parse(fields, &mut input)?;
+                let draft: Draft = serde_json::from_value(input).ok()?;
                 if draft.subject.encode_utf16().count() > 998
                     || draft.body.encode_utf16().count() > 32768
                     || [&draft.to, &draft.cc, &draft.bcc].iter().any(|list| {
@@ -373,6 +397,7 @@ impl Call {
                 Some(Self::Save(Save {
                     request_id: identifier("requestId")?,
                     draft,
+                    thread,
                     reference,
                     expected_revision,
                 }))
@@ -396,13 +421,15 @@ fn tools(grant: &Grant) -> Vec<Value> {
         }));
     }
     if grant.write_drafts {
+        // Keep discovery usable by clients without schema union support.
+        // Call::parse enforces the field combinations for each mode.
         let recipients = json!({"type":"array","maxItems":25,"items":{"type":"string","minLength":1,"maxLength":254}});
         tools.push(json!({
             "name":"save_draft",
-            "description":"Save a plain-text draft in your own private Outbox. Provide a new unique requestId for each intentional change. To edit, also supply its reference and expectedRevision. Earlier versions stay in Outbox. Retry the exact request with its original requestId after a lost reply. A missing IMAP receipt stays unknown. Saving never sends mail.",
-            "inputSchema":{"type":"object","properties":{"requestId":identifier,"reference":identifier,"expectedRevision":identifier,"draft":{
+            "description":"Save a private plain-text draft without sending. For new mail supply subject, body, to, cc and bcc. For mode reply or replyAll include originalReference from a message you can open with sender and subject visible. Supply body and optionally subject. Omit all recipient lists for reply defaults or supply all three to replace them. To edit, include the draft reference, expectedRevision, all five fields and the same mode and original if replying. Earlier versions stay in Outbox. Use a unique requestId per change. Retry only the exact request after a lost reply. Missing IMAP receipts stay unknown.",
+            "inputSchema":{"type":"object","properties":{"requestId":identifier,"mode":{"type":"string","enum":["new","reply","replyAll"]},"originalReference":{"type":"string","minLength":1,"maxLength":256},"reference":identifier,"expectedRevision":identifier,"draft":{
                 "type":"object","properties":{"subject":{"type":"string","maxLength":998},"body":{"type":"string","maxLength":32768},"to":recipients,"cc":recipients,"bcc":recipients},
-                "required":["subject","body","to","cc","bcc"],"additionalProperties":false}},"required":["requestId","draft"],"additionalProperties":false},
+                "required":["body"],"additionalProperties":false}},"required":["requestId","draft"],"additionalProperties":false},
             "annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},
             "execution":{"taskSupport":"forbidden"}
         }));
@@ -421,15 +448,14 @@ fn reply(id: &Value, status: &str, mut content: Value) -> Vec<u8> {
         .into_bytes()
 }
 
-impl StoredSession<'_> {
+impl StoredSearch<'_> {
     pub(crate) fn draft_tool(
         &self,
-        source: Option<&DraftSource<'_>>,
-        provider: &ImapAccount<'_>,
         protocol: Option<&str>,
         request: &Value,
         send: impl FnOnce(Vec<u8>, bool),
     ) -> Option<()> {
+        let provider = self.imap;
         Revision::subsequent(protocol).ok()?;
         let id = request_id(&request["id"])?;
         let Some(call) = Call::parse(request) else {
@@ -437,11 +463,23 @@ impl StoredSession<'_> {
             return Some(());
         };
         let access = call.access();
+        let is_reply = matches!(
+            &call,
+            Call::Save(Save {
+                thread: Some(_),
+                ..
+            })
+        );
         let denied = || match access {
             Access::Read => {
                 let outcome = json!({"status":"unavailable","message":"Draft unavailable."});
                 json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":outcome.to_string()}]}}).to_string().into_bytes()
             }
+            Access::Write if is_reply => reply(
+                &id,
+                "unavailable",
+                json!({"message":"Ponsonby could not verify the reply. Check access to the original message and draft folder, and verify that the message has thread headers."}),
+            ),
             Access::Write => reply(&id, "unavailable", json!({})),
         };
         // Ponsonby validates the two optional identifiers separately.
@@ -452,8 +490,8 @@ impl StoredSession<'_> {
             send(denied(), false);
             return Some(());
         }
-        let authority = source.and_then(|source| {
-            self.with_decision(|decision| {
+        let authority = self.drafts.and_then(|source| {
+            self.session.with_decision(|decision| {
                 let decision = decision?;
                 if decision
                     .account_mailbox
@@ -461,7 +499,14 @@ impl StoredSession<'_> {
                 {
                     return None;
                 }
-                source.with_grant(self, &decision, |enrollment, initial| {
+                let original = match &call {
+                    Call::Save(Save {
+                        thread: Some(thread),
+                        ..
+                    }) => Some(Original::resolve(self, &decision, thread)?),
+                    _ => None,
+                };
+                source.with_grant(self.session, &decision, |enrollment, initial| {
                     let allowed = match access {
                         Access::Read => initial.read_drafts,
                         Access::Write => initial.write_drafts,
@@ -470,9 +515,10 @@ impl StoredSession<'_> {
                         return None;
                     }
                     let ledger = Ledger::open(source.settings.uid, enrollment).ok()?;
-                    self.request.now()?;
+                    self.session.request.now()?;
                     Some(DraftAuthority {
-                        session: self,
+                        session: self.session,
+                        original,
                         source,
                         enrollment: enrollment.clone(),
                         ledger,
@@ -506,15 +552,20 @@ impl StoredSession<'_> {
         match call {
             Call::Open(reference) => {
                 if let Some(opened) = outbox.open(&mut mailbox, &reference) {
-                    let response = reply(
-                        &id,
-                        "found",
-                        json!({"draft":opened.draft,"revision":opened.revision}),
-                    );
+                    let mut content = json!({"draft":opened.draft,"revision":opened.revision});
+                    if let Some(context) = opened.reply {
+                        content["mode"] = json!(match context.mode() {
+                            outbox::ReplyMode::Reply => "reply",
+                            outbox::ReplyMode::ReplyAll => "replyAll",
+                        });
+                        content["inReplyTo"] = json!(context.in_reply_to());
+                        content["references"] = json!(context.references());
+                    }
+                    let response = reply(&id, "found", content);
                     authority.with_grant(&authority.initial, || {
                         authority.ledger.with_head(&reference, |head| {
                             if head.is_some_and(|current| current.revision == opened.revision)
-                                && self.request.now().is_some()
+                                && self.session.request.now().is_some()
                                 && let Some(send) = send.take()
                             {
                                 send(response, true);
@@ -524,13 +575,30 @@ impl StoredSession<'_> {
                 }
             }
             Call::Save(args) => {
-                let outcome = outbox.save(
-                    &mut mailbox,
-                    &args.request_id,
-                    &args.draft,
-                    args.reference.as_deref(),
-                    args.expected_revision.as_deref(),
-                );
+                let reference = args.reference.as_deref();
+                let revision = args.expected_revision.as_deref();
+                let outcome = match (args.thread, &authority.original) {
+                    (None, None) => outbox.save(
+                        &mut mailbox,
+                        &args.request_id,
+                        &args.draft,
+                        reference,
+                        revision,
+                    ),
+                    (Some(thread), Some(original)) => {
+                        match original.prepare(&outbox, &thread, args.draft, current) {
+                            Some(reply) => outbox.save_reply(
+                                &mut mailbox,
+                                &args.request_id,
+                                &reply,
+                                reference,
+                                revision,
+                            ),
+                            None => SaveOutcome::Unavailable,
+                        }
+                    }
+                    _ => SaveOutcome::Unavailable,
+                };
                 let response = match outcome {
                     SaveOutcome::Saved {
                         reference,
@@ -554,7 +622,7 @@ impl StoredSession<'_> {
                     SaveOutcome::Unavailable => denied(),
                 };
                 authority.with_grant(&authority.initial, || {
-                    self.request.now()?;
+                    self.session.request.now()?;
                     send.take()?(response, true);
                     Some(())
                 });

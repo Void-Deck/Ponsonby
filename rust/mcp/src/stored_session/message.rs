@@ -2,7 +2,7 @@
 
 //! Resolve an opaque message under the current session before touching IMAP.
 
-use super::{FolderChoice, StoredSearch};
+use super::{Decision, FolderChoice, StoredSearch};
 use crate::{
     get_message::{BodyGrant, InboxAccess},
     imap::SelectedSection,
@@ -15,38 +15,47 @@ impl StoredSearch<'_> {
             let Some(decision) = current else {
                 return provide(None);
             };
-            let grant = &decision.grant;
-            let scope = &grant.identity.inbox;
-            if let Ok(inbox) = scope.resolve_body(
-                grant.reference_key,
-                reference,
-                grant.revision,
-                grant.permissions.clone(),
-            ) {
-                return provide(Some(inbox));
-            }
-            self.with_folders(&decision, |choices| {
-                let resolved = choices.into_iter().find_map(|choice| {
-                    if !choice.permissions.can_open_body() {
-                        return None;
-                    }
-                    // Universal search has its own session binding. Both kinds
-                    // of reference must identify the same current private target.
-                    let key = [choice.listing_folder(), choice.folder()]
-                        .into_iter()
-                        .find_map(|folder| {
-                            folder.resolve_reference(scope, grant.reference_key, reference)
-                        })?;
-                    Some(BodyGrant {
-                        key,
-                        folder_binding: Some(choice.binding.clone()),
-                        mailbox_id: scope.mailbox_id.to_owned(),
-                        revision: grant.revision.to_owned(),
-                        permissions: choice.permissions.clone(),
-                    })
-                });
-                provide(resolved)
-            })
+            self.with_resolved_body(&decision, reference, provide)
+        })
+    }
+
+    pub(super) fn with_resolved_body<T>(
+        &self,
+        decision: &Decision<'_>,
+        reference: &str,
+        provide: impl FnOnce(Option<BodyGrant>) -> T,
+    ) -> T {
+        let grant = &decision.grant;
+        let scope = &grant.identity.inbox;
+        if let Ok(inbox) = scope.resolve_body(
+            grant.reference_key,
+            reference,
+            grant.revision,
+            grant.permissions.clone(),
+        ) {
+            return provide(Some(inbox));
+        }
+        self.with_folders(decision, |choices| {
+            let resolved = choices.into_iter().find_map(|choice| {
+                if !choice.permissions.can_open_body() {
+                    return None;
+                }
+                // Universal search has its own session binding. Both kinds
+                // of reference must identify the same current private target.
+                let key = [choice.listing_folder(), choice.folder()]
+                    .into_iter()
+                    .find_map(|folder| {
+                        folder.resolve_reference(scope, grant.reference_key, reference)
+                    })?;
+                Some(BodyGrant {
+                    key,
+                    folder_binding: Some(choice.binding.clone()),
+                    mailbox_id: scope.mailbox_id.to_owned(),
+                    revision: grant.revision.to_owned(),
+                    permissions: choice.permissions.clone(),
+                })
+            });
+            provide(resolved)
         })
     }
 

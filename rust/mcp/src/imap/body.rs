@@ -145,6 +145,24 @@ impl<'a> BodyReader<'a> {
         Ok(bytes)
     }
 
+    pub(super) fn reply_headers(&mut self) -> Result<Vec<u8>, BodyFailure> {
+        // Never fetch Bcc, the message text or attachments to prepare a reply.
+        let fields = header_fields(&[
+            "FROM",
+            "REPLY-TO",
+            "TO",
+            "CC",
+            "SUBJECT",
+            "MESSAGE-ID",
+            "IN-REPLY-TO",
+            "REFERENCES",
+        ])?;
+        self.bytes(
+            Section::HeaderFields(None, fields),
+            crate::outbox::MAX_REPLY_HEADERS,
+        )
+    }
+
     fn bytes(&mut self, section: Section<'static>, limit: usize) -> Result<Vec<u8>, BodyFailure> {
         let count = u32::try_from(limit + 1)
             .ok()
