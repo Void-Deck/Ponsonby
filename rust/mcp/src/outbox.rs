@@ -7,6 +7,9 @@ pub(crate) mod enrollment;
 #[cfg(unix)]
 pub(crate) mod ledger;
 mod message;
+mod reply;
+
+pub use reply::{ReplyContext, ReplyDraft, ReplyMode};
 
 use std::num::NonZeroU32;
 
@@ -191,6 +194,7 @@ pub trait Mailbox {
 
 pub struct OpenedDraft {
     pub draft: Draft,
+    pub reply: Option<ReplyContext>,
     pub revision: String,
 }
 
@@ -242,6 +246,25 @@ impl<'a> Outbox<'a> {
         reference: Option<&str>,
         expected_revision: Option<&str>,
     ) -> SaveOutcome {
+        self.save_version(
+            mailbox,
+            request_key,
+            draft,
+            None,
+            reference,
+            expected_revision,
+        )
+    }
+
+    fn save_version(
+        &self,
+        mailbox: &mut dyn Mailbox,
+        request_key: &str,
+        draft: &Draft,
+        reply: Option<&ReplyContext>,
+        reference: Option<&str>,
+        expected_revision: Option<&str>,
+    ) -> SaveOutcome {
         let Some(request_id) = operation_id(&self.key, &self.enrollment_id, request_key) else {
             return SaveOutcome::Unavailable;
         };
@@ -274,7 +297,7 @@ impl<'a> Outbox<'a> {
         let Some(marker) = message_id(&self.marker_key, &self.scope, &request_id) else {
             return SaveOutcome::Unavailable;
         };
-        let Some(source) = encode(&self.from, &marker, draft) else {
+        let Some(source) = message::encode_version(&self.from, &marker, draft, reply) else {
             return SaveOutcome::Unavailable;
         };
         let Some(selected) = self.select(mailbox, Access::Write) else {
@@ -292,7 +315,7 @@ impl<'a> Outbox<'a> {
                 }
                 if self
                     .read_at(mailbox, &grant, ReadPurpose::Predecessor, previous)
-                    .is_none()
+                    .is_none_or(|(_, prior)| prior.as_ref() != reply)
                 {
                     return self.authorized(&grant, SaveOutcome::Conflict);
                 }
@@ -316,7 +339,7 @@ impl<'a> Outbox<'a> {
                 if had_claim
                     || previous.as_ref().is_some_and(|previous| {
                         self.read_at(mailbox, &grant, ReadPurpose::Predecessor, previous)
-                            .is_none()
+                            .is_none_or(|(_, prior)| prior.as_ref() != reply)
                     })
                 {
                     return self.authorized(&grant, SaveOutcome::Unknown);
@@ -340,7 +363,7 @@ impl<'a> Outbox<'a> {
             ClaimOutcome::Conflict => {
                 // Creates made before the folding change may have the old byte revision.
                 // Find can locate the original receipt but cannot authorize a new append.
-                if previous.is_some() {
+                if previous.is_some() || reply.is_some() {
                     return self.authorized(&grant, SaveOutcome::Conflict);
                 }
                 let legacy = message::revision_in_legacy_format(&self.from, &marker, draft);
@@ -384,10 +407,11 @@ impl<'a> Outbox<'a> {
         // Resolve the reference within this mailbox before contacting IMAP.
         let head = self.authority.head(&grant, reference)?;
         self.select(mailbox, Access::Read)?;
-        let draft = self.read_at(mailbox, &grant, ReadPurpose::Open, &head)?;
+        let (draft, reply) = self.read_at(mailbox, &grant, ReadPurpose::Open, &head)?;
         let current = self.authority.head(&grant, reference)?;
         (head == current && self.still_authorized(&grant, Access::Read)).then_some(OpenedDraft {
             draft,
+            reply,
             revision: head.revision,
         })
     }
@@ -418,7 +442,7 @@ impl<'a> Outbox<'a> {
         grant: &Grant,
         purpose: ReadPurpose,
         reference: &Reference,
-    ) -> Option<Draft> {
+    ) -> Option<(Draft, Option<ReplyContext>)> {
         let access = match purpose {
             ReadPurpose::Open => Access::Read,
             ReadPurpose::Predecessor | ReadPurpose::Reconcile => Access::Write,
@@ -445,7 +469,7 @@ impl<'a> Outbox<'a> {
         let mut source = headers.bytes;
         // Canonical headers authorize only the TEXT section of this native draft.
         source.extend_from_slice(b"\r\n");
-        decode(&self.from, &marker, &source)?;
+        message::decode_version(&self.from, &marker, &source)?;
         source.truncate(source.len() - 2);
         if !self.still_authorized(grant, access) {
             return None;
@@ -464,11 +488,11 @@ impl<'a> Outbox<'a> {
         if revision(&source) != reference.revision {
             return None;
         }
-        let draft = decode(&self.from, &marker, &source)?;
+        let decoded = message::decode_version(&self.from, &marker, &source)?;
         if !matches!(purpose, ReadPurpose::Predecessor) {
             self.select(mailbox, Access::Read)?;
         }
-        self.still_authorized(grant, access).then_some(draft)
+        self.still_authorized(grant, access).then_some(decoded)
     }
 
     fn read_claim(

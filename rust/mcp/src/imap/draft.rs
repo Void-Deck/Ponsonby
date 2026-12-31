@@ -26,13 +26,16 @@ use crate::{
     },
 };
 
-const HEADERS: [&str; 10] = [
+const HEADERS: [&str; 13] = [
     "From",
     "To",
     "Cc",
     "Bcc",
     "Subject",
     "Message-ID",
+    "In-Reply-To",
+    "References",
+    "X-Ponsonby-Reply",
     "MIME-Version",
     "Content-Type",
     "Content-Transfer-Encoding",

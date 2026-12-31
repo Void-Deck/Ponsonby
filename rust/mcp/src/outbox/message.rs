@@ -5,12 +5,12 @@ use std::{collections::BTreeMap, fmt::Write};
 use base64::prelude::*;
 use ring::{digest, hmac};
 
-use super::{Draft, Scope, valid_enrollment, valid_request_id, valid_revision};
+use super::{Draft, ReplyContext, Scope, valid_enrollment, valid_request_id, valid_revision};
 
 pub const MAX_MESSAGE_BYTES: usize = 80 * 1024;
 const MAX_BODY_BYTES: usize = 32 * 1024;
 const MAX_SUBJECT_BYTES: usize = 998;
-const MAX_RECIPIENTS: usize = 25;
+pub(super) const MAX_RECIPIENTS: usize = 25;
 const BASE64_LINE_BYTES: usize = 76;
 const LINE: &str = "\r\n";
 const HEADER_END: &str = "\r\n\r\n";
@@ -133,7 +133,7 @@ fn append_subject(wire: &mut String, subject: &str, format: SubjectFormat) {
     wire.push_str(LINE);
 }
 
-fn valid_subject(subject: &str) -> bool {
+pub(super) fn valid_subject(subject: &str) -> bool {
     subject.len() <= MAX_SUBJECT_BYTES
         && !subject.chars().any(|ch| {
             ch.is_control()
@@ -157,6 +157,7 @@ fn encode_with_format(
     message_id: &str,
     draft: &Draft,
     format: SubjectFormat,
+    reply: Option<&ReplyContext>,
 ) -> Option<Vec<u8>> {
     if !valid_address(from) || !valid_message_id(message_id) || !valid_subject(&draft.subject) {
         return None;
@@ -174,6 +175,9 @@ fn encode_with_format(
         if !addresses.is_empty() {
             let _ = write!(wire, "{name}: {}{LINE}", addresses.join(",\r\n "));
         }
+    }
+    if let Some(reply) = reply {
+        reply.write_headers(&mut wire);
     }
     append_subject(&mut wire, &draft.subject, format);
     let _ = write!(
@@ -193,7 +197,16 @@ fn encode_with_format(
 
 /// Encode the canonical RFC 5322 source, including CRLF.
 pub fn encode(from: &str, message_id: &str, draft: &Draft) -> Option<Vec<u8>> {
-    encode_with_format(from, message_id, draft, SubjectFormat::Folded)
+    encode_version(from, message_id, draft, None)
+}
+
+pub(super) fn encode_version(
+    from: &str,
+    message_id: &str,
+    draft: &Draft,
+    reply: Option<&ReplyContext>,
+) -> Option<Vec<u8>> {
+    encode_with_format(from, message_id, draft, SubjectFormat::Folded, reply)
 }
 
 fn decode_utf8_base64(base64: &str) -> Option<String> {
@@ -213,6 +226,15 @@ fn decode_subject(header: &str) -> Option<String> {
 
 /// Accept only canonical source in either stored format for this sender and marker.
 pub fn decode(from: &str, message_id: &str, source: &[u8]) -> Option<Draft> {
+    let (draft, reply) = decode_version(from, message_id, source)?;
+    reply.is_none().then_some(draft)
+}
+
+pub(super) fn decode_version(
+    from: &str,
+    message_id: &str,
+    source: &[u8],
+) -> Option<(Draft, Option<ReplyContext>)> {
     if source.len() > MAX_MESSAGE_BYTES || !source.is_ascii() {
         return None;
     }
@@ -243,12 +265,22 @@ pub fn decode(from: &str, message_id: &str, source: &[u8]) -> Option<Draft> {
         cc: addresses("Cc"),
         bcc: addresses("Bcc"),
     };
+    let reply = match headers.get("X-Ponsonby-Reply") {
+        Some(marker) => Some(ReplyContext::read_headers(
+            marker,
+            headers.get("In-Reply-To")?,
+            headers.get("References")?,
+        )?),
+        None => None,
+    };
     let matches = [SubjectFormat::Folded, SubjectFormat::Legacy]
         .into_iter()
         .any(|format| {
-            encode_with_format(from, message_id, &draft, format).as_deref() == Some(source)
+            (reply.is_none() || matches!(format, SubjectFormat::Folded))
+                && encode_with_format(from, message_id, &draft, format, reply.as_ref()).as_deref()
+                    == Some(source)
         });
-    matches.then_some(draft)
+    matches.then_some((draft, reply))
 }
 
 pub fn legacy_revision(from: &str, message_id: &str, source: &[u8]) -> Option<String> {
@@ -266,5 +298,6 @@ pub(super) fn revision_in_legacy_format(
         message_id,
         draft,
         SubjectFormat::Legacy,
+        None,
     )?))
 }
