@@ -119,7 +119,7 @@ impl SentCopy<'_> {
         };
         let gate = FilingGate {
             authority: self.authority,
-            started: Cell::new(false),
+            phase: Cell::new(AppendPhase::Ready),
         };
         let result = session.authorized_append(command, &gate, |reply| match reply {
             Reply::Complete(Some(Code::AppendUid { uid_validity, .. }))
@@ -132,23 +132,37 @@ impl SentCopy<'_> {
         });
         match result {
             Ok(()) => SentStatus::Saved,
-            Err(_) if gate.started.get() => SentStatus::Unknown,
+            Err(_) if gate.phase.get() == AppendPhase::MessageReleased => SentStatus::Unknown,
             Err(_) => SentStatus::NotSaved,
         }
     }
 }
 
-/// Once APPEND output has been released, an absent receipt is inconclusive.
+// This APPEND uses a modified UTF-7 mailbox and one synchronizing literal.
+// imap-next emits the command line first and holds all message bytes until
+// the continuation. Only the second release can leave a copy at the server.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppendPhase {
+    Ready,
+    WaitingForContinuation,
+    MessageReleased,
+}
+
 struct FilingGate<'a> {
     authority: &'a dyn SentAuthority,
-    started: Cell<bool>,
+    phase: Cell<AppendPhase>,
 }
 
 impl AppendAuthority for FilingGate<'_> {
     fn enqueue(&self, write: Box<dyn FnOnce() -> Option<()> + '_>) -> Option<()> {
         self.authority.current().then_some(())?;
         self.authority.enqueue(Box::new(|| {
-            self.started.set(true);
+            self.phase.set(match self.phase.get() {
+                AppendPhase::Ready => AppendPhase::WaitingForContinuation,
+                AppendPhase::WaitingForContinuation | AppendPhase::MessageReleased => {
+                    AppendPhase::MessageReleased
+                }
+            });
             write()
         }))
     }

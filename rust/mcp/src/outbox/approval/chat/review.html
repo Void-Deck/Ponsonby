@@ -51,7 +51,7 @@ const version = "2026-01-26";
 const statusLine = document.getElementById("status");
 const actions = document.querySelector("nav");
 const fallback = "A passkey is needed to confirm this decision. Nothing was sent from this card. Review the draft in Ponsonby instead.";
-const uncertain = "The decision could not be confirmed. Check the request before trying again.";
+const uncertain = "The decision could not be confirmed. Do not send again. Check the request in Ponsonby.";
 let phase = "starting";
 let hostOrigin;
 
@@ -153,7 +153,11 @@ function present(result) {
           phase = "submitting";
           statusLine.textContent = "Checking this version…";
           post({id:2,method:"tools/call",params:{name:"decide_send_draft",arguments:proof}});
-          setTimeout(() => { if (phase === "submitting") finish(uncertain); }, 30000);
+          // A slow receipt can still settle this request. Leave the controls
+          // hidden and keep listening for its one matching result.
+          setTimeout(() => {
+            if (phase === "submitting") statusLine.textContent = uncertain;
+          }, 30000);
         } catch (error) {
           if (phase === "closed") return;
           if (phase === "verifying" && error?.name === "NotAllowedError") {

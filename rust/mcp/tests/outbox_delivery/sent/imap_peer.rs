@@ -10,6 +10,7 @@ use rustls::{ServerConnection, StreamOwned};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -25,6 +26,8 @@ pub(super) enum Response {
     MissingReceipt,
     WrongReceiptValidity,
     Interrupted,
+    RefusedBeforeContinuation,
+    WithdrawnAfterCommand,
     MissingUidPlus,
     MissingSentRole,
     SharedNamespace,
@@ -41,6 +44,14 @@ impl Response {
             self,
             Self::Saved | Self::MissingReceipt | Self::WrongReceiptValidity | Self::Interrupted
         )
+    }
+
+    fn expects_append_command(self) -> bool {
+        self.may_receive_literal()
+            || matches!(
+                self,
+                Self::RefusedBeforeContinuation | Self::WithdrawnAfterCommand
+            )
     }
 
     fn capabilities(self) -> String {
@@ -77,6 +88,7 @@ pub(super) fn start(
     expected_message: Vec<u8>,
     response: Response,
     acceptance: Option<AcceptedOnDisk>,
+    append_command_seen: Option<Arc<AtomicBool>>,
 ) -> (SocketAddr, JoinHandle<TcpListener>) {
     let listener = idle_listener();
     let address = listener.local_addr().unwrap();
@@ -87,7 +99,12 @@ pub(super) fn start(
             acceptance.assert();
         }
         let stream = StreamOwned::new(ServerConnection::new(config).unwrap(), socket);
-        serve(BufReader::new(stream), &expected_message, response);
+        serve(
+            BufReader::new(stream),
+            &expected_message,
+            response,
+            append_command_seen.as_deref(),
+        );
         listener
     });
     (address, worker)
@@ -145,7 +162,12 @@ struct FolderProof {
     selection: bool,
 }
 
-fn serve(mut wire: Wire, expected_message: &[u8], response: Response) {
+fn serve(
+    mut wire: Wire,
+    expected_message: &[u8],
+    response: Response,
+    append_command_seen: Option<&AtomicBool>,
+) {
     let capabilities = response.capabilities();
     reply(
         &mut wire,
@@ -153,6 +175,7 @@ fn serve(mut wire: Wire, expected_message: &[u8], response: Response) {
     );
     let mut authenticated = false;
     let mut observed = FolderProof::default();
+    let mut append_started = false;
     let mut appended = false;
     let mut decisive_response = response == Response::MissingUidPlus;
     let folder = format!("\"{FOLDER}\"");
@@ -274,10 +297,11 @@ fn serve(mut wire: Wire, expected_message: &[u8], response: Response) {
             }
             "APPEND" => {
                 assert!(
-                    response.may_receive_literal(),
-                    "unsafe or withdrawn grant sent APPEND"
+                    response.expects_append_command() || response == Response::WithdrawnAtWrite,
+                    "unsafe folder preflight sent APPEND"
                 );
-                assert!(!appended, "the Sent copy never retries an append");
+                assert!(!append_started, "the Sent copy never retries an append");
+                append_started = true;
                 assert!(
                     observed.namespace
                         && observed.role
@@ -295,7 +319,28 @@ fn serve(mut wire: Wire, expected_message: &[u8], response: Response) {
                     wire.buffer().is_empty(),
                     "literal bytes must wait for the server's continuation"
                 );
+                if response == Response::RefusedBeforeContinuation {
+                    decisive_response = true;
+                    reply(&mut wire, &format!("{tag} NO cannot append\r\n"));
+                    continue;
+                }
+                if let Some(seen) = append_command_seen {
+                    seen.store(true, Ordering::SeqCst);
+                }
                 reply(&mut wire, "+ ready to receive the message\r\n");
+                if matches!(
+                    response,
+                    Response::WithdrawnAtWrite | Response::WithdrawnAfterCommand
+                ) {
+                    decisive_response = true;
+                    // Once the server continues APPEND, any byte would begin the literal.
+                    match wire.read(&mut [0]) {
+                        Ok(0) => (),
+                        Err(error) if error.kind() == ErrorKind::UnexpectedEof => (),
+                        _ => panic!("the withdrawn session must close without releasing any byte"),
+                    }
+                    break;
+                }
                 let mut literal = vec![0; expected_message.len() + 2];
                 wire.read_exact(&mut literal).unwrap();
                 assert_eq!(&literal[..expected_message.len()], expected_message);
@@ -328,6 +373,13 @@ fn serve(mut wire: Wire, expected_message: &[u8], response: Response) {
             _ => panic!("unexpected operation in read-only Sent preflight"),
         };
         reply(&mut wire, &format!("{evidence}{tag} OK evidence\r\n"));
+    }
+    if response != Response::WithdrawnAtWrite {
+        assert_eq!(
+            append_started,
+            response.expects_append_command(),
+            "expected APPEND command"
+        );
     }
     assert_eq!(
         appended,

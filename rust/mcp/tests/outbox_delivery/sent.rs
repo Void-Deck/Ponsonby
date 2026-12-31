@@ -34,6 +34,7 @@ const RENEWED_GRANT: &str = "bfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfb
 struct Authority {
     active: AtomicBool,
     withdraw_at_enqueue: bool,
+    append_command_seen: Option<Arc<AtomicBool>>,
 }
 
 impl Authority {
@@ -41,6 +42,8 @@ impl Authority {
         Self {
             active: AtomicBool::new(true),
             withdraw_at_enqueue: response == Response::WithdrawnAtWrite,
+            append_command_seen: (response == Response::WithdrawnAfterCommand)
+                .then(|| Arc::new(AtomicBool::new(false))),
         }
     }
 }
@@ -51,7 +54,12 @@ impl SentAuthority for Authority {
     }
 
     fn enqueue(&self, write: Box<dyn FnOnce() -> Option<()> + '_>) -> Option<()> {
-        if self.withdraw_at_enqueue {
+        if self.withdraw_at_enqueue
+            || self
+                .append_command_seen
+                .as_ref()
+                .is_some_and(|seen| seen.load(Ordering::SeqCst))
+        {
             self.active.store(false, Ordering::SeqCst);
         }
         self.current().then(write).flatten()
@@ -191,6 +199,16 @@ async fn sent_copy_begins_after_durable_acceptance_and_never_resubmits() {
             Response::MissingSentRole,
             SentStatus::NotSaved,
         ),
+        (
+            "sent-refused-before-literal",
+            Response::RefusedBeforeContinuation,
+            SentStatus::NotSaved,
+        ),
+        (
+            "sent-withdrawn-after-command",
+            Response::WithdrawnAfterCommand,
+            SentStatus::NotSaved,
+        ),
     ] {
         let database = TemporaryDirectory::new();
         let mut ledger = database.ledger();
@@ -202,8 +220,12 @@ async fn sent_copy_begins_after_durable_acceptance_and_never_resubmits() {
             database: database.0.join("approvals.sqlite"),
             id: Arc::clone(&approval),
         };
-        let (address, imap) =
-            imap_peer::start(expected_copy(&snapshot), response, Some(acceptance));
+        let (address, imap) = imap_peer::start(
+            expected_copy(&snapshot),
+            response,
+            Some(acceptance),
+            authority.append_command_seen.clone(),
+        );
         let account = account(address);
         let saved = snapshot
             .saved()
@@ -240,8 +262,14 @@ async fn sent_copy_begins_after_durable_acceptance_and_never_resubmits() {
         drop(ledger);
         let mut ledger = database.reopen();
         assert_state(&ledger, id, ApprovalState::Accepted);
+        let without_copy = snapshot.saved();
+        let valid_saved = if response == Response::WithdrawnAfterCommand {
+            &without_copy
+        } else {
+            &saved
+        };
         assert_eq!(
-            request(&snapshot, &saved, &mut ledger),
+            request(&snapshot, valid_saved, &mut ledger),
             Err(ApprovalError::AlreadyRequested)
         );
         let replay = idle_listener();
@@ -251,7 +279,7 @@ async fn sent_copy_begins_after_durable_acceptance_and_never_resubmits() {
                 &mut ledger,
                 id,
                 &stamp,
-                || Some(snapshot.fresh(&saved)),
+                || Some(snapshot.fresh(valid_saved)),
                 &endpoint
             )
             .await,
@@ -278,7 +306,7 @@ async fn live_folder_proof_and_the_grant_at_enqueue_gate_the_write() {
         let snapshot = Snapshot::new(case, "Fictional Sent gate");
         let destination = sent_scope(&snapshot);
         let authority = Authority::for_response(response);
-        let (address, imap) = imap_peer::start(snapshot.source.clone(), response, None);
+        let (address, imap) = imap_peer::start(snapshot.source.clone(), response, None, None);
         let account = account(address);
         let mut grant = copy(&destination, &account, &authority);
         if response == Response::ChangedProviderId {
@@ -507,7 +535,7 @@ async fn opted_in_chat_requires_a_signature_that_can_bind_the_private_sent_choic
     let database = TemporaryDirectory::new();
     let mut ledger = database.ledger();
     let snapshot = Snapshot::new("chat-with-sent", "Fictional chat approval").reply();
-    let (address, imap) = imap_peer::start(expected_copy(&snapshot), Response::Saved, None);
+    let (address, imap) = imap_peer::start(expected_copy(&snapshot), Response::Saved, None, None);
     let account = account(address);
     let destination = sent_scope(&snapshot);
     let authority = Authority::for_response(Response::Saved);
@@ -594,7 +622,7 @@ async fn signed_browser_review_displays_the_destination_and_reports_the_copy_out
     let database = TemporaryDirectory::new();
     let mut ledger = database.ledger();
     let snapshot = Snapshot::new("browser-with-sent", "Fictional browser approval").reply();
-    let (address, imap) = imap_peer::start(expected_copy(&snapshot), Response::Saved, None);
+    let (address, imap) = imap_peer::start(expected_copy(&snapshot), Response::Saved, None, None);
     let account = account(address);
     let destination = sent_scope(&snapshot);
     let authority = Authority::for_response(Response::Saved);

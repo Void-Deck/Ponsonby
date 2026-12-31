@@ -275,8 +275,11 @@ checks identity without reading messages. A server-side folder or sharing
 change after the last check can still race APPEND.
 
 The copy keeps Bcc, omits the private reply marker and sets only the seen
-flag. Only a matching APPENDUID confirms the copy. Report a refused preflight
-or an uncertain write separately from acceptance. After restart the ledger
+flag. Only a matching APPENDUID confirms the copy. A refusal or withdrawal
+before releasing the message leaves no copy. After release, a lost or
+invalid receipt leaves the copy uncertain. Report filing separately from
+acceptance. The card keeps listening for the result after its waiting
+notice, with both actions disabled. After restart the ledger
 remembers acceptance but cannot confirm the copy. Never repeat SMTP or
 automatically retry filing. The installed service still needs provider
 qualification, opt-in and a worker that supplies this authority.
