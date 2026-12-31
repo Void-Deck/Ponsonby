@@ -29,6 +29,8 @@ DRAFT_OPEN = {"draft-open": "on"}
 DRAFT_BOTH = {**DRAFT_SAVE, **DRAFT_OPEN}
 CREATE_DRAFTS = {**DRAFT_BOTH, DRAFT_DESTINATION: "create"}
 ACTIVATED = {"status": "mailbox-owners-active"}
+CONNECTIONS = "/authorize?view=connections"
+CONTROLS_COOKIE = "__Host-ponsonby-controls="
 
 
 def activate(runtime, stage, peers):
@@ -630,6 +632,102 @@ def exercise_private_folders(stage, work, install_runtime):
           flush=True)
 
 
+def connection_cookies(headers):
+    return [header for header in headers.get_all("Set-Cookie", []) if header.startswith(CONTROLS_COOKIE)]
+
+
+def cleared_connection_controls(headers):
+    cookies = connection_cookies(headers)
+    return len(cookies) == 1 and "max-age=0" in {part.strip().lower() for part in cookies[0].split(";")[1:]}
+
+
+def rendered_connection_action(page, action):
+    from reconnect_forms import RenderedForms
+
+    matches = [form for form in RenderedForms(page).forms if any(
+        control.name == "action" and control.kind == "submit"
+        and control.default() == action and not control.disabled for control in form.controls
+    )]
+    require(len(matches) == 1, f"expected one rendered {action} form")
+    form, = matches
+    require(form.attrs.get("action") == CONNECTIONS and form.attrs.get("method", "").lower() == "post",
+            "connection action did not target the local issuer")
+    names = ("view", "check", "choice") if action == "review" else ("view", "check")
+    fields = {name: form.control(name, "hidden").default() for name in names}
+    require(all(fields.values()), "connection action omitted a browser proof value")
+    return {**fields, "action": action}
+
+
+def withdraw_owner_connection(reader, account, session, other, other_session):
+    from live_events import ConnectionOverviewDetails, request_connection_overview
+
+    private = (account.address, account.subject, account.body, session.access, session.refresh,
+               other.address, other.subject, other.body, other_session.access, other_session.refresh)
+
+    def overview(owner, expected_sessions):
+        html, headers = request_connection_overview(reader, owner, private=private)
+        details = ConnectionOverviewDetails(html)
+        require(len(details.articles) == expected_sessions and
+                details.counters.get("Unexpired sessions") == str(expected_sessions) and
+                details.counters.get("With renewal") == str(expected_sessions),
+                "connection overview counted sessions outside the signed-in mailbox")
+        controls = [cookie.partition(";")[0] for cookie in connection_cookies(headers)]
+        require(len(controls) == expected_sessions and all(cookie != CONTROLS_COOKIE for cookie in controls),
+                "connection overview issued controls without an active session or omitted live controls")
+        return html.encode("utf-8"), controls
+
+    def post(fields, cookie):
+        return request(reader.issuer, "POST", CONNECTIONS, headers={"Origin": ISSUER, "Cookie": cookie}, form=fields)
+
+    def private_page(reply):
+        status, headers, page = reply
+        require(status == 200 and headers.get("Location") is None and headers.get("Cache-Control") == "no-store",
+                "connection action did not return a private local page")
+        require(not any(marker.encode("utf-8") in page for marker in private if marker != account.address),
+                "connection action exposed credentials or mailbox data")
+        return headers, page
+
+    def review(page, cookie):
+        headers, confirmation = private_page(post(rendered_connection_action(page, "review"), cookie))
+        require(account.address.encode("utf-8") in confirmation and b"Disconnect this connection?" in confirmation,
+                "connection review did not identify the signed-in owner's session")
+        controls = [cookie.partition(";")[0] for cookie in connection_cookies(headers)]
+        require(len(controls) == 1 and controls[0] not in {cookie, CONTROLS_COOKIE},
+                "connection review did not rotate the browser controls")
+        return confirmation, controls[0]
+
+    page, (cookie,) = overview(account, 1)
+    other_page, (other_cookie,) = overview(other, 1)
+    foreign_choice = rendered_connection_action(other_page, "review")["choice"]
+    foreign_review = {**rendered_connection_action(page, "review"), "choice": foreign_choice}
+    require(400 <= post(foreign_review, cookie)[0] < 500, "another owner's connection could be reviewed")
+    confirmation, confirmed_cookie = review(page, cookie)
+    disconnect = rendered_connection_action(confirmation, "disconnect")
+    require(400 <= post(disconnect, other_cookie)[0] < 500, "another owner's browser controls could disconnect")
+    reader.check_tools(session.access, LIST)
+
+    headers, _ = private_page(post(rendered_connection_action(confirmation, "close"), confirmed_cookie))
+    require(cleared_connection_controls(headers), "cancel did not clear browser controls")
+    require(400 <= post(disconnect, confirmed_cookie)[0] < 500, "cancelled confirmation remained usable")
+    reader.list_message(session.access, account)
+    session = reader.refresh(session)
+    private += (session.access, session.refresh)
+
+    page, (cookie,) = overview(account, 1)
+    confirmation, confirmed_cookie = review(page, cookie)
+    disconnect = rendered_connection_action(confirmation, "disconnect")
+    headers, receipt = private_page(post(disconnect, confirmed_cookie))
+    require(b"Connection disconnected" in receipt and cleared_connection_controls(headers),
+            "disconnect omitted its local receipt or retained browser controls")
+    require(400 <= post(disconnect, confirmed_cookie)[0] < 500, "used confirmation remained usable")
+    reader.expect_revoked(session)
+    overview(account, 0)
+    reader.list_message(other_session.access, other)
+    renewed = reader.refresh(other_session)
+    reader.list_message(renewed.access, other)
+    return renewed
+
+
 def exercise_many_private_folders(stage, work, install_runtime):
     runtime, reader = install_runtime(work, stage, peer_type=ManyPrivateOwnerFolderPeers, configure_inbox=False)
     peers = reader.peers
@@ -681,7 +779,15 @@ def exercise_single(stage, work, install_runtime):
             bob = reader.finish_prepared(BOB, review, LISTING)
             reader.list_message(bob.access, BOB)
             require_create_attempts(peers)
+            bob = withdraw_owner_connection(reader, HOLDER, holder, BOB, bob)
+            # Keep both owners active when testing the reverse direction.
+            review = prepare_owner(reader, HOLDER)
+            draft_checks_off(review)
+            holder = reader.finish_prepared(HOLDER, review, LISTING)
+            reader.check_tools(holder.access, LIST)
+            withdraw_owner_connection(reader, BOB, bob, HOLDER, holder)
     print("PASS single-mailbox activation revoked holder credentials and enabled equal owner consent", flush=True)
+    print("PASS both mailbox owners independently managed and withdrew their own connections", flush=True)
 
 
 def unexchanged_code(reader, review):

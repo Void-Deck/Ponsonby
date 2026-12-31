@@ -15,15 +15,36 @@ installation’s HTTPS sign-in host. Bookmark that address before signing in.
 Keep the address you see after sign-in private.
 
 Sign in through Mailcow and check the mailbox shown on **Your connections**.
-The page counts unexpired assistant sessions for that mailbox. **With
-renewal** counts those sessions that still have an unused refresh token.
-One app can have several sessions. The counts alone cannot tell you whether
-a particular tool works or a notification subscription is active.
+Version 0.3.2 shows the number of unexpired sessions and how many have
+an unused refresh token. The development version adds the session
+details and disconnection controls described below.
 
-Viewing the counts leaves your permissions unchanged. To review or change
-permissions, reconnect from your assistant. To see updated counts, start again
-from the sign-in address. Close the tab when you finish. On a shared device,
-also sign out of Mailcow.
+Each entry represents one unexpired session for that mailbox. One app can
+have several sessions. **With renewal** counts sessions that have an unused
+refresh token. If the approval has expired or changed, the card tells you
+to reconnect. A rolling expiry moves when the assistant uses a tool.
+
+Compare each session’s current expiry, renewal and saved permissions.
+An approved folder or calendar can become unavailable later. To change
+permissions, reconnect from the assistant and review **Allow access**.
+
+For each type of notification, the page distinguishes permission from a
+registered subscription. An allowed event with no subscription needs a
+subscription from your assistant. **Ready** counts subscriptions that have
+completed an initial check. **Acknowledged** counts subscriptions with
+a recorded delivery receipt. A receipt doesn’t prove the app showed you an
+alert. If status is unavailable, check again before subscribing twice.
+
+To withdraw access, choose **Review disconnect** on the intended session.
+Check the mailbox and permissions again. **Confirm disconnect** ends
+that session, including renewal and new notifications. An alert already
+on its way can still arrive. Other sessions and mailboxes keep their access.
+If you cannot tell the connections apart, cancel and sign out.
+
+The controls expire within five minutes of starting sign-in. They work
+for one review followed by confirmation or cancellation. A change during
+review can require a fresh sign-in. Choose **Sign out of Ponsonby** when
+you finish. On a shared device, also sign out of Mailcow.
 
 ## Connect a mailbox
 

@@ -2,6 +2,7 @@
 
 //! Credentials and interactive connections for the configured Mailcow server.
 
+pub(crate) mod management;
 mod review;
 mod suggestions;
 mod tokens;
@@ -19,12 +20,7 @@ use ring::{
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use super::{
-    LedgerUnavailable, SearchChoice,
-    connection::{Connection as HolderConnection, nonce},
-    pending::BrowserProof,
-    sha256_hex,
-};
+use super::{LedgerUnavailable, SearchChoice, connection::nonce};
 use crate::authorization::browser::is_canonical_32_byte_base64url;
 use crate::{
     account_folders::{AccountMailOffer, AccountMailPermissions},
@@ -36,12 +32,6 @@ const NONCE_LENGTH: usize = 12;
 const PASSWORD_LIMIT: usize = 1024;
 const ACCOUNT_LIMIT: i64 = 4096;
 const CREDENTIAL_LIMIT: usize = 8192;
-
-#[derive(Default)]
-pub(crate) struct ConnectionCounts {
-    pub unexpired: i64,
-    pub renewable: i64,
-}
 
 impl super::SessionLedger {
     /// The compatibility profile is only used before offline activation.
@@ -55,77 +45,6 @@ impl super::SessionLedger {
         } else {
             installed.clone()
         }
-    }
-}
-
-impl HolderConnection<'_> {
-    /// The caller has verified this active mailbox with Mailcow for this login.
-    pub(crate) fn connection_counts(
-        &self,
-        proof: &BrowserProof<'_>,
-        expires_at: i64,
-        mailbox: &str,
-    ) -> Result<Option<ConnectionCounts>, LedgerUnavailable> {
-        if !valid_mailbox(mailbox) {
-            return Err(LedgerUnavailable);
-        }
-        let state = self.state(proof.state)?;
-        let browser = sha256_hex(proof.token.as_bytes())?;
-        let holder = &self.ledger.holder;
-        self.ledger.file.read(holder, |db| {
-            let now = self.clock()?;
-            if !self.is_login_current(db, &state, &browser, expires_at, now)? {
-                return Ok(None);
-            }
-
-            let has_account_records = self.ledger.accepts_accounts();
-            let is_original = self.ledger.uses_original_consent(mailbox);
-            let subject = if is_original {
-                None
-            } else {
-                if !has_account_records {
-                    return Ok(Some(ConnectionCounts::default()));
-                }
-                let keys = self.account_keys()?;
-                keys.verify_installation(db)?;
-                let Some(account) = Account::by_mailbox(db, &keys, mailbox)? else {
-                    return Ok(Some(ConnectionCounts::default()));
-                };
-                Some(account.subject)
-            };
-
-            let read_counts = |row: &rusqlite::Row<'_>| {
-                Ok(ConnectionCounts {
-                    unexpired: row.get(0)?,
-                    renewable: row.get(1)?,
-                })
-            };
-            let counts = if has_account_records {
-                // The original mailbox in a mixed ledger owns only sessions
-                // without an account_session record.
-                db.query_row(
-                    "SELECT count(*), count(*) FILTER (WHERE EXISTS (
-                        SELECT 1 FROM refresh_token
-                        WHERE refresh_token.session_id = session.session_id AND used = 0
-                     ))
-                     FROM session LEFT JOIN account_session USING (session_id)
-                     WHERE session.expires_at > ?1 AND account_session.subject IS ?2",
-                    params![now, subject],
-                    read_counts,
-                )?
-            } else {
-                db.query_row(
-                    "SELECT count(*), count(*) FILTER (WHERE EXISTS (
-                        SELECT 1 FROM refresh_token
-                        WHERE refresh_token.session_id = session.session_id AND used = 0
-                     ))
-                     FROM session WHERE expires_at > ?",
-                    [now],
-                    read_counts,
-                )?
-            };
-            Ok(Some(counts))
-        })
     }
 }
 

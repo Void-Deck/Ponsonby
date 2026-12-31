@@ -203,28 +203,100 @@ def check_installation(login, directory, project, image, with_events):
     return json.loads(doctor)
 
 
-def operator_report(login, binary, command, arguments, private_values, *, healthy):
-    stage = f"check the operator {command} receipt over SSH without a terminal"
+def operator_receipt_object(pairs):
+    receipt = dict(pairs)
+    if len(receipt) != len(pairs):
+        raise ValueError
+    return receipt
+
+
+def reject_operator_constant(_constant):
+    raise ValueError
+
+
+def read_operator_receipt(stdout, private_values, failures):
+    if not stdout:
+        failures.append("missing stdout receipt")
+    elif len(stdout) > OUTPUT_LIMIT:
+        failures.append(f"stdout receipt exceeded {OUTPUT_LIMIT} bytes")
+    else:
+        if any(value.encode() in stdout for value in private_values):
+            failures.append("stdout receipt contains a private fixture value")
+        try:
+            receipt = json.loads(stdout, object_pairs_hook=operator_receipt_object,
+                                 parse_constant=reject_operator_constant)
+        except (ValueError, RecursionError):
+            failures.append("invalid JSON receipt")
+        else:
+            if isinstance(receipt, dict):
+                return receipt
+            failures.append("stdout receipt is not a JSON object")
+    return None
+
+
+def operator_field_failures(receipt, expected):
+    if expected is None:
+        message = receipt.get("message")
+        incorrect = [field for field, correct in (
+            ("status", receipt.get("status") == "error"),
+            ("message", isinstance(message, str) and bool(message.strip())),
+            ("route", "route" not in receipt),
+        ) if not correct]
+        unexpected_fields = False
+    else:
+        incorrect = [field for field, value in expected.items()
+                     if type(receipt.get(field)) is not type(value) or receipt[field] != value]
+        unexpected_fields = bool(receipt.keys() - expected.keys())
+
+    failures = []
+    if incorrect:
+        failures.append(f"incorrect receipt fields: {', '.join(incorrect)}")
+    if unexpected_fields:
+        failures.append("unexpected receipt fields")
+    return failures
+
+
+def check_operator_receipt(login, binary, command, arguments, private_values, *, phase, expected=None):
+    stage = f"check the {phase} operator {command} receipt over SSH without a terminal"
+    timeout = 45
     try:
         result = subprocess.run(
             login.command(binary, command, *arguments), stdin=subprocess.DEVNULL,
-            capture_output=True, timeout=45,
+            capture_output=True, timeout=timeout,
         )
-    except (OSError, subprocess.TimeoutExpired):
-        raise RehearsalError(stage) from None
-    require((result.returncode == 0) == healthy and not result.stderr and len(result.stdout) <= OUTPUT_LIMIT, stage)
-    require(not any(value.encode() in result.stdout for value in private_values),
-            "omit private fixture values from the agent report")
-    try:
-        report = json.loads(result.stdout)
-    except ValueError:
-        raise RehearsalError(stage) from None
-    require(isinstance(report, dict), stage)
-    return report
+    except subprocess.TimeoutExpired:
+        raise RehearsalError(f"{stage} (SSH command timed out after {timeout}s)") from None
+    except (OSError, ValueError):
+        raise RehearsalError(f"{stage} (could not start SSH command)") from None
+
+    status = result.returncode
+    completion = f"SSH exit {status}"
+    failures = []
+    if status < 0:
+        completion = f"SSH signal {-status}"
+        failures.append("SSH command terminated by signal")
+    elif status == 255:
+        failures.append("SSH transport or remote command failure")
+    elif (status == 0) != (expected is not None):
+        failures.append("unexpected command exit")
+    if result.stderr:
+        failures.append(f"unexpected stderr ({len(result.stderr)} bytes)")
+
+    receipt = read_operator_receipt(result.stdout, private_values, failures)
+    if receipt is not None:
+        failures.extend(operator_field_failures(receipt, expected))
+        if failures and receipt.get("status") == "error":
+            # Copy only fixed vocabulary, even when the receipt also contains private values.
+            failures.extend(f"{field}={label}" for field, labels in (
+                ("check", ("installation", "docker", "services", "route")),
+                ("role", ("ponsonby", "mail-link", "mcp", "sign-in", "event-delivery")),
+            ) for label in labels if receipt.get(field) == label)
+    if failures:
+        raise RehearsalError(f"{stage} ({completion}, {', '.join(failures)})")
 
 
 def check_operator_reports(login, binary, installation, current_image, installer_image,
-                           *, with_events, menu=False, private_values=()):
+                           *, phase, with_events, menu=False, private_values=()):
     project, directory = installation
     services = sorted(SERVICES | ({"event-delivery"} if with_events else set()))
     before = project_snapshot(login, directory, project)
@@ -232,12 +304,11 @@ def check_operator_reports(login, binary, installation, current_image, installer
     arguments = () if directory == login.home / "ponsonby" else ("--directory", directory)
 
     for command, route in (("status", "unchecked"), ("doctor", "verified")):
-        stage = f"check the operator {command} receipt over SSH without a terminal"
-        report = operator_report(login, binary, command, arguments, private_values, healthy=True)
-        require(report == {
+        expected = {
             "status": "healthy", "services": services, "currentImage": current_image,
             "installerImage": installer_image, "matchesInstaller": current_image == installer_image, "route": route,
-        }, stage)
+        }
+        check_operator_receipt(login, binary, command, arguments, private_values, phase=phase, expected=expected)
         require(project_snapshot(login, directory, project) == before,
                 "keep the checked installation, running containers, volumes and operator home unchanged")
 
@@ -636,11 +707,8 @@ def stop_fixture_services(login, directory, project, *, operator_binary=None):
     if operator_binary is not None:
         before = project_snapshot(login, directory, project)
         for command in ("status", "doctor"):
-            report = operator_report(login, operator_binary, command, ("--directory", directory),
-                                     (str(directory), MCP, ISSUER), healthy=False)
-            require(report.get("status") == "error" and isinstance(report.get("message"), str)
-                    and report["message"].strip() and "route" not in report,
-                    "refuse a previously healthy installation after its services stop")
+            check_operator_receipt(login, operator_binary, command, ("--directory", directory),
+                                   (str(directory), MCP, ISSUER), phase="stopped guided")
         require(project_snapshot(login, directory, project) == before,
                 "leave stopped services and private files untouched after both refused checks")
     run(compose_command(login, directory, project, "down"),
@@ -675,7 +743,7 @@ def isolated():
         doctor = exercise_guided(login, fixture, binary, root)
         require_mail_handshakes(Path(fixture.observations), expected=3)
         check_operator_reports(login, binary, guided, fixture.image, fixture.image,
-                               with_events=False, menu=True)
+                               phase="guided", with_events=False, menu=True)
         require_mail_handshakes(Path(fixture.observations), expected=3)
         upgrade_installed(login, fixture, upgrade_binary, guided, doctor, with_events=False,
                           failure_binary=failure_binary)
@@ -701,7 +769,7 @@ def isolated():
         print("Explicit legacy browser install and both public checks passed over SSH.", flush=True)
         doctor = exercise_remote(login, fixture, binary, root)
         check_operator_reports(login, upgrade_binary, remote, fixture.image, fixture.upgrade_image,
-                               with_events=True)
+                               phase="remote", with_events=True)
         seed_recovery_accounts(login, remote[1], remote[0], fixture.image, expect_calendar_discovery=True)
         remote_backup = upgrade_installed(login, fixture, upgrade_binary, remote, doctor, with_events=True,
                                           failure_binary=failure_binary)
@@ -726,7 +794,7 @@ def isolated():
 
         def verify_direct_operator(installation, private_values):
             check_operator_reports(login, binary, installation, fixture.image, fixture.image,
-                                   with_events=True, private_values=private_values)
+                                   phase="direct", with_events=True, private_values=private_values)
 
         exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_binary, root, verify_direct_route,
                                 check_operator=verify_direct_operator)

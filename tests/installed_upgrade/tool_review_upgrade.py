@@ -184,6 +184,27 @@ def require_stale_access(reader, previous):
             "Stale bearer reached the mailbox")
 
 
+def require_reconnection_overview(reader, account, *, private):
+    overview = live.ConnectionOverviewDetails(live.open_connection_overview(reader, account, private=private))
+    require(len(overview.articles) == 1 and overview.counters.get("Unexpired sessions") == "1",
+            "one previously issued connection should still be visible")
+    require(overview.counters.get("With renewal") == "1",
+            "the tally lost the unused refresh credential before its first attempted use")
+    details, rows = overview.articles[0]
+    renewal = details.get("Renewal", "").casefold()
+    permissions = details.get("Saved permissions", "").casefold()
+    require(re.search(r"\breconnect\w*\b", renewal) and re.search(r"\brenew\w*\b", renewal) and
+            not re.match(r"^(?:on|active|enabled|available)\b", renewal),
+            "the outdated connection did not say that renewal requires reconnection")
+    require(re.search(r"\b(?:previous|outdated|superseded|stale)\b", permissions) and
+            re.search(r"\breconnect\w*\b", permissions) and re.search(r"\bpermissions?\b", permissions),
+            "the outdated connection did not distinguish its earlier approval from current permissions")
+    active_choices = {"list inbox messages", "open messages", "allowed"}
+    rendered_statuses = [part.strip().casefold() for text in (permissions, *rows) for part in text.split("·")]
+    require(active_choices.isdisjoint(rendered_statuses),
+            "a previously granted permission was projected as active before reconnection")
+
+
 def require_stale_session(reader, previous, role):
     require_stale_access(reader, previous)
     start = len(reader.peers.events)
@@ -274,6 +295,11 @@ def exercise(previous, candidate, work, *, status_catalog_upgrade=False):
             # Probe codes before later browser journeys can consume their original lifetime.
             require_stale_approval(reader, original_before, "Original mailbox")
             require_stale_approval(reader, additional_before, "Additional mailbox")
+            private = (original.access, original.refresh, additional.access, additional.refresh,
+                       mail.HOLDER.address, mail.BOB.address, mail.HOLDER.subject, mail.BOB.subject,
+                       mail.HOLDER.body, mail.BOB.body)
+            require_reconnection_overview(reader, mail.HOLDER, private=private)
+            require_reconnection_overview(reader, mail.BOB, private=private)
             require_stale_session(reader, original_before, "Original mailbox")
             require_stale_session(reader, additional_before, "Additional mailbox")
             if status_catalog_upgrade:
@@ -308,6 +334,13 @@ def exercise(previous, candidate, work, *, status_catalog_upgrade=False):
             edits = {forms.INBOX_SEARCH: "search"} if additional_search else {}
             additional = exchange_approval(reader, approve_code(reader, additional_review, edits))
             check_mailbox(reader, mail.BOB, additional, body=False, search=additional_search)
+            if additional_search:
+                private = (*private, original.access, original.refresh, additional.access, additional.refresh)
+                html = live.open_connection_overview(reader, mail.BOB, private=private)
+                overview = live.ConnectionOverviewDetails(html)
+                require(any({"List inbox messages", "Open messages off", "Search inbox fields"} <= saved
+                            for saved in overview.saved_permission_choices()),
+                        "fresh approval did not show granted field search and explicitly declined message opening")
             reader.denied_body(additional.access, original_reference)
             check_mailbox(reader, mail.HOLDER, original, body=True, search=False,
                           notification_tools=status_catalog_upgrade)

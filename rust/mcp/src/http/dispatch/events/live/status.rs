@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Report only durable evidence scoped to the current family and conversation.
+//! Durable delivery evidence. MCP callers see only their conversation.
+//! The signed-in mailbox holder gets aggregate counts per session.
 
 use chrono::{DateTime, SecondsFormat};
 use serde_json::{Value, json};
@@ -115,7 +116,7 @@ fn registration_status(
 }
 
 impl Subscription {
-    fn status_summary(&self) -> Option<Value> {
+    fn observation(&self) -> (Option<bool>, Option<u16>) {
         let (observed, minutes) = match self.filter {
             Filter::Inbox => (self.cursor.map(|_| true), None),
             Filter::TaskChanges | Filter::AppointmentChanges => {
@@ -129,12 +130,21 @@ impl Subscription {
                 (observed, Some(minutes))
             }
         };
+        (observed, minutes)
+    }
+
+    fn acknowledged(&self) -> bool {
+        self.status.delivery_acknowledged || !self.delivered.is_empty()
+    }
+
+    fn status_summary(&self) -> Option<Value> {
+        let (observed, minutes) = self.observation();
         let monitoring = match observed {
             Some(true) => "ready",
             Some(false) => "initializing",
             None => "unknown",
         };
-        let delivery = if self.status.delivery_acknowledged || !self.delivered.is_empty() {
+        let delivery = if self.acknowledged() {
             "acknowledged"
         } else {
             "unverified"
@@ -149,5 +159,63 @@ impl Subscription {
             summary["minutesBefore"] = json!(minutes);
         }
         Some(summary)
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub(in crate::http::dispatch) struct RegistrationCounts {
+    pub unverified: bool,
+    pub total: usize,
+    pub ready: usize,
+    pub acknowledged: usize,
+    pub retrying: usize,
+}
+
+impl Endpoint {
+    // Run only after releasing the grant and session locks. A registration
+    // records a subscription, not proof of continued provider access.
+    pub(in crate::http::dispatch) fn registration_counts(
+        &self,
+        cards: &[crate::session_ledger::accounts::management::Card],
+    ) -> Option<Vec<[RegistrationCounts; 4]>> {
+        use crate::stored_session::{Principal, notifications::Binding};
+        if matches!(self.notification_tools(), NotificationTools::Disabled) {
+            return None;
+        }
+        self.inspect_subscriptions(|entries| {
+            let now = now_ms()?;
+            let mut counts = vec![[RegistrationCounts::default(); 4]; cards.len()];
+            for entry in entries?.values().filter(|sub| sub.expires > now) {
+                let binding = Binding::parse(&entry.binding)?;
+                let Some(index) = cards.iter().position(|card| {
+                    card.id == binding.session_id
+                        && card.account == (binding.principal == Principal::Account)
+                }) else {
+                    continue;
+                };
+                let feed = LIVE_FEEDS
+                    .iter()
+                    .position(|kind| *kind == entry.filter.kind())?;
+                let tally = &mut counts[index][feed];
+                // Never attribute a receipt to a different approval or a
+                // previous calendar at the same session. Use the worker's
+                // local authority check without polling either provider.
+                if self.with_notification_authority(&entry.binding, |search| {
+                    entry.filter.authorized(search).as_deref() == Some(entry.binding.as_str())
+                }) != Some(true)
+                {
+                    tally.unverified = true;
+                    continue;
+                }
+                tally.total += 1;
+                tally.ready += usize::from(entry.observation().0 == Some(true));
+                tally.acknowledged += usize::from(entry.acknowledged());
+                tally.retrying += usize::from(
+                    entry.failures != 0
+                        || entry.waiting.iter().any(|pending| pending.attempts != 0),
+                );
+            }
+            Some(counts)
+        })
     }
 }

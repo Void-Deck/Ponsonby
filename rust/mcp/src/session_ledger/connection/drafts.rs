@@ -506,7 +506,7 @@ impl Connection<'_> {
         self.draft_grant(self.revision, Some(&candidate.enrollment))
     }
 
-    pub(super) fn current_draft_grant(
+    pub(in crate::session_ledger) fn current_draft_grant(
         &self,
         revision: &str,
     ) -> Result<Option<String>, LedgerUnavailable> {

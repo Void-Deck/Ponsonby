@@ -103,6 +103,8 @@ Sending mail stays disabled.
 
 [Check your existing connections](deploy/first_install/permissions.md#check-your-existing-connections)
 to see how many sessions your mailbox has and how many can renew.
+The development version also shows each session’s permissions, renewal and
+notifications. You can disconnect one session without affecting your other connections.
 
 ## Build and test
 
