@@ -7,7 +7,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{
     AccountSetup, CalendarPermissions, ExistingPolicy, Files, POLICY_NAME, PolicyValues, SetupStore,
@@ -24,7 +24,7 @@ use crate::{
 
 const POLICY_BYTES: usize = 4096;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Profile {
     version: u8,
@@ -63,12 +63,15 @@ impl ExistingPolicy for FallbackPolicy {
     }
 }
 
-fn from_file(path: &Path, uid: u32) -> Result<PolicyValues, Unavailable> {
-    let file = PolicyInput::open(path, uid).ok_or(Unavailable)?;
-    let raw = file.read(POLICY_BYTES).ok_or(Unavailable)?;
-    let mut document = serde_json::Deserializer::from_str(&raw);
-    let profile: Profile = crate::named_fields(&mut document).map_err(|_| Unavailable)?;
+fn parse_object<T: DeserializeOwned>(raw: &[u8]) -> Result<T, Unavailable> {
+    let mut document = serde_json::Deserializer::from_slice(raw);
+    let object = crate::named_fields(&mut document).map_err(|_| Unavailable)?;
     document.end().map_err(|_| Unavailable)?;
+    Ok(object)
+}
+
+fn parse_profile(raw: &[u8]) -> Result<(Profile, CalendarPermissions), Unavailable> {
+    let profile: Profile = parse_object(raw)?;
     let limits = CalendarPermissions {
         availability: profile.availability,
         details: profile.details,
@@ -90,6 +93,13 @@ fn from_file(path: &Path, uid: u32) -> Result<PolicyValues, Unavailable> {
     {
         return Err(Unavailable);
     }
+    Ok((profile, limits))
+}
+
+fn from_file(path: &Path, uid: u32) -> Result<PolicyValues, Unavailable> {
+    let file = PolicyInput::open(path, uid).ok_or(Unavailable)?;
+    let raw = file.read(POLICY_BYTES).ok_or(Unavailable)?;
+    let (profile, limits) = parse_profile(raw.as_bytes())?;
     Ok(PolicyValues {
         current: Arc::new(PolicyFile {
             file,
@@ -163,6 +173,36 @@ pub fn initialize_account_calendar_storage(root: &Path, uid: u32) -> Option<Stri
     validate_storage(&files, uid).then_some(())?;
     crate::grant_snapshot::verify_installed(root, uid).ok()?;
     Some(store_id)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StorageReceipt {
+    status: String,
+    store_id: String,
+}
+
+/// Offline first installation only. Bind the private policy template to the
+/// newly initialized stores before the installer publishes it.
+pub fn prepare_account_calendar_policy(root: &Path, uid: u32, work: &Path) -> Option<Vec<u8>> {
+    crate::grant_snapshot::verify_installed(root, uid).ok()?;
+    let work = PrivateDirectory::open(work, uid).ok()?;
+    let receipt = work
+        .read_bounded("calendar-receipt.json", POLICY_BYTES)
+        .ok()??;
+    let receipt: StorageReceipt = parse_object(&receipt).ok()?;
+    if receipt.status != "account-calendar-storage-initialized" {
+        return None;
+    }
+    let template = work.read_bounded(POLICY_NAME, POLICY_BYTES).ok()??;
+    let (mut profile, _) = parse_profile(&template).ok()?;
+    if profile.store_id.as_deref() != Some("PENDING") {
+        return None;
+    }
+    let stores = files(root, uid, receipt.store_id).ok()?;
+    validate_storage(&stores, uid).then_some(())?;
+    profile.store_id = Some(stores.store_id);
+    serde_json::to_vec(&profile).ok()
 }
 
 fn validate_storage(files: &Files, uid: u32) -> bool {

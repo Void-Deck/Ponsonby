@@ -287,8 +287,12 @@ one server. It checks that matching message numbers never give either
 account access to the other’s inbox, including after a restart and refresh.
 
 The browser suite uses loopback requests with a simulated backend. The
-native test invokes the Rust owner commands on disposable state. The
-Docker test uses the selected image and fictional data on isolated
+native tests invoke the Rust owner commands on disposable state. The
+calendar rehearsal checks the storage receipt against the initialized
+stores before saving the policy. It covers equivalent JSON formatting and
+checks that an invalid receipt stops setup before mailbox-owner activation.
+
+The Docker test uses the selected image and fictional data on isolated
 networks. It checks that an unreachable mail server leaves the persistent
 volumes empty. A separate startup check installs a fictional server
 enrollment and runs the local doctor using the isolated networks.

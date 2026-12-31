@@ -16,6 +16,7 @@ use ponsonby_mcp::{
     http::{
         InstalledRoute, activate_mailbox_owners, enable_multi_mailbox,
         initialize_account_calendar_storage, inspect_installed, mailbox_owners_active,
+        prepare_account_calendar_policy,
     },
 };
 use serde::Serialize;
@@ -137,6 +138,10 @@ pub(crate) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), &'stat
         }))
         .map_err(|_| REFUSED)?;
         return write_reply(output).map_err(|_| REFUSED);
+    }
+    if let ["prepare-account-calendar-policy", work] = words.as_slice() {
+        let policy = prepare_account_calendar_policy(&root, uid, Path::new(work)).ok_or(REFUSED)?;
+        return write_reply(policy).map_err(|_| REFUSED);
     }
     let check = Check::parse(&words).ok_or(REFUSED)?;
     let output = inspect_installed(&root, uid, |snapshot, route| check.encode(snapshot, route))
