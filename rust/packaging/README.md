@@ -43,6 +43,32 @@ start. The proxy must listen and stop cleanly on a termination signal.
 The [image workflow](../../.github/workflows/image.yml) runs the build on
 GitHub-hosted Linux. Building and testing need no registry login or live mailbox.
 
+## Compare the installed runtimes
+
+The [Linux qualification job](../../.github/workflows/verify.yml) stages
+the Debian 13 installed image without registry credentials. It builds the
+same application with the Debian 12 recipe from v0.3.2. The staged manifest
+digest identifies the local export. Neither build publishes an image.
+
+To [compare two local builds](../../tests/compare_runtimes.sh), pass their
+full Docker image IDs in release order.
+
+```sh
+bash tests/compare_runtimes.sh "$bookworm_id" "$trixie_id"
+```
+
+The check compares the three executables and trust bundle byte for byte.
+It reports native libraries and hashes the sorted installed package names
+and versions. Each inventory line has a package name, a tab, the binary
+version and a newline. Use the C locale for sorting.
+
+The [SSH rehearsal](../../tests/ssh_install/rehearse.py) uses the published
+v0.3.2 server and matching installer source for the starting installation.
+Both images receive the same temporary test CA. The rehearsal upgrades
+the event-enabled installation, restores the encrypted backup while stopped
+and starts the original image again. Run it only on the disposable hosted
+runner described in the workflow.
+
 ## Limits
 
 Use the [first-time setup guide](../../deploy/first_install/README.md) to

@@ -16,7 +16,7 @@ RUN version=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust/rust-toolchain.toml) \
 RUN --network=none cargo build --frozen --release --manifest-path rust/Cargo.toml \
     -p ponsonby-mcp --bin ponsonby-stage --bin probe-http --bin socket-proxy
 
-FROM debian:bookworm-slim@sha256:89752e4ca018819124905ecbc6990f385c0e2aab3b7cf7ccb104d7ad3fc5ab5b AS runtime
+FROM debian:trixie-slim@sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea AS runtime
 RUN --network=none test "$(dpkg --print-architecture)" = amd64
 USER 62070:62070
 STOPSIGNAL SIGTERM

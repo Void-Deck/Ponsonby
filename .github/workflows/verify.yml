@@ -18,7 +18,8 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           persist-credentials: false
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+      - &setup-go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version-file: setup/go.mod
           cache: false
@@ -116,11 +117,9 @@ jobs:
           docker pull --platform linux/amd64 "$previous"
           candidate="$(docker image inspect --format '{{.Id}}' ponsonby:first-install)"
           python3 -I -B tests/check_migration.py --docker --previous "$previous" --candidate "$candidate"
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
-        with:
-          go-version-file: setup/go.mod
-          cache: false
-      - name: Prepare the disposable SSH and browser clients
+      - *setup-go
+      - &ssh-tools
+        name: Prepare the disposable SSH and browser clients
         run: |
           test -x /usr/sbin/sshd
           if ! test -d /run/sshd; then
@@ -133,7 +132,7 @@ jobs:
           go -C setup mod verify
       - *age-tools
       - name: Install through SSH and recover after losing the original Docker host
-        env:
+        env: &private-peers
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
           TRAEFIK: traefik:v3.8.3@sha256:dcd30d229a11fabc2294845349b5a5b12b9d7a7a7fba5fde72c799394e1de56d
           PEER_IMAGE: python:3.12.16-slim-bookworm@sha256:139b4d7d7a59d354cc889099e972f4b3e1652b71ee03209024e74c76660d8ac7
@@ -144,6 +143,60 @@ jobs:
           python3 -I -B tests/ssh_install/rehearse.py \
             --image "$candidate" --traefik "$TRAEFIK" --peer-image "$PEER_IMAGE" \
             --recover-after-host-loss
+
+  qualify-runtime:
+    name: Compare installed runtimes and upgrade v0.3.2
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RELEASE_SOURCE: 45a1e2778c433f69e52a98f86c3f5a275bcc10e1
+      RELEASE_IMAGE: ghcr.io/void-deck/ponsonby-server@sha256:ea4a9bfc2fedb048c65602b166e765ec293d81bd77be7e00ec52cda6c2d3c287
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - name: Get the released installer and Bookworm recipe
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+          ref: ${{ env.RELEASE_SOURCE }}
+          path: release-source
+      - name: Stage the installed candidate without publishing
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C release-source rev-parse HEAD)" = "$RELEASE_SOURCE"
+          bash Scripts/check-build-python
+          bash Scripts/build-image --stage "$RUNNER_TEMP/candidate"
+          skopeo manifest-digest "$RUNNER_TEMP/candidate/image/manifest.json"
+          sha256sum rust/Cargo.lock
+      - name: Compare both runtimes with the same application and dependency locks
+        run: |
+          control="$RUNNER_TEMP/bookworm"
+          mkdir "$control"
+          git archive "$GITHUB_SHA" -- LICENSE LICENSES/MIT.txt rust/Cargo.toml rust/Cargo.lock \
+            rust/rust-toolchain.toml rust/mcp/Cargo.toml rust/mcp/src \
+            rust/packaging/reader.Dockerfile.dockerignore | tar -x -C "$control"
+          recipe=rust/packaging/reader.Dockerfile
+          cp "release-source/$recipe" "$control/$recipe"
+          docker buildx build --platform linux/amd64 --target installed --load \
+            --file "$control/$recipe" --iidfile "$RUNNER_TEMP/control-id" "$control"
+          bash tests/compare_runtimes.sh "$(cat "$RUNNER_TEMP/control-id")" "$(cat "$RUNNER_TEMP/candidate/image-id")"
+      - *setup-go
+      - *ssh-tools
+      - *age-tools
+      - name: Upgrade the released server and restore its encrypted backup
+        env: *private-peers
+        run: |
+          docker pull --platform linux/amd64 "$RELEASE_IMAGE"
+          previous="$(docker image inspect --format '{{.Id}}' "$RELEASE_IMAGE")"
+          revision="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$previous")"
+          test "$revision" = "$RELEASE_SOURCE"
+          docker pull --platform linux/amd64 "$TRAEFIK"
+          docker pull --platform linux/amd64 "$PEER_IMAGE"
+          python3 -I -B tests/ssh_install/rehearse.py \
+            --image "$(cat "$RUNNER_TEMP/candidate/image-id")" --previous-image "$previous" \
+            --previous-source "$GITHUB_WORKSPACE/release-source" --traefik "$TRAEFIK" --peer-image "$PEER_IMAGE"
 
   verify:
     name: Verify Rust
