@@ -8,6 +8,7 @@ mod draft;
 mod listing;
 mod private_folder;
 mod read_state;
+pub(crate) mod sent;
 mod session;
 
 /// Only buffer APPEND plaintext under the operator and holder locks.

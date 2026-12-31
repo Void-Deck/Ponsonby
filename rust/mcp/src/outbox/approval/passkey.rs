@@ -197,7 +197,10 @@ pub(crate) enum Choice {
 /// a keyed stamp over the request and snapshot, plus a nonce per page.
 #[derive(Clone, Copy)]
 pub(crate) enum Review<'a> {
-    Card(&'a str),
+    Card {
+        raw: &'a str,
+        includes_copy: bool,
+    },
     Browser {
         proof: &'a str,
         stamp: &'a ReviewStamp,
@@ -208,7 +211,16 @@ impl Review<'_> {
     pub(crate) fn challenge(self, choice: Choice) -> String {
         let mut hash = Context::new(&SHA256);
         match self {
-            Self::Card(_) => hash.update(b"ponsonby/chat-send/v1\n"),
+            // Older cards do not show the private copy. Their signatures
+            // must not approve that additional effect.
+            Self::Card {
+                includes_copy: true,
+                ..
+            } => hash.update(b"ponsonby/chat-send/v2\n"),
+            Self::Card {
+                includes_copy: false,
+                ..
+            } => hash.update(b"ponsonby/chat-send/v1\n"),
             Self::Browser { .. } => hash.update(b"ponsonby/browser-send/v1\n"),
         }
         match choice {
@@ -216,7 +228,7 @@ impl Review<'_> {
             Choice::Decline => hash.update(b"decline\n"),
         }
         match self {
-            Self::Card(raw) => hash.update(raw.as_bytes()),
+            Self::Card { raw, .. } => hash.update(raw.as_bytes()),
             Self::Browser { proof, stamp } => {
                 hash.update(proof.as_bytes());
                 hash.update(b"\n");

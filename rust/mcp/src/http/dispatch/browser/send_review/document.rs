@@ -35,6 +35,13 @@ pub(super) fn render(
     let to = recipients(&draft.to)?;
     let cc = recipients(&draft.cc)?;
     let bcc = recipients(&draft.bcc)?;
+    let copy = match saved.sent_folder() {
+        Some(folder) => format!(
+            "<dt>Save a private copy with Bcc in</dt><dd>{}</dd>",
+            visible(folder)?
+        ),
+        None => String::new(),
+    };
     let subject = visible(&draft.subject)?;
     let message = visible(&draft.body)?;
     let mut thread = String::new();
@@ -66,7 +73,7 @@ pub(super) fn render(
 <body><main><header>Ponsonby</header><h1>Review before sending</h1>
 <p>Check every address, including blind copies. Sending can’t be undone.</p>
 <dl><dt>From</dt><dd>{from}</dd><dt>To</dt><dd>{to}</dd>
-<dt>Cc</dt><dd>{cc}</dd><dt>Bcc</dt><dd>{bcc}</dd>{thread}
+<dt>Cc</dt><dd>{cc}</dd><dt>Bcc</dt><dd>{bcc}</dd>{copy}{thread}
 <dt>Subject</dt><dd dir="auto">{subject}</dd></dl>
 <h2>Message</h2><div class="message" dir="auto">{message}</div>
 <form action="{ACTION}" method="post" data-credential-id="{credential_id}">

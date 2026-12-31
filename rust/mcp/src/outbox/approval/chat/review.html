@@ -74,7 +74,8 @@ function credentialBytes(value) {
   return Uint8Array.from(decoded, character => character.charCodeAt(0));
 }
 async function requestAssertion(review, raw, decision) {
-  const data = new TextEncoder().encode("ponsonby/chat-send/v1\n" + decision + "\n" + raw);
+  const version = Object.hasOwn(review, "sentFolder") ? "v2" : "v1";
+  const data = new TextEncoder().encode("ponsonby/chat-send/" + version + "\n" + decision + "\n" + raw);
   const challenge = await crypto.subtle.digest("SHA-256", data);
   if (phase !== "verifying") throw new Error();
   const credential = await navigator.credentials.get({publicKey:{
@@ -115,6 +116,10 @@ function render(review) {
   field("To", lines(review.to));
   field("Cc", lines(review.cc));
   field("Bcc", lines(review.bcc));
+  if (Object.hasOwn(review, "sentFolder")) {
+    if (typeof review.sentFolder !== "string" || !review.sentFolder) throw new Error();
+    field("Save a private copy with Bcc in", review.sentFolder);
+  }
   if (review.reply) {
     field(review.reply.mode === "replyAll" ? "Reply all" : "Reply", review.reply.inReplyTo);
     field("References", lines(review.reply.references));

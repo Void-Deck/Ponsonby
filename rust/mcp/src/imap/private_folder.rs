@@ -25,6 +25,7 @@ use crate::{
 enum Use {
     Archive,
     Draft(Access),
+    Sent,
 }
 
 #[derive(Clone, Copy)]
@@ -88,7 +89,7 @@ impl ImapAccount<'_> {
                 let Some(path) = entry.personal_path(&personal, &excluded, prefix) else {
                     return Ok(());
                 };
-                let candidate = (path.to_owned(), entry.has_drafts_role());
+                let candidate = (path.to_owned(), entry.has_role("\\Drafts"));
                 if paths.insert(path.to_ascii_lowercase(), candidate).is_some() {
                     return Err(MessageUnavailable);
                 }
@@ -136,6 +137,16 @@ impl PrivateFolder<'_> {
             .map(|(_, metadata)| metadata)
     }
 
+    pub(super) fn verify_sent(
+        &self,
+        session: &mut Session,
+        path: &str,
+        current: &dyn Fn() -> bool,
+    ) -> Result<(), MessageUnavailable> {
+        let (_, metadata) = self.verify_path(session, path, Use::Sent, false, current)?;
+        metadata.uidplus.then_some(()).ok_or(MessageUnavailable)
+    }
+
     pub(super) fn inspect_draft(
         &self,
         session: &mut Session,
@@ -174,10 +185,10 @@ impl PrivateFolder<'_> {
         current().then_some(()).ok_or(MessageUnavailable)?;
         let (personal, excluded) = session.folder_metadata("NAMESPACE", namespaces)?;
         let bytes = path.as_bytes();
-        let unsupported_draft_encoding = matches!(purpose, Use::Draft(_))
+        let unsupported_write_encoding = matches!(purpose, Use::Draft(_) | Use::Sent)
             && path.contains('&')
             && (!supports("IMAP4REV1") || supports("UTF8=ONLY"));
-        if unsupported_draft_encoding
+        if unsupported_write_encoding
             || !personal.contains(bytes)
             || excluded.iter().any(|other| other.overlaps(bytes))
         {
@@ -195,14 +206,16 @@ impl PrivateFolder<'_> {
                 let role = match purpose {
                     Use::Archive => "\\Archive",
                     Use::Draft(_) => "\\Drafts",
+                    Use::Sent => "\\Sent",
                 };
                 if mailbox.as_ref() != bytes
                     || !entry.matches_delimiter(&personal)
                     || !entry.flags_allow_role(role)
+                    || (matches!(purpose, Use::Sent) && !entry.has_role(role))
                 {
                     return Err(MessageUnavailable);
                 }
-                Ok(entry.has_drafts_role())
+                Ok(entry.has_role("\\Drafts"))
             })
         })?;
 
@@ -214,6 +227,7 @@ impl PrivateFolder<'_> {
             let rights = response.rights()?;
             let required: &[u8] = match purpose {
                 Use::Draft(Access::Write) => b"lriw",
+                Use::Sent => b"lris",
                 Use::Archive | Use::Draft(Access::Read) => b"lr",
             };
             if !required.iter().all(|right| rights.contains(right)) {
@@ -429,10 +443,10 @@ impl ListedFolder<'_> {
             })
     }
 
-    fn has_drafts_role(&self) -> bool {
+    fn has_role(&self, role: &str) -> bool {
         self.flags
             .iter()
-            .any(|flag| flag.to_string().eq_ignore_ascii_case("\\Drafts"))
+            .any(|flag| flag.to_string().eq_ignore_ascii_case(role))
     }
 }
 

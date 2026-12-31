@@ -142,7 +142,15 @@ impl ApprovalLedger {
         .ok()
         .flatten()
         .unwrap_or_else(|| phase.without_final_reply());
+        // Commit SMTP acceptance before opening IMAP. A crash or filing
+        // failure must never turn an accepted send back into a retry.
         self.finish(submission, outcome)?;
+        if outcome == SubmissionOutcome::Accepted
+            && let Some(copy) = &saved.sent
+        {
+            let status = copy.file(message_data(saved, Destination::Sent));
+            return Ok(SubmissionOutcome::AcceptedWithCopy(status));
+        }
         Ok(outcome)
     }
 }
@@ -186,7 +194,7 @@ async fn submit(
             return None;
         }
     }
-    let data = message_data(saved);
+    let data = message_data(saved, Destination::Smtp);
     if connection.command(b"DATA\r\n").await?.code != 354 {
         return None;
     }
@@ -200,7 +208,13 @@ async fn submit(
     }
 }
 
-fn message_data(saved: &SavedDraft<'_>) -> Vec<u8> {
+enum Destination {
+    Smtp,
+    Sent,
+}
+
+fn message_data(saved: &SavedDraft<'_>, destination: Destination) -> Vec<u8> {
+    let smtp = matches!(destination, Destination::Smtp);
     let mut data = Vec::with_capacity(saved.source().len() + 3);
     let mut private_header = false;
     let mut in_headers = true;
@@ -208,17 +222,20 @@ fn message_data(saved: &SavedDraft<'_>) -> Vec<u8> {
         if in_headers && !matches!(line.first(), Some(b' ' | b'\t')) {
             in_headers = line != b"\r\n";
             // Only canonical managed headers can reach this boundary.
-            private_header = line.starts_with(b"Bcc:") || line.starts_with(b"X-Ponsonby-Reply:");
+            private_header =
+                line.starts_with(b"X-Ponsonby-Reply:") || (smtp && line.starts_with(b"Bcc:"));
         }
         if private_header {
             continue;
         }
-        if line.starts_with(b".") {
+        if smtp && line.starts_with(b".") {
             data.push(b'.');
         }
         data.extend_from_slice(line);
     }
-    data.extend_from_slice(b".\r\n");
+    if smtp {
+        data.extend_from_slice(b".\r\n");
+    }
     data
 }
 

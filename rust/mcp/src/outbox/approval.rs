@@ -7,6 +7,7 @@ mod ledger;
 pub(crate) mod passkey;
 mod smtp;
 
+pub use crate::imap::sent::{SentAuthority, SentCopy, SentStatus};
 pub use ledger::ApprovalLedger;
 pub use smtp::{SmtpAccess, SmtpCredential, SmtpEndpoint};
 
@@ -46,6 +47,7 @@ pub struct SavedDraft<'a> {
     source: &'a [u8],
     draft: Draft,
     reply: Option<ReplyContext>,
+    sent: Option<SentCopy<'a>>,
 }
 
 impl<'a> SavedDraft<'a> {
@@ -80,7 +82,23 @@ impl<'a> SavedDraft<'a> {
             source,
             draft,
             reply,
+            sent: None,
         })
+    }
+
+    /// Attach an independently granted private copy before the holder reviews the message.
+    pub fn with_sent_copy(mut self, copy: SentCopy<'a>) -> Option<Self> {
+        if self.sent.is_some() || !copy.valid_for(self.sender) {
+            return None;
+        }
+        self.sent = Some(copy);
+        Some(self)
+    }
+
+    pub(crate) fn sent_folder(&self) -> Option<&str> {
+        self.sent
+            .as_ref()
+            .map(|copy| copy.destination.folder.as_str())
     }
 
     pub fn sender(&self) -> &str {
@@ -150,6 +168,27 @@ impl FreshDraft<'_> {
                 saved.source,
             ],
         );
+        // Retain the original snapshot for reviews without filing. Adding,
+        // dropping or changing a copy must invalidate a previous approval.
+        let snapshot = if let Some(copy) = &saved.sent {
+            if !copy.matches(scope, self.grant_revision) {
+                return None;
+            }
+            fingerprint(
+                key,
+                b"sent-copy",
+                &[
+                    &snapshot,
+                    copy.destination.folder.as_bytes(),
+                    &copy.destination.uid_validity.get().to_be_bytes(),
+                    copy.provider_id.unwrap_or_default().as_bytes(),
+                    copy.account.server_name.as_bytes(),
+                    &copy.account.address.port().to_be_bytes(),
+                ],
+            )
+        } else {
+            snapshot
+        };
         Some(Binding {
             holder: holder_fingerprint(key, &scope.owner_id),
             managed_root: fingerprint(
@@ -270,6 +309,7 @@ pub enum Cancellation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmissionOutcome {
     Accepted,
+    AcceptedWithCopy(SentStatus),
     Rejected,
     Unknown,
 }

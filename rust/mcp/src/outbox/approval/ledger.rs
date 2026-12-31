@@ -514,7 +514,9 @@ impl ApprovalLedger {
         outcome: SubmissionOutcome,
     ) -> Result<(), ApprovalError> {
         let state = match outcome {
-            SubmissionOutcome::Accepted => RecordedState::Accepted,
+            SubmissionOutcome::Accepted | SubmissionOutcome::AcceptedWithCopy(_) => {
+                RecordedState::Accepted
+            }
             SubmissionOutcome::Rejected => RecordedState::Rejected,
             SubmissionOutcome::Unknown => RecordedState::Unknown,
         };
