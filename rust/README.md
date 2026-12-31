@@ -284,6 +284,16 @@ open the page in a browser. Check the nine simulated policy cases and
 the bridge results. Stop the server after testing. This rehearsal cannot
 establish the policy in a deployed client or verify a real passkey.
 
+For the [fictional approval](../deploy/first_install/permissions.md#try-a-fictional-approval),
+run `node tests/passkey_rehearsal.mjs` from the repository root with
+Node.js 24 and Chrome. Set `CHROME` to the browser executable if necessary.
+The test serves both frame documents offline in a temporary browser
+profile. A virtual authenticator creates a credential and signs the
+approval. The test also checks that scripted clicks, forged decisions,
+a bad signature and a late result cannot approve. No mailbox, personal
+browser profile or hardware passkey is needed. A real device in the
+deployed chat still needs a separate check.
+
 ## Review one message for submission
 
 The chat card and signed-in browser share a single pending send request.

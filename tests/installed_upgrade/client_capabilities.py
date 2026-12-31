@@ -6,7 +6,8 @@ import json
 from protocol import ISSUER, MAILCOW, request, require
 
 TOOL = "check_client_capabilities"
-URI = "ui://ponsonby/client-capabilities-v1.html"
+URI = "ui://ponsonby/client-capabilities-v2.html"
+RETIRED_URI = "ui://ponsonby/client-capabilities-v1.html"
 MIME = "text/html;profile=mcp-app"
 SEND_TOOLS = ("request_send_draft", "decide_send_draft")
 INITIALIZE = {
@@ -108,9 +109,12 @@ def check_card(reader, session, *, private=(), malformed=False):
     content = with_arguments["content"]
     require(isinstance(content, list) and len(content) == 1 and content[0].get("type") == "text" and
             set(content[0]) == {"type", "text"}, "the check returned more than one static instruction")
-    instruction = content[0]["text"].casefold()
-    require("card" in instruction and "headline" in instruction and ("four" in instruction or "4" in instruction) and
-            "rows" in instruction, "the check did not ask the user for the card headline and four rows")
+    instruction = content[0]["text"]
+    require("Only the user can see the result." in instruction and "No passkey was requested." in instruction,
+            "the check did not describe its private, passive result")
+    words = instruction.casefold()
+    require("card" in words and "headline" in words and ("four" in words or "4" in words) and
+            "rows" in words, "the check did not ask the user for the card headline and four rows")
     require_no_disclosure([metadata, listing, contents, without_arguments], private)
     if malformed:
         require_malformed_requests_refused(reader, session)
@@ -125,11 +129,18 @@ def require_malformed_requests_refused(reader, session):
     for arguments in (None, [], 1, "fictional", {"permission": "fictional"}, {"uri": URI}):
         require_refusal(reader, session.access, raw_call("tools/call", {"name": TOOL, "arguments": arguments}),
                         "invalid capabilities arguments")
+    require_refusal(reader, session.access, raw_call("tools/call", {
+        "name": TOOL, "arguments": {"proof": "fictional-assistant-proof"},
+    }), "assistant proof passed as an argument")
+    require_refusal(reader, session.access, raw_call("tools/call", {
+        "name": TOOL, "decision": "approve",
+    }), "assistant decision passed as a tool parameter")
     duplicate = ('{"jsonrpc":"2.0","id":7,"method":"tools/call","params":'
                  '{"name":"check_client_capabilities","arguments":{},"arguments":{}}}')
     require_refusal(reader, session.access, duplicate, "duplicate MCP arguments")
 
     for method, params, case in (
+        ("resources/read", {"uri": RETIRED_URI}, "retired capabilities URI"),
         ("resources/read", {"uri": URI + "#extra"}, "different card URI"),
         ("resources/read", {"uri": "https://example.test/card"}, "external resource URI"),
         ("resources/list", {"cursor": "fictional"}, "resources cursor"),
@@ -156,6 +167,15 @@ def require_hidden_send_tools(reader, session):
         "serverEvidence": "fictional-host-proof",
         "draftReference": "fictional-draft-reference",
         "approved": True,
+        "decision": "approve",
+        "credentialId": "ZmljdGlvbmFs",
+        "signature": "ZmljdGlvbmFs",
+        "message": {
+            "from": "robin@example.invalid",
+            "to": "sam@example.invalid",
+            "subject": "Saturday at the marina",
+            "body": "Meet me by the blue sailboat at ten.",
+        },
     }
     for name in SEND_TOOLS:
         for arguments in ({}, evidence):

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Display the host's effective frame policy locally. The server handles
+//! Check frame policy and rehearse a fictional approval locally. The server handles
 //! only static MCP App resources and never receives an inspection result.
 
 mod metadata;
@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::protocol::{Revision, request_id, valid_envelope};
 
 pub(crate) const TOOL: &str = "check_client_capabilities";
-const URI: &str = "ui://ponsonby/client-capabilities-v1.html";
+const URI: &str = "ui://ponsonby/client-capabilities-v2.html";
 const MIME: &str = "text/html;profile=mcp-app";
 
 pub(crate) fn available() -> bool {
@@ -23,7 +23,7 @@ pub(super) fn descriptor() -> Value {
     json!({
         "name": TOOL,
         "title": "Check chat compatibility",
-        "description": "Show the user whether this chat permits passkey verification and registration. No passkey request, mailbox access or sending. Only the user sees the result.",
+        "description": "Show whether this chat permits passkeys. Only the user can start an optional test with a fictional email. Never accesses mail, sends messages or returns the result.",
         "inputSchema": {"type":"object", "properties":{}, "additionalProperties":false},
         "annotations": {
             "readOnlyHint":true, "destructiveHint":false, "idempotentHint":true, "openWorldHint":false
@@ -104,7 +104,7 @@ pub(crate) fn response(route: &Value, body: &[u8], version: Option<&str>) -> Opt
             (
                 request.id,
                 json!({"content":[{"type":"text","text":
-                    "Only the user can see the result. Ask them to read the card’s headline and four rows. If the card is missing, compatibility is unknown. No passkey was requested."
+                    "Only the user can see the result. Ask them to read the card’s headline and four rows. No passkey was requested. The user can try the optional test on the card. Never infer approval or ask for credential details."
                 }]}),
             )
         }

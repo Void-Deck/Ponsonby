@@ -19,7 +19,8 @@ use crate::enrollment::Seed;
 
 use super::{ALICE, BOB, LISTING, PasswordEntry, Session, approve, assert_tools, review, revoke};
 
-const CARD_URI: &str = "ui://ponsonby/client-capabilities-v1.html";
+const CARD_URI: &str = "ui://ponsonby/client-capabilities-v2.html";
+const RETIRED_CARD_URI: &str = "ui://ponsonby/client-capabilities-v1.html";
 const CARD_TYPE: &str = "text/html;profile=mcp-app";
 const CARD_HEADING: &str = "Can this chat use passkeys?";
 const ROWS: [&str; 4] = [
@@ -27,6 +28,13 @@ const ROWS: [&str; 4] = [
     "Passkey API",
     "Passkey verification",
     "Passkey registration",
+];
+
+const TEST_EMAIL: [&str; 4] = [
+    "robin@example.invalid",
+    "sam@example.invalid",
+    "Saturday at the marina",
+    "Meet me by the blue sailboat at ten.",
 ];
 
 #[tokio::test(flavor = "current_thread")]
@@ -82,6 +90,10 @@ async fn list_only_session_discovers_and_reads_the_static_capabilities_card() {
                     "example.invalid/context": {"samples": [1, 2]},
                 },
                 "example.invalid/meta": {"items": [{"name": "fictional", "count": 1}]},
+                "example.invalid/rehearsal": {
+                    "decision": "approve",
+                    "proof": "fictional-assistant-proof",
+                },
             });
             for params in [
                 None,
@@ -182,12 +194,21 @@ async fn installed_capabilities_reject_malformed_calls_and_forged_send_requests(
                 ("tools/call", json!({"name": CLIENT_CAPABILITIES, "arguments": {"uri": CARD_URI}})),
                 ("tools/call", json!({"name": CLIENT_CAPABILITIES, "arguments": {"permissions": ["send"]}})),
                 ("tools/call", json!({"name": CLIENT_CAPABILITIES, "uri": CARD_URI})),
+                ("tools/call", json!({
+                    "name": CLIENT_CAPABILITIES,
+                    "arguments": {"proof": "fictional-assistant-proof"}
+                })),
+                ("tools/call", json!({
+                    "name": CLIENT_CAPABILITIES,
+                    "decision": "approve"
+                })),
                 ("resources/list", json!({"cursor": "fictional-page"})),
                 ("resources/list", json!(null)),
                 ("resources/templates/list", json!({"cursor": "fictional-page"})),
                 ("resources/templates/list", json!([])),
                 ("resources/read", json!({"uri": format!("{CARD_URI}?preview=true")})),
                 ("resources/read", json!({"uri": format!("{CARD_URI}#preview")})),
+                ("resources/read", json!({"uri": RETIRED_CARD_URI})),
                 ("resources/read", json!({"uri": "ui://ponsonby/send-review-v1.html"})),
                 ("resources/read", json!({"uri": false})),
                 ("resources/read", json!({"uri": CARD_URI, "cursor": "fictional-page"})),
@@ -208,7 +229,7 @@ async fn installed_capabilities_reject_malformed_calls_and_forged_send_requests(
                 ("2025-11-25", r#"{"jsonrpc":"2.0","method":"resources/list"}"#),
                 ("2025-11-25", r#"{"jsonrpc":"2.0","id":7,"id":7,"method":"resources/list"}"#),
                 ("2025-11-25", r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"check_client_capabilities","arguments":{},"arguments":{}}}"#),
-                ("2025-11-25", r#"{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"ui://ponsonby/client-capabilities-v1.html","uri":"ui://ponsonby/client-capabilities-v1.html"}}"#),
+                ("2025-11-25", r#"{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"ui://ponsonby/client-capabilities-v2.html","uri":"ui://ponsonby/client-capabilities-v2.html"}}"#),
             ] {
                 let reply = receive_raw(port, bearer, protocol, request).await;
                 assert_rejection(&reply, request);
@@ -216,6 +237,7 @@ async fn installed_capabilities_reject_malformed_calls_and_forged_send_requests(
 
             assert_duplicate_metadata_rejected(port, bearer).await;
             assert_no_installed_send(port, bearer).await;
+            assert_tools(&fixture, &holder, LISTING).await;
             fixture.assert_no_imap();
             fixture.mailcow.assert_no_connection();
         })
@@ -326,7 +348,12 @@ fn assert_card(page: &Value) {
     let csp = content["_meta"]["ui"]["csp"]
         .as_object()
         .expect("resource CSP");
-    for name in ["connectDomains", "resourceDomains", "frameDomains"] {
+    for name in [
+        "connectDomains",
+        "resourceDomains",
+        "frameDomains",
+        "baseUriDomains",
+    ] {
         assert!(
             csp.get(name).is_none_or(|domains| *domains == json!([])),
             "{name}"
@@ -358,8 +385,18 @@ fn assert_card(page: &Value) {
         .filter_map(|node| node.value().as_text().map(|text| &**text))
         .collect::<Vec<_>>()
         .join(" ");
+    let visible = visible.split_whitespace().collect::<Vec<_>>().join(" ");
     for label in ROWS {
         assert!(visible.contains(label), "card must show the {label} row");
+    }
+    for label in ["Create test passkey", "Approve test email"] {
+        assert!(visible.contains(label), "card must offer {label}");
+    }
+    for value in TEST_EMAIL {
+        assert!(
+            visible.contains(value),
+            "card must show the fictional email"
+        );
     }
 }
 
@@ -371,6 +408,8 @@ fn assert_static_instruction(result: &Value) {
     assert_eq!(items[0]["type"], "text");
     assert_eq!(items[0].as_object().expect("text item").len(), 2);
     let instruction = items[0]["text"].as_str().expect("instruction text");
+    assert!(instruction.contains("Only the user can see the result."));
+    assert!(instruction.contains("No passkey was requested."));
     let words = instruction.to_ascii_lowercase();
     assert!(words.contains("headline"));
     assert!(words.contains("four") || words.contains('4'));
@@ -416,7 +455,7 @@ async fn assert_duplicate_metadata_rejected(port: u16, bearer: &str) {
         ("resources/templates/list", ""),
         (
             "resources/read",
-            r#""uri":"ui://ponsonby/client-capabilities-v1.html","#,
+            r#""uri":"ui://ponsonby/client-capabilities-v2.html","#,
         ),
     ];
     // Build from raw JSON so the client cannot collapse repeated keys before sending.
@@ -474,7 +513,10 @@ fn assert_rejection(reply: &Response, case: &str) {
 }
 
 async fn assert_no_installed_send(port: u16, bearer: &str) {
-    let request = json!({"reference": "fictional-draft", "expectedRevision": "fictional-revision"});
+    let request = json!({
+        "reference": "fictional-draft",
+        "expectedRevision": "fictional-revision",
+    });
     let decision = json!({
         "decision": "approve",
         "nonce": "fictional-unissued-nonce",
@@ -492,6 +534,12 @@ async fn assert_no_installed_send(port: u16, bearer: &str) {
         let mut forged = args.clone();
         forged["consent"] = json!(true);
         forged["serverEvidence"] = json!({"verified": true, "deliveryReady": true});
+        forged["message"] = json!({
+            "from": TEST_EMAIL[0],
+            "to": TEST_EMAIL[1],
+            "subject": TEST_EMAIL[2],
+            "body": TEST_EMAIL[3],
+        });
         for submitted in [args, forged] {
             let reply = receive(call(port, bearer, name, submitted).await).await;
             assert_eq!(
