@@ -212,7 +212,7 @@ def assert_closed_listener(login):
     run(login.command("python3", "-I", "-c", probe), "close wizard after successful enrollment")
 
 
-def exercise_guided(login, fixture, binary, root, *, allow_recovery_inbox=False):
+def exercise_guided(login, fixture, binary, root):
     (project, directory), _ = rehearsal_projects(root)
 
     def before_install():
@@ -242,8 +242,7 @@ def exercise_guided(login, fixture, binary, root, *, allow_recovery_inbox=False)
         assert_private_listener(login, fixture)
         with forward(login, prompted) as connection:
             wait_for_setup(connection)
-            enroll_chrome(root / "chrome-profile", code, before_install,
-                          allow_recovery_inbox=allow_recovery_inbox)
+            enroll_chrome(root / "chrome-profile", code, before_install)
             connect = (rf"Connect\s+to\s+https://{re.escape(MCP)}/mcp\s+with\s+OAuth"
                        r"\s+and\s+approve\s+access\s+in\s+your\s+browser\.")
             proof = session.expect(r"(?s)(.*?)Both public addresses passed the sign-in checks.*?" + connect,
@@ -397,7 +396,7 @@ def isolated():
     with operator(root, root / "ssh-holder-net", fixture.edge, Path(fixture.ca)) as login:
         require(edge_networks(login, fixture.edge_container) == {fixture.proxy_network},
                 "offer the wizard a Traefik proxy attached to exactly its original network")
-        doctor = exercise_guided(login, fixture, binary, root, allow_recovery_inbox=recovery_root is not None)
+        doctor = exercise_guided(login, fixture, binary, root)
         require_mail_handshakes(Path(fixture.observations), expected=3)
         upgrade_installed(login, fixture, upgrade_binary, guided, doctor, with_events=False,
                           failure_binary=failure_binary)

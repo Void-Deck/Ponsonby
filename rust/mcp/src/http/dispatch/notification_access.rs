@@ -34,9 +34,8 @@ impl Endpoint {
                 Principal::Account => self.sessions.account_notification_retired(
                     binding.session_id,
                     kind,
-                    &snapshot.permissions,
+                    &self.sessions.account_capabilities(&snapshot.permissions),
                     &self.config.mail_key,
-                    &self.config.mailbox,
                     self.now,
                 ),
             })
@@ -143,7 +142,7 @@ impl Endpoint {
             .map(|credential| credential.reference_id.as_str());
         let mut imap = self.provider(password);
         if let Some(account) = &account {
-            if account.mailbox.eq_ignore_ascii_case(&self.config.mailbox) {
+            if self.sessions.uses_original_consent(&account.mailbox) {
                 return None;
             }
             inbox.scope.owner_id = &account.subject;

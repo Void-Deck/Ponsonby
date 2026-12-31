@@ -5,7 +5,7 @@
 
 use super::{Connection, LedgerUnavailable, Owner, mail_consent};
 use crate::{
-    inbox_grants::{InboxGrants, InboxReads, SearchField},
+    inbox_grants::{InboxGrants, InboxReads, ListField, SearchField},
     session_ledger::{
         InboxConsent, NotificationChoices, SearchChoice, calendar_consent::CalendarPermissions,
         hash_fields, renewal, sha256_hex, tool_review,
@@ -30,6 +30,7 @@ pub(crate) struct Card {
 #[derive(Default, Serialize)]
 pub(crate) struct Access {
     pub list: bool,
+    pub previews: bool,
     pub body: bool,
     pub read_state: bool,
     pub search: SearchChoice,
@@ -121,6 +122,9 @@ impl Connection<'_> {
                         }
                         Ok::<_, LedgerUnavailable>(Access {
                             list: p.list,
+                            previews: p.list
+                                && p.preview.unwrap_or(true)
+                                && self.grants.lists(ListField::Preview),
                             body: p.body,
                             read_state: p.read_state,
                             search: p.search,
@@ -228,6 +232,7 @@ impl Connection<'_> {
                 }
             }
         }
+        access.previews = access.list && self.grants.lists(ListField::Preview);
         Ok(Some(access))
     }
 }

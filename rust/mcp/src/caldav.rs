@@ -55,6 +55,7 @@ pub struct CalendarChoice {
     pub collection: String,
     pub name: String,
     pub combined: bool,
+    pub(crate) writable: bool,
     pub(crate) deletable: bool,
 }
 

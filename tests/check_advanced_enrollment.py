@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Native first-install rehearsal for separately configured operator permissions."""
+"""Native first-install rehearsal for server-wide DAV qualification."""
 
 from argparse import ArgumentParser
 import json
@@ -10,9 +10,9 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from check_enrollment import LOCAL_IMAGE, NativeStack
+from check_enrollment import LOCAL_IMAGE, NO_INSTALLED_GRANTS, NativeStack
 from first_install.enrollment import MailcowRegistration, Registration
-from first_install.limits import Limits
+from first_install.limits import DavSettings
 from first_install.stack import Host
 
 
@@ -25,12 +25,6 @@ def require(condition, reason):
         raise EnrollmentError(reason)
 
 
-def owner_status(stack, *operation):
-    result = stack.command("owner-installed", stack.data, *operation)
-    require(result.returncode == 0, f"installed owner {operation[0]} failed (exit {result.returncode})")
-    return json.loads(result.stdout)
-
-
 def read_policy(stack, name):
     path = stack.data / "config" / name
     metadata = path.lstat()
@@ -39,7 +33,7 @@ def read_policy(stack, name):
     return json.loads(path.read_bytes())
 
 
-def install_stack(root, stage, limits, *, body, task_storage=False):
+def install_stack(root, stage, dav, *, task_storage=False):
     stack = NativeStack(root, stage)
     if task_storage:
         for name in ("task-state", "task-anchor"):
@@ -51,62 +45,48 @@ def install_stack(root, stage, limits, *, body, task_storage=False):
         entrypoint="websecure", image=LOCAL_IMAGE,
     )
     registration = MailcowRegistration(
-        client_id="fictional-mailcow-client", client_secret="fictional-secret", listing=True, body=body,
-        limits=limits,
+        client_id="fictional-mailcow-client", client_secret="fictional-secret", dav=dav,
     )
     Registration.generate(host, registration).install(stack)
     return stack
 
 
-def rehearse(root, stage):
-    stack = install_stack(root, stage, Limits(
-        search=True, full_text=True, read_state=True, archive=True, draft_read=True,
-        draft_write=True, availability=True, details=True, calendar_write=True,
-        task_read=True, history_unlimited=True,
-    ), body=True, task_storage=True)
-
-    inbox = owner_status(stack, "inbox-access", "--status")
-    require(inbox.get("listEnabled") is True and inbox.get("plainTextBody") is True and
-            set(inbox.get("listFields", [])) == {"from", "subject", "receivedAt", "read"} and
-            set(inbox.get("searchFields", [])) == {"from", "subject", "receivedAt"} and
-            inbox.get("fullTextSearch") is True,
-            "installed inbox ceiling did not retain its independent mail permissions")
-    read_state = owner_status(stack, "inbox-read-state", "status")
-    require(read_state.get("readState") is True, "installed inbox ceiling did not enable read-state opt-in")
-
-    mail = read_policy(stack, "account-mail-policy.json")
-    folders = mail.get("folders")
-    require(mail.get("version") == 1 and isinstance(folders, list) and len(folders) == 1 and
-            folders[0].get("key") == "archive" and folders[0].get("path") == "Archive" and
-            "subject" in folders[0].get("listFields", []) and folders[0].get("plainTextBody") is True and
-            "subject" in folders[0].get("searchFields", []) and folders[0].get("fullTextSearch") is True and
-            mail.get("drafts") == {"folders": ["Drafts"], "read": True, "write": True},
-            "private mail ceiling differs from the operator's folder and draft choices")
+def rehearse_qualified_dav(root, stage):
+    dav = DavSettings(history_unlimited=True, zone="America/Los_Angeles")
+    stack = install_stack(root, stage, dav, task_storage=True)
 
     calendar = read_policy(stack, "account-calendars.json")
-    enabled = ("availability", "details", "write", "taskRead")
-    disabled = ("location", "allowCreation", "taskWrite", "taskDelete")
-    require(calendar.get("version") == 1 and calendar.get("zone") == "UTC" and
-            calendar.get("davHistoryDays") == 0 and
-            isinstance(calendar.get("storeId"), str) and calendar["storeId"] and
-            all(calendar.get(name) is True for name in enabled) and
-            all(calendar.get(name) is False for name in disabled),
-            "private calendar ceiling differs from the operator's appointment and task choices")
-    require(stack.doctor_local() == {"listEnabled": True, "plainTextBody": True},
-            "doctor-local did not verify installed baseline permissions")
-    print("PASS native setup stored the reviewed mail, draft, calendar and task ceilings")
+    abilities = (
+        "availability", "details", "location", "write", "allowCreation",
+        "taskRead", "taskWrite", "taskDelete",
+    )
+    require(calendar.get("version") == 1 and calendar.get("zone") == dav.zone and
+            calendar.get("davHistoryDays") == 0,
+            "qualified DAV did not retain the server history and time zone settings")
+    require(isinstance(calendar.get("storeId"), str) and calendar["storeId"],
+            "qualified DAV did not initialize calendar and task storage")
+    require(all(calendar.get(name) is True for name in abilities),
+            "qualified DAV did not make every supported ability available for mailbox-owner consent")
+    require(all(any((stack.data / name).iterdir()) for name in ("task-state", "task-anchor")),
+            "qualified DAV did not persist both task storage components")
+    require(not (stack.data / "config" / "account-mail-policy.json").exists(),
+            "enrollment installed an operator mailbox policy")
+    require(stack.doctor_local() == NO_INSTALLED_GRANTS,
+            "qualifying DAV changed installation-level inbox grants")
+    print("PASS native setup qualified DAV and initialized both task storage components")
 
 
-def rehearse_preview(root, stage):
+def rehearse_unconfirmed_dav(root, stage):
     root.mkdir(mode=0o700)
-    stack = install_stack(root, stage, Limits(search=True, preview=True), body=False)
-    inbox = owner_status(stack, "inbox-access", "--status")
-    require(inbox.get("listEnabled") is True and inbox.get("plainTextBody") is False and
-            set(inbox.get("listFields", [])) == {"from", "subject", "receivedAt", "read", "preview"} and
-            set(inbox.get("searchFields", [])) == {"from", "subject", "receivedAt", "preview"} and
-            "fullTextSearch" not in inbox,
-            "installed preview ceiling did not enable preview listing and matching preview search")
-    print("PASS advanced enrollment explicitly enabled previews and preview search")
+    stack = install_stack(root, stage, DavSettings(zone="America/Los_Angeles"), task_storage=True)
+    for filename in ("account-calendars.json", "account-mail-policy.json"):
+        require(not (stack.data / "config" / filename).exists(),
+                f"unqualified setup installed {filename}")
+    require(all(not any((stack.data / name).iterdir()) for name in ("task-state", "task-anchor")),
+            "unconfirmed DAV history initialized task storage")
+    require(stack.doctor_local() == NO_INSTALLED_GRANTS,
+            "setup granted inbox permissions without mailbox-owner consent")
+    print("PASS native setup kept DAV unavailable without explicit history confirmation")
 
 
 def main():
@@ -121,8 +101,8 @@ def main():
     with TemporaryDirectory(prefix="pon-enrollment-", dir=options.scratch_root) as temporary:
         root = Path(temporary).resolve()
         stage = options.stage.resolve(strict=True)
-        rehearse(root, stage)
-        rehearse_preview(root / "preview", stage)
+        rehearse_qualified_dav(root, stage)
+        rehearse_unconfirmed_dav(root / "unconfirmed-dav", stage)
 
 
 if __name__ == "__main__":

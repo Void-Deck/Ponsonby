@@ -3,7 +3,7 @@
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD as B64, Engine as _};
 use ring::hmac;
 use rustls::RootCertStore;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 pub(crate) mod account;
 pub(crate) mod setup;
@@ -14,7 +14,10 @@ pub(super) type CalendarIssues = std::collections::BTreeSet<crate::caldav::Calen
 use super::{Endpoint, Settings, trust_anchor};
 use crate::{
     caldav::{CalDavAccount, DiscoveryPolicy},
-    calendar_claim::{CalendarChecks, CalendarClaim, Creation},
+    calendar_claim::{
+        CalendarChecks, CalendarClaim, Creation,
+        attempts::{CalendarAttemptIdentity, CalendarReferenceScope},
+    },
     event_calendar::valid_zone,
     session_ledger::{
         calendar_consent::CalendarPermissions,
@@ -62,6 +65,20 @@ pub(super) struct Enrollment {
     write: bool,
 }
 
+struct CalendarIdentity {
+    reference_key: [u8; 32],
+    mailbox: String,
+    owner_id: String,
+    connection_id: String,
+    mailbox_id: String,
+    issuer: String,
+    subject: String,
+    client_id: String,
+    resource: String,
+    origin: String,
+    principal: String,
+}
+
 pub(super) struct Confirmed {
     enrollment: Enrollment,
     claim: CalendarClaim,
@@ -100,11 +117,22 @@ impl Enrollment {
     }
 
     fn bind(self, config: &Settings, claim: CalendarClaim) -> Confirmed {
-        let stock_enrollment = self.stock_enrollment(config, &claim);
+        let identity = CalendarIdentity::new(config, &self.origin);
+        let stock_enrollment = identity
+            .as_ref()
+            .and_then(|owner| owner.stock_enrollment(&claim));
         let tasks = stock_enrollment
             .as_deref()
             .filter(|_| self.task_read)
-            .and_then(|enrollment| self.task_identity(config, enrollment));
+            .and_then(|stock| {
+                identity.as_ref()?.task_identity(
+                    &self.collection,
+                    &self.enrollment,
+                    stock,
+                    self.task_write,
+                    self.task_delete,
+                )
+            });
         Confirmed {
             enrollment: self,
             claim,
@@ -112,22 +140,54 @@ impl Enrollment {
             stock_enrollment,
         }
     }
+}
 
-    fn stock_enrollment(&self, c: &Settings, claim: &CalendarClaim) -> Option<String> {
-        let principal = crate::caldav::encoded_principal(&self.origin, &c.mailbox)?;
-        let home = format!("{principal}/Calendar/");
-        let key = hmac::Key::new(hmac::HMAC_SHA256, &c.reference_key);
+impl CalendarIdentity {
+    fn new(c: &Settings, origin: &str) -> Option<Self> {
+        Some(Self {
+            reference_key: c.reference_key,
+            mailbox: c.mailbox.clone(),
+            owner_id: c.owner_id.clone(),
+            connection_id: c.connection_id.clone(),
+            mailbox_id: c.mailbox_id.clone(),
+            issuer: c.issuer.clone(),
+            subject: c.subject.clone(),
+            client_id: c.client_id.clone(),
+            resource: c.resource.clone(),
+            origin: origin.to_owned(),
+            principal: crate::caldav::encoded_principal(origin, &c.mailbox)?,
+        })
+    }
+
+    fn scope(&self) -> CalendarReferenceScope<'_> {
+        CalendarReferenceScope {
+            owner_id: &self.owner_id,
+            connection_id: &self.connection_id,
+            mailbox_id: &self.mailbox_id,
+        }
+    }
+
+    fn attempt_identity(&self) -> CalendarAttemptIdentity<'_> {
+        CalendarAttemptIdentity {
+            scope: self.scope(),
+            principal: &self.principal,
+        }
+    }
+
+    fn stock_enrollment(&self, claim: &CalendarClaim) -> Option<String> {
+        let home = format!("{}/Calendar/", self.principal);
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &self.reference_key);
         mac(
             &key,
             &[
                 "ponsonby/stock-task-lists/v1",
-                &c.owner_id,
-                &c.connection_id,
-                &c.mailbox_id,
-                &c.issuer,
-                &c.subject,
-                &c.client_id,
-                &c.resource,
+                &self.owner_id,
+                &self.connection_id,
+                &self.mailbox_id,
+                &self.issuer,
+                &self.subject,
+                &self.client_id,
+                &self.resource,
                 &self.origin,
                 &home,
                 claim.store_id(),
@@ -135,47 +195,34 @@ impl Enrollment {
         )
     }
 
-    fn task_identity(&self, c: &Settings, enrollment: &str) -> Option<TaskIdentity> {
-        let principal = crate::caldav::encoded_principal(&self.origin, &c.mailbox)?;
-        let home = format!("{principal}/Calendar/");
-        let collection_path = format!("{home}{}/", self.collection);
-        let key = hmac::Key::new(hmac::HMAC_SHA256, &c.reference_key);
-        // JavaScript's scope object preserves this field order in the authenticated bytes.
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Scope<'a> {
-            owner_id: &'a str,
-            connection_id: &'a str,
-            mailbox_id: &'a str,
-        }
-        let scope = Scope {
-            owner_id: &c.owner_id,
-            connection_id: &c.connection_id,
-            mailbox_id: &c.mailbox_id,
-        };
-        let encoded = serde_json::to_vec(&(
-            "ponsonby/calendar/v1",
-            scope,
-            &self.origin,
-            &collection_path,
-            "references",
-        ))
-        .ok()?;
-        let calendar_key = hmac::Key::new(hmac::HMAC_SHA256, hmac::sign(&key, &encoded).as_ref());
+    fn task_identity(
+        &self,
+        collection: &str,
+        enrollment: &str,
+        stock_enrollment: &str,
+        write: bool,
+        delete: bool,
+    ) -> Option<TaskIdentity> {
+        let home = format!("{}/Calendar/", self.principal);
+        let collection_path = format!("{home}{collection}/");
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &self.reference_key);
+        let calendar_key =
+            self.attempt_identity()
+                .key(&self.reference_key, &self.origin, collection)?;
         let list_ref = mac(
             &calendar_key,
-            &["ponsonby/calendar-task-list/v1", &self.enrollment],
+            &["ponsonby/calendar-task-list/v1", enrollment],
         )?;
         let note_scope = mac(
             &key,
             &[
                 "ponsonby/stock-task-workspace/v1",
-                enrollment,
+                stock_enrollment,
                 &self.origin,
                 &home,
-                &principal,
-                &principal,
-                &c.mailbox,
+                &self.principal,
+                &self.principal,
+                &self.mailbox,
                 "notes",
                 &list_ref,
                 &collection_path,
@@ -186,8 +233,8 @@ impl Enrollment {
             list_ref,
             note_scope,
             claim_scope,
-            write: self.task_write,
-            delete: self.task_delete,
+            write,
+            delete,
         })
     }
 }
@@ -250,6 +297,7 @@ impl Endpoint {
             let observation = binding.claim.begin_read()?;
             tokio::runtime::Handle::current().block_on(source.account.verify_setup_target(
                 source.collection,
+                true,
                 &current,
                 &|| observation.retire(),
             ))?;
@@ -359,6 +407,7 @@ impl Endpoint {
                 details: c.details,
                 location: c.details && c.location,
                 tasks: confirmed.tasks.as_ref(),
+                legacy_write_identity: None,
                 write: c.details && c.write,
             })
     }

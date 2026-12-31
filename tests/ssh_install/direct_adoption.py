@@ -22,7 +22,8 @@ from public_probe import (
 from restore import classified_restore_error, require_no_service_start
 from ssh_session import OUTPUT_LIMIT, RehearsalError, require, run, terminal
 from upgrade import (
-    APPROVAL, APPLY_CHOICE, BACKUP_CHOICE, check_encrypted_backup, durable_roles, enrollment_hashes, new_encrypted_recovery,
+    APPROVAL, APPLY_CHOICE, BACKUP_CHOICE, CONFIRM_SERVER_WIDE_SIGN_IN, check_encrypted_backup, confirm_sign_in,
+    durable_roles, enrollment_hashes, new_encrypted_recovery,
     project_snapshot, reviewed_automatic_recovery, reviewed_plan, upgrade_command,
 )
 
@@ -94,7 +95,7 @@ done
 
 def enroll_direct(login, fixture, directory, project, volumes):
     from check_enrollment import Host, MailcowRegistration, Registration
-    from first_install.limits import Limits
+    from first_install.limits import DavSettings
 
     settings = registration()
 
@@ -115,13 +116,25 @@ def enroll_direct(login, fixture, directory, project, volumes):
                 "--entrypoint", "/bin/sh", fixture.image, "-eu", "-c", script,
             ), "initialize the direct volumes with the packaged enrollment commands", data=payload, timeout=45)
 
+        def activate_mailbox_owners(self):
+            mounts = tuple(item for role in sorted(DURABLE)
+                           for item in volume_mount(role, volumes[role], DATA, read_only=role != "sessions"))
+            receipt = run(login.command(
+                "docker", "run", "--rm", "--pull=never", "--network=none", "--read-only",
+                "--cap-drop=ALL", "--security-opt=no-new-privileges", "--log-driver=none", "--user", "62070:62070",
+                "--label", f"com.docker.compose.project={project}", *mounts,
+                "--entrypoint", "/opt/ponsonby/ponsonby-stage", fixture.image,
+                "owner-installed", DATA, "activate-mailbox-owners",
+            ), "activate mailbox-owner consent in the direct installation", timeout=45)
+            require(json.loads(receipt) == {"status": "mailbox-owners-active"},
+                    "verify the exact mailbox-owner activation receipt")
+
     host = Host(directory=directory, project=project, mcp=MCP_HOST, issuer=SIGN_IN_HOST,
                 mailcow=settings["mailcow"], proxy_network=fixture.proxy_network, mail_network=fixture.mail_network,
                 imaps="imap.example.org", https="webmail.example.org", resolver="", entrypoint="websecure",
                 image=fixture.image)
     mailcow = MailcowRegistration(client_id=settings["client_id"], client_secret=settings["client_secret"],
-                                  redirect=settings["redirect"], listing=True, body=True,
-                                  limits=Limits(task_read=True, history_unlimited=True))
+                                  redirect=settings["redirect"], dav=DavSettings(history_unlimited=True))
     host.validate()
     Registration.generate(host, mailcow).install(EnrollmentContainer())
     return settings["client_secret"].encode("ascii")
@@ -311,9 +324,12 @@ def adoption_plan(login, binary, directory, project, current, target, recovery, 
     return plan["approval"]
 
 
-def apply_upgrade(login, binary, directory, approval, recovery, private_values, *, adopt, expected, stage):
+def apply_upgrade(login, binary, directory, approval, recovery, private_values, *, adopt, expected, stage,
+                  confirm_sign_in=True):
     return upgrade_command(login, binary, directory, "apply", "--approve", approval, *recovery.options(),
-                           *(("--adopt",) if adopt else ()), expected=expected, stage=stage, timeout=150,
+                           *(("--adopt",) if adopt else ()),
+                           *((CONFIRM_SERVER_WIDE_SIGN_IN,) if confirm_sign_in else ()),
+                           expected=expected, stage=stage, timeout=150,
                            private_identities=(recovery.identity,), private_values=private_values)
 
 
@@ -432,7 +448,8 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
                       forbidden_output=guided_private) as session:
             session.expect(BACKUP_CHOICE, "offer a backup before reviewing the direct installation")
             session.answer("4")
-            session.expect(r"(?s)Review upgrade.*?Use the installer for future upgrades\?"
+            confirm_sign_in(session)
+            session.expect(r"(?s)Use the installer for future upgrades\?"
                            r".*?1[.)][^\n]*\bNo\b.*?2[.)][^\n]*Adopt this installation"
                            r".*?Choose a number[^\n]*:\s*$",
                            "show a separate, default-No choice to adopt the direct installation")
@@ -456,11 +473,12 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
                               forbidden_output=forbidden) as session:
                     session.expect(BACKUP_CHOICE, "offer automatic encryption for a direct installation")
                     session.answer("2")
-                    review = session.expect(r"(?s)Review upgrade(.*?)Use the installer for future upgrades\?"
-                                            r".*?1[.)][^\n]*\bNo\b.*?2[.)][^\n]*Adopt this installation"
-                                            r".*?Choose a number[^\n]*:\s*$",
-                                            "review automatic recovery before the independent adoption choice")
-                    reviewed_automatic_recovery(login, directory, review[1], automatic_before)
+                    preview = confirm_sign_in(session)
+                    session.expect(r"(?s)Use the installer for future upgrades\?"
+                                   r".*?1[.)][^\n]*\bNo\b.*?2[.)][^\n]*Adopt this installation"
+                                   r".*?Choose a number[^\n]*:\s*$",
+                                   "offer the independent adoption choice after confirming sign-in")
+                    reviewed_automatic_recovery(login, directory, preview, automatic_before)
                     if approve_adoption:
                         session.answer("2")
                         session.expect(r"(?s)" + APPLY_CHOICE, "require a second, default-No upgrade choice")
@@ -487,6 +505,12 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
         finally:
             extra.unlink()
 
+        refused = apply_upgrade(login, upgrade_binary, directory, approval, backup, private_values,
+                                adopt=True, expected="error", confirm_sign_in=False,
+                                stage="refuse adoption without separate server-wide sign-in confirmation")
+        require(len(refused) == 1 and not backup.backup.exists()
+                and project_snapshot(login, directory, project) == before,
+                "leave the project running and the recovery destination empty without sign-in confirmation")
         apply_upgrade(login, upgrade_binary, directory, approval, backup, private_values, adopt=False, expected="error",
                       stage="refuse adoption without the separate explicit switch")
         require(project_snapshot(login, directory, project) == before and not backup.backup.exists(),

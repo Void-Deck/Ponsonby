@@ -99,10 +99,15 @@ impl Connection<'_> {
                 expires,
                 selected: None,
             };
+            let decision_time = self.clock()?;
+            if decision_time >= expires {
+                return Ok(None);
+            }
+            cards.retain(|card| decision_time < card.expires);
             let controls = if cards.is_empty() {
                 None
             } else {
-                let controls = self.save_view(db, &view)?;
+                let controls = self.save_view(db, &view, decision_time)?;
                 for card in &mut cards {
                     card.choice = hash_fields(&[&controls.view, &card.fingerprint])?;
                 }
@@ -112,7 +117,12 @@ impl Connection<'_> {
         })
     }
 
-    fn save_view(&self, db: &Transaction<'_>, view: &View) -> Result<Controls, LedgerUnavailable> {
+    fn save_view(
+        &self,
+        db: &Transaction<'_>,
+        view: &View,
+        decision_time: i64,
+    ) -> Result<Controls, LedgerUnavailable> {
         let state = nonce()?;
         let token = nonce()?;
         let proof = BrowserProof {
@@ -121,7 +131,7 @@ impl Connection<'_> {
         };
         let holder = &self.ledger.holder;
         let record = proof.seal_fields(holder, PURPOSE, vec![json!(view)])?;
-        let remaining = view.expires - self.clock()?;
+        let remaining = view.expires - decision_time;
         if !(1..=300).contains(&remaining) {
             return Err(LedgerUnavailable);
         }
@@ -182,11 +192,27 @@ impl Connection<'_> {
             let [mut view] =
                 serde_json::from_slice::<[View; 1]>(proof.open(holder, PURPOSE, &mut record)?)
                     .map_err(|_| LedgerUnavailable)?;
+            if expires != view.expires {
+                return Ok(Outcome::Stale);
+            }
+            // The proof may expire while we assemble the session details.
+            // Retire an expired view even if the clock later steps back.
+            let decision_time = || -> Result<Option<i64>, LedgerUnavailable> {
+                let now = self.clock()?;
+                if now >= expires {
+                    consume()?;
+                    return Ok(None);
+                }
+                Ok(Some(now))
+            };
             if matches!(action, Action::Close) {
+                if decision_time()?.is_none() {
+                    return Ok(Outcome::Stale);
+                }
                 consume()?;
                 return Ok(Outcome::Closed);
             }
-            if expires != view.expires || view.binding != self.suggestion_binding()? {
+            if view.binding != self.suggestion_binding()? {
                 return Ok(Outcome::Stale);
             }
             let Some(owner) = self.owner(db, &view.mailbox)? else {
@@ -199,11 +225,17 @@ impl Connection<'_> {
                 (Action::Review(choice), None) => {
                     for card in cards {
                         if hash_fields(&[proof.state, &card.fingerprint])? == choice {
+                            let Some(now) = decision_time()? else {
+                                return Ok(Outcome::Stale);
+                            };
+                            if now >= card.expires {
+                                return Ok(Outcome::Stale);
+                            }
                             consume()?;
                             view.selected = Some(Selection {
                                 fingerprint: card.fingerprint.clone(),
                             });
-                            let controls = self.save_view(db, &view)?;
+                            let controls = self.save_view(db, &view, now)?;
                             return Ok(Outcome::Confirm {
                                 mailbox: view.mailbox,
                                 card: Box::new(card),
@@ -220,8 +252,10 @@ impl Connection<'_> {
                     else {
                         return Ok(Outcome::Stale);
                     };
-                    let now = self.clock()?;
-                    if now >= expires || now >= card.expires {
+                    let Some(now) = decision_time()? else {
+                        return Ok(Outcome::Stale);
+                    };
+                    if now >= card.expires {
                         return Ok(Outcome::Stale);
                     }
                     consume()?;
@@ -251,7 +285,7 @@ impl Connection<'_> {
         db: &Transaction<'_>,
         mailbox: &str,
     ) -> Result<Option<Owner>, LedgerUnavailable> {
-        if !self.ledger.is_server() && mailbox.eq_ignore_ascii_case(&self.ledger.mailbox) {
+        if self.ledger.uses_original_consent(mailbox) {
             return Ok(Some(Owner::Original));
         }
         if !self.ledger.accepts_accounts() {

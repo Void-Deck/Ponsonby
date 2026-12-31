@@ -6,6 +6,7 @@ from argparse import ArgumentParser
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from functools import partial
 from http.client import HTTPException
 import importlib
 import json
@@ -24,7 +25,9 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 SOURCE = Path(__file__).resolve().parent
 sys.path.insert(0, str(SOURCE))
 
+from draft_creation import exercise_draft_creation
 from local_privacy import marker_bytes, scan_tree
+from mailbox_owners import exercise_mailbox_owners
 from mailbox_folders import (
     ALICE_PROJECT, BOB_PROJECT, DRAFT, DRAFT_PATH, DRAFTS_EPOCH, FOLDER_KEY, MAIL_POLICY,
     DraftDenialPeers, DraftHistoryUpgradePeers, FolderPeers,
@@ -47,7 +50,7 @@ BODY = {"body": "on"}
 FIELD_SEARCH = {"mail-INBOX": "search"}
 FULL_SEARCH = {"mail-INBOX": "full"}
 READ_STATE = {"inboxReadState": "on"}
-CURRENT_VERSION = "0.3.0"
+CURRENT_VERSION = "0.3.1"
 PREVIOUS_DRAFT_HISTORY_VERSION = "0.2.0"
 MIGRATED_DRAFT_HISTORY_VERSION = "0.2.1"
 
@@ -56,6 +59,7 @@ class MailConsent(Consent):
     def __init__(self, response):
         self.select = None
         self.options = []
+        self.text = []
         super().__init__(response)
 
     def handle_starttag(self, tag, attributes):
@@ -69,6 +73,9 @@ class MailConsent(Consent):
                 "name": self.select.get("name"),
                 **({"disabled": None} if "disabled" in self.select else {}),
             })
+
+    def handle_data(self, data):
+        self.text.append(data)
 
     def handle_endtag(self, tag):
         if tag == "select":
@@ -164,7 +171,7 @@ class ConsentReader(Reader):
             "code_verifier": review.verifier, "redirect_uri": REDIRECT,
         }, "per-mailbox authorization-code exchange")
 
-    def prepare(self, account, *, password=None, replace_password=False):
+    def prepare(self, account, *, password=None, replace_password=False, metadata="imap-owned-folder"):
         review = self.review(account, first=password is not None and not replace_password)
         start = len(self.peers.events)
         choices = {} if password is None else {"password": password}
@@ -182,9 +189,10 @@ class ConsentReader(Reader):
         require(not any(person.password.encode("ascii") in page for person in self.peers.accounts.values()),
                 "prepared review disclosed a saved app credential")
         events = self.peers.checked_events(start)
-        require(any(verb == "imap-owned-folder" for verb, _ in events) and
+        require(any(verb == metadata for verb, _ in events) and
                 all(address == account.address for _, address in events) and
-                all(verb not in {"imap-body", "imap-subject", "imap-append-draft", "imap-mark-read"}
+                all(verb not in {"imap-body", "imap-subject", "imap-draft-text", "imap-append-draft",
+                                 "imap-create", "imap-mark-read"}
                     for verb, _ in events),
                 "preparing access crossed mailbox scope or did more than discover metadata")
         return review, updated
@@ -373,7 +381,7 @@ def owner(runtime, stage, *arguments, stdin=None):
 
 
 def install_runtime(work, stage, *, legacy=False, search=False, read_state=False,
-                    private_mail=False, peer_type=MailboxPeers):
+                    private_mail=False, peer_type=MailboxPeers, configure_inbox=True):
     fixture = importlib.import_module("check_migration")
     tls = importlib.import_module("check_enrollment")
     runtime = Execution(fixture.Installation(work, False), True)
@@ -385,7 +393,8 @@ def install_runtime(work, stage, *, legacy=False, search=False, read_state=False
     owner(runtime, stage, "initialize")
     if private_mail:
         fixture.write_settings(install.data / "config" / "account-mail-policy.json", MAIL_POLICY, mode=0o400)
-    configure_ceiling(runtime, stage, access, search=search, read_state=read_state)
+    if configure_inbox:
+        configure_ceiling(runtime, stage, access, search=search, read_state=read_state)
     enrollment = json.loads(install.config_file.read_bytes())["oauth"]
     require(enrollment["mailcowOrigin"] == MAILCOW, "fixture Mailcow origin differs")
     client_secret = (install.data / "reader" / "client-secret").read_text(encoding="ascii").strip()
@@ -1203,7 +1212,7 @@ def main():
     parser.add_argument("--previous", help="absolute previous native ponsonby-stage for the chosen upgrade case")
     parser.add_argument("--case", action="append",
                         choices=("fresh", "limits", "folders", "draft-denial", "upgrade", "upgrade-calendar",
-                                 "draft-history-upgrade"),
+                                 "draft-create", "draft-history-upgrade", "mailbox-owners", "owner-calendars-upgrade"),
                         help="run only the named case; repeat to select several")
     parser.add_argument("--scratch-root", type=Path, default=Path("/tmp"), help="short path for private Unix sockets")
     options = parser.parse_args()
@@ -1212,19 +1221,26 @@ def main():
     stage = binary_path(options.candidate)
     previous = binary_path(options.previous) if options.previous else None
     require(stage != previous, "upgrade requires two distinct executable files")
-    upgrade_cases = {"upgrade", "upgrade-calendar", "draft-history-upgrade"}
+    upgrade_cases = {"upgrade", "upgrade-calendar", "draft-history-upgrade", "owner-calendars-upgrade"}
     require(previous is not None or not upgrade_cases.intersection(options.case or ()),
             "upgrade cases require --previous")
     sys.path.insert(0, str(SOURCE.parent))
     with TemporaryDirectory(prefix="pon-consent-", dir=options.scratch_root) as temporary:
         root = Path(temporary)
         cases = (("fresh", exercise_fresh, (stage,)), ("limits", exercise_ceiling, (stage,)),
-                 ("folders", exercise_folders, (stage,)), ("draft-denial", exercise_draft_denial, (stage,)))
+                 ("folders", exercise_folders, (stage,)), ("draft-denial", exercise_draft_denial, (stage,)),
+                 ("draft-create", partial(exercise_draft_creation, install_runtime=install_runtime), (stage,)),
+                 ("mailbox-owners", partial(exercise_mailbox_owners, install_runtime=install_runtime), (stage,)))
         if previous is not None:
             cases += (("upgrade", exercise_upgrade, (previous, stage)),
                       ("upgrade-calendar", exercise_calendar_upgrade, (previous, stage)))
             if "draft-history-upgrade" in (options.case or ()):
                 cases += (("draft-history-upgrade", exercise_draft_history_upgrade, (previous, stage)),)
+            if "owner-calendars-upgrade" in (options.case or ()):
+                from owner_calendars import exercise_owner_calendar_upgrade
+
+                scenario = partial(exercise_owner_calendar_upgrade, install_runtime=install_runtime)
+                cases += (("owner-calendars-upgrade", scenario, (previous, stage)),)
         for name, scenario, stages in cases:
             if options.case and name not in options.case:
                 continue

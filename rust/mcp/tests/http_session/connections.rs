@@ -938,6 +938,152 @@ async fn connections_controls_expire_and_refuse_a_session_withdrawn_since_review
         .await;
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn connections_refuses_review_and_close_when_login_expires_in_flight() {
+    static CLOCK: ConnectionClock = ConnectionClock::new();
+    LocalSet::new()
+        .run_until(async {
+            let fixture = BrowserFixture::launch_with_clock(|| Some(CLOCK.sample())).await;
+            let mut holder = approve_original_holder(&fixture).await;
+            let tools = &["get_message", "list_messages", "set_read_state"];
+
+            for action in ["review", "close"] {
+                let login_deadline = CLOCK.now() + SIGN_IN_LIFETIME;
+                let secrets = session_secrets(&holder);
+                let page = manage_overview(&fixture, MAILBOX, 1, 1, &secrets).await;
+                let cookie = active_controls_cookie(&page, SIGN_IN_LIFETIME);
+                let document = private_document(&page);
+                let review = rendered_action(connection_articles(&document, 1)[0], "review");
+                let (form, cookie) = if action == "review" {
+                    (review, cookie)
+                } else {
+                    let confirmation = review.submit(&fixture, &cookie).await;
+                    let document = confirmation_document(&confirmation, MAILBOX, &secrets);
+                    (
+                        rendered_action(document.root_element(), "close"),
+                        active_controls_cookie(&confirmation, SIGN_IN_LIFETIME),
+                    )
+                };
+                let response = CLOCK
+                    .submit_across_expiry(&fixture, &form, &cookie, login_deadline)
+                    .await;
+                assert_control_refused(&response, &secrets);
+                assert_tools(&fixture, &holder, tools).await;
+                holder = Session::issued(refresh(&fixture, &holder).await);
+                assert_tools(&fixture, &holder, tools).await;
+            }
+            fixture.assert_no_imap();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn connections_refuses_review_when_the_selected_session_expires_in_flight() {
+    static CLOCK: ConnectionClock = ConnectionClock::new();
+    LocalSet::new()
+        .run_until(async {
+            let mut fixture = BrowserFixture::launch_with_clock(|| Some(CLOCK.sample())).await;
+            approve_original_holder(&fixture).await;
+            fixture
+                .enable_multi_mailbox(MAILBOX)
+                .await
+                .expect("fixture supports independent mailbox approvals");
+            let surviving =
+                connect_with_password(&fixture, BOB, 172, PasswordEntry::FirstConnection).await;
+            let (review, _) = verified_profile_with_scope(
+                &fixture,
+                173,
+                BOB.mailbox,
+                "ponsonby.inbox.interactive",
+            )
+            .await;
+            let code = approve(&fixture, BOB, &review, LISTING, None).await;
+            let issued_at = CLOCK.now();
+            let reply = exchange(fixture.issuer, &code, &review.verifier).await;
+            assert_eq!(reply.status, 200);
+            let token = reply.json();
+            assert!(token.get("refresh_token").is_none());
+            let access = token["access_token"].as_str().expect("short access token");
+            let bearer = format!("Bearer {access}");
+            let expires_in = token["expires_in"].as_i64().expect("short access lifetime");
+            assert!(expires_in > 0);
+            let deadline = issued_at + expires_in;
+
+            CLOCK.advance_to(deadline - 1);
+            assert_eq!(tool_names(&discover(fixture.mcp, &bearer).await), LISTING);
+            let surviving = Session::issued(refresh(&fixture, &surviving).await);
+            let mut secrets = session_secrets(&surviving).to_vec();
+            secrets.push(access);
+            let page = manage_overview(&fixture, BOB.mailbox, 2, 1, &secrets).await;
+            let cookie = active_controls_cookie(&page, SIGN_IN_LIFETIME);
+            let document = private_document(&page);
+            let short = connection_articles(&document, 2)
+                .into_iter()
+                .find(|article| article_term(*article, "Renewal") == "Off")
+                .expect("the short connection is present before expiry");
+            let form = rendered_action(short, "review");
+            let response = CLOCK
+                .submit_across_expiry(&fixture, &form, &cookie, deadline)
+                .await;
+            assert_control_refused(&response, &secrets);
+            assert_eq!(
+                receive(rpc(fixture.mcp, Some(&bearer), "tools/list", None).await)
+                    .await
+                    .status,
+                401
+            );
+            overview(&fixture, BOB.mailbox, 1, 1, &secrets).await;
+            let tools = &["get_message", "list_messages"];
+            assert_tools(&fixture, &surviving, tools).await;
+            let renewed = Session::issued(refresh(&fixture, &surviving).await);
+            assert_tools(&fixture, &renewed, tools).await;
+            fixture.assert_no_imap();
+        })
+        .await;
+}
+
+struct ConnectionClock {
+    now: AtomicI64,
+    after_sample: AtomicI64,
+}
+
+impl ConnectionClock {
+    const fn new() -> Self {
+        Self {
+            now: AtomicI64::new(EPOCH),
+            after_sample: AtomicI64::new(EPOCH),
+        }
+    }
+
+    fn now(&self) -> i64 {
+        self.now.load(Ordering::SeqCst)
+    }
+
+    fn advance_to(&self, timestamp: i64) {
+        assert!(self.now.fetch_max(timestamp, Ordering::SeqCst) <= timestamp);
+    }
+
+    fn sample(&self) -> i64 {
+        self.now
+            .fetch_max(self.after_sample.load(Ordering::SeqCst), Ordering::SeqCst)
+    }
+
+    async fn submit_across_expiry(
+        &self,
+        fixture: &BrowserFixture,
+        form: &RenderedAction,
+        cookie: &str,
+        deadline: i64,
+    ) -> Response {
+        self.advance_to(deadline - 1);
+        // The submission sees one live time sample. Any later sample sees the expired view or session.
+        self.after_sample.store(deadline + 1, Ordering::SeqCst);
+        let response = form.submit(fixture, cookie).await;
+        assert_eq!(self.now(), deadline + 1, "the submission sampled the clock");
+        response
+    }
+}
+
 async fn approve_original_holder(fixture: &BrowserFixture) -> Session {
     let (review, _) = verified_profile(fixture, 160, MAILBOX).await;
     let code = approve_holder(fixture.issuer, &review, true).await;

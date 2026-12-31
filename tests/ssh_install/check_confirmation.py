@@ -453,7 +453,7 @@ class BrowserLifecycleTests(unittest.TestCase):
 
 
 REGISTRATION_FIELDS = ("mailcow", "client_id", "client_secret", "redirect")
-REGISTRATION_CHECKBOXES = ("saved", "listing", "body")
+REGISTRATION_CHECKBOXES = ("saved",)
 REGISTRATION_VALUES = {
     name: f"fixture-private-input-{name}" for name in REGISTRATION_FIELDS
 }
@@ -461,7 +461,7 @@ PRIVATE_DRIVER_DETAIL = f"{PRIVATE_URL}\n::error::{PRIVATE_HTML} {PRIVATE_TIMEOU
 WEBDRIVER_ELEMENT = "element-6066-11e4-a52e-4f735466cecf"
 FIELD_SELECTOR = re.compile(
     r"""(?:(?:\bname\s*=|\bgetElementsByName\s*\()\s*(?:\\*['"])?|fixture-node-)"""
-    r"(mailcow|client_id|client_secret|redirect|saved|listing|body)\b"
+    r"(mailcow|client_id|client_secret|redirect|saved)\b"
 )
 
 
@@ -631,7 +631,7 @@ class EnrollmentDriver:
 
 
 class EnrollmentTests(unittest.TestCase):
-    def enroll(self, driver, *, allow_recovery_inbox=False):
+    def enroll(self, driver):
         with (
             patch.object(enrollment, "HTTPConnection", side_effect=driver.connect),
             patch.object(enrollment, "running", return_value=contextlib.nullcontext(RunningDriver())),
@@ -643,11 +643,10 @@ class EnrollmentTests(unittest.TestCase):
                 Path("fictional-profile"),
                 PRIVATE_INPUT,
                 lambda: driver.install_steps.append("before install"),
-                allow_recovery_inbox=allow_recovery_inbox,
             )
 
     def assert_enrollment_fails(
-        self, driver, *, allow_recovery_inbox=False, expected_continue_clicks=1
+        self, driver, *, expected_continue_clicks=1
     ):
         output = io.StringIO()
         with (
@@ -655,7 +654,7 @@ class EnrollmentTests(unittest.TestCase):
             contextlib.redirect_stderr(output),
             self.assertRaises(RehearsalError) as raised,
         ):
-            self.enroll(driver, allow_recovery_inbox=allow_recovery_inbox)
+            self.enroll(driver)
         message = str(raised.exception)
         diagnostics = message + output.getvalue()
         assert_redacted(self, diagnostics)
@@ -670,21 +669,17 @@ class EnrollmentTests(unittest.TestCase):
         return message.lower()
 
     def test_complete_registration_submits_once(self):
-        for recovery in (False, True):
-            with self.subTest(recovery=recovery):
-                driver = EnrollmentDriver()
-                self.enroll(driver, allow_recovery_inbox=recovery)
-                self.assertIn(driver.page, driver.reads)
-                self.assertEqual(driver.continue_clicks, 1)
-                self.assertEqual(driver.session_closes, 1)
-                self.assertEqual(driver.install_steps, ["before install", "submit"])
-                self.assertCountEqual(
-                    [name for operation, name in driver.operations if operation == "value"],
-                    REGISTRATION_FIELDS,
-                )
-                self.assertEqual(
-                    driver.checked, set(REGISTRATION_CHECKBOXES if recovery else ("saved",))
-                )
+        driver = EnrollmentDriver()
+        self.enroll(driver)
+        self.assertIn(driver.page, driver.reads)
+        self.assertEqual(driver.continue_clicks, 1)
+        self.assertEqual(driver.session_closes, 1)
+        self.assertEqual(driver.install_steps, ["before install", "submit"])
+        self.assertCountEqual(
+            [name for operation, name in driver.operations if operation == "value"],
+            REGISTRATION_FIELDS,
+        )
+        self.assertEqual(driver.checked, set(REGISTRATION_CHECKBOXES))
 
     def test_early_continue_allows_the_starting_page_and_loading_unlock_to_settle(self):
         for pending in (
@@ -856,15 +851,13 @@ class EnrollmentTests(unittest.TestCase):
             ("saved", "lookup", r"lookup|look up|find|locat", "no such element"),
             ("saved", "click", r"click|select", "element click intercepted"),
             ("saved", "confirm", r"confirm|verif|recheck", "timeout"),
-            ("listing", "click", r"click|select", "element click intercepted"),
-            ("body", "confirm", r"confirm|verif|recheck", "timeout"),
         )
         for field, operation, phase, category in examples:
             with self.subTest(field=field, operation=operation):
                 driver = EnrollmentDriver(
                     failed_operation=(operation, field), failure=driver_error(category)
                 )
-                message = self.assert_enrollment_fails(driver, allow_recovery_inbox=True)
+                message = self.assert_enrollment_fails(driver)
                 self.assertIn(field, message)
                 self.assertRegex(message, phase)
                 if category == "timeout":

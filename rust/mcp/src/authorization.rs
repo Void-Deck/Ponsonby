@@ -87,7 +87,7 @@ impl Issuer<'_> {
         sessions: &crate::session_ledger::SessionLedger,
         subject: &str,
     ) -> Option<Principal> {
-        if !sessions.is_server() && subject == self.subject {
+        if !sessions.mailbox_owners() && !sessions.is_server() && subject == self.subject {
             Some(Principal::Holder)
         } else if sessions.accepts_accounts() {
             Some(Principal::Account)

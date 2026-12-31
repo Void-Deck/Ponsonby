@@ -486,6 +486,9 @@ impl SessionLedger {
         kind: AccountCredential,
         value: &str,
     ) -> Result<bool, LedgerUnavailable> {
+        if self.mailbox_owners() {
+            return Ok(true);
+        }
         if !self.is_migrated() {
             return Ok(self.is_server());
         }
@@ -577,7 +580,6 @@ impl SessionLedger {
         kind: NotificationKind,
         operator_grants: &crate::inbox_grants::InboxGrants,
         mail_key: &[u8; 32],
-        original_mailbox: &str,
         now: impl FnOnce() -> Option<i64>,
     ) -> Result<bool, LedgerUnavailable> {
         let keys = self.account_keys(mail_key)?;
@@ -595,10 +597,7 @@ impl SessionLedger {
             let expired = now().is_some_and(|now| now > 0 && now >= session.expires);
             if !tool_review::current(&session.scope)
                 || expired
-                || account
-                    .credential
-                    .mailbox
-                    .eq_ignore_ascii_case(original_mailbox)
+                || self.uses_original_consent(&account.credential.mailbox)
             {
                 return Ok(true);
             }

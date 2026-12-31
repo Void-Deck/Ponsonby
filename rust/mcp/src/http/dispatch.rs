@@ -362,8 +362,7 @@ impl Endpoint {
                     .map_err(|_| Failure::Unavailable)?
                     .map_err(|_| Failure::Unavailable)?
                     .filter(|a| {
-                        a.subject == subject
-                            && !a.mailbox.eq_ignore_ascii_case(&self.config.mailbox)
+                        a.subject == subject && !self.sessions.uses_original_consent(&a.mailbox)
                     })
                     .ok_or(Failure::Unauthorized)?,
             )

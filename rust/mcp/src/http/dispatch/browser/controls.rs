@@ -263,6 +263,14 @@ fn permissions(access: &Access) -> String {
             },
         ),
         (
+            access.list,
+            if access.previews {
+                "Include short previews"
+            } else {
+                "Short previews off"
+            },
+        ),
+        (
             true,
             if access.body {
                 "Open messages"

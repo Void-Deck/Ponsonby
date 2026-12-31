@@ -5,9 +5,10 @@ Connect an AI assistant to one or more mailboxes. Each mailbox holder chooses
 what it can read, change and monitor. Ponsonby uses IMAP for mail
 and CalDAV for tasks and appointments in SOGo.
 
-**In v0.3.0** you can [upgrade over SSH](#upgrading-from-02), make an
-encrypted backup and [check notification delivery](#receive-notifications)
-in the chat that receives your alerts.
+**Version 0.3.1 requires every mailbox to reconnect.** Each owner chooses
+permissions in the same Mailcow sign-in flow. On **Allow access**, check
+folders and calendars to choose a private draft destination or create
+**Ponsonby Drafts**. Saving drafts never sends mail.
 
 [Visit the project site](https://void-deck.github.io/Ponsonby/) to explore fictional examples of
 mail, task and calendar permissions without connecting an account.
@@ -26,32 +27,39 @@ curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh
 This runs the [launcher](setup/install.sh) from the project site with your
 account’s permissions. It checks the installer against the release checksums
 before opening it. For scripts, use the [checked download](setup/README.md#check-the-launcher-download).
-For v0.3.0, wait for both `ponsonby-setup` and `SHA256SUMS` on
+For v0.3.1, wait for both `ponsonby-setup` and `SHA256SUMS` on
 [GitHub Releases](https://github.com/Void-Deck/Ponsonby/releases).
 
 [Finish setup in your own browser](setup/README.md#finish-in-your-own-browser).
 The server needs no browser. You can also [delegate host setup to an agent](setup/README.md#instructions-for-an-installation-agent)
 and enter credentials yourself.
 
-### Upgrading from 0.2
+### Upgrading from 0.2 or 0.3.0
 
-Use the v0.3.0 installer on the Docker host. It checks
+Before continuing, confirm that every
+active Mailcow mailbox may sign in. Each owner must separately authorize
+their assistant. Back up the stopped installation before activation.
+
+Use the v0.3.1 installer on the Docker host. It checks
 [wizard installations](setup/README.md#upgrade-a-wizard-installation)
 and [supported direct Compose projects](setup/README.md#upgrade-an-existing-direct-installation)
 while services are running. From outside the project, replace
 `/srv/ponsonby` with your installation’s absolute path.
 
 ```sh
-curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh -s -- --release v0.3.0 -- upgrade --directory /srv/ponsonby
+curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh -s -- --release v0.3.1 -- upgrade --directory /srv/ponsonby
 ```
 
 1. Choose [an encrypted backup](setup/README.md#make-an-encrypted-upgrade-backup).
    The wizard can prepare the recovery key and offer to install the encryption
    tools on Debian and Ubuntu. Store the key separately off the server.
-2. Review the services and target image. If prompted, approve **Adopt this
-   installation** once for a supported direct project. Choose **Upgrade now**
-   during a maintenance window. Keep the previous image and verified backup.
-3. [Check each subscription](#receive-notifications) before reconnecting.
+2. Review the services and target image. Confirm server-wide sign-in.
+   Approve adoption separately for a supported direct project. Choose
+   **Upgrade now** during a maintenance window. Keep the previous image
+   and verified backup.
+3. Reconnect every mailbox from its assistant. Verify an existing draft
+   using the same destination. [Check each subscription](#receive-notifications)
+   in the conversation where you want alerts.
    The first notification save [converts the store to SQLite](deploy/notifications.md#upgrading-notification-storage-from-02).
    Rolling back requires the matching backup of the stopped installation and its keys.
 
@@ -79,14 +87,15 @@ upgrade and verify with the existing key first.
 
 One installation serves several Mailcow accounts. Sign in with Mailcow and
 enter a dedicated app password on Ponsonby’s HTTPS page. On **Allow access**,
-choose [permissions for this mailbox](deploy/first_install/permissions.md)
-within the operator’s limits. Search mail, update read status, save drafts,
+choose [permissions for this mailbox](deploy/first_install/permissions.md).
+Search mail, update read status, save drafts,
 manage tasks and appointments, or [subscribe to notifications](#receive-notifications).
 Sending mail stays disabled.
 
-**In development.** [Check your existing connections](deploy/first_install/permissions.md#check-your-existing-connections)
-to review permissions, renewal and notifications for each session.
-You can disconnect one session without affecting your other connections.
+[Check your existing connections](deploy/first_install/permissions.md#check-your-existing-connections)
+to see how many sessions your mailbox has and how many can renew.
+The development version also shows each session’s permissions, renewal and
+notifications. You can disconnect one session without affecting your other connections.
 
 ## Build and test
 
@@ -120,7 +129,7 @@ Linux AMD64 image separately, run this command once the release files are
 available. No GitHub sign-in is required.
 
 ```sh
-docker pull --platform linux/amd64 ghcr.io/void-deck/ponsonby-server:v0.3.0
+docker pull --platform linux/amd64 ghcr.io/void-deck/ponsonby-server:v0.3.1
 ```
 
 For [development builds and rollback](rust/packaging/README.md#development-images),

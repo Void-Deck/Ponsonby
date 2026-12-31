@@ -42,6 +42,8 @@ const MAX_FRAME_BYTES: u32 = 96 * 1024;
 const MAX_METADATA_LITERAL_BYTES: u32 = 8193;
 const MAX_BODY_LITERAL_BYTES: u32 = MAX_ENCODED_BYTES as u32 + 1;
 const MAX_COMMAND_EVENTS: usize = 128;
+const MAX_FOLDER_LIST_ROWS: usize = 128;
+const MAX_FOLDER_LIST_BYTES: usize = 64 * 1024;
 const MAX_CREDENTIAL_BYTES: usize = 4096;
 
 pub(super) struct Session {
@@ -271,24 +273,56 @@ impl Session {
         command: &str,
         parse: impl FnOnce(&[u8]) -> Result<T, MessageUnavailable>,
     ) -> Result<T, MessageUnavailable> {
+        let tag = self.send_folder_metadata_command(command)?;
+        let mut literal_limit = MAX_METADATA_LITERAL_BYTES;
+        self.read_frame(&mut literal_limit)?;
+        let metadata = parse(self.inbound.message_bytes())?;
+        self.read_frame(&mut literal_limit)?;
+        is_folder_metadata_completion(self.inbound.message_bytes(), &tag)
+            .then_some(metadata)
+            .ok_or(MessageUnavailable)
+    }
+
+    pub(super) fn folder_listing(
+        &mut self,
+        command: &str,
+        mut on_entry: impl FnMut(&[u8]) -> Result<(), MessageUnavailable>,
+    ) -> Result<(), MessageUnavailable> {
+        let tag = self.send_folder_metadata_command(command)?;
+        let mut remaining = MAX_FOLDER_LIST_BYTES;
+        let mut literal_limit = MAX_METADATA_LITERAL_BYTES;
+        for rows in 0..=MAX_FOLDER_LIST_ROWS {
+            self.stream.sock.timeout().map_err(|_| MessageUnavailable)?;
+            self.read_frame(&mut literal_limit)?;
+            let frame = self.inbound.message_bytes();
+            remaining = remaining
+                .checked_sub(frame.len())
+                .ok_or(MessageUnavailable)?;
+            if !frame.starts_with(b"* ") {
+                if is_folder_metadata_completion(frame, &tag) {
+                    self.stream.sock.timeout().map_err(|_| MessageUnavailable)?;
+                    return self.require_no_pending_response();
+                }
+                return Err(MessageUnavailable);
+            }
+            if rows == MAX_FOLDER_LIST_ROWS {
+                return Err(MessageUnavailable);
+            }
+            on_entry(frame)?;
+        }
+        Err(MessageUnavailable)
+    }
+
+    fn send_folder_metadata_command(
+        &mut self,
+        command: &str,
+    ) -> Result<String, MessageUnavailable> {
         self.require_no_pending_response()?;
         self.last_tag = self.last_tag.checked_add(1).ok_or(MessageUnavailable)?;
         let tag = format!("P{}", self.last_tag);
         write!(self.stream, "{tag} {command}\r\n").map_err(|_| MessageUnavailable)?;
         self.stream.flush().map_err(|_| MessageUnavailable)?;
-        let mut literal_limit = MAX_METADATA_LITERAL_BYTES;
-        self.read_frame(&mut literal_limit)?;
-        let metadata = parse(self.inbound.message_bytes())?;
-        self.read_frame(&mut literal_limit)?;
-        if let Ok(([], Response::Status(Status::Tagged(reply)))) =
-            ResponseCodec::new().decode(self.inbound.message_bytes())
-            && reply.tag.as_ref() == tag.as_str()
-            && reply.body.kind == StatusKind::Ok
-            && reply.body.code.is_none()
-        {
-            return Ok(metadata);
-        }
-        Err(MessageUnavailable)
+        Ok(tag)
     }
 
     /// Call after a tagged completion or a literal continuation on a dedicated connection.
@@ -544,6 +578,16 @@ impl Session {
             }
         }
     }
+}
+
+fn is_folder_metadata_completion(frame: &[u8], tag: &str) -> bool {
+    matches!(
+        ResponseCodec::new().decode(frame),
+        Ok(([], Response::Status(Status::Tagged(reply))))
+            if reply.tag.as_ref() == tag
+                && reply.body.kind == StatusKind::Ok
+                && reply.body.code.is_none()
+    )
 }
 
 fn response_literal_limit(command: &CommandBody<'_>) -> u32 {

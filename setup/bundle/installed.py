@@ -15,7 +15,7 @@ import time
 from discovery import docker_engine_id
 from first_install.stack import (
     Host, SetupError, Stack, _DIRECTORY_FLAGS, _EVENT_SERVICE, _RUN_LABEL,
-    _PUBLIC_PACKAGE, _STATE, _docker, _json_object, _mount, _trusted_parent,
+    _PUBLIC_PACKAGE, _docker, _json_object, _trusted_parent,
 )
 from plan import unique_settings
 
@@ -289,16 +289,25 @@ class InstalledProject(Stack):
             if _docker("container", "ls", "--quiet", "--filter", "volume=" + self._volume(role), error=_CHANGED):
                 raise SetupError("Another container is using Ponsonby's storage. Leave the installation stopped.")
 
+    def mailbox_owners_active(self):
+        """A matching image does not establish which OAuth profile is in use."""
+        error = "Could not verify mailbox-owner activation. Check the installation before continuing."
+        status = self._installed_owner("mailbox-owners-status", error=error)
+        if status == {"status": "activation-required"}:
+            return False
+        if status != {"status": "mailbox-owners-active"}:
+            raise SetupError(error)
+        return True
+
+    def activate_mailbox_owners(self):
+        """Activate the verified stopped project before switching the Compose image."""
+        self._activate_mailbox_owners()
+
     def owner_checks(self):
-        mounts = ["--user", "62070:62070"]
-        for role in self._state_volumes:
-            mounts.extend(("--mount", _mount(self._volume(role), f"{_STATE}/{role}", read_only=True)))
         error = "The offline enrollment or permission check failed."
 
         def owner(command):
-            raw = self._helper(tuple(mounts), f"exec /opt/ponsonby/ponsonby-stage owner-installed {_STATE} {command}",
-                               error=error)
-            return _json_object(raw, error)
+            return self._installed_owner(command, error=error)
 
         if owner("verify-upgrade") != {"status": "verified", "consent": "unchanged"}:
             raise SetupError(error)

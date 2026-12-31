@@ -11,8 +11,8 @@ import subprocess
 import tarfile
 from urllib.parse import unquote, urlsplit
 
-from .limits import FIELDS, SEARCH, Limits
-from .stack import EXTERNAL_INSTALLATION_KEY, Host, SetupError, Stack
+from .limits import DavSettings
+from .stack import EXTERNAL_INSTALLATION_KEY, Host, SetupError, Stack, _json_object
 
 ROOT = "/var/lib/ponsonby"
 CALLBACK = "https://chatgpt.com/connector_platform_oauth_redirect"
@@ -22,13 +22,11 @@ CALLBACK = "https://chatgpt.com/connector_platform_oauth_redirect"
 class MailcowRegistration:
     client_id: str
     client_secret: str
-    listing: bool
-    body: bool
     redirect: str = CALLBACK
-    limits: Limits = Limits()
+    dav: DavSettings = DavSettings()
 
     def validate(self):
-        self.limits.validate(self.listing, self.body)
+        self.dav.validate()
         for value in (self.client_id, self.client_secret, self.redirect):
             if (not value.strip() or len(value.encode()) > 1024 or
                     any(not c.isprintable() for c in value)):
@@ -62,7 +60,7 @@ class RegistrationRefused(SetupError):
 
 class CheckStage(Enum):
     FILES = b"files"
-    PERMISSIONS = b"permissions"
+    CALENDAR = b"calendar"
     LOCAL = b"local"
     PROVIDERS = b"providers"
 
@@ -104,8 +102,6 @@ def _archive(files):
 class Registration:
     client: Client
     payload: bytes
-    listing: bool
-    body: bool
 
     @classmethod
     def generate(cls, host: Host, mailcow: MailcowRegistration, client: Client | None = None):
@@ -155,31 +151,16 @@ class Registration:
                 "signingKeyFingerprint": hashlib.sha256(der).hexdigest(),
             },
         }
-        selection = {"listEnabled": mailcow.listing, "plainTextBody": mailcow.body,
-                     "listFields": FIELDS if mailcow.listing else []}
         options = {}
-        limits = mailcow.limits
-        if limits.preview:
-            selection["listFields"] = FIELDS + ["preview"]
-        if limits.search or limits.full_text:
-            search_fields = SEARCH + (["preview"] if limits.preview else [])
-            selection.update(searchFields=search_fields if limits.search else [], fullTextSearch=limits.full_text)
-        if limits.read_state:
-            options["read-state"] = b"enable"
-        if mail := limits.mail_policy():
-            options["account-mail-policy.json"] = json.dumps(mail).encode()
-        if calendar := limits.calendar_policy():
-            if limits.needs_storage:
-                calendar["storeId"] = "PENDING"
+        if calendar := mailcow.dav.calendar_profile():
             options["account-calendars.json"] = json.dumps(calendar).encode()
         payload = _archive({
             **options,
             "config.json": json.dumps(config).encode(), "owner.json": json.dumps(owner).encode(),
             **key_payload, "issuer.pem": public, "issuer-private.pem": private,
             "client-secret": client.secret.encode(), "mailcow-client-secret": mailcow.client_secret.encode(),
-            "access.json": json.dumps(selection).encode(),
         })
-        return cls(client, payload, mailcow.listing, mailcow.body)
+        return cls(client, payload)
 
     def check(self, stack: Stack):
         # Prove TLS on both routes in disposable storage before saving the registration.
@@ -194,12 +175,10 @@ class Registration:
 
     def install(self, stack: Stack):
         raw = stack.run_private(_BOOTSTRAP + _READBACK, self.payload, temporary=False)
-        try:
-            result = json.loads(raw)
-        except (ValueError, UnicodeError):
-            result = None
-        if result != {"listEnabled": self.listing, "plainTextBody": self.body}:
-            raise SetupError("The saved inbox permissions could not be verified.")
+        error = "The saved enrollment could not be verified."
+        if _json_object(raw, error) != {"status": "verified", "consent": "unchanged"}:
+            raise SetupError(error)
+        stack.activate_mailbox_owners()
 
 
 # Static shell input only. The isolated process receives an in-memory archive via stdin.
@@ -240,38 +219,20 @@ if ! "$stage" owner /work/owner.json initialize > /dev/null; then
     printf '%s\n' '{"status":"registration-refused"}'
     exit 0
 fi
-check=permissions
-status=$("$stage" owner-installed "$PWD" inbox-access --status)
-revision=$(printf '%s\n' "$status" | sed -n 's/^.*"revision":"\([a-f0-9]\{32\}\)".*$/\1/p')
-test "${#revision}" = 32
-sed "s/^{/{\"expectedRevision\":\"$revision\",/" /work/access.json > /work/change.json
-"$stage" owner /work/owner.json inbox-access --stdin-json < /work/change.json > /dev/null
-if test -f /work/read-state; then
-    preview=$("$stage" owner /work/owner.json inbox-read-state preview enable)
-    token=$(printf '%s\n' "$preview" | sed -n 's/^.*"token":"\([A-Za-z0-9_.-]*\)".*$/\1/p')
-    test -n "$token"
-    printf '%s\n' "$token" | "$stage" owner /work/owner.json apply > /dev/null
-fi
-if test -f /work/account-mail-policy.json; then
-    cat /work/account-mail-policy.json > config/account-mail-policy.json
-fi
+check=calendar
 calendar=/work/account-calendars.json
 if test -f "$calendar"; then
-    if grep -q '"storeId": "PENDING"' "$calendar"; then
-        if test "${disposable:-no}" = yes; then mkdir task-state task-anchor; fi
-        receipt=$("$stage" owner-installed "$PWD" initialize-account-calendar-storage)
-        store=$(printf '%s\n' "$receipt" | sed -n 's/^.*"storeId":"\([A-Za-z0-9_-]\{43\}\)".*$/\1/p')
-        test "${#store}" = 43
-        sed "s/\"storeId\": \"PENDING\"/\"storeId\": \"$store\"/" "$calendar" > config/account-calendars.json
-    else
-        cat "$calendar" > config/account-calendars.json
-    fi
+    if test "${disposable:-no}" = yes; then mkdir task-state task-anchor; fi
+    receipt=$("$stage" owner-installed "$PWD" initialize-account-calendar-storage)
+    store=$(printf '%s\n' "$receipt" | sed -n 's/^.*"storeId":"\([A-Za-z0-9_-]\{43\}\)".*$/\1/p')
+    test "${#store}" = 43
+    sed "s/\"storeId\": \"PENDING\"/\"storeId\": \"$store\"/" "$calendar" > config/account-calendars.json
 fi
-check=local
-"$stage" verify-upgrade "$PWD" > /dev/null
 """
-_READBACK = '"$stage" owner-installed "$PWD" doctor-local'
+_READBACK = '"$stage" owner-installed "$PWD" verify-upgrade'
 _PROVIDERS = """
+check=local
+"$stage" owner-installed "$PWD" verify-upgrade > /dev/null
 check=providers
 "$stage" verify-server-install "$PWD" /run/ponsonby-mail-link /etc/ssl/certs/ca-certificates.crt
 """
