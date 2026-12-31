@@ -162,7 +162,7 @@ def registration():
     }
 
 
-def enroll_http(code, before_install):
+def enroll_http(code, before_install, *, calendar_storage=False):
     browser = EnrollmentHTTP()
     unlock = {"code": code}
     status, body = browser.request("/unlock", unlock, origin="http://foreign.invalid")
@@ -179,6 +179,8 @@ def enroll_http(code, before_install):
     require(form.action == "/install" and token
             and set(form.fields) == {*fields, "token", "history_unlimited", "zone"},
             "read only protected server registration and DAV settings")
+    if calendar_storage:
+        fields.update(history_unlimited="on", zone="UTC")
     status, body = browser.request("/unlock", unlock)
     require(status < 500 and "token" not in Form(body).fields, "refuse to reuse the one-time code")
     status, _ = browser.request("/install", fields | {"token": "wrong-token"})

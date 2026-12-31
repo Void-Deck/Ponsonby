@@ -67,7 +67,7 @@ MAIL_PEERS = (
 class Fixture:
     image: str
     upgrade_image: str
-    failure_image: str
+    failure_image: str | None
     pid: int
     edge: str
     ca: Path
@@ -410,7 +410,7 @@ def _report_mail_peers(observations, bridge_preflight_passed):
 
 
 @contextmanager
-def environment(root: Path, image: str, traefik: str, peer_image: str, *, retain):
+def environment(root: Path, image: str, traefik: str, peer_image: str, *, retain, previous_image=None):
     if (
         platform.system() != "Linux" or platform.machine() != "x86_64"
         or os.environ.get("GITHUB_ACTIONS") != "true"
@@ -420,6 +420,8 @@ def environment(root: Path, image: str, traefik: str, peer_image: str, *, retain
         raise RuntimeError("SSH installation fixture requires a GitHub-hosted Linux AMD64 runner")
     if not IMAGE_ID.fullmatch(image):
         raise RuntimeError("SSH installation fixture requires a local immutable candidate image ID")
+    if previous_image is not None and (previous_image == image or not IMAGE_ID.fullmatch(previous_image)):
+        raise RuntimeError("SSH installation fixture requires a distinct immutable release image ID")
     for reference in (traefik, peer_image):
         if not re.fullmatch(r"[^@]+@sha256:[0-9a-f]{64}", reference):
             raise RuntimeError("SSH installation fixture requires digest-pinned peer images")
@@ -468,9 +470,16 @@ def environment(root: Path, image: str, traefik: str, peer_image: str, *, retain
                 direct_network,
             )
             _isolate_event_bridge(firewall, event_bridge, label)
-            fixture_image = _install_fixture_ca(directory, ca, image, f"{prefix}-trust", label, tag)
-            target_image = _upgrade_image(fixture_image, f"{prefix}-upgrade", label, upgrade_tag)
-            failure_image = _failure_image(directory, fixture_image, f"{prefix}-failure", label, failure_tag)
+            if previous_image is None:
+                fixture_image = _install_fixture_ca(directory, ca, image, f"{prefix}-trust", label, tag)
+                target_image = _upgrade_image(fixture_image, f"{prefix}-upgrade", label, upgrade_tag)
+                failure_image = _failure_image(directory, fixture_image, f"{prefix}-failure", label, failure_tag)
+            else:
+                fixture_image = _install_fixture_ca(directory, ca, previous_image, f"{prefix}-trust", label, tag)
+                candidate_trust = directory / "candidate-trust"
+                candidate_trust.mkdir(mode=0o700)
+                target_image = _install_fixture_ca(candidate_trust, ca, image, f"{prefix}-upgrade", label, upgrade_tag)
+                failure_image = None
             edge = directory / "edge"
             edge_container = _start_traefik(edge, traefik, f"{prefix}-traefik", label, proxy_network, user)
             if not re.fullmatch(r"[a-f0-9]{64}", edge_container):
@@ -499,7 +508,7 @@ def environment(root: Path, image: str, traefik: str, peer_image: str, *, retain
                     edge / "dynamic",
                 )
                 # Two fixture bridge checks and one check per successful enrollment.
-                require_mail_handshakes(observations, expected=5)
+                require_mail_handshakes(observations, expected=3 if previous_image is not None else 5)
             except BaseException:
                 _report_mail_peers(observations, bridge_preflight_passed)
                 if retain():

@@ -913,7 +913,7 @@ def read_waiting(process):
     raise RehearsalError(stage)
 
 
-def exercise_legacy_browser(login, fixture, binary, root):
+def enroll_legacy_browser(login, fixture, binary, root, *, calendar_storage=False):
     project, directory = legacy_installation(root)
     private = root / "legacy-enrollment"
     private.mkdir(mode=0o700)
@@ -942,7 +942,7 @@ def exercise_legacy_browser(login, fixture, binary, root):
         assert_private_listener(login, fixture)
         with forward(login, waiting["forward"]) as connection:
             wait_for_setup(connection)
-            enroll_http(code, before_install)
+            enroll_http(code, before_install, calendar_storage=calendar_storage)
         stdout, _ = process.communicate(timeout=45)
         output = pending + stdout
         require(process.returncode == 0 and len(output) <= OUTPUT_LIMIT and code.encode() not in output,
@@ -953,7 +953,12 @@ def exercise_legacy_browser(login, fixture, binary, root):
     require(not code_path.exists(), "remove the code after successful legacy enrollment")
     (control / "verified").touch(mode=0o600, exist_ok=False)
     assert_closed_listener(login)
-    check_installation(login, directory, project, fixture.image, with_events=True)
+    return check_installation(login, directory, project, fixture.image, with_events=True)
+
+
+def exercise_legacy_browser(login, fixture, binary, root):
+    enroll_legacy_browser(login, fixture, binary, root)
+    project, directory = legacy_installation(root)
     stop_fixture_services(login, directory, project)
     remove_project(project)
 
@@ -1091,6 +1096,84 @@ def stop_fixture_services(login, directory, project, *, operator_binary=None):
     require(not project_objects(project)["container"], "confirm the fixture containers are gone")
 
 
+def release_runtime_boundaries(login, directory, project, recipe):
+    snapshot = project_snapshot(login, directory, project)
+    fields = ('{{.Id}}\t{{json .Config.User}}\t{{json .NetworkSettings.Networks}}\t'
+              '{{.HostConfig.NetworkMode}}\t{{json .HostConfig.PortBindings}}\t{{.HostConfig.Privileged}}')
+    rows = run(login.command("docker", "inspect", "--format", fields, *snapshot.containers),
+               "inspect the installed services' user and network settings").decode().splitlines()
+    services = {}
+    for row in rows:
+        identity, user, networks, mode, ports, privileged = row.split("\t")
+        container = snapshot.containers[identity]
+        service = recipe["services"][container.service]
+        user = json.loads(user)
+        networks = set(json.loads(networks) or {})
+        if mode == "none":
+            networks.discard("none")
+        expected = {recipe["networks"][role]["name"] for role in service.get("networks", {})}
+        require(networks == expected and mode not in {"host", "bridge"}
+                and not json.loads(ports) and privileged == "false",
+                f"preserve the {container.service} network boundary with no published ports or privilege")
+        require(user and user.split(":", 1)[0] not in {"0", "root"}
+                and user == service.get("user", user), f"run {container.service} with its non-root service identity")
+        services[container.service] = (user, container.mounts, mode)
+    require(len(services) == len(rows) == len(snapshot.containers), "inspect each installed service exactly once")
+    return services
+
+
+def release_storage_identity(login, directory, project):
+    volumes, mounts = role_mounts(login, directory, project)
+    rows = run(login.command("sudo", "-n", "/usr/bin/stat", "--format", "%d:%i %u:%g %a", "--", *mounts.values()),
+               "inspect the durable volume roots' identity and permissions").decode().splitlines()
+    require(len(rows) == len(mounts) == len(set(rows)) and all(row.endswith(" 62070:62070 700") for row in rows),
+            "keep durable volume roots distinct and private to the installed owner")
+    owner = os.getuid()
+    require(all(path.lstat().st_uid == owner and path.lstat().st_mode == mode for path, mode in (
+        (directory, stat.S_IFDIR | 0o700), (directory / "compose.yaml", stat.S_IFREG | 0o600),
+    )), "keep the installation directory and Compose file private to the operator")
+    return volumes, rows, sorted(project_objects(project)["volume"])
+
+
+def rehearse_release_upgrade(login, fixture, release_setup, candidate_setup, root):
+    from fixtures import require_mail_handshakes
+    from recovery_accounts import seed_recovery_accounts
+
+    project, directory = legacy_installation(root)
+    require(edge_networks(login, fixture.edge_container) == {fixture.proxy_network},
+            "keep the fixture HTTPS ingress confined to its private proxy network")
+    original_doctor = enroll_legacy_browser(login, fixture, release_setup, root, calendar_storage=True)
+    require_mail_handshakes(Path(fixture.observations), expected=3)
+    original = compose_config(login, directory, project)
+    require({"task-state", "task-anchor"} <= durable_roles(original),
+            "provision both durable calendar storage volumes during release enrollment")
+    seed_recovery_accounts(login, directory, project, fixture.image, expect_calendar_discovery=True)
+    runtime = release_runtime_boundaries(login, directory, project, original)
+    storage = release_storage_identity(login, directory, project)
+
+    upgrade_installed(login, fixture, candidate_setup, (project, directory), original_doctor, with_events=True)
+    require(release_runtime_boundaries(login, directory, project, original) == runtime
+            and release_storage_identity(login, directory, project) == storage,
+            "retain the original service identities, network boundaries, volume identities and permissions after upgrade")
+
+    exercise_restore(login, fixture, candidate_setup, directory, project)
+    require(compose_config(login, directory, project) == original
+            and release_storage_identity(login, directory, project) == storage,
+            "restore the release pin and durable data into the original private volumes while offline")
+    run(compose_command(login, directory, project, "up", "--pull", "never", "--wait", "--wait-timeout", "65"),
+        "start the restored release from the original Compose pin", timeout=90)
+    settle_public_route(login, "verify HTTPS challenge and OAuth discovery on the restored release")
+    doctor = check_installation(login, directory, project, fixture.image, with_events=True)
+    require(doctor == original_doctor and release_runtime_boundaries(login, directory, project, original) == runtime
+            and release_storage_identity(login, directory, project) == storage,
+            "run the restored release on the original boundaries and keep owner diagnostics")
+    assert_closed_listener(login)
+    stop_fixture_services(login, directory, project)
+    remove_project(project)
+    print("Released v0.3.2 installed, upgraded with encrypted backup, and restored healthy on its original pin.",
+          flush=True)
+
+
 def isolated():
     disposable_runner()
     require({name for _, name in socket.if_nameindex()} == {"lo"},
@@ -1102,17 +1185,26 @@ def isolated():
     root = Path(inputs.pop("root"))
     binary = Path(inputs.pop("binary"))
     upgrade_binary = Path(inputs.pop("upgrade_binary"))
-    failure_binary = Path(inputs.pop("failure_binary"))
+    failure_binary = inputs.pop("failure_binary", None)
     recovery_root = inputs.pop("recovery_root")
     fixture = SimpleNamespace(**inputs)
-    images = {fixture.image, fixture.upgrade_image, fixture.failure_image}
+    images = (fixture.image, fixture.upgrade_image)
+    package_paths = (binary, upgrade_binary)
+    if failure_binary is not None:
+        failure_binary = Path(failure_binary)
+        package_paths += (failure_binary,)
+        images += (fixture.failure_image,)
     require(root.parent == Path("/tmp") and root.is_dir()
-            and binary.parent == upgrade_binary.parent == failure_binary.parent == root
+            and all(path.parent == root for path in package_paths)
             and stat.S_IMODE(root.stat().st_mode) == 0o700
-            and len(images) == 3 and all(IMAGE_ID.fullmatch(image) for image in images),
+            and len(set(images)) == len(images) and all(IMAGE_ID.fullmatch(image) for image in images),
             "use a private fixture directory and distinct immutable images")
     guided, remote = rehearsal_projects(root)
     with operator(root, root / "ssh-holder-net", fixture.edge, Path(fixture.ca)) as login:
+        if failure_binary is None:
+            require(recovery_root is None, "use the release upgrade only on the original fixture host")
+            rehearse_release_upgrade(login, fixture, binary, upgrade_binary, root)
+            return
         require(edge_networks(login, fixture.edge_container) == {fixture.proxy_network},
                 "offer the wizard a Traefik proxy attached to exactly its original network")
         doctor = exercise_guided(login, fixture, binary, root)
@@ -1237,21 +1329,33 @@ def rehearse_source_host(args, recovery_root):
     from fixtures import environment
 
     require(IMAGE_ID.fullmatch(args.image), "require an immutable local candidate image ID")
+    if args.previous_source is not None:
+        require(args.previous_source.is_absolute() and (args.previous_source / "Scripts/build-setup").is_file(),
+                "use the absolute source directory for the released installer's packaging script")
     with retained_rehearsal_directory() as root:
         with environment(root, args.image, args.traefik, args.peer_image,
-                         retain=lambda: retain_unverified_fixture(root)) as fixture:
+                         retain=lambda: retain_unverified_fixture(root), previous_image=args.previous_image) as fixture:
             input_values = {name: getattr(fixture, name) for name in (
                 "image", "upgrade_image", "failure_image", "edge", "proxy_network", "mail_network", "event_network",
                 "direct_network", "edge_container",
             )}
-            for field, filename, image, stage in (
-                ("binary", "ponsonby-setup", fixture.image, "package the installer from the candidate image"),
-                ("upgrade_binary", "ponsonby-setup-upgrade", fixture.upgrade_image, "package the verified target image"),
-                ("failure_binary", "ponsonby-setup-failure", fixture.failure_image, "package the offline refusal image"),
-            ):
+            install_stage = ("package the installer from the candidate image" if args.previous_source is None
+                             else "package the released installer from the release image")
+            packages = [
+                ("binary", "ponsonby-setup", fixture.image, args.previous_source, install_stage),
+                ("upgrade_binary", "ponsonby-setup-upgrade", fixture.upgrade_image, None,
+                 "package the verified target image"),
+            ]
+            if fixture.failure_image is not None:
+                packages.append(("failure_binary", "ponsonby-setup-failure", fixture.failure_image, None,
+                                 "package the offline refusal image"))
+            for field, filename, image, source, stage in packages:
                 binary = root / filename
-                run([sys.executable, "-I", "-B", "Scripts/build-setup", "--image", image,
-                     "--output", str(binary)], stage, timeout=300)
+                build_setup = Path("Scripts/build-setup")
+                if source is not None:
+                    build_setup = source / build_setup
+                run([sys.executable, "-I", "-B", build_setup, "--image", image,
+                     "--output", str(binary)], stage, timeout=300, cwd=source)
                 input_values[field] = str(binary)
             input_values.update(root=str(root), ca=str(fixture.ca), observations=str(fixture.observations),
                                 edge_configuration=str(fixture.edge_configuration))
@@ -1285,10 +1389,16 @@ def rehearse_source_host(args, recovery_root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", required=True)
+    parser.add_argument("--previous-image", help="local immutable v0.3.2 image ID for an installed upgrade")
+    parser.add_argument("--previous-source", type=Path, help="absolute path of the matching v0.3.2 source checkout")
     parser.add_argument("--traefik", required=True)
     parser.add_argument("--peer-image", required=True)
     parser.add_argument("--recover-after-host-loss", action="store_true")
     args = parser.parse_args()
+    if (args.previous_image is None) != (args.previous_source is None):
+        parser.error("use --previous-image and --previous-source together")
+    if args.previous_image is not None and args.recover_after_host_loss:
+        parser.error("run the release upgrade without --recover-after-host-loss")
     disposable_runner()
     run([sys.executable, "-I", "-B", Path(__file__).with_name("check_apply_session.py")],
         "verify the local SSH apply process guard", timeout=30)
