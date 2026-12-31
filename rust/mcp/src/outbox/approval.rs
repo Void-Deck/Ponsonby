@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Offline approval for one exact saved Outbox draft.
+
+mod ledger;
+
+pub use ledger::ApprovalLedger;
+
+use std::fmt;
+
+use ring::hmac;
+
+use super::{
+    Draft, Reference, Scope, is_lowercase_hex, message, valid_enrollment, valid_request_id,
+};
+
+/// Exact managed Outbox source and its canonical, reviewable contents.
+pub struct SavedDraft<'a> {
+    root_reference: &'a str,
+    reference: &'a Reference,
+    sender: &'a str,
+    source: &'a [u8],
+    draft: Draft,
+}
+
+impl<'a> SavedDraft<'a> {
+    /// The caller must verify the managed head, message marker, selection and draft flags.
+    pub fn new(
+        root_reference: &'a str,
+        reference: &'a Reference,
+        sender: &'a str,
+        message_id: &'a str,
+        source: &'a [u8],
+    ) -> Option<Self> {
+        if !valid_request_id(root_reference) || !reference.is_valid() {
+            return None;
+        }
+        let draft = message::decode(sender, message_id, source)?;
+        let has_recipients = [&draft.to, &draft.cc, &draft.bcc]
+            .iter()
+            .any(|addresses| !addresses.is_empty());
+        if !has_recipients || message::revision(source) != reference.revision {
+            return None;
+        }
+        Some(Self {
+            root_reference,
+            reference,
+            sender,
+            source,
+            draft,
+        })
+    }
+
+    pub fn sender(&self) -> &str {
+        self.sender
+    }
+
+    pub fn draft(&self) -> &Draft {
+        &self.draft
+    }
+
+    pub fn source(&self) -> &'a [u8] {
+        self.source
+    }
+}
+
+/// Evidence from trusted process code after checking live opt-in and freshly reading the head.
+pub struct FreshDraft<'a> {
+    pub scope: &'a Scope,
+    pub session_id: &'a str,
+    pub enrollment_id: &'a str,
+    /// Live consent generation. Withdrawal or regrant must never make an old value live again.
+    pub grant_revision: &'a str,
+    pub saved: &'a SavedDraft<'a>,
+    /// Unix seconds from a trusted, non-regressing clock.
+    pub now: i64,
+}
+
+impl FreshDraft<'_> {
+    fn binding(&self, key: &hmac::Key) -> Option<Binding> {
+        let scope = self.scope;
+        let identities = [
+            scope.owner_id.as_str(),
+            scope.connection_id.as_str(),
+            scope.mailbox_id.as_str(),
+            self.session_id,
+            self.grant_revision,
+        ];
+        let bounded = identities
+            .iter()
+            .all(|value| (1..=512).contains(&value.len()));
+        if !bounded || !scope.is_valid() || !valid_enrollment(self.enrollment_id) {
+            return None;
+        }
+
+        let saved = self.saved;
+        let snapshot = fingerprint(
+            key,
+            b"snapshot",
+            &[
+                scope.owner_id.as_bytes(),
+                scope.connection_id.as_bytes(),
+                scope.mailbox_id.as_bytes(),
+                scope.folder.as_bytes(),
+                &scope.uid_validity.get().to_be_bytes(),
+                self.session_id.as_bytes(),
+                self.enrollment_id.as_bytes(),
+                self.grant_revision.as_bytes(),
+                saved.root_reference.as_bytes(),
+                saved.reference.request_id.as_bytes(),
+                &saved.reference.uid.get().to_be_bytes(),
+                saved.reference.revision.as_bytes(),
+                saved.sender.as_bytes(),
+                saved.source,
+            ],
+        );
+        Some(Binding {
+            holder: holder_fingerprint(key, &scope.owner_id),
+            managed_root: fingerprint(
+                key,
+                b"managed-root",
+                &[scope.mailbox_id.as_bytes(), saved.root_reference.as_bytes()],
+            ),
+            snapshot,
+        })
+    }
+}
+
+struct Binding {
+    holder: [u8; 32],
+    managed_root: [u8; 32],
+    snapshot: [u8; 32],
+}
+
+fn holder_fingerprint(key: &hmac::Key, holder_id: &str) -> [u8; 32] {
+    fingerprint(key, b"holder", &[holder_id.as_bytes()])
+}
+
+fn fingerprint(key: &hmac::Key, mark: &[u8], fields: &[&[u8]]) -> [u8; 32] {
+    let mut digest = hmac::Context::with_key(key);
+    digest.update(b"ponsonby/outbox-approval/v1\0");
+    digest.update(mark);
+    digest.update(b"\0");
+    for field in fields {
+        digest.update(&(field.len() as u64).to_be_bytes());
+        digest.update(field);
+    }
+    let mut bytes = [0; 32];
+    bytes.copy_from_slice(digest.sign().as_ref());
+    bytes
+}
+
+/// An opaque locator. It conveys no mailbox authority.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ApprovalId(String);
+
+impl ApprovalId {
+    pub fn parse(value: &str) -> Option<Self> {
+        is_lowercase_hex(value, 64).then(|| Self(value.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for ApprovalId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("ApprovalId").finish_non_exhaustive()
+    }
+}
+
+/// Identifies the reviewed snapshot for one request. The caller still authenticates the holder.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReviewStamp(String);
+
+impl ReviewStamp {
+    pub fn parse(value: &str) -> Option<Self> {
+        is_lowercase_hex(value, 64).then(|| Self(value.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for ReviewStamp {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ReviewStamp")
+            .finish_non_exhaustive()
+    }
+}
+
+/// An irreversible in-process claim that can settle one observed submission outcome.
+#[must_use = "dropping the submission leaves its outcome unknown"]
+pub struct Submission {
+    record: [u8; 32],
+}
+
+impl fmt::Debug for Submission {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("Submission").finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalState {
+    Pending,
+    Declined,
+    Withdrawn,
+    Expired,
+    Invalidated,
+    Accepted,
+    Rejected,
+    OutcomeUnknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalError {
+    Unavailable,
+    Denied,
+    Changed,
+    Closed,
+    AlreadyRequested,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cancellation {
+    Decline,
+    Withdraw,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmissionOutcome {
+    Accepted,
+    Rejected,
+    Unknown,
+}
