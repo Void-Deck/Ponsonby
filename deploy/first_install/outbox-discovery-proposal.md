@@ -5,6 +5,24 @@ and require approval before implementation. The [current permissions
 guide](permissions.md) covers released behavior.
 [Issue #92](https://github.com/Void-Deck/Ponsonby/issues/92)
 
+## Managed discovery in Rust
+
+The library slice walks settled UIDs from the selected Outbox ledger.
+It reads only Subject, Message-ID and flags for a settled current head
+using read-only IMAP, then rechecks the live managed-read grant and the
+returned ledger heads before handoff. The result includes only the root
+reference and a bounded subject. The root still uses the existing managed
+open operation and full revision verification.
+
+A page returns up to 25 rows and examines up to 32 ledger UIDs.
+Continuation can be necessary after a short or empty page. The opaque
+cursor is tied to the approval and query and expires 15 minutes after
+the first page. Pending successors hide their earlier revisions.
+
+The library does not change MCP tool discovery or dispatch. Finding and
+opening independently saved drafts, new consent, and the installed-client
+journey remain proposed below.
+
 ## Find a draft in a new chat
 
 A mailbox holder saves “Bike repair estimate” with an assistant and later

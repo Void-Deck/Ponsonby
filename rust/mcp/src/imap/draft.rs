@@ -2,6 +2,8 @@
 
 //! Qualified private draft selection, bounded PEEK, and one UIDPLUS append.
 
+mod discovery;
+
 use std::{num::NonZeroU32, time::Instant};
 
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
@@ -387,6 +389,19 @@ impl Mailbox for DraftMailbox<'_> {
             size: result.size?,
             bytes: result.bytes,
         })
+    }
+
+    fn discovery_metadata(
+        &mut self,
+        uid: NonZeroU32,
+    ) -> Option<crate::outbox::discovery::DraftMetadata> {
+        match self.read_discovery_metadata(uid) {
+            Ok(metadata) => Some(metadata),
+            Err(_) => {
+                self.poison();
+                None
+            }
+        }
     }
 
     fn text(&mut self, uid: NonZeroU32, limit: usize) -> Option<DraftText> {
