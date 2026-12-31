@@ -3,6 +3,7 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from enum import Enum
 import json
 import os
 from pathlib import Path
@@ -28,6 +29,8 @@ _STATE = "/var/lib/ponsonby"
 EXTERNAL_INSTALLATION_KEY = "/run/secrets/ponsonby-installation-key"
 _RELAY = "/run/ponsonby-mail-link"
 _STATE_VOLUMES = ("config", "key", "reader", "grants", "anchor", "sessions")
+_CALENDAR_VOLUMES = ("task-state", "task-anchor")
+_INSPECTION_VOLUMES = _STATE_VOLUMES + _CALENDAR_VOLUMES
 _VOLUMES = {
     **dict.fromkeys(_STATE_VOLUMES, ("62070:62070", "0700")),
     "mcp-socket": ("62070:62071", "2750"),
@@ -51,6 +54,22 @@ _ID = re.compile(r"[a-f0-9]{64}")
 _HOST_SETTINGS_ERROR = "Invalid first-install host settings."
 _EXTERNAL_KEY_ERROR = ("Could not use the external installation key. Check its private file, path, "
                        "ownership and permissions.")
+
+
+class OwnerOperation(Enum):
+    # The mailbox-owner commands in v0.3.1 and later check enrollment and
+    # consent using the core state volumes.
+    MAILBOX_OWNERS_STATUS = ("mailbox-owners-status", _STATE_VOLUMES)
+    ACTIVATE_MAILBOX_OWNERS = ("activate-mailbox-owners", _STATE_VOLUMES, "sessions")
+    VERIFY_UPGRADE = ("verify-upgrade", _INSPECTION_VOLUMES)
+    INBOX_ACCESS_STATUS = ("inbox-access --status", _INSPECTION_VOLUMES)
+    INBOX_READ_STATE_STATUS = ("inbox-read-state status", _INSPECTION_VOLUMES)
+    DOCTOR_ROUTE_IDENTITY = ("doctor-local --route-identity", _INSPECTION_VOLUMES)
+
+    def __init__(self, command: str, volumes: tuple[str, ...], writable_volume: str | None = None):
+        self.command = command
+        self.volumes = volumes
+        self.writable_volume = writable_volume
 
 
 class SetupError(Exception):
@@ -183,7 +202,7 @@ class Stack:
         self.host = host
         self._services = _SERVICES | {_EVENT_SERVICE} if host.event_network else _SERVICES
         self._network_ids: dict[str, str] = {}
-        self._calendar_volumes = ("task-state", "task-anchor") if host.calendar_storage else ()
+        self._calendar_volumes = _CALENDAR_VOLUMES if host.calendar_storage else ()
         self._state_volumes = _STATE_VOLUMES + self._calendar_volumes
         self._volumes = {**_VOLUMES, **dict.fromkeys(self._calendar_volumes, ("62070:62070", "0700"))}
         self._external_key_identity = None
@@ -527,17 +546,23 @@ class Stack:
                 _docker("container", "rm", "--force", matches[0], error="Could not remove the disposable setup container.")
             raise
 
-    def _installed_owner(self, command: str, *, error: str, write_sessions: bool = False) -> dict:
+    def _installed_owner(self, operation: OwnerOperation, *, error: str) -> dict:
         mounts = ["--user", "62070:62070"]
         for role in self._state_volumes:
-            mount = _mount(self._volume(role), f"{_STATE}/{role}",
-                           read_only=not (write_sessions and role == "sessions"))
+            if role not in operation.volumes:
+                continue
+            # Docker can create a missing named volume even with volume-nocopy.
+            name = self._volume(role)
+            self._verify_volume(name)
+            mount = _mount(name, f"{_STATE}/{role}", read_only=role != operation.writable_volume)
             mounts.extend(("--mount", mount))
         if (source := self.host.installation_key_file) is not None:
             mounts.extend(("--mount", f"type=bind,source={source},target={EXTERNAL_INSTALLATION_KEY},readonly"))
         self._confirm_external_key()
-        raw = self._helper(tuple(mounts), f"exec /opt/ponsonby/ponsonby-stage owner-installed {_STATE} {command}",
-                           error=error)
+        raw = self._helper(
+            tuple(mounts), f"exec /opt/ponsonby/ponsonby-stage owner-installed {_STATE} {operation.command}",
+            error=error,
+        )
         self._confirm_external_key()
         return _json_object(raw, error)
 
@@ -546,7 +571,7 @@ class Stack:
         sessions = self._volume("sessions")
         if _docker("container", "ls", "--quiet", "--filter", f"volume={sessions}", error=error):
             raise SetupError("A running container is using Ponsonby's sessions. Keep the installation stopped.")
-        receipt = self._installed_owner("activate-mailbox-owners", error=error, write_sessions=True)
+        receipt = self._installed_owner(OwnerOperation.ACTIVATE_MAILBOX_OWNERS, error=error)
         if receipt != {"status": "mailbox-owners-active"}:
             raise SetupError(error)
 
