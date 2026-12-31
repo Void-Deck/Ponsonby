@@ -2,7 +2,9 @@
 
 //! The configured account ceiling and private draft enrollment history.
 
+mod creation;
 mod destination;
+mod upgrade;
 
 use std::{
     fs::{self, DirBuilder, File},
@@ -15,7 +17,7 @@ use ring::digest::{SHA256, digest};
 
 use super::{Enrollment, Exclusions, MAX_BYTES, Settings, binding, derive, message};
 use crate::{
-    account_folders::{AccountDraftChoice, AccountFolder, AccountMailPolicy},
+    account_folders::{AccountDraftChoice, AccountFolder, AccountMailPolicy, SEPARATE_DRAFTS},
     outbox::{Scope, ledger::Ledger},
     private_storage::PrivateDirectory,
 };
@@ -26,6 +28,13 @@ const POLICY: &str = "account-mail-policy.json";
 impl Settings<'_> {
     pub(crate) fn account_policy(&self) -> Option<(AccountMailPolicy, String)> {
         let (config, _) = self.directories()?;
+        if self.mailbox_owners {
+            let revision = digest(&SHA256, b"ponsonby/mailbox-owner/mail/v1");
+            return Some((
+                AccountMailPolicy::for_mailbox_owner(),
+                message::hex(revision.as_ref()),
+            ));
+        }
         let bytes = config.read_bounded(POLICY, MAX_BYTES).ok()??;
         let policy: AccountMailPolicy = serde_json::from_slice(&bytes).ok()?;
         policy
@@ -39,9 +48,16 @@ impl Settings<'_> {
         policy: &AccountMailPolicy,
         expected: &[String],
     ) -> Option<Exclusions> {
-        let mut exclusions = Exclusions::default();
+        let mut exclusions = if self.is_upgraded_owner(mailbox) {
+            self.with_exclusions(None, Clone::clone)?
+        } else {
+            Exclusions::default()
+        };
         for path in &policy.drafts.folders {
             exclusions.exclude_path(path);
+        }
+        if policy.drafts.create || !self.can_attempt_draft_creation(mailbox)? {
+            exclusions.exclude_path(SEPARATE_DRAFTS);
         }
         let Some(history) = self.account_history(mailbox, false)? else {
             return expected.is_empty().then_some(exclusions);
@@ -65,7 +81,10 @@ impl Settings<'_> {
         let enrollment = history.enrollment(&choice.folder, self.connection_id)?;
         let folder =
             history.load_destination(self.uid, self.connection_id, &enrollment.enrollment_id)?;
-        (folder == choice.folder).then_some(enrollment)
+        if folder != choice.folder {
+            return None;
+        }
+        self.resolve_account_destination(mailbox, &folder, enrollment)
     }
 
     pub(crate) fn prepare_account_enrollment(
@@ -95,7 +114,12 @@ impl Settings<'_> {
             }
             let storage = PrivateDirectory::open(&staged.directory, self.uid).ok()?;
             history.initialize_destination(&storage, &enrollment.enrollment_id, &choice.folder)?;
-            Ledger::initialize(self.uid, &staged).ok()?;
+            if self
+                .original_destination(mailbox, &choice.folder)?
+                .is_none()
+            {
+                Ledger::initialize(self.uid, &staged).ok()?;
+            }
             storage.verify().ok()?;
             history.storage.verify().ok()?;
             fs::rename(&staged.directory, &enrollment.directory).ok()?;
@@ -107,14 +131,15 @@ impl Settings<'_> {
         {
             return None;
         }
-        Ledger::open(self.uid, &enrollment).ok()?;
+        let live = self.resolve_account_destination(mailbox, &choice.folder, enrollment.clone())?;
+        Ledger::open(self.uid, &live).ok()?;
         history.storage.verify().ok()?;
         Some(enrollment.enrollment_id)
     }
 
     fn account_history(&self, mailbox: &str, create: bool) -> Option<Option<AccountHistory>> {
         if !crate::imap::mailbox_login(mailbox)
-            || mailbox.eq_ignore_ascii_case(self.imap_user)
+            || (!self.mailbox_owners && mailbox.eq_ignore_ascii_case(self.imap_user))
             || mailbox.bytes().any(|c| c.is_ascii_uppercase())
         {
             return None;

@@ -2,7 +2,6 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -62,23 +61,13 @@ func (p setupPrompt) review(plan Plan, ingress IngressObservation, credentialsFi
 	p.row("Assistant callback", plan.Enrollment.AssistantCallback)
 	p.row("Private assistant credentials file", credentialsFile)
 
-	p.heading("Installation limits")
-	for _, permission := range permissionChoices {
-		if string(plan.Enrollment.Limits[permission.value]) == "true" {
-			p.row(permission.label, permission.value)
-		}
+	p.heading("Server settings")
+	if plan.Enrollment.Limits.HistoryUnlimited {
+		p.row("Calendar history", "No cutoff verified")
+	} else {
+		p.row("Tasks and appointments", "Off")
 	}
-	p.line("All other permissions are off. Each mailbox holder approves access separately.")
-	for _, setting := range []setupChoice{
-		{"Archive folder", "archive_path"},
-		{"Drafts folder", "draft_path"},
-		{"Calendar and task time zone", "zone"},
-	} {
-		var value string
-		if json.Unmarshal(plan.Enrollment.Limits[setting.value], &value) == nil {
-			p.row(setting.label, value)
-		}
-	}
+	p.row("Calendar and task time zone", plan.Enrollment.Limits.Zone)
 	for _, warning := range plan.Warnings {
 		p.line("• " + warning)
 	}

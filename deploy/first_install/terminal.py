@@ -11,7 +11,7 @@ import stat
 
 from .enrollment import CALLBACK, CheckFailed, CheckStage, MailcowRegistration, Registration, _check_callback
 from .handoff import _defer_cancellation
-from .limits import FLAGS, NAMES, Limits
+from .limits import DavSettings
 from .stack import SetupError, _trusted_parent
 
 _MAX_INPUT = 16384
@@ -23,26 +23,22 @@ _PRIVATE_OUTPUT = "Choose an unused absolute credentials file in an existing pri
 class Enrollment:
     mailcow: str
     redirect: str
-    listing: bool
-    body: bool
-    limits: Limits
+    dav: DavSettings
 
     @classmethod
     def parse(cls, data):
-        permission_fields = FLAGS | {"listing", "body"}
-        text_fields = NAMES | {"mailcow", "redirect"}
-        if not isinstance(data, dict) or "mailcow" not in data or data.keys() - (permission_fields | text_fields):
-            raise SetupError("Use only the documented installation limits fields and supply the Mailcow name.")
-        if any(type(data[key]) is not bool for key in permission_fields & data.keys()):
-            raise SetupError("Use true or false for permission limits.")
+        text_fields = {"mailcow", "redirect", "zone"}
+        if not isinstance(data, dict) or "mailcow" not in data or data.keys() - (text_fields | {"history_unlimited"}):
+            raise SetupError("Use only the documented server settings and supply the Mailcow name.")
+        if type(data.get("history_unlimited", False)) is not bool:
+            raise SetupError("Use true or false to confirm whether CalDAV history has no cutoff.")
         if any(type(data[key]) is not str or not data[key].isprintable() or len(data[key].encode()) > 1024
                for key in text_fields & data.keys()):
-            raise SetupError("Use short single-line values for names and the assistant callback.")
-        limits = Limits(**{key: data[key] for key in (FLAGS | NAMES) & data.keys()})
-        enrollment = cls(data["mailcow"], data.get("redirect", CALLBACK),
-                         data.get("listing", False), data.get("body", False), limits)
+            raise SetupError("Use short single-line values for names, time zone and the assistant callback.")
+        dav = DavSettings(history_unlimited=data.get("history_unlimited", False), zone=data.get("zone", "UTC"))
+        enrollment = cls(data["mailcow"], data.get("redirect", CALLBACK), dav)
         try:
-            limits.validate_first_install(enrollment.listing, enrollment.body)
+            dav.validate()
         except ValueError as problem:
             raise SetupError(str(problem)) from None
         try:
@@ -55,7 +51,7 @@ class Enrollment:
     def review(self, issuer):
         return {"mailcow": self.mailcow, "mailcowCallback": f"https://{issuer}/callback",
                 "assistantCallback": self.redirect,
-                "limits": {"listing": self.listing, "body": self.body, **asdict(self.limits)}}
+                "limits": asdict(self.dav)}
 
     def registration(self, data):
         fields = {"client_id", "client_secret"}
@@ -63,7 +59,7 @@ class Enrollment:
                 or any(type(data[field]) is not str for field in fields)):
             raise SetupError("Supply the Mailcow OAuth client ID and secret in the private registration.")
         registration = MailcowRegistration(data["client_id"], data["client_secret"],
-                                           self.listing, self.body, self.redirect, self.limits)
+                                           self.redirect, self.dav)
         try:
             registration.validate()
         except ValueError as problem:
@@ -164,7 +160,7 @@ def install_terminal(host, stack_factory, mailcow, credentials_file):
             if isinstance(error, CheckFailed):
                 message = {
                     CheckStage.FILES: "Could not prepare disposable enrollment files.",
-                    CheckStage.PERMISSIONS: "Could not apply the reviewed installation limits.",
+                    CheckStage.CALENDAR: "Could not apply the reviewed calendar settings.",
                     CheckStage.LOCAL: "Could not verify the registration with the selected image.",
                     CheckStage.PROVIDERS: "Could not verify Mailcow. Check the certificate name, TLS certificates and private network.",
                 }[error.stage]

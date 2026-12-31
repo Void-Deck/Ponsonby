@@ -95,13 +95,14 @@ pub(super) fn classify(
     let access = props
         .get(DAV, "current-user-privilege-set")
         .and_then(privileges);
+    let writable = access
+        .as_ref()
+        .is_some_and(|set| set.contains(&(DAV, "bind")));
     let deletable = access
         .as_ref()
         .is_some_and(|set| set.contains(&(DAV, "unbind")));
-    if !access.is_some_and(|set| {
-        set.contains(&(DAV, "read")) && (!policy.write || set.contains(&(DAV, "bind")))
-    }) || (deleting && !deletable)
-    {
+    let readable = access.is_some_and(|set| set.contains(&(DAV, "read")));
+    if !readable || (policy.write && !writable) || (deleting && !deletable) {
         issues.push(Permissions);
     }
     let combined = kinds.contains("VTODO");
@@ -115,6 +116,7 @@ pub(super) fn classify(
             collection: id.to_owned(),
             name: name.trim().to_owned(),
             combined,
+            writable,
             deletable,
         },
         issues,

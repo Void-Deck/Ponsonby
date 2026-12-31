@@ -71,7 +71,7 @@ def build_plan(config, image, enrollment=None):
                 mail_network=config["mailNetwork"], event_network=config["eventNetwork"],
                 imaps=config["imaps"], https=config["https"], entrypoint=config["entrypoint"],
                 resolver=config["resolver"], mailcow=enrollment.mailcow if enrollment else "",
-                calendar_storage=enrollment.limits.needs_storage if enrollment else False)
+                calendar_storage=enrollment.dav.history_unlimited if enrollment else False)
     host.validate(system_only=enrollment is None)
     prerequisites()
     if os.path.lexists(host.directory):
@@ -83,7 +83,7 @@ def build_plan(config, image, enrollment=None):
     networks = client.preflight()
     engine_id = docker_engine_id()
     # Authorization comes from the operator. The digest binds that review to
-    # the configuration and observations, including the terminal permissions.
+    # the configuration and observations, including the server settings.
     evidence = [engine_id, networks, image, config]
     enrollment_review = enrollment.review(host.issuer) if enrollment else None
     if enrollment_review is not None:
@@ -91,6 +91,8 @@ def build_plan(config, image, enrollment=None):
     reviewed = json.dumps(evidence, sort_keys=True, separators=(",", ":"))
     approval = sha256(reviewed.encode()).hexdigest()
     warnings = ["Check that both public names point to Traefik. Setup checks public sign-in after activation."]
+    if enrollment is not None:
+        warnings.append("All active Mailcow users can sign in. They approve access to their own mailboxes.")
     if config["eventNetwork"]:
         warnings.append("Each mailbox still needs to approve notifications and subscribe in its assistant.")
     services = ["ponsonby", "mail-link", "mcp", "sign-in"]

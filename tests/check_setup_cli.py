@@ -161,9 +161,15 @@ if arguments[:2] == ["-I", "-B"] and len(arguments) >= 4 and arguments[3].starts
     with (root / "upgrade.calls").open("a", encoding="utf-8") as log:
         print(json.dumps(command), file=log)
     expected = ["upgrade-plan", "--directory", str(root / "backups" / "fixture")]
-    if command != expected:
-        sys.exit("Upgrade call outside the read-only fixture contract")
-    print((root / "upgrade.json").read_text(encoding="utf-8"))
+    if command == expected:
+        print((root / "upgrade.json").read_text(encoding="utf-8"))
+    elif command == [
+        "upgrade-apply", "--directory", str(root / "backups" / "fixture"),
+        "--approve", "c" * 64, "--confirm-server-wide-sign-in", "yes",
+    ]:
+        print(json.dumps({"status": "verified"}))
+    else:
+        sys.exit("Upgrade call outside the fixture contract")
 else:
     dns_fixture = Path(__file__).with_name("fixture_dns.py")
     os.execv(sys.executable, [sys.executable, "-I", "-B", str(dns_fixture), *arguments])
@@ -411,6 +417,17 @@ MAILCOW_NAME = "mailcow.example.invalid"
 MAILCOW_CLIENT_ID = "fictional-terminal-mailcow-client"
 MAILCOW_CLIENT_SECRET = "fictional-terminal-mailcow-secret-with-@-and-!"
 TERMINAL_PLAN_APPROVAL = "Approve and install"
+CALENDAR_HISTORY_OFF = "Leave tasks and appointments off"
+CALENDAR_HISTORY_VERIFIED = "I verified that CalDAV history has no cutoff"
+CALENDAR_ZONE = "Pacific/Auckland"
+MAILBOX_SIGN_IN = re.compile(
+    r"(?i)\b(?:mailbox(?:es)?|users?|owners?)\b.{0,160}\b(?:sign.in|signing in)\b"
+    r"|\b(?:sign.in|signing in)\b.{0,160}\b(?:mailbox(?:es)?|users?|owners?)\b",
+)
+MAILBOX_APPROVAL = re.compile(
+    r"(?i)\b(?:approve|approval|consent)\b.{0,80}\b(?:own|individually|themselves)\b"
+    r"|\b(?:own|individually|themselves)\b.{0,80}\b(?:approve|approval|consent)\b",
+)
 BROWSER_SETUP_DETAILS = ("127.0.0.1:8766", "ssh -N", "SSH destination")
 
 
@@ -697,7 +714,9 @@ class SetupCLI(unittest.TestCase):
                 "project": "fixture", "directory": str(self.installation),
                 "currentImage": DIRECT_IMAGE, "image": DIRECT_IMAGE[:-64] + "b" * 64,
                 "services": ["reader"], "backupParent": str(self.installation.parent),
-                "downtime": True, "warnings": [], "approval": "c" * 64,
+                "downtime": True, "warnings": [
+                    "Mailcow sign-in will be available server-wide. All mailboxes must reconnect.",
+                ], "approval": "c" * 64, "requiresServerWideSignInConfirmation": True,
             }
         (self.root / "upgrade.json").write_text(json.dumps(plan), encoding="utf-8")
         (self.root / "upgrade.calls").write_text("", encoding="utf-8")
@@ -776,8 +795,47 @@ class SetupCLI(unittest.TestCase):
 
         self.simulated_upgrade()
         result = self.command("upgrade", "plan", "--directory", str(self.installation))
-        self.assertEqual(self.machine_response(result)["status"], "ready")
+        self.assertIs(self.machine_response(result)["requiresServerWideSignInConfirmation"], True)
         self.assertNotIn(b"Install packages", result.stderr)
+        self.assert_upgrade_has_only_planned()
+
+    def test_agent_upgrade_requires_and_forwards_separate_server_wide_confirmation(self):
+        self.simulated_upgrade()
+        reviewed = self.command("upgrade", "plan", "--directory", str(self.installation))
+        plan = self.machine_response(reviewed)
+        self.assertIs(plan["requiresServerWideSignInConfirmation"], True)
+        self.assertRegex(" ".join(plan["warnings"]), r"(?i)server.wide.*reconnect")
+
+        arguments = ("upgrade", "apply", "--directory", str(self.installation), "--approve", plan["approval"])
+        refused = self.command(*arguments)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(self.machine_response(refused, error=True)["status"], "error")
+        self.assertIn(b"confirm-server-wide-sign-in", refused.stdout + refused.stderr)
+        self.assert_upgrade_has_only_planned()
+
+        approved = self.command(*arguments, "--confirm-server-wide-sign-in")
+        self.assertEqual(approved.returncode, 0)
+        self.assertEqual(self.machine_response(approved)["status"], "verified")
+        calls = (self.root / "upgrade.calls").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(json.loads(calls[-1]), [
+            "upgrade-apply", "--directory", str(self.installation), "--approve", plan["approval"],
+            "--confirm-server-wide-sign-in", "yes",
+        ])
+
+    def test_guided_upgrade_defaults_to_declining_server_wide_sign_in(self):
+        self.simulated_upgrade()
+        with self.start_interactive("upgrade", "--directory", str(self.installation), "--plain") as (terminal, process):
+            backup = self.upgrade_backup_prompt(terminal)
+            choose_setup_option(terminal, backup, "Unencrypted backup folder")
+            confirmation = plain_setup_prompt(terminal, "Confirm server-wide sign-in?", option="No")
+            self.assertRegex(backup + confirmation, r"(?i)server.wide")
+            warning = " ".join((backup + confirmation).split())
+            self.assertRegex(warning, r"(?i)(?:all|every)(?:\s+existing)?\s+mailbox(?:es)?\b.{0,80}\breconnect\b")
+            self.assertRegex(confirmation, r"(?m)^\s*\d+[.)]\s+Confirm server-wide sign-in\s*$")
+            os.write(terminal, b"\r")
+            output = terminal_text(read_terminal(terminal))
+            self.assertNotEqual(process.wait(timeout=5), 0)
+        self.assertNotIn("Apply this upgrade?", output)
         self.assert_upgrade_has_only_planned()
 
     def test_upgrade_refuses_invalid_requests_without_creating_an_installation(self):
@@ -1182,7 +1240,7 @@ class SetupCLI(unittest.TestCase):
         path.chmod(mode)
 
     def prepare_terminal_enrollment(self):
-        self.write_private_json(self.limits_file, {"mailcow": MAILCOW_NAME, "listing": True})
+        self.write_private_json(self.limits_file, {"mailcow": MAILCOW_NAME, "history_unlimited": True})
         self.write_private_json(self.registration_file, {
             "client_id": MAILCOW_CLIENT_ID,
             "client_secret": MAILCOW_CLIENT_SECRET,
@@ -1221,6 +1279,7 @@ class SetupCLI(unittest.TestCase):
     def assert_terminal_apply_refused(self, *arguments, existing=None):
         result = self.command(*arguments)
         self.assert_no_terminal_credentials(result.stdout + result.stderr + self.docker_log())
+        self.assertNotIn(b"PRIVATE-FIXTURE-LIMIT", result.stdout + result.stderr)
         self.machine_response(result, error=True)
         self.assertFalse(self.installation.exists())
         self.assertFalse(self.code.exists())
@@ -1240,30 +1299,33 @@ class SetupCLI(unittest.TestCase):
         self.assertEqual(enrollment["mailcow"], MAILCOW_NAME)
         self.assertEqual(enrollment["mailcowCallback"], f"https://{self.config['issuer']}/callback")
         self.assertEqual(enrollment["assistantCallback"], CHATGPT_CALLBACK)
-        self.assertIs(enrollment["limits"]["listing"], False)
-        self.assertIs(enrollment["limits"]["body"], False)
-        self.assertIs(enrollment["limits"]["search"], False)
-        self.assertEqual(enrollment["limits"]["archive_path"], "Archive")
-        self.assertEqual(enrollment["limits"]["draft_path"], "Drafts")
+        self.assertEqual(set(enrollment["limits"]), {"history_unlimited", "zone"})
+        self.assertIs(enrollment["limits"]["history_unlimited"], False)
         self.assertEqual(enrollment["limits"]["zone"], "UTC")
+        warnings = " ".join(" ".join(defaults["warnings"]).split())
+        self.assertRegex(warnings, MAILBOX_SIGN_IN)
+        self.assertRegex(warnings, MAILBOX_APPROVAL)
 
         callback = "https://assistant.example.invalid:8443/Accounts/MailCallback"
-        chosen = {"mailcow": MAILCOW_NAME, "redirect": callback, "listing": True, "body": True}
+        chosen = {"mailcow": MAILCOW_NAME, "redirect": callback, "history_unlimited": True, "zone": CALENDAR_ZONE}
         self.limits_file.chmod(0o600)
         self.write_private_json(self.limits_file, chosen)
         explicit = self.enrollment_plan()
         enrollment = explicit["enrollment"]
         self.assertEqual(enrollment["assistantCallback"], callback)
-        self.assertIs(enrollment["limits"]["listing"], True)
-        self.assertIs(enrollment["limits"]["body"], True)
+        self.assertEqual(set(enrollment["limits"]), {"history_unlimited", "zone"})
+        self.assertIs(enrollment["limits"]["history_unlimited"], True)
+        self.assertEqual(enrollment["limits"]["zone"], CALENDAR_ZONE)
         self.write_private_json(self.limits_file, dict(reversed(list(chosen.items()))))
         self.assertEqual(self.enrollment_plan()["approval"], explicit["approval"])
 
     def test_terminal_plan_rejects_untrusted_limits_files(self):
         self.enrollment_plan(error=True)
         cases = {
-            "missing mailcow": {"listing": False},
-            "wrong type": {"mailcow": MAILCOW_NAME, "body": "PRIVATE-FIXTURE-LIMIT"},
+            "missing mailcow": {"history_unlimited": False},
+            "string flag": {"mailcow": MAILCOW_NAME, "history_unlimited": "PRIVATE-FIXTURE-LIMIT"},
+            "numeric flag": {"mailcow": MAILCOW_NAME, "history_unlimited": 1},
+            "invalid zone": {"mailcow": MAILCOW_NAME, "zone": "PRIVATE-FIXTURE-LIMIT"},
             "unknown field": {"mailcow": MAILCOW_NAME, "extra": "PRIVATE-FIXTURE-LIMIT"},
             "private field": {"mailcow": MAILCOW_NAME, "client_secret": MAILCOW_CLIENT_SECRET},
             "non-HTTPS callback": {"mailcow": MAILCOW_NAME, "redirect": "http://assistant.example.invalid/cb"},
@@ -1286,15 +1348,35 @@ class SetupCLI(unittest.TestCase):
         self.write_private_json(outside, {"mailcow": MAILCOW_NAME})
         self.enrollment_plan(outside, error=True)
 
+    def test_terminal_plan_and_apply_refuse_per_mailbox_settings(self):
+        self.prepare_terminal_enrollment()
+        approved = self.enrollment_plan()["approval"]
+        arguments = self.terminal_apply_args(approved)
+        for field, value in (
+            ("listing", True),
+            ("body", False),
+            ("search", True),
+            ("archive_path", "PRIVATE-FIXTURE-LIMIT"),
+            ("draft_path", "PRIVATE-FIXTURE-LIMIT"),
+            ("tasks", True),
+            ("drafts", True),
+        ):
+            with self.subTest(field=field):
+                self.write_private_json(self.limits_file, {
+                    "mailcow": MAILCOW_NAME, "history_unlimited": True, field: value,
+                })
+                self.assertNotIn("approval", self.enrollment_plan(error=True))
+                self.assert_terminal_apply_refused(*arguments)
+
     def test_terminal_apply_requires_approval_for_exact_enrollment_and_host(self):
         self.prepare_terminal_enrollment()
         approved = self.enrollment_plan()["approval"]
-        baseline = {"mailcow": MAILCOW_NAME, "listing": True}
+        baseline = {"mailcow": MAILCOW_NAME, "history_unlimited": True}
         for changed in (
             {"mailcow": "replacement.example.invalid"},
             {"redirect": "https://another-assistant.example.invalid/callback"},
-            {"listing": False},
-            {"body": True},
+            {"history_unlimited": False},
+            {"zone": CALENDAR_ZONE},
         ):
             with self.subTest(changed_field=next(iter(changed))):
                 self.write_private_json(self.limits_file, baseline | changed)
@@ -1693,29 +1775,47 @@ class SetupCLI(unittest.TestCase):
         notifications = plain_setup_prompt(terminal, "Notification network", option=skip)
         choose_setup_option(terminal, notifications, skip)
 
-    def enter_plain_enrollment_choices(self, terminal):
+    def enter_plain_enrollment_choices(self, terminal, *, zone=None):
         certificate = plain_setup_prompt(terminal, "Mailcow certificate name")
         os.write(terminal, MAILCOW_NAME.encode() + b"\r")
         callback = plain_setup_prompt(terminal, "Assistant callback")
         self.assertIn(CHATGPT_CALLBACK, callback)
         os.write(terminal, b"\r")
-        limits = plain_setup_prompt(terminal, "Allowed permissions")
-        self.assertRegex(limits, r"\blisting\b")
-        os.write(terminal, b"listing\r")
+        calendar = plain_setup_prompt(terminal, "Calendar history", option=CALENDAR_HISTORY_VERIFIED)
+        self.assertRegex(calendar, rf"(?m)^\s*1[.)]\s+{re.escape(CALENDAR_HISTORY_OFF)}(?:\s|$)")
+        self.assertRegex(calendar, rf"(?m)^\s*2[.)]\s+{re.escape(CALENDAR_HISTORY_VERIFIED)}(?:\s|$)")
+        if zone is None:
+            os.write(terminal, b"\r")
+            zone_prompt = ""
+        else:
+            choose_setup_option(terminal, calendar, CALENDAR_HISTORY_VERIFIED)
+            zone_prompt = plain_setup_prompt(terminal, "Calendar and task time zone")
+            self.assertIn("UTC", zone_prompt)
+            os.write(terminal, zone.encode() + b"\r")
         credentials = plain_setup_prompt(terminal, "Private assistant credentials file")
         os.write(terminal, os.fsencode(self.credentials_file) + b"\r")
-        self.assert_no_browser_setup(certificate + callback + limits + credentials)
+        prompts = certificate + callback + calendar + zone_prompt + credentials
+        self.assert_no_browser_setup(prompts)
+        self.assertNotIn("Allowed permissions", prompts)
 
-    def read_terminal_enrollment_review(self, terminal):
+    def read_terminal_enrollment_review(self, terminal, *, zone="UTC"):
         review = plain_setup_prompt(terminal, "Review setup", option=TERMINAL_PLAN_APPROVAL)
         for value in (
             MAILCOW_NAME, f"https://{self.config['issuer']}/callback", CHATGPT_CALLBACK,
             f"https://{self.config['mcp']}/mcp", f"https://{self.config['issuer']}",
-            self.config["proxyNetwork"], self.config["mailNetwork"],
+            self.config["proxyNetwork"], self.config["mailNetwork"], zone,
         ):
             self.assertIn(value, review)
-        for label in ("services", "storage", "listing"):
+        for label in ("services", "storage", "calendar"):
             self.assertRegex(review, re.compile(rf"\b{label}\b", re.I))
+        if zone == "UTC":
+            self.assertRegex(review, r"(?i)\b(?:off|disabled|unavailable)\b")
+        else:
+            self.assertRegex(review, r"(?i)\b(?:verified|unlimited|no cutoff)\b")
+        normalized = " ".join(review.split())
+        self.assertRegex(normalized, MAILBOX_SIGN_IN)
+        self.assertRegex(normalized, MAILBOX_APPROVAL)
+        self.assertNotIn("Allowed permissions", review)
         self.assertNotIn("Mailcow OAuth client secret", review)
         self.assert_no_browser_setup(review)
         return review
@@ -1748,8 +1848,8 @@ class SetupCLI(unittest.TestCase):
     def test_guided_dns_drift_requires_fresh_review_before_installing(self):
         with self.start_interactive("--plain") as (terminal, process):
             self.enter_plain_setup_settings(terminal)
-            self.enter_plain_enrollment_choices(terminal)
-            review = self.read_terminal_enrollment_review(terminal)
+            self.enter_plain_enrollment_choices(terminal, zone=CALENDAR_ZONE)
+            review = self.read_terminal_enrollment_review(terminal, zone=CALENDAR_ZONE)
             planned_lookups = len(self.dns_lookups())
 
             self.set_dns_answers(**{self.config["mcp"]: ["10.7.1.8"]})
@@ -1765,7 +1865,7 @@ class SetupCLI(unittest.TestCase):
 
             self.set_dns_answers()
             choose_setup_option(terminal, attention, "Check again")
-            self.read_terminal_enrollment_review(terminal)
+            self.read_terminal_enrollment_review(terminal, zone=CALENDAR_ZONE)
             self.assert_setup_not_started()
             os.write(terminal, b"\x03")
             process.wait(timeout=5)
@@ -1924,6 +2024,38 @@ class SetupCLI(unittest.TestCase):
                         "NO_COLOR allowed ANSI foreground or background color",
                     )
                 self.assert_setup_not_started()
+
+    def test_styled_setup_offers_calendar_history_and_zone(self):
+        with self.start_interactive() as (terminal, process):
+            def prompt(*labels):
+                return terminal_text(read_terminal(
+                    terminal, ready=lambda content: all(label in terminal_text(content) for label in labels),
+                    expected=" and ".join(labels),
+                ))
+
+            prompt("Ponsonby name")
+            os.write(terminal, self.config["mcp"].encode() + b"\r")
+            prompt("Sign-in name")
+            os.write(terminal, self.config["issuer"].encode() + b"\r")
+            prompt("Mail safety", "I verified that sending mail requires sign-in")
+            os.write(terminal, b"\x1b[B")
+            prompt("I verified that sending mail requires sign-in")
+            os.write(terminal, b"\r")
+            prompt("Notification network", "Leave notifications off")
+            os.write(terminal, b"\r")
+            prompt("Mailcow certificate name")
+            os.write(terminal, MAILCOW_NAME.encode() + b"\r")
+            prompt("Assistant callback", CHATGPT_CALLBACK)
+            os.write(terminal, b"\r")
+            calendar = prompt("Calendar history", CALENDAR_HISTORY_OFF, CALENDAR_HISTORY_VERIFIED)
+            self.assertNotIn("Allowed permissions", calendar)
+            os.write(terminal, b"\x1b[B")
+            prompt(CALENDAR_HISTORY_VERIFIED)
+            os.write(terminal, b"\r")
+            prompt("Calendar and task time zone", "UTC")
+            os.write(terminal, b"\x03")
+            self.assertNotEqual(process.wait(timeout=5), 0)
+            self.assert_setup_not_started()
 
     def assert_plain_prompt_and_cancellation(self, *args, columns, rows=24):
         with self.start_interactive(*args, columns=columns, rows=rows) as (terminal, process):
@@ -2108,7 +2240,41 @@ class UpgradeSafetyTests(unittest.TestCase):
                 self.assertEqual(enrollment.read_bytes(), original_state)
                 self.assertEqual((compose.stat().st_ino, enrollment.stat().st_ino), original_identities)
 
-    def test_upgrade_preserves_state_when_shutdown_or_discovery_fails(self):
+    def test_same_image_requires_active_mailbox_owners(self):
+        with tempfile.TemporaryDirectory(prefix="ponsonby-same-image-") as folder:
+            directory = Path(folder).resolve()
+            compose = directory / "compose.yaml"
+            original = b"name: wizard-stack\nservices: {}\n"
+            compose.write_bytes(original)
+            compose.chmod(0o600)
+            host = SimpleNamespace(directory=directory, project="wizard-stack", image=DIRECT_IMAGE)
+            observed = {"containers": {"mcp": "c" * 64}}
+            target = SimpleNamespace(host=host)
+            for active in (True, False):
+                with self.subTest(active=active):
+                    installed = SimpleNamespace(
+                        host=host, mailbox_owners_active=Mock(return_value=active),
+                        stop_reviewed=Mock(), restart_reviewed=Mock(),
+                    )
+                    if active:
+                        plan = self.upgrade.review(installed, target, observed)
+                        self.assertEqual(plan["status"], "current")
+                        self.assertIs(plan["downtime"], False)
+                        self.assertEqual(plan["warnings"], [])
+                        self.assertNotIn("approval", plan)
+                    else:
+                        with self.assertRaises(self.setup_error) as refusal:
+                            self.upgrade.review(installed, target, observed)
+                        message = str(refusal.exception)
+                        self.assertRegex(message, r"(?i)activat")
+                        self.assertRegex(message, r"(?i)offline.{0,80}recover")
+                    installed.mailbox_owners_active.assert_called_once_with()
+                    installed.stop_reviewed.assert_not_called()
+                    installed.restart_reviewed.assert_not_called()
+                    self.assertEqual(list(directory.iterdir()), [compose])
+                    self.assertEqual(compose.read_bytes(), original)
+
+    def test_upgrade_failure_preserves_recovery_state(self):
         services = ("mcp", "sign-in", "event-delivery", "ponsonby", "mail-link")
         connection_services = {"mcp", "sign-in", "event-delivery"}
         resources = {"engine": "fixture-engine", "networks": {}, "volumes": {}}
@@ -2123,8 +2289,14 @@ class UpgradeSafetyTests(unittest.TestCase):
         current_compose = b"name: wizard-stack\nservices: {mcp: {image: original}}\n"
         target_compose = b"name: wizard-stack\nservices: {mcp: {image: candidate}}\n"
         target_state = b"fixture state written by the active target\n"
+        activated_state = b"fixture session state after mailbox-owner activation\n"
+        backup_contents = b"fixture copy of the original state\n"
+        sync = os.fsync
         for scenario, stage, recovery in (
             ("forced shutdown", "stop", "checkOriginal"),
+            ("lost activation receipt after a write", "mailboxOwners", "stopped"),
+            ("interrupted activation after a write", "mailboxOwners", "stopped"),
+            ("Compose sync failure after activation", "compose", "stopped"),
             ("discovery failure with isolation", "discovery", "isolated"),
             ("discovery and isolation failure", "discovery", "isolateNow"),
         ):
@@ -2151,7 +2323,9 @@ class UpgradeSafetyTests(unittest.TestCase):
                 def start_target(*args, **kwargs):
                     self.assertEqual(args[0], "up")
                     self.assertIn("current discovery passed", events)
+                    self.assertIn("synced target Compose directory", events)
                     self.assertEqual(compose.read_bytes(), target_compose)
+                    self.assertEqual(state_marker.read_bytes(), activated_state)
                     state_marker.write_bytes(target_state)
                     events.append("target started")
 
@@ -2179,7 +2353,41 @@ class UpgradeSafetyTests(unittest.TestCase):
                     if stage == "stop":
                         raise self.setup_error("Fixture service exited with status 137")
 
-                backup = Mock()
+                def write_backup(_stack, path):
+                    if recovery == "stopped":
+                        path = Path(path)
+                        path.mkdir(mode=0o700, exist_ok=True)
+                        (path / "state.tar").write_bytes(backup_contents)
+
+                backup = Mock(side_effect=write_backup)
+
+                def activate_mailbox_owners():
+                    backup.assert_called_once()
+                    current.owner_checks.assert_called()
+                    target.owner_checks.assert_called()
+                    self.assertEqual(compose.read_bytes(), current_compose)
+                    state_marker.write_bytes(activated_state)
+                    if scenario == "lost activation receipt after a write":
+                        raise self.setup_error("Fixture activation receipt lost after writing sessions")
+                    if scenario == "interrupted activation after a write":
+                        interrupt = signal.getsignal(signal.SIGTERM)
+                        self.assertTrue(callable(interrupt), "Upgrade did not install an interruption handler")
+                        interrupt(signal.SIGTERM, None)
+                    events.append("activation returned")
+
+                def sync_compose(descriptor):
+                    metadata = os.fstat(descriptor)
+                    if stat.S_ISREG(metadata.st_mode):
+                        self.assertIn("activation returned", events)
+                        self.assertEqual(state_marker.read_bytes(), activated_state)
+                        self.assertEqual(compose.read_bytes(), current_compose)
+                        events.append("syncing staged Compose")
+                        if stage == "compose":
+                            raise OSError(errno.ENOSPC, "fixture Compose sync failure")
+                    sync(descriptor)
+                    if stat.S_ISDIR(metadata.st_mode) and compose.read_bytes() == target_compose:
+                        events.append("synced target Compose directory")
+
                 current = SimpleNamespace(
                     host=current_host, _compose_bytes=current_compose,
                     observe=Mock(return_value=current_observed),
@@ -2192,7 +2400,8 @@ class UpgradeSafetyTests(unittest.TestCase):
                     observe=Mock(return_value=target_observed),
                     owner_checks=Mock(return_value={"owner": "fixture"}), check_image=Mock(),
                     _prepare_image=Mock(), _installed_compose=start_target,
-                    _stop_connections=isolate,
+                    _stop_connections=Mock(side_effect=isolate),
+                    activate_mailbox_owners=Mock(side_effect=activate_mailbox_owners),
                 )
                 handled_signals = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
                 handlers = {kind: signal.getsignal(kind) for kind in handled_signals}
@@ -2200,6 +2409,7 @@ class UpgradeSafetyTests(unittest.TestCase):
                 try:
                     with (
                         patch.object(self.upgrade, "save_backup", backup),
+                        patch.object(os, "fsync", side_effect=sync_compose),
                         self.assertRaises(self.upgrade.UpgradeFailure) as failure,
                     ):
                         self.upgrade.perform(
@@ -2222,8 +2432,20 @@ class UpgradeSafetyTests(unittest.TestCase):
                     self.assertNotIn("target started", events)
                     self.assertEqual(compose.read_bytes(), current_compose)
                     self.assertFalse(state_marker.exists())
+                    target.activate_mailbox_owners.assert_not_called()
                     backup_path = outcome.get("backup")
+                elif recovery == "stopped":
+                    target.activate_mailbox_owners.assert_called_once()
+                    self.assertNotIn("target started", events)
+                    target._stop_connections.assert_not_called()
+                    self.assertEqual(compose.read_bytes(), current_compose)
+                    self.assertEqual(state_marker.read_bytes(), activated_state)
+                    self.assertEqual("syncing staged Compose" in events, stage == "compose")
+                    backed_up_stack, backup_path = backup.call_args.args
+                    self.assertIs(backed_up_stack, current)
+                    self.assertEqual(outcome.get("backup"), str(backup_path))
                 else:
+                    target.activate_mailbox_owners.assert_called_once()
                     self.assertIn("target isolation attempted", events)
                     self.assertEqual(compose.read_bytes(), target_compose)
                     self.assertEqual(state_marker.read_bytes(), target_state)
@@ -2235,11 +2457,17 @@ class UpgradeSafetyTests(unittest.TestCase):
                     backup_directory = Path(backup_path)
                     self.assertEqual(backup_directory.parent, parent)
                     self.assertNotEqual(backup_directory, directory)
+                    if recovery == "stopped":
+                        self.assertIn(backup_directory, siblings)
                     if backup_directory in siblings:
                         self.assertTrue(backup_directory.is_dir())
                         self.assertFalse(backup_directory.is_symlink())
                         self.assertEqual(stat.S_IMODE(backup_directory.stat().st_mode) & 0o077, 0)
-                        self.assertEqual(list(backup_directory.iterdir()), [])
+                        contents = backup_directory / "state.tar"
+                        expected = [contents] if recovery == "stopped" else []
+                        self.assertEqual(list(backup_directory.iterdir()), expected)
+                        if recovery == "stopped":
+                            self.assertEqual(contents.read_bytes(), backup_contents)
                         siblings.remove(backup_directory)
                 self.assertEqual(siblings, set())
 

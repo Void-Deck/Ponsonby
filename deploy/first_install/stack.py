@@ -527,6 +527,29 @@ class Stack:
                 _docker("container", "rm", "--force", matches[0], error="Could not remove the disposable setup container.")
             raise
 
+    def _installed_owner(self, command: str, *, error: str, write_sessions: bool = False) -> dict:
+        mounts = ["--user", "62070:62070"]
+        for role in self._state_volumes:
+            mount = _mount(self._volume(role), f"{_STATE}/{role}",
+                           read_only=not (write_sessions and role == "sessions"))
+            mounts.extend(("--mount", mount))
+        if (source := self.host.installation_key_file) is not None:
+            mounts.extend(("--mount", f"type=bind,source={source},target={EXTERNAL_INSTALLATION_KEY},readonly"))
+        self._confirm_external_key()
+        raw = self._helper(tuple(mounts), f"exec /opt/ponsonby/ponsonby-stage owner-installed {_STATE} {command}",
+                           error=error)
+        self._confirm_external_key()
+        return _json_object(raw, error)
+
+    def _activate_mailbox_owners(self) -> None:
+        error = "Could not confirm mailbox-owner access in the stopped installation."
+        sessions = self._volume("sessions")
+        if _docker("container", "ls", "--quiet", "--filter", f"volume={sessions}", error=error):
+            raise SetupError("A running container is using Ponsonby's sessions. Keep the installation stopped.")
+        receipt = self._installed_owner("activate-mailbox-owners", error=error, write_sessions=True)
+        if receipt != {"status": "mailbox-owners-active"}:
+            raise SetupError(error)
+
     def _write_configuration(self, parent: int) -> None:
         directory = self.host.directory
         os.mkdir(directory.name, 0o700, dir_fd=parent)
@@ -661,6 +684,17 @@ class Stack:
                               error="The private enrollment container reported a failure.")
         self._confirm_external_key()
         return result
+
+    def activate_mailbox_owners(self) -> None:
+        if not self._prepared or self._activation_requested:
+            raise SetupError("Mailbox-owner activation requires a prepared inactive installation.")
+        volumes = self._check_volume_ownership()
+        links = self._owned_project()
+        if links.keys() != {"mail-link"}:
+            raise SetupError("Mailbox-owner activation requires the isolated Mailcow link.")
+        self._activate_mailbox_owners()
+        if self._check_volume_ownership() != volumes or self._owned_project() != links:
+            raise SetupError("The Docker project changed during mailbox-owner activation.")
 
     def start(self) -> None:
         if not self._prepared or self._activation_requested:

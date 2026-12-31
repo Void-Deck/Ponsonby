@@ -1,5 +1,7 @@
 """Exercise the SSH apply process guard with disposable local processes."""
 
+from contextlib import redirect_stderr
+import io
 from pathlib import Path
 import signal
 import subprocess
@@ -7,6 +9,12 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import rehearse
+from ssh_session import RehearsalError
 
 
 GUARD = Path(__file__).with_name("apply_session.py").resolve()
@@ -78,6 +86,65 @@ class ApplySessionTests(unittest.TestCase):
         (self.control / "started").touch(mode=0o600)
         self.assertNotEqual(subprocess.run(self.guard("settle"), timeout=4).returncode, 0)
         self.assertFalse((self.control / "settled").exists())
+
+    def test_cleanup_keeps_started_projects_without_a_validated_receipt(self):
+        for journey in ("guided", "agent", "legacy"):
+            with self.subTest(journey=journey), TemporaryDirectory(dir=self.root) as folder:
+                root = Path(folder)
+                guided, agent = rehearse.rehearsal_projects(root)
+                legacy = rehearse.legacy_installation(root)
+                project, directory = {"guided": guided, "agent": agent, "legacy": legacy}[journey]
+                control = rehearse.apply_controls(root)[directory]
+                original = RehearsalError("The installer receipt was lost")
+                diagnostic = io.StringIO()
+                compose = directory / "compose.yaml"
+                content = b"name: fictional-installation\n"
+                with (
+                    patch.object(rehearse, "project_objects", return_value={}),
+                    patch.object(rehearse, "remove_project") as remove,
+                    redirect_stderr(diagnostic),
+                    self.assertRaises(RehearsalError) as caught,
+                ):
+                    with rehearse.admitted_projects(root):
+                        directory.mkdir(parents=True)
+                        compose.write_bytes(content)
+                        control.mkdir(mode=0o700, parents=True)
+                        for marker in ("lease", "started", "settled"):
+                            (control / marker).touch(mode=0o600)
+                        self.assertEqual(subprocess.run(
+                            (*PYTHON, GUARD, "settle", control), timeout=4,
+                        ).returncode, 0)
+                        raise original
+                self.assertIs(caught.exception, original)
+                self.assertNotIn(project, [call.args[0] for call in remove.call_args_list])
+                self.assertTrue(rehearse.retain_unverified_fixture(root))
+                self.assertEqual(compose.read_bytes(), content)
+                self.assertIn("SSH project cleanup could not be confirmed", diagnostic.getvalue())
+
+    def test_cleanup_releases_a_canceled_launch_and_a_verified_install(self):
+        guided, agent = rehearse.rehearsal_projects(self.root)
+        legacy = rehearse.legacy_installation(self.root)
+        with (
+            patch.object(rehearse, "project_objects", return_value={}),
+            patch.object(rehearse, "remove_project") as remove,
+        ):
+            with rehearse.admitted_projects(self.root):
+                controls = rehearse.apply_controls(self.root)
+                canceled = controls[legacy[1]]
+                canceled.mkdir(mode=0o700, parents=True)
+                (canceled / "lease").touch(mode=0o600)
+                self.assertEqual(subprocess.run(
+                    (*PYTHON, GUARD, "settle", canceled), timeout=4,
+                ).returncode, 0)
+                verified = controls[agent[1]]
+                verified.mkdir(mode=0o700, parents=True)
+                agent[1].mkdir(parents=True)
+                (agent[1] / "compose.yaml").write_text("name: fictional-installation\n", encoding="utf-8")
+                for marker in ("started", "settled", "verified"):
+                    (verified / marker).touch(mode=0o600)
+        self.assertFalse(rehearse.retain_unverified_fixture(self.root))
+        for project, _ in (guided, agent, legacy):
+            remove.assert_any_call(project)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux child subreaper")
     def test_cancellation_settles_installer_and_detached_helper_only(self):

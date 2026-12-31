@@ -32,6 +32,9 @@ impl Endpoint {
         reg: &Registration,
         post: &ConsentPost<'_>,
     ) -> Result<bool, Failure> {
+        if self.sessions.mailbox_owners() {
+            return Ok(true);
+        }
         if !self.sessions.is_migrated() {
             return Ok(self.sessions.is_server());
         }
@@ -123,7 +126,7 @@ impl Endpoint {
         let password = entered.as_deref().or_else(|| prepared?.password.as_deref());
         let calendar = calendar::request(&mut fields, decision == "checkAccess")?;
         let offer = prepared.and_then(|p| p.mail.as_ref());
-        let mail = match offer {
+        let (mail, draft_creation) = match offer {
             Some(offer) => folders::select(offer, &mut fields).ok_or(Invalid)?,
             None => Default::default(),
         };
@@ -142,6 +145,11 @@ impl Endpoint {
         let mut rights = Permissions {
             list: checked("listing")?,
             body: checked("body")?,
+            preview: self
+                .sessions
+                .mailbox_owners()
+                .then(|| checked("inboxPreview"))
+                .transpose()?,
             read_state: checked("inboxReadState")?,
             search,
             mail,
@@ -158,6 +166,9 @@ impl Endpoint {
         {
             return super::page::account_error(reason);
         }
+        if rights.preview == Some(true) && !rights.list {
+            return super::page::account_error("To include previews, select List inbox messages.");
+        }
         if !fields.is_empty() || rights.inbox(&grants).is_none() {
             return Err(Invalid);
         }
@@ -170,7 +181,11 @@ impl Endpoint {
         {
             return Err(Invalid);
         }
-        if decision == "allow" && rights.is_empty() && calendar.selection.is_none() {
+        if decision == "allow"
+            && rights.is_empty()
+            && calendar.selection.is_none()
+            && draft_creation.is_none()
+        {
             return super::page::account_error("Choose at least one permission.");
         }
 
@@ -265,7 +280,8 @@ impl Endpoint {
             return self
                 .grants
                 .with_current_record(|snapshot, draft_grant| {
-                    let connection = reg.connection(self, reg.client(&issuer), &snapshot, draft_grant);
+                    let connection =
+                        reg.connection(self, reg.client(&issuer), &snapshot, draft_grant);
                     let updated = connection
                         .prepare_account_review(&proof, &review, &next, notifications)
                         .map_err(|_| Unavailable)?
@@ -285,6 +301,8 @@ impl Endpoint {
                                     .is_some_and(|(_, revision)| revision == mail.policy)
                             });
                         extra = folders::render(mail, saved);
+                    } else {
+                        extra.push_str(folders::UNAVAILABLE);
                     }
                     let saved_calendar = suggestions
                         .and_then(|choices| choices.calendar.as_ref())
@@ -295,16 +313,20 @@ impl Endpoint {
                         extra.push_str(&controls);
                         selected_calendar_permissions = selected;
                     }
-                    if extra.is_empty() {
-                        extra.push_str("<p>No eligible private folders or calendars were found for this mailbox.</p>");
-                    }
                     let calendar_details = calendars.as_ref().is_some_and(|review| {
-                        review.calendars.iter().any(|calendar| calendar.ceiling.details)
+                        review
+                            .calendars
+                            .iter()
+                            .any(|calendar| calendar.ceiling.details)
                     });
                     let task_read = calendars.as_ref().is_some_and(|review| {
-                        review.calendars.iter().any(|calendar| calendar.ceiling.task_read)
+                        review
+                            .calendars
+                            .iter()
+                            .any(|calendar| calendar.ceiling.task_read)
                     });
-                    let mut options = Options::prepared(&rights, extra, calendar_details, task_read);
+                    let mut options =
+                        Options::prepared(&rights, extra, calendar_details, task_read);
                     options.selected_calendar_permissions = selected_calendar_permissions;
                     if password.is_none() || review.password.is_none() {
                         let saved = self.suggested_connection(&updated, &connection.grants);
@@ -312,7 +334,8 @@ impl Endpoint {
                             reviewed_tools: saved.reviewed_tools,
                             renew,
                             notifications: reviewed_notifications(
-                                updated.reviewed_alerts, saved.notifications,
+                                updated.reviewed_alerts,
+                                saved.notifications,
                             ),
                         };
                     }
@@ -347,21 +370,68 @@ impl Endpoint {
         {
             return Err(Invalid);
         }
-        self.finish_account(
-            reg,
-            &proof,
-            Some((
-                &review,
-                AccountApproval {
-                    renew,
-                    notifications,
-                    password,
-                    permissions: rights,
-                    calendar_offer: calendar.selection.as_ref().map(|choice| choice.id()),
-                },
-            )),
-            send,
-        )
+        let mut approval = AccountApproval {
+            renew,
+            notifications,
+            password,
+            permissions: rights,
+            calendar_offer: calendar.selection.as_ref().map(|choice| choice.id()),
+        };
+        if let Some(requested) = draft_creation {
+            let offer = offer.ok_or(Invalid)?;
+            let source = drafts.as_ref().ok_or(Invalid)?;
+            let claim = || {
+                if !reply_open(send)
+                    || (!approval.permissions.calendar.is_empty()
+                        && !setup.is_some_and(|s| s.installation_current()))
+                {
+                    return None;
+                }
+                source.validate_account_mail(
+                    &review.mailbox,
+                    &review.draft_history,
+                    offer,
+                    &approval.permissions.mail,
+                )?;
+                source.settings.claim_draft_creation(
+                    &review.mailbox,
+                    &review.review_hash,
+                    &offer.policy,
+                    requested,
+                )
+            };
+            let reserve = || {
+                let _writer = self.issuer_writer.lock().ok()?;
+                self.grants
+                    .with_current_record(|snapshot, grant| {
+                        let connection =
+                            reg.connection(self, reg.client(&issuer), &snapshot, grant);
+                        connection
+                            .claim_account_draft_creation(
+                                &proof, &review, &approval, requested, claim,
+                            )
+                            .ok()
+                            .flatten()
+                    })
+                    .ok()
+                    .flatten()
+            };
+            let Some(choice) = folders::create(
+                source,
+                &imap,
+                offer,
+                requested,
+                deadline()?,
+                current,
+                reserve,
+            ) else {
+                return super::page::account_error(
+                    "Ponsonby could not verify the new drafts folder. Check your folders in Mailcow and sign in again. You can connect without drafts.",
+                );
+            };
+            approval.permissions.mail.draft = Some(choice);
+        }
+        self.finish_account(reg, &proof, Some((&review, approval)), send)
     }
 
     fn suggested_connection(
@@ -462,6 +532,7 @@ pub(super) struct Options {
     pub(super) calendar_details: bool,
     pub(super) task_read: bool,
     pub(super) list: bool,
+    pub(super) preview: Option<bool>,
     pub(super) body: bool,
     pub(super) read_state: bool,
     pub(super) search: &'static str,
@@ -469,14 +540,21 @@ pub(super) struct Options {
 
 impl Options {
     pub(super) fn initial(endpoint: &Endpoint) -> Self {
+        let can_check = endpoint
+            .drafts()
+            .is_some_and(|d| d.can_offer_account_mail())
+            || endpoint
+                .account_calendar_setup
+                .as_ref()
+                .is_some_and(|s| s.is_enabled());
         Self {
-            can_check: endpoint
-                .drafts()
-                .is_some_and(|d| d.can_offer_account_mail())
-                || endpoint
-                    .account_calendar_setup
-                    .as_ref()
-                    .is_some_and(|s| s.is_enabled()),
+            can_check,
+            preview: endpoint.sessions.mailbox_owners().then_some(false),
+            extra: if can_check {
+                String::new()
+            } else {
+                folders::UNAVAILABLE.to_owned()
+            },
             search: "off",
             ..Default::default()
         }
@@ -494,6 +572,9 @@ impl Options {
         if let Some(inbox) = saved.inbox(grants) {
             options.connection = endpoint.suggested_connection(review, grants);
             options.list = inbox.list;
+            if options.preview.is_some() {
+                options.preview = Some(inbox.preview.unwrap_or(false));
+            }
             options.body = inbox.body;
             options.read_state = inbox.read_state;
             options.search = search_mode(inbox.search);
@@ -514,6 +595,7 @@ impl Options {
             calendar_details,
             task_read,
             list: permissions.list,
+            preview: permissions.preview,
             body: permissions.body,
             read_state: permissions.read_state,
             search: search_mode(permissions.search),

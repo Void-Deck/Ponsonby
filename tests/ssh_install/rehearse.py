@@ -111,13 +111,20 @@ def apply_controls(root):
     }
 
 
-def unsettled_apply(control):
-    return control is not None and control.exists() and not (control / "settled").exists()
+def preserve_apply_fixture(control):
+    if control is None or not control.exists():
+        return False
+    # The SSH guard settles processes even when the installer outcome is unknown.
+    if not (control / "settled").is_file():
+        return True
+    never_launched = (control / "cancel").is_file() and not (control / "started").exists()
+    verified_receipt = (control / "verified").is_file()
+    return not (never_launched or verified_receipt)
 
 
-def retain_fixture_if_unsettled(root):
+def retain_unverified_fixture(root):
     retain = root / "retain-install-rehearsal"
-    if any(unsettled_apply(control) for control in apply_controls(root).values()):
+    if any(preserve_apply_fixture(control) for control in apply_controls(root).values()):
         retain.touch(mode=0o600)
     return retain.exists()
 
@@ -128,7 +135,7 @@ def retained_rehearsal_directory():
     try:
         yield root
     finally:
-        if retain_fixture_if_unsettled(root):
+        if retain_unverified_fixture(root):
             print(f"Retained private SSH fixture for installer cleanup at {root}.", file=sys.stderr, flush=True)
         else:
             earlier_failure = sys.exc_info()[0] is not None
@@ -152,7 +159,7 @@ def admitted_projects(root):
         controls = apply_controls(root)
         cleaned = True
         for project, directory in projects:
-            if unsettled_apply(controls.get(directory)):
+            if preserve_apply_fixture(controls.get(directory)):
                 (root / "retain-install-rehearsal").touch(mode=0o600)
                 cleaned = False
                 continue
@@ -295,7 +302,7 @@ def private_json(path, payload):
         json.dump(payload, output)
 
 
-def exercise_guided(login, fixture, binary, root, *, allow_recovery_inbox=False):
+def exercise_guided(login, fixture, binary, root):
     (project, directory), _ = rehearsal_projects(root)
     private = root / "guided-enrollment"
     private.mkdir(mode=0o700)
@@ -316,22 +323,31 @@ def exercise_guided(login, fixture, binary, root, *, allow_recovery_inbox=False)
                        "show optional notification choice")
         session.answer("1")
         session.expect(r"(?s)Mailcow certificate name.*?[>:]\s*$", "prompt for the Mailcow certificate name")
+        callback = provider["redirect"]
         session.answer(provider["mailcow"])
-        callback = session.expect(r"(?s)Assistant callback.*?[>:]\s*$", "offer the standard assistant callback")
-        require(OAUTH_CALLBACK in callback[0], "show the exact default assistant callback")
+        offered_callback = session.expect(r"(?s)Assistant callback.*?[>:]\s*$", "offer the standard assistant callback")
+        require(callback in offered_callback[0], "show the exact default assistant callback")
         session.answer("")
-        session.expect(r"(?s)Allowed permissions.*?[>:]\s*$", "review limits on mailbox holder permissions")
-        session.answer("listing,body" if allow_recovery_inbox else "")
-        session.expect(r"(?s)Private assistant credentials file.*?[>:]\s*$", "prompt for a private credential path")
+        session.expect(
+            r"(?s)Calendar history.*?1[.)]\s*Leave tasks and appointments off"
+            r".*?2[.)]\s*I verified that CalDAV history has no cutoff.*?Choose a number[^\n]*:\s*$",
+            "offer the two server calendar history settings",
+        )
+        session.answer("")
+        credentials_prompt = session.expect(
+            r"(?s)Private assistant credentials file.*?[>:]\s*$", "prompt for a private credential path",
+        )[0]
+        require("Calendar and task time zone" not in credentials_prompt,
+                "skip the zone question when calendar history defaults off")
         session.answer(str(credentials))
         review = session.expect(
             r"(?s)Review setup.*?1[.)]\s*Approve and install.*?Choose a number[^\n]*:\s*$",
             "review exact settings and require terminal approval",
         )[0]
         require(all(value in review for value in (
-            MCP_URL, ISSUER_URL, f"{ISSUER_URL}/callback", OAUTH_CALLBACK,
-            fixture.proxy_network, fixture.mail_network, provider["mailcow"],
-        )), "review both registrations, public addresses and networks")
+            MCP_URL, ISSUER_URL, f"{ISSUER_URL}/callback", callback,
+            fixture.proxy_network, fixture.mail_network, provider["mailcow"], "UTC",
+        )), "review both registrations, public addresses, networks and the default zone")
         require_uninstalled(project, directory)
         require(not credentials.exists(), "leave credentials absent during review")
         assert_closed_listener(login)
@@ -344,6 +360,7 @@ def exercise_guided(login, fixture, binary, root, *, allow_recovery_inbox=False)
         # After this input, SSH transport failure cannot establish that setup stopped.
         control = apply_controls(root)[directory]
         control.mkdir(mode=0o700)
+        (control / "started").touch(mode=0o600, exist_ok=False)
         session.answer(provider["client_secret"])
         outcome = session.finish(timeout=180, capture=True)
         (control / "settled").touch(mode=0o600, exist_ok=False)
@@ -352,10 +369,9 @@ def exercise_guided(login, fixture, binary, root, *, allow_recovery_inbox=False)
         generated = read_assistant_credentials(credentials)
         require(not any(value in outcome or value in sensitive for value in generated.values()),
                 "keep generated credentials distinct from Mailcow registration and out of terminal output")
+        (control / "verified").touch(mode=0o600, exist_ok=False)
     assert_closed_listener(login)
     doctor = check_installation(login, directory, project, fixture.image, with_events=False)
-    require(doctor["listEnabled"] is allow_recovery_inbox and doctor["plainTextBody"] is allow_recovery_inbox,
-            "install the reviewed guided permission limits")
     check_issued_credentials(login, directory, project, generated)
     return doctor
 
@@ -392,7 +408,8 @@ def exercise_legacy_browser(login, fixture, binary, root):
     require(plan.get("status") == "ready", "keep plan without a limits file available")
     code_path = private / "code"
     command = (binary, "apply", "--config", settings, "--approve", plan["approval"], "--code-file", code_path)
-    with guarded_apply(login, apply_controls(root)[directory], *command) as process:
+    control = apply_controls(root)[directory]
+    with guarded_apply(login, control, *command) as process:
         waiting, pending = read_waiting(process)
         require(waiting["status"] == "waiting" and waiting["url"] == SETUP_URL,
                 "require explicit code-file to open the legacy browser")
@@ -414,6 +431,7 @@ def exercise_legacy_browser(login, fixture, binary, root):
         require([outcome["status"] for outcome in outcomes] == ["installed", "verified"],
                 "report legacy installation and public verification in order")
     require(not code_path.exists(), "remove the code after successful legacy enrollment")
+    (control / "verified").touch(mode=0o600, exist_ok=False)
     assert_closed_listener(login)
     check_installation(login, directory, project, fixture.image, with_events=True)
     stop_fixture_services(login, directory, project)
@@ -452,7 +470,8 @@ def exercise_remote(login, fixture, binary, root):
     config = remote_settings(fixture, project, directory)
     provider = registration()
     provider_credentials = {field: provider[field] for field in ("client_id", "client_secret")}
-    private_json(limits_file, {"mailcow": provider["mailcow"]})
+    requested_zone = "Pacific/Auckland"
+    private_json(limits_file, {"mailcow": provider["mailcow"], "history_unlimited": True, "zone": requested_zone})
     private_json(registration_file, provider_credentials)
     settings = root / "remote-settings"
     settings.write_text(json.dumps(config))
@@ -468,14 +487,19 @@ def exercise_remote(login, fixture, binary, root):
             and enrollment["mailcowCallback"] == f"{ISSUER_URL}/callback"
             and enrollment["assistantCallback"] == OAUTH_CALLBACK,
             "bind exact upstream and downstream callbacks into approval")
+    require(set(enrollment["limits"]) == {"history_unlimited", "zone"}
+            and enrollment["limits"]["history_unlimited"] is True
+            and enrollment["limits"]["zone"] == requested_zone,
+            "bind the selected server DAV settings into the machine approval")
     require(not any(value.encode() in plan_output for value in provider_credentials.values()),
             "keep provider credentials out of the machine plan")
     before_install()
     require(not credentials.exists(), "leave the assistant credentials absent during review")
     assert_closed_listener(login)
 
+    control = apply_controls(root)[directory]
     with guarded_apply(
-        login, apply_controls(root)[directory], binary, "apply", "--config", settings,
+        login, control, binary, "apply", "--config", settings,
         "--limits-file", limits_file, "--registration-file", registration_file,
         "--approve", approved, "--credentials-file", credentials,
         stderr=subprocess.PIPE,
@@ -493,6 +517,7 @@ def exercise_remote(login, fixture, binary, root):
                 "report successful activation followed by public verification")
         require(all(outcome["mcp"] == MCP_URL and outcome["issuer"] == ISSUER_URL for outcome in outcomes),
                 "bind both installation receipts to the reviewed public addresses")
+    (control / "verified").touch(mode=0o600, exist_ok=False)
     assert_closed_listener(login)
     doctor = check_installation(login, directory, project, fixture.image, with_events=True)
     check_issued_credentials(login, directory, project, generated)
@@ -539,6 +564,7 @@ def isolated():
     require({name for _, name in socket.if_nameindex()} == {"lo"},
             "isolate the SSH client and browser from external interfaces")
     from fixtures import require_mail_handshakes
+    from recovery_accounts import seed_recovery_accounts
 
     inputs = json.load(sys.stdin)
     root = Path(inputs.pop("root"))
@@ -557,15 +583,13 @@ def isolated():
     with operator(root, root / "ssh-holder-net", fixture.edge, Path(fixture.ca)) as login:
         require(edge_networks(login, fixture.edge_container) == {fixture.proxy_network},
                 "offer the wizard a Traefik proxy attached to exactly its original network")
-        doctor = exercise_guided(login, fixture, binary, root, allow_recovery_inbox=recovery_root is not None)
+        doctor = exercise_guided(login, fixture, binary, root)
         require_mail_handshakes(Path(fixture.observations), expected=3)
         upgrade_installed(login, fixture, upgrade_binary, guided, doctor, with_events=False,
                           failure_binary=failure_binary)
         guided_project, guided_directory = guided
-        if recovery_root is not None:
-            from recovery_accounts import seed_recovery_accounts
-            seed_recovery_accounts(login, guided_directory, guided_project, fixture.upgrade_image,
-                                   Path(recovery_root) / "mailbox-clients.json")
+        account_proof = None if recovery_root is None else Path(recovery_root) / "mailbox-clients.json"
+        seed_recovery_accounts(login, guided_directory, guided_project, fixture.upgrade_image, account_proof)
         guided_backup = exercise_guided_encrypted_upgrade(login, fixture, binary, guided_directory, guided_project)
         if recovery_root is not None:
             capture_backup(Path(recovery_root), "clean", guided_backup, upgrade_binary,
@@ -583,6 +607,7 @@ def isolated():
         exercise_legacy_browser(login, fixture, binary, root)
         print("Explicit legacy browser install and both public checks passed over SSH.", flush=True)
         doctor = exercise_remote(login, fixture, binary, root)
+        seed_recovery_accounts(login, remote[1], remote[0], fixture.image)
         remote_backup = upgrade_installed(login, fixture, upgrade_binary, remote, doctor, with_events=True,
                                           failure_binary=failure_binary)
         print("Machine terminal installation, encrypted backup and upgrade passed over SSH with event delivery enabled.",
@@ -669,7 +694,7 @@ def rehearse_source_host(args, recovery_root):
     require(IMAGE_ID.fullmatch(args.image), "require an immutable local candidate image ID")
     with retained_rehearsal_directory() as root:
         with environment(root, args.image, args.traefik, args.peer_image,
-                         retain=lambda: retain_fixture_if_unsettled(root)) as fixture:
+                         retain=lambda: retain_unverified_fixture(root)) as fixture:
             input_values = {name: getattr(fixture, name) for name in (
                 "image", "upgrade_image", "failure_image", "edge", "proxy_network", "mail_network", "event_network",
                 "direct_network", "edge_container",

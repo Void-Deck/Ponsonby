@@ -104,7 +104,7 @@ func guided(host Inventory, plain bool) error {
 	if len(host.Networks) > 2 || config.EventNetwork != "" {
 		steps = append(steps, func() error { return prompt.events(&config, host.Networks) })
 	}
-	enrollment := terminalEnrollment{redirect: assistantCallback, archive: "Archive", drafts: "Drafts", zone: "UTC"}
+	enrollment := terminalEnrollment{redirect: assistantCallback, zone: "UTC"}
 	steps = append(steps, func() error { return prompt.enrollment(&enrollment) })
 
 	prompt.total = len(steps) + 1 // Include review, even if some steps did not apply.
@@ -138,7 +138,7 @@ func guided(host Inventory, plain bool) error {
 		{"event notifications", func() error {
 			return prompt.events(&config, host.Networks)
 		}},
-		{"installation limits and credentials destination", func() error {
+		{"server settings and credentials destination", func() error {
 			return prompt.enrollment(&enrollment)
 		}},
 		{"advanced settings", func() error {

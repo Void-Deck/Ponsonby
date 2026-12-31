@@ -61,7 +61,7 @@ type Plan struct {
 
 type EnrollmentReview struct {
 	Mailcow, MailcowCallback, AssistantCallback string
-	Limits                                      map[string]json.RawMessage
+	Limits                                      calendarSettings
 }
 
 var pythonRequired = errors.New("Install Python 3.11 or newer on the Docker host.")

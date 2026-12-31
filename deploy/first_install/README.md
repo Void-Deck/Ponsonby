@@ -1,9 +1,9 @@
 # Set up Ponsonby for a Mailcow server
 
 Use this guide to set up a **new** Ponsonby Docker project on Linux AMD64.
-The operator sets the permissions mailbox holders can offer their apps.
+The operator sets up Mailcow, OAuth, storage and service limits.
 Each holder chooses access for a single mailbox on **Allow access**.
-For the [expanded permissions](permissions.md), use the 0.3.0 image
+For the [expanded permissions](permissions.md), use the 0.3.1 image
 with its matching source checkout or build this checkout locally.
 Sending mail stays disabled.
 
@@ -151,13 +151,10 @@ or [test a single event](../event-trial.md). Omit the flag for the four-service 
 2. Register an OAuth client in Mailcow with the exact redirect URI on the
    page, such as `https://login.example.org/callback`. Enter the public
    Mailcow certificate name, client ID and client secret on the setup page.
-3. Choose which permissions mailbox holders may grant. Both inbox options
-   start off. Listing includes sender, subject, receipt time, read state and references.
-   Reading includes text derived from HTML. Opening a message requires a
-   reference, so usually enable listing if you want to read messages.
-   Previews, search, changing read status, private folders, drafts,
-   calendars and tasks are optional. Only confirm unrestricted DAV history
-   after verifying it on your server.
+3. For calendars and tasks, verify unlimited DAV history on Mailcow
+   before confirming it. Choose the installation time zone. The wizard
+   prepares the calendar stores. Mailbox owners choose their own folders,
+   calendars and permissions when connecting an assistant.
 4. Save the **second** client ID and secret for your assistant in a
    password manager. Check the callback address supplied by your assistant.
    Keep the default for the standard ChatGPT callback. Other clients
@@ -197,10 +194,9 @@ reuse it. [Change a saved password](permissions.md#change-an-app-password)
 only when you intend to disconnect the other sessions for that mailbox.
 
 On installations upgraded from a single mailbox, keep the original
-credential mount and configuration intact. The original mailbox uses
-that credential until the holder confirms a replacement. Ponsonby then
-uses the encrypted replacement in the sessions volume for IMAP and
-CalDAV. It never falls back to the mounted password after a failed login.
+credential mount and configuration intact for installation verification.
+After activation the original mailbox follows the same sign-in and app
+password steps as every other mailbox. Its previous grants do not transfer.
 
 Before upgrading, stop the services and back up the complete installation,
 including the sessions volume. An older version may not understand the

@@ -16,7 +16,7 @@ use unicode_normalization::UnicodeNormalization;
 // Keep per-operation storage work finite even for a damaged ledger.
 pub(super) const HISTORY_LIMIT: usize = 4096;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Exclusions {
     paths: HashSet<String>,
     epochs: HashSet<NonZeroU32>,

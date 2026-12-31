@@ -709,6 +709,7 @@ pub(super) fn render(
                 mail.inbox,
                 mail.choice("INBOX"),
                 mail.has_mark_permission,
+                None,
             );
             format!(r#"<input type="hidden" name="inboxChoices" value="explicit">{choices}"#)
         }
@@ -788,7 +789,13 @@ pub(super) fn inbox_correction(
     None
 }
 
-fn inbox_controls(grants: &InboxGrants, reads: InboxReads, search: &str, mark: bool) -> String {
+fn inbox_controls(
+    grants: &InboxGrants,
+    reads: InboxReads,
+    search: &str,
+    mark: bool,
+    preview: Option<bool>,
+) -> String {
     if !grants.can_list() && !grants.can_open_body() {
         return "<p>Inbox reading is disabled for this installation.</p>".to_owned();
     }
@@ -806,6 +813,20 @@ fn inbox_controls(grants: &InboxGrants, reads: InboxReads, search: &str, mark: b
         reads.body,
         None,
     );
+    let basics;
+    let (grants, preview) = if let Some(selected) = preview {
+        basics = grants.clone().without_preview();
+        let control = checkbox(
+            "inboxPreview",
+            "Include short previews in listings and field searches",
+            true,
+            selected,
+            None,
+        );
+        (&basics, control)
+    } else {
+        (grants, String::new())
+    };
     let allowed = rights(grants, false);
     let search = inbox_search(grants, search);
     let marking = read_state_choice(
@@ -819,7 +840,7 @@ fn inbox_controls(grants: &InboxGrants, reads: InboxReads, search: &str, mark: b
     };
     format!(
         r#"<fieldset class="mail-choice mail-access"><legend>Choose access to INBOX</legend>
-{listing}{body}<details><summary>What these choices include</summary><ul>{allowed}</ul></details>
+{listing}{preview}{body}<details><summary>What these choices include</summary><ul>{allowed}</ul></details>
 {search}{marking}<p id="read-state-hint">Opening a message leaves its read status unchanged.</p>{hint}</fieldset>"#
     )
 }
@@ -882,6 +903,7 @@ pub(super) fn account(
             },
             options.search,
             options.read_state,
+            options.preview,
         );
         let notifications = notification_choices(
             review.offers_notifications && grants.can_list(),

@@ -38,6 +38,8 @@ pub(crate) struct PermissionSuggestions {
 pub(crate) struct InboxSuggestions {
     pub(crate) list: bool,
     pub(crate) body: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) preview: Option<bool>,
     #[serde(default, skip_serializing_if = "no_search")]
     pub(crate) search: SearchChoice,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -158,6 +160,7 @@ impl PermissionSuggestions {
             inbox: InboxSuggestions {
                 list: permissions.list,
                 body: permissions.body,
+                preview: permissions.preview,
                 search: permissions.search,
                 read_state: permissions.read_state,
             },
@@ -178,6 +181,7 @@ impl PermissionSuggestions {
         let compare = Permissions {
             list: choices.list,
             body: choices.body,
+            preview: choices.preview,
             search: choices.search,
             read_state: choices.read_state,
             mail: Default::default(),

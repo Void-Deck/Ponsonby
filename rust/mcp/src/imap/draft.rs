@@ -2,7 +2,7 @@
 
 //! Qualified private draft selection, bounded PEEK, and one UIDPLUS append.
 
-use std::num::NonZeroU32;
+use std::{num::NonZeroU32, time::Instant};
 
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use imap_next::imap_types::{
@@ -15,11 +15,15 @@ use imap_next::imap_types::{
 
 use super::{
     Examination, ImapAccount, MessageUnavailable, Reply, Session, examine_folder,
-    examine_folder_with_identity, header_fields, private_folder::PrivateFolder, same_section,
-    stays_read_only,
+    examine_folder_with_identity, header_fields, mailbox_id,
+    private_folder::{PrivateFolder, require_absent_draft_folder},
+    same_section, stays_read_only, valid_object_id,
 };
-use crate::outbox::{
-    Access, AppendUid, DraftHeaders, DraftText, MAX_MESSAGE_BYTES, Mailbox, Scope, Selection,
+use crate::{
+    account_folders::SEPARATE_DRAFTS,
+    outbox::{
+        Access, AppendUid, DraftHeaders, DraftText, MAX_MESSAGE_BYTES, Mailbox, Scope, Selection,
+    },
 };
 
 const HEADERS: [&str; 10] = [
@@ -36,7 +40,80 @@ const HEADERS: [&str; 10] = [
 ];
 
 impl ImapAccount<'_> {
-    /// Discover one operator-approved path without reading any message.
+    /// Offer the fixed destination only after a positive absence check.
+    pub(crate) fn draft_folder_absent(
+        &self,
+        folder: &str,
+        deadline: Instant,
+        is_current: impl Fn() -> bool,
+    ) -> bool {
+        self.draft_creation_session(folder, deadline, &is_current)
+            .is_ok()
+            && is_current()
+    }
+
+    /// Issue one CREATE under the caller's claim, then qualify the result for draft writes.
+    pub(crate) fn create_draft_folder(
+        &self,
+        folder: &str,
+        deadline: Instant,
+        is_current: impl Fn() -> bool,
+        reserve: impl FnOnce() -> bool,
+    ) -> Result<(NonZeroU32, Option<String>, bool), MessageUnavailable> {
+        let (mut session, object_id) =
+            self.draft_creation_session(folder, deadline, &is_current)?;
+        let create = CommandBody::create(SEPARATE_DRAFTS).map_err(|_| MessageUnavailable)?;
+        let mut created_id = None;
+        if !is_current() || !reserve() || !is_current() {
+            return Err(MessageUnavailable);
+        }
+        session.command(create, |reply| match reply {
+            Reply::Complete(None) if !object_id => Ok(()),
+            Reply::Complete(Some(Code::Other(code))) if object_id => {
+                let id = mailbox_id(code.inner())
+                    .filter(|id| valid_object_id(id))
+                    .ok_or(MessageUnavailable)?;
+                created_id = Some(
+                    str::from_utf8(id)
+                        .map_err(|_| MessageUnavailable)?
+                        .to_owned(),
+                );
+                Ok(())
+            }
+            _ => Err(MessageUnavailable),
+        })?;
+        session.require_no_pending_response()?;
+        drop(session);
+
+        let inspected = self.inspect_draft_folder(folder, Access::Write, deadline, is_current)?;
+        (inspected.1 == created_id)
+            .then_some(inspected)
+            .ok_or(MessageUnavailable)
+    }
+
+    fn draft_creation_session(
+        &self,
+        folder: &str,
+        deadline: Instant,
+        is_current: &dyn Fn() -> bool,
+    ) -> Result<(Session, bool), MessageUnavailable> {
+        if folder != SEPARATE_DRAFTS || !is_current() {
+            return Err(MessageUnavailable);
+        }
+        let mut session = Session::login_before(
+            self.address,
+            self.server_name,
+            self.roots,
+            self.username,
+            self.password,
+            deadline,
+        )?;
+        session.guard_private_selection();
+        let object_id = require_absent_draft_folder(&mut session, is_current)?;
+        Ok((session, object_id))
+    }
+
+    /// Qualify one possible draft destination without reading any message.
     pub(crate) fn inspect_draft_folder(
         &self,
         folder: &str,

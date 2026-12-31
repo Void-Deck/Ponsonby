@@ -15,18 +15,18 @@ from urllib.parse import parse_qsl
 
 from . import pages
 from .enrollment import CheckFailed, CheckStage, Client, MailcowRegistration, Registration, RegistrationRefused
-from .limits import FLAGS, NAMES, Limits
+from .limits import DavSettings
 from .stack import SetupError, Stack
 
 _CHECK_MESSAGES = {
     CheckStage.FILES: "Could not prepare temporary setup files. Check the space available to Docker.",
-    CheckStage.PERMISSIONS: "Could not apply the initial inbox permissions. Check your choices.",
+    CheckStage.CALENDAR: "Could not initialize calendar and task storage. Check the available space.",
     CheckStage.LOCAL: "Could not verify the local settings. Check the image version and registration details.",
     CheckStage.PROVIDERS: "Could not verify Mailcow. Check the server name, TLS certificates and private network.",
 }
 
 _REQUIRED = {"token", "mailcow", "client_id", "client_secret", "redirect", "saved"}
-_OPTIONAL = {"listing", "body"} | FLAGS
+_FIELDS = _REQUIRED | {"history_unlimited", "zone"}
 
 
 class _Wizard(HTTPServer):
@@ -118,27 +118,25 @@ class _Wizard(HTTPServer):
         if not self.token or not secrets.compare_digest(self.token.encode(), data.get("token", "").encode()):
             return 403, None
         self.token = None
-        if (not _REQUIRED <= data.keys() <= (_REQUIRED | _OPTIONAL | NAMES)
-                or any(data.get(key, "on") != "on" for key in _OPTIONAL | {"saved"})):
+        if (not _REQUIRED <= data.keys() <= _FIELDS
+                or data["saved"] != "on" or data.get("history_unlimited", "on") != "on"):
             return 400, self.form("Review the fields and confirm you saved the client settings.")
-        limits = Limits.from_form(data)
-        host = replace(self.host, mailcow=data["mailcow"], calendar_storage=limits.needs_storage)
-        mailcow = MailcowRegistration(data["client_id"], data["client_secret"],
-                                      "listing" in data, "body" in data, data["redirect"], limits)
+        dav = DavSettings("history_unlimited" in data, data.get("zone", "UTC"))
+        host = replace(self.host, mailcow=data["mailcow"], calendar_storage=dav.history_unlimited)
+        mailcow = MailcowRegistration(data["client_id"], data["client_secret"], data["redirect"], dav)
         try:
             host.validate()
             mailcow.validate()
-            limits.validate_first_install(mailcow.listing, mailcow.body)
         except SetupError:
             return 400, self.form("Check the Mailcow server name. Use a separate DNS name without https:// or a path.")
         except ValueError as error:
             return 400, self.form(str(error))
 
-        if self.stack is not None and limits.needs_storage and not self.has_storage:
+        if self.stack is not None and dav.history_unlimited and not self.has_storage:
             return 400, self.form("Restart setup with a fresh project to add calendar storage.")
         registration = self.registration_factory(host, mailcow, self.client)
         if self.stack is None:
-            self.has_storage = limits.needs_storage
+            self.has_storage = dav.history_unlimited
             self.stack = self.stack_factory(host)
             self.stack.prepare()
         try:
@@ -210,7 +208,7 @@ class _Handler(BaseHTTPRequestHandler):
         if len(raw) != int(length) or re.search(rb"%(?![0-9a-fA-F]{2})", raw):
             raise ValueError
         pairs = parse_qsl(raw.decode("ascii"), keep_blank_values=True, strict_parsing=True,
-                          max_num_fields=len(_REQUIRED | _OPTIONAL | NAMES), errors="strict")
+                          max_num_fields=len(_FIELDS), errors="strict")
         if len(dict(pairs)) != len(pairs):
             raise ValueError
         return dict(pairs)

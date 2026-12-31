@@ -28,6 +28,8 @@ DRAFT = {"to": ["recipient@example.test"], "cc": [], "bcc": [],
 class FolderPeers(MailboxPeers):
     capabilities = "IMAP4rev1 ACL NAMESPACE UIDPLUS SPECIAL-USE LIST-EXTENDED OBJECTID"
 
+    draft_path = DRAFT_PATH
+
     def __init__(self, context):
         super().__init__(context)
         self.projects = {account.address: account for account in (ALICE_PROJECT, BOB_PROJECT)}
@@ -35,7 +37,7 @@ class FolderPeers(MailboxPeers):
         self.alias_projects_to_drafts = False
 
     def select_folder(self, account, verb, mailbox, tag, previous):
-        if mailbox not in {FOLDER_PATH, DRAFT_PATH}:
+        if mailbox not in {FOLDER_PATH, self.draft_path}:
             return super().select_folder(account, verb, mailbox, tag, previous)
         if mailbox == FOLDER_PATH:
             require(verb == "EXAMINE", "private folder was opened with write access")
@@ -49,7 +51,7 @@ class FolderPeers(MailboxPeers):
                                     uid_validity=uid_validity, mailbox_id=mailbox_id)
 
     def folder_identity(self, account, mailbox):
-        if mailbox == DRAFT_PATH or self.alias_projects_to_drafts:
+        if mailbox == self.draft_path or self.alias_projects_to_drafts:
             suffix, epoch = "drafts", DRAFTS_EPOCH
         else:
             suffix, epoch = "projects", PROJECTS_EPOCH
@@ -63,14 +65,14 @@ class FolderPeers(MailboxPeers):
             targets = shlex.split(argument)
             require(targets and targets[0] == "", "LIST must use the namespace root")
             rows = []
-            for path, flag in ((FOLDER_PATH, "\\Archive \\HasNoChildren"), (DRAFT_PATH, "\\Drafts \\HasNoChildren")):
+            for path, flag in ((FOLDER_PATH, "\\Archive \\HasNoChildren"), (self.draft_path, "\\Drafts \\HasNoChildren")):
                 if any(target.strip("()") == path for target in targets[1:]):
                     rows.append(f'* {verb} ({flag}) "/" "{path}"\r\n')
             require(rows, "LIST did not target the configured fictional folders")
             return "".join(rows) + f"{tag} OK {verb}\r\n"
         if verb in {"MYRIGHTS", "GETACL"}:
             path, = shlex.split(argument)
-            require(path in {FOLDER_PATH, DRAFT_PATH}, "ACL check targeted an unexpected folder")
+            require(path in {FOLDER_PATH, self.draft_path}, "ACL check targeted an unexpected folder")
             rights = "lr" if path == FOLDER_PATH else "lriw"
             principal = f'"{account.address}" ' if verb == "GETACL" else ""
             self.events.append(("imap-owned-folder", account.address))
@@ -78,10 +80,10 @@ class FolderPeers(MailboxPeers):
             return f'* {kind} "{path}" {principal}{rights}\r\n{tag} OK {verb}\r\n'
         if verb == "STATUS":
             path, _, items = argument.rpartition(" (")
-            require(path.strip('"') in {FOLDER_PATH, DRAFT_PATH} and items.endswith(")"),
+            require(path.strip('"') in {FOLDER_PATH, self.draft_path} and items.endswith(")"),
                     "STATUS did not check a configured folder")
             path = path.strip('"')
-            exists = int(account.address in self.drafts) if path == DRAFT_PATH else 1
+            exists = int(account.address in self.drafts) if path == self.draft_path else 1
             uid_validity, mailbox_id = self.folder_identity(account, path)
             values = {"MESSAGES": exists, "UIDVALIDITY": uid_validity,
                       "UIDNEXT": MESSAGE_UID + 1, "MAILBOXID": f"({mailbox_id})"}
@@ -97,13 +99,13 @@ class FolderPeers(MailboxPeers):
             require(account.address in self.projects and verb != "STORE",
                     "unexpected account or operation in private folder")
             return self.selected_command(self.projects[account.address], mode, tag, verb, argument.upper())
-        if mailbox == DRAFT_PATH and verb == "UID" and argument.upper().startswith("FETCH "):
+        if mailbox == self.draft_path and verb == "UID" and argument.upper().startswith("FETCH "):
             return self.fetch_draft(account, tag, argument.upper().removeprefix("FETCH "))
         return super().mailbox_command(tls, stream, account, selection, tag, verb, argument)
 
     def append_draft(self, tls, stream, account, tag, argument):
         sized = re.fullmatch(r'(?:"([^"]+)"|([^ ]+)) \(\\Draft\) \{(\d+)\}', argument, re.IGNORECASE)
-        require(sized is not None and (sized[1] or sized[2]) == DRAFT_PATH and
+        require(sized is not None and (sized[1] or sized[2]) == self.draft_path and
                 0 < int(sized[3]) <= 4096 and account.address not in self.drafts,
                 "APPEND did not aim one bounded draft at the configured folder")
         tls.sendall(b"+ send fictional draft\r\n")
