@@ -41,9 +41,35 @@ main a:focus-visible, .mail-choice summary:focus-visible { outline: .2rem solid 
 .listing-needed, .text-needed { display: none; color: #883b17; font-weight: 600; }
 .mail-access:has([name=listing]:not(:checked)):has([name=inboxReadState]:checked, select option:not([value=off]):checked) .listing-needed,
 .mail-access:has([name=body]:not(:checked)):has(option[value=full]:checked) .text-needed { display: block; }
-article { margin-block: 1.5rem; padding-top: 1rem; border-top: 1px solid #cad9d2; }
-article h2 { margin-block: .25rem; font-size: 1.3rem; }
-article h3 { margin-bottom: .5rem; font-size: 1rem; }
-article ul { list-style: none; padding: 0; color: #375345; margin-top: .5rem; }
-article li { padding-block: .35rem; }
-button[value=disconnect] { background: #923226; border-color: #923226; color: white; }
+
+.connections { --forest: #114c39; --mint: #e1f4e9; background: #d5ebdf; }
+.connections main {
+  --inset: clamp(1rem, 5vw, 2.5rem);
+  padding: var(--inset);
+  border-color: #b1d3bf;
+  color: #193b2e;
+}
+.connections header {
+  margin: calc(-1 * var(--inset)) calc(-1 * var(--inset)) 1.5rem;
+  padding: 1.5rem var(--inset);
+  background: var(--forest);
+  color: white;
+  border-radius: 1rem 1rem 0 0;
+}
+.wordmark { display: flex; align-items: center; gap: .6rem; color: #d1f5dc; font: bold 1.45rem/1.2 Georgia, serif; }
+.wordmark svg { width: 1.9rem; flex: none; transform: rotate(-9deg); }
+.connections h1 { margin: 1rem 0 0; text-wrap: balance; }
+.connections dl { background: var(--mint); }
+.connections dt, .connections h2, .connections h3, .connections strong { color: var(--forest); }
+.connections dt { font-weight: 600; }
+.session-counts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); text-align: center; padding-inline: 0; }
+.session-counts div { padding-inline: .5rem; display: flex; flex-direction: column; justify-content: space-between; }
+.session-counts div + div { border-inline-start: 1px solid #9bc9aa; }
+.session-counts dd { font-weight: 700; font-size: 1.8rem; color: #116344; }
+.connections article { margin-block: 1.75rem; padding-top: 1.5rem; border-top: 1px solid #b1d3bf; }
+.connections h2 { margin-block: .25rem; font-size: 1.3rem; border-inline-start: .25rem solid #23805b; padding-inline-start: .65rem; }
+.connections h3 { margin-bottom: .5rem; font-size: 1rem; }
+.connections ul { list-style: none; padding: 0; color: #375345; margin-top: .5rem; }
+.connections li { padding-block: .35rem; }
+.connections button:hover { background: var(--mint); }
+.connections button[value=disconnect] { background: #923226; border-color: #923226; color: white; }

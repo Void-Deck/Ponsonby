@@ -146,7 +146,10 @@ impl Endpoint {
         let Overview { cards, controls } = overview;
         let mut body = format!(
             r#"<p>Assistant sessions for <strong><bdi>{}</bdi></strong> when you signed in.</p>
-<dl><dt>Unexpired sessions</dt><dd>{}</dd><dt>With renewal</dt><dd>{}</dd></dl>"#,
+<dl class="session-counts">
+<div><dt>Unexpired sessions</dt><dd>{}</dd></div>
+<div><dt>With renewal</dt><dd>{}</dd></div>
+</dl>"#,
             text(mailbox),
             cards.len(),
             cards.iter().filter(|c| c.renewable).count()
@@ -194,8 +197,19 @@ fn shell(title: &str, body: &str) -> String {
     format!(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title} · Ponsonby</title><style>{style}</style></head><body>
-<main><header>Ponsonby</header><h1>{title}</h1>{body}</main></body></html>"#
+<title>{title} · Ponsonby</title><style>{style}</style></head><body class="connections">
+<main>
+<header>
+<div class="wordmark">
+<svg viewBox="0 0 44 36" aria-hidden="true" fill="none">
+<rect x="2" y="4" width="40" height="28" rx="4" fill="currentColor"/>
+<path d="M3 6l19 15L41 6M3 30l13-13m12 0 13 13" stroke="var(--forest)" stroke-width="2.3"/>
+</svg>
+Ponsonby
+</div>
+<h1>{title}</h1>
+</header>
+{body}</main></body></html>"#
     )
 }
 
