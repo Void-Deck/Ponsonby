@@ -19,6 +19,8 @@ use crate::{
     session_ledger::FolderChoice,
 };
 
+mod discovery;
+
 pub(crate) struct DraftSource<'a> {
     pub(crate) settings: Settings<'a>,
     pub(crate) client: &'a str,
@@ -306,6 +308,15 @@ impl Authority for DraftAuthority<'_> {
                 .with_head(root_request_id, |head| head)
                 .flatten()
         })
+    }
+
+    fn discovery_heads(
+        &self,
+        grant: &Grant,
+        before: Option<std::num::NonZeroU32>,
+        limit: usize,
+    ) -> Option<Vec<outbox::discovery::DraftCandidate>> {
+        self.with_grant(grant, || self.ledger.discovery_heads(before, limit).ok())
     }
 
     fn confirmed_revision(

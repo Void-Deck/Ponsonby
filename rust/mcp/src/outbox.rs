@@ -4,6 +4,9 @@
 
 #[cfg(unix)]
 pub mod approval;
+pub mod discovery;
+#[cfg(test)]
+mod discovery_tests;
 #[cfg(unix)]
 pub(crate) mod enrollment;
 mod forward;
@@ -135,6 +138,19 @@ pub trait Authority {
     /// A pending head hides all earlier versions until reconciliation.
     fn head(&self, grant: &Grant, root_request_id: &str) -> Option<Reference>;
 
+    /// Read at most `limit` settled candidates in descending UID order,
+    /// strictly below `before`. If there are `limit` rows, the last is UID-only
+    /// lookahead. A failed or unsupported read returns None.
+    fn discovery_heads(
+        &self,
+        grant: &Grant,
+        before: Option<NonZeroU32>,
+        limit: usize,
+    ) -> Option<Vec<discovery::DraftCandidate>> {
+        let _ = (grant, before, limit);
+        None
+    }
+
     /// An exact historical predecessor is needed to replay a settled edit.
     fn confirmed_revision(
         &self,
@@ -186,6 +202,13 @@ pub trait Mailbox {
 
     /// Fetch only the managed draft header fields, SIZE and flags using PEEK.
     fn headers(&mut self, uid: NonZeroU32) -> Option<DraftHeaders>;
+
+    /// Fetch just Subject, Message-ID and flags for the requested UID.
+    /// None reports a failed or unsupported operation.
+    fn discovery_metadata(&mut self, uid: NonZeroU32) -> Option<discovery::DraftMetadata> {
+        let _ = uid;
+        None
+    }
 
     /// Fetch the single partial BODY.PEEK[TEXT] literal at origin zero.
     /// Verify selection, effective rights and capabilities at completion
