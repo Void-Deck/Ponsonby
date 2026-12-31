@@ -172,6 +172,9 @@ impl Endpoint {
         } else {
             body.push_str("<p>There are no unexpired sessions for this mailbox. To connect, start from your assistant.</p>");
         }
+        body.push_str(
+            r#"<p><a href="/authorize?view=passkey-test" target="_blank" rel="noopener noreferrer">Try a fictional passkey approval in a new tab</a></p>"#,
+        );
         let mut response = browser_page(shell("Your connections", &body), clear_login, 200)?;
         if controls.is_some() {
             response.headers_mut().append(

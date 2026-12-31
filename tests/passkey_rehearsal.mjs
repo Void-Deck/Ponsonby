@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { once } from "node:events";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { createHash } from "node:crypto";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { withOfflineChrome } from "./devtools.mjs";
 
 const chatOrigin = "https://chatgpt.com";
 const cardOrigin = "https://mcp-endpoint-0123456789abcdef0123456789abcdef.web-sandbox.oaiusercontent.com";
@@ -12,81 +11,6 @@ const otherHost = "https://fixture.invalid";
 const cardUrl = cardOrigin + "/client-card.html";
 const bootstrapUrl = cardOrigin + "/bootstrap.html";
 const approved = "Test approval verified. No email was sent.";
-const chromePath = process.env.CHROME
-    || (process.platform === "darwin"
-        ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-        : "google-chrome");
-
-class DevTools {
-    #commands = new Map();
-    #listeners = new Map();
-    #nextCommand = 0;
-    #unfinished = "";
-    #error;
-
-    constructor(chrome) {
-        this.chrome = chrome;
-        chrome.on("error", error => this.#fail(error));
-        chrome.on("exit", () => this.#fail(new Error("Chrome stopped")));
-        chrome.stdio[3].on("error", error => this.#fail(error));
-        const responses = chrome.stdio[4];
-        responses.setEncoding("utf8");
-        responses.on("data", chunk => {
-            const packets = (this.#unfinished + chunk).split("\0");
-            this.#unfinished = packets.pop();
-            for (const packet of packets) this.#receive(JSON.parse(packet));
-        });
-    }
-
-    async send(method, params = {}, sessionId) {
-        this.check();
-        const id = ++this.#nextCommand;
-        return new Promise((resolve, reject) => {
-            const timer = setTimeout(() => {
-                this.#commands.delete(id);
-                reject(new Error("Chrome did not answer " + method));
-            }, 8_000);
-            this.#commands.set(id, {
-                resolve: result => { clearTimeout(timer); resolve(result); },
-                reject: error => { clearTimeout(timer); reject(error); },
-                method
-            });
-            this.chrome.stdio[3].write(JSON.stringify({ id, method, params, sessionId }) + "\0");
-        });
-    }
-
-    listen(method, handler) {
-        this.#listeners.set(method, handler);
-    }
-
-    check() {
-        if (this.#error) throw this.#error;
-    }
-
-    #receive(message) {
-        const command = this.#commands.get(message.id);
-        if (command) {
-            this.#commands.delete(message.id);
-            if (message.error) {
-                command.reject(new Error(command.method + ": " + message.error.message));
-            } else {
-                command.resolve(message.result);
-            }
-        }
-        const listener = this.#listeners.get(message.method);
-        if (listener) {
-            Promise.resolve().then(() => listener(message.params, message.sessionId))
-                .catch(error => this.#fail(error));
-        }
-    }
-
-    #fail(error) {
-        this.#error ??= error;
-        for (const command of this.#commands.values()) command.reject(error);
-        this.#commands.clear();
-    }
-}
-
 function mountHost(cardUrl, allow, opaqueHost) {
     const frame = document.createElement("iframe");
     frame.title = "Offline passkey rehearsal";
@@ -669,33 +593,27 @@ async function unavailableReviewStaysPassive(card, options, label) {
     console.log("PASS " + label + " stays passive");
 }
 
-function startChrome(profile) {
-    return spawn(chromePath, [
-        "--headless=new",
-        "--remote-debugging-pipe",
-        "--user-data-dir=" + profile,
-        "--window-size=900,900",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--disable-background-networking",
-        "--disable-component-update",
-        "--disable-sync",
-        "--site-per-process",
-        // DevTools fulfills the two fixture documents. The proxy denies nonintercepted traffic.
-        "--proxy-server=http://127.0.0.1:9",
-        "--proxy-bypass-list=<-loopback>",
-        "--host-resolver-rules=MAP * ~NOTFOUND",
-        "about:blank"
-    ], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
+async function readV2Card() {
+    const discovery = "rust/mcp/src/discovery";
+    const [template, ceremony] = await Promise.all([
+        readFile(join(discovery, "client_capabilities.html"), "utf8"),
+        readFile(join(discovery, "client_capabilities", "ceremony.js"), "utf8")
+    ]);
+    const templateParts = template.split("{{ceremony}}");
+    const ceremonyParts = ceremony.split("{{context}}");
+    assert.equal(templateParts.length, 2, "one v2 card ceremony slot");
+    assert.equal(ceremonyParts.length, 2, "one v2 card context slot");
+    const context = "client.crossOrigin === true && client.topOrigin === chat";
+    const html = templateParts.join(ceremonyParts.join(context));
+    const digest = createHash("sha256").update(html, "utf8").digest("hex");
+    assert.equal(digest, "3da3f01bf7b47bf9689b14d7208528861689af20ca624fa03411917f450018bb",
+        "the assembled v2 card matches its published bytes");
+    return html;
 }
 
 async function main() {
-    const html = await readFile("rust/mcp/src/discovery/client_capabilities.html", "utf8");
-    const profile = await mkdtemp(join(tmpdir(), "ponsonby-passkey-"));
-    const chrome = startChrome(profile);
-    const finished = once(chrome, "close").catch(() => []);
-    const devtools = new DevTools(chrome);
-    try {
+    const html = await readV2Card();
+    await withOfflineChrome(async devtools => {
         const card = new OfflineCard(devtools, html);
         await approvalWithBadSignatureControl(card);
         await endingRejectsPendingAssertion(card);
@@ -704,20 +622,7 @@ async function main() {
         await unavailableReviewStaysPassive(card, { allowsCredentials: false }, "Denied credential policy");
         await unavailableReviewStaysPassive(card, { host: otherHost }, "Wrong embedding host");
         await unavailableReviewStaysPassive(card, { opaqueHost: true }, "Opaque embedding host");
-    } finally {
-        await devtools.send("Browser.close").catch(() => {});
-        const shutdownDeadline = new AbortController();
-        try {
-            await Promise.race([
-                finished,
-                delay(3_000, null, { signal: shutdownDeadline.signal }).then(() => chrome.kill("SIGKILL"))
-            ]);
-        } finally {
-            shutdownDeadline.abort();
-        }
-        await finished;
-        await rm(profile, { recursive: true, force: true });
-    }
+    });
 }
 
 await main();

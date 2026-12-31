@@ -70,6 +70,25 @@ async fn connections_counts_current_sessions_for_the_verified_mailbox_only() {
             let response = complete(&fixture, &proof, MAILBOX).await;
             assert_overview(&response, &proof, MAILBOX, 0, 0, &[]);
 
+            let overview = private_document(&response);
+            let mut test_links = overview
+                .select(&links)
+                .filter(|link| link.value().attr("href") == Some("/authorize?view=passkey-test"));
+            let test_link = test_links.next().expect("public passkey test link");
+            assert!(test_links.next().is_none());
+            assert_eq!(test_link.value().attr("target"), Some("_blank"));
+            let rel = test_link.value().attr("rel").unwrap_or_default();
+            let no_referrer = rel
+                .split_ascii_whitespace()
+                .any(|word| word == "noreferrer");
+            let no_opener = rel.split_ascii_whitespace().any(|word| word == "noopener");
+            assert!(
+                no_referrer
+                    || (no_opener
+                        && test_link.value().attr("referrerpolicy") == Some("no-referrer")),
+                "opening the test must expose neither the original tab nor its URL"
+            );
+
             let code = approve_holder(fixture.issuer, &review, true).await;
             let holder = Session::issued(exchange(fixture.issuer, &code, &review.verifier).await);
             fixture

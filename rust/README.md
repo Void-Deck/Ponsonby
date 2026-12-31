@@ -273,7 +273,10 @@ another draft.
 ## Check the chat client
 
 An approved session can use `check_client_capabilities` to display the
-embedded browser policy without accessing the mailbox. Run the
+embedded browser policy without accessing the mailbox. If the host cannot
+show the test, use the [standalone browser check](../deploy/first_install/permissions.md#try-a-fictional-approval)
+on the sign-in site. It requires no session and uses the same fictional
+challenge and verification logic with a top-level origin check. Run the
 [two-mailbox upgrade](../tests/installed_upgrade/README.md#check-tool-review-across-an-upgrade)
 to check the combined catalog review and the separate request permission.
 
@@ -293,6 +296,22 @@ approval. The test also checks that scripted clicks, forged decisions,
 a bad signature and a late result cannot approve. No mailbox, personal
 browser profile or hardware passkey is needed. A real device in the
 deployed chat still needs a separate check.
+
+To test the top-level page in the same offline browser, capture the fictional
+issuer response in a new directory. From the repository root, run
+
+```sh
+capture=$(mktemp -d)
+(cd rust && PONSONBY_PASSKEY_CAPTURE="$capture" cargo test --frozen --release \
+  -p ponsonby-mcp --test http_session passkey_test::capture_browser_passkey_response \
+  -- --ignored --exact)
+node tests/browser_passkey_test.mjs "$capture/response.html" "$capture/headers.json"
+```
+
+The test uses the captured page and response headers with a virtual
+authenticator. It also checks that an insecure page, an IP address or a
+missing passkey API cannot start the test. Remove the two fictional
+fixture files and the temporary directory afterwards.
 
 ## Review one message for submission
 
