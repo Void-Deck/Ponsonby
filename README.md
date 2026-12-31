@@ -138,6 +138,9 @@ cargo test --frozen --release --workspace --doc --all-features
 `cargo fetch --locked` downloads the dependencies. Cargo uses the locked local copies for the build
 and tests. You do not need a mail server, Docker or a model API key.
 
+Run the [direct Compose contract](rust/packaging/README.md#check-the-direct-compose-layout)
+separately when checking the direct deployment recipes.
+
 ## Docker image
 
 The installer uses the image digest verified for its release. To pull the

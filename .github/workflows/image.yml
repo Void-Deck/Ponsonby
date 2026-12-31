@@ -10,6 +10,7 @@ on:
       - LICENSE
       - LICENSES/MIT.txt
       - Scripts/build-image
+      - Scripts/download-test-compose
       - Scripts/check-build-python
       - Scripts/check-build-tools
       - tests/check_build_tools.py
@@ -22,6 +23,7 @@ on:
       - setup/**
       - tests/check_publish_setup.py
       - tests/check_image.sh
+      - tests/check_direct_image.py
       - tests/check_publish_image.py
       - tests/installed_upgrade/**
       - .github/workflows/image.yml
@@ -33,6 +35,7 @@ on:
       - LICENSE
       - LICENSES/MIT.txt
       - Scripts/build-image
+      - Scripts/download-test-compose
       - Scripts/check-build-python
       - Scripts/check-build-tools
       - tests/check_build_tools.py
@@ -45,6 +48,7 @@ on:
       - setup/**
       - tests/check_publish_setup.py
       - tests/check_image.sh
+      - tests/check_direct_image.py
       - tests/check_publish_image.py
       - tests/installed_upgrade/**
       - .github/workflows/image.yml
@@ -75,6 +79,14 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           bash Scripts/build-image --stage "$RUNNER_TEMP/ponsonby"
+      - name: Check direct service roles against the installed image
+        shell: bash
+        run: |
+          scratch="$(mktemp -d)"
+          trap 'rm -rf -- "$scratch"' EXIT
+          bash Scripts/download-test-compose "$scratch/compose"
+          PONSONBY_COMPOSE="$scratch/compose/docker-compose" \
+            python3 -I -B tests/check_direct_image.py "$(cat "$RUNNER_TEMP/ponsonby/image-id")"
       - name: Rehearse the mailbox upgrade with the packaged executable
         run: bash Scripts/check-image-upgrade "$(cat "$RUNNER_TEMP/ponsonby/image-id")"
       - name: Remove the staged files

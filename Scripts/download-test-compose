@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+set -euo pipefail
+
+if [[ $# != 1 || $1 != /* ]]; then
+    echo 'Usage: bash Scripts/download-test-compose NEW_ABSOLUTE_DIRECTORY' >&2
+    exit 2
+fi
+if [[ "$(uname -sm)" != 'Linux x86_64' ]]; then
+    echo 'The pinned standalone Compose download requires Linux x86-64.' >&2
+    exit 1
+fi
+
+mkdir -m 0700 -- "$1"
+cd -- "$1"
+curl --disable --fail --silent --show-error --location --max-time 120 \
+    --proto '=https' --proto-redir '=https' --output docker-compose \
+    https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-linux-x86_64
+# Docker Compose v5.8.1 release checksums.txt, Linux x86-64 standalone.
+printf '%s  %s\n' cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359 docker-compose |
+    sha256sum --check --strict
+chmod 0700 -- docker-compose
