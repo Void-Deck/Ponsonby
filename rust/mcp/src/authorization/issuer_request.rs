@@ -76,6 +76,20 @@ pub(crate) fn form_fields<'a>(
     content_type: &str,
     body: &'a [u8],
 ) -> Option<BTreeMap<Cow<'a, str>, Cow<'a, str>>> {
+    parameters(form_text(content_type, body)?)
+}
+
+/// Only the activated mailbox review can submit three controls per private
+/// folder. OAuth requests and the earlier consent form retain their own limit.
+pub(crate) fn owner_consent_fields<'a>(
+    content_type: &str,
+    body: &'a [u8],
+) -> Option<BTreeMap<Cow<'a, str>, Cow<'a, str>>> {
+    let form = form_text(content_type, body)?;
+    bounded_parameters(form, 32 + 3 * crate::account_folders::MAX_FOLDERS)
+}
+
+fn form_text<'a>(content_type: &str, body: &'a [u8]) -> Option<&'a str> {
     let media_type = content_type.split(';').next()?.trim();
     if !media_type.eq_ignore_ascii_case("application/x-www-form-urlencoded")
         || body.len() > MAX_BODY_BYTES
@@ -84,17 +98,21 @@ pub(crate) fn form_fields<'a>(
     }
 
     let form = std::str::from_utf8(body).ok()?;
-    parameters(form.strip_prefix('\u{feff}').unwrap_or(form))
+    Some(form.strip_prefix('\u{feff}').unwrap_or(form))
 }
 
 // URLSearchParams and form_urlencoded both tolerate invalid escapes and
 // replace malformed UTF-8. Ponsonby rejects them before parsing.
 pub(super) fn parameters(input: &str) -> Option<BTreeMap<Cow<'_, str>, Cow<'_, str>>> {
+    bounded_parameters(input, 32)
+}
+
+fn bounded_parameters(input: &str, limit: usize) -> Option<BTreeMap<Cow<'_, str>, Cow<'_, str>>> {
     let form = input.strip_prefix('?').unwrap_or(input);
     check_encoding(form)?;
     let mut fields = BTreeMap::new();
     for (name, value) in form_urlencoded::parse(form.as_bytes()) {
-        if fields.len() == 32 || fields.insert(name, value).is_some() {
+        if fields.len() == limit || fields.insert(name, value).is_some() {
             return None;
         }
     }

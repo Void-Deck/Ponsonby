@@ -5,6 +5,7 @@
 
 mod calendar;
 mod folders;
+mod owner_mail;
 
 use super::{
     BrowserProof, BrowserStep, ConsentPost, Endpoint,
@@ -12,7 +13,7 @@ use super::{
     Registration, Reply, Role, Sender, matching_cookie, redirect, reply_open, set_cookie,
 };
 use crate::{
-    authorization::{browser::is_canonical_32_byte_base64url, form_fields},
+    authorization::{browser::is_canonical_32_byte_base64url, form_fields, owner_consent_fields},
     inbox_grants::InboxGrants,
     session_ledger::{
         ConnectionChoices, NotificationChoices, SearchChoice,
@@ -78,7 +79,12 @@ impl Endpoint {
         if post.origins != [self.config.issuer.as_str()] {
             return Err(Invalid);
         }
-        let mut fields = form_fields(media_type, post.body).ok_or(Invalid)?;
+        let mut fields = if self.sessions.mailbox_owners() {
+            owner_consent_fields(media_type, post.body)
+        } else {
+            form_fields(media_type, post.body)
+        }
+        .ok_or(Invalid)?;
         let state = fields
             .remove("state")
             .filter(|s| is_canonical_32_byte_base64url(s))
@@ -127,6 +133,10 @@ impl Endpoint {
         let calendar = calendar::request(&mut fields, decision == "checkAccess")?;
         let offer = prepared.and_then(|p| p.mail.as_ref());
         let (mail, draft_creation) = match offer {
+            Some(offer) if offer.owner_choices => match owner_mail::select(offer, &mut fields) {
+                Ok(choices) => choices,
+                Err(message) => return super::page::account_error(message),
+            },
             Some(offer) => folders::select(offer, &mut fields).ok_or(Invalid)?,
             None => Default::default(),
         };
@@ -300,7 +310,11 @@ impl Endpoint {
                                     .and_then(|drafts| drafts.settings.account_policy())
                                     .is_some_and(|(_, revision)| revision == mail.policy)
                             });
-                        extra = folders::render(mail, saved);
+                        extra = if mail.owner_choices {
+                            owner_mail::render(mail, saved)
+                        } else {
+                            folders::render(mail, saved)
+                        };
                     } else {
                         extra.push_str(folders::UNAVAILABLE);
                     }
@@ -327,6 +341,7 @@ impl Endpoint {
                     });
                     let mut options =
                         Options::prepared(&rights, extra, calendar_details, task_read);
+                    options.replacing_password = password.is_some() && review.password.is_some();
                     options.selected_calendar_permissions = selected_calendar_permissions;
                     if password.is_none() || review.password.is_none() {
                         let saved = self.suggested_connection(&updated, &connection.grants);
@@ -525,6 +540,7 @@ fn deadline() -> Result<Instant, Failure> {
 pub(super) struct Options {
     pub(super) can_check: bool,
     pub(super) prepared: bool,
+    pub(super) replacing_password: bool,
     pub(super) rejected_password: bool,
     pub(super) extra: String,
     pub(super) connection: ConnectionChoices,

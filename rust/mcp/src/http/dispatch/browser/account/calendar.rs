@@ -132,6 +132,7 @@ pub(super) fn controls(
                 .find(|choice| choice.id == s.offer)?;
             Some((previous.name.as_str(), s.previously_approved_deletion))
         });
+        html.push_str("<h2>Appointments</h2>");
         html.push_str(&page::event_choices(ceiling, current, history));
         tasks = page::task_controls(ceiling, current, history, false);
     }
@@ -139,7 +140,7 @@ pub(super) fn controls(
         let _ = write!(
             html,
             r#"<input type="hidden" name="calendarCreation" value="{binding}">
-<p id="account-calendar-creation">Create an empty calendar named Ponsonby. Other users may briefly see it and SOGo may send a notification. You can choose access after it is created.</p>
+<h2>New calendar</h2><p id="account-calendar-creation">Create an empty calendar named Ponsonby. Other users may briefly see it and SOGo may send a notification. You can choose access after it is created.</p>
 <button type="submit" name="decision" value="createCalendar" aria-describedby="account-calendar-creation">Create calendar</button>"#
         );
     }

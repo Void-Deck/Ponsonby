@@ -115,8 +115,9 @@ fn notification_choices(
     format!(
         r#"<fieldset class="mail-choice calendar-choice"><legend>Notifications</legend>
 {inbox}{task_changes}{appointment_changes}{appointments}
-<p>Notifications need a renewable connection. New mail requires inbox listing. Task alerts require task access. Appointment alerts and reminders require appointment details.</p>
-<p>When you subscribe in a chat, Ponsonby checks in the background and sends a reference to that chat. Change alerts cover additions, edits and items that disappear. You choose the reminder time there.</p></fieldset>"#
+<p>Notifications need a renewable connection. Allow inbox listing for mail, task reading for tasks and appointment details for appointments.</p>
+<p>Subscribe in a chat to start background checks and send references to that chat.</p>
+<details class="learn"><summary>Learn more about alerts</summary><p>Change alerts cover additions, edits and items that disappear. Set reminder times in the chat.</p></details></fieldset>"#
     )
 }
 
@@ -165,7 +166,7 @@ fn choice_option(choice: MailChoice, label: &str, current: &str) -> String {
     format!(r#"<option value="{value}"{selected}>{label}</option>"#)
 }
 
-fn inbox_search(grants: &InboxGrants, current: &str) -> String {
+fn inbox_search(grants: &InboxGrants, current: &str, owner: bool) -> String {
     let choices = inbox_search_choices(grants);
     if choices.iter().all(Option::is_none) {
         return String::new();
@@ -174,7 +175,11 @@ fn inbox_search(grants: &InboxGrants, current: &str) -> String {
     if choices.contains(&Some(MailChoice::Search)) {
         options.push_str(&choice_option(
             MailChoice::Search,
-            "Search listed fields",
+            if owner {
+                "Sender, subject and date"
+            } else {
+                "Search listed fields"
+            },
             current,
         ));
     }
@@ -182,12 +187,23 @@ fn inbox_search(grants: &InboxGrants, current: &str) -> String {
         options.push_str(&choice_option(
             MailChoice::Full,
             if choices.contains(&Some(MailChoice::Search)) {
-                "Search fields and bodies"
+                if owner {
+                    "Also search message text"
+                } else {
+                    "Search fields and bodies"
+                }
             } else {
                 "Search message bodies"
             },
             current,
         ));
+    }
+    if owner {
+        return format!(
+            r#"<label for="inbox-search">Search</label>
+<select id="inbox-search" name="mail-INBOX" aria-describedby="inbox-search-hint">{options}</select>
+<p id="inbox-search-hint">Search needs listing and includes any previews you allow. To search message text, allow the app to open it.</p>"#
+        );
     }
     let fields = search_fields(grants);
     let eligible = if fields.is_empty() {
@@ -364,7 +380,13 @@ pub(super) fn draft_review_needed(cookie: &str, needs_choice: bool) -> Result<Re
         .map_err(|_| Failure::Unavailable)
 }
 
-fn checkbox(name: &str, label: &str, offered: bool, selected: bool, hint: Option<&str>) -> String {
+pub(super) fn checkbox(
+    name: &str,
+    label: &str,
+    offered: bool,
+    selected: bool,
+    hint: Option<&str>,
+) -> String {
     if !offered {
         return String::new();
     }
@@ -625,6 +647,7 @@ pub(super) enum PasswordPrompt {
     First,
     Saved,
     Verified,
+    VerifiedOwner { replacing: bool },
     Rejected { saved: bool },
 }
 
@@ -636,7 +659,15 @@ impl PasswordPrompt {
     fn render(self, mailcow: &super::Registration, include_discovery: bool) -> String {
         let (saved, rejected) = match self {
             Self::Managed => return String::new(),
-            Self::Verified => return "<p>App password verified. If you entered a replacement, choosing Allow access will save it and disconnect other sessions for this mailbox. To enter a different password, restart sign-in.</p>".into(),
+            Self::Verified => return "<p><strong>App password verified.</strong> Restart sign-in to enter a different password.</p><p>If you entered a replacement, Allow access saves it and disconnects other sessions for this mailbox.</p>".into(),
+            Self::VerifiedOwner { replacing } => {
+                let notice = if replacing {
+                    "Allow access saves the replacement and disconnects other sessions for this mailbox."
+                } else {
+                    "Restart sign-in to use a different password."
+                };
+                return format!("<p><strong>App password verified.</strong> {notice}</p>");
+            }
             Self::First => (false, false),
             Self::Saved => (true, false),
             Self::Rejected { saved } => (saved, true),
@@ -653,7 +684,7 @@ impl PasswordPrompt {
         let field = format!(
             r#"<label for="password">Mailcow app password</label>
 <p><a href="{origin}/user#AppPasswds" target="_blank" rel="noopener noreferrer">Open Mailcow app passwords (new tab)</a></p>
-<p id="password-help">Create an app password for this mailbox with IMAP access. Include CalDAV for calendars and tasks. Paste it here. Ponsonby saves it encrypted when you allow access. The connected app never receives it.</p>
+<p id="password-help">Create an app password with IMAP access. Add CalDAV for calendars and tasks. Paste it below. Ponsonby encrypts it when you allow access. The app never receives it.</p>
 <input type="password" id="password" name="password" autocomplete="new-password" maxlength="1024" aria-describedby="password-help"{required}>"#
         );
         if !saved {
@@ -778,7 +809,7 @@ pub(super) fn inbox_correction(
 ) -> Option<&'static str> {
     if !reads.list && (mark || search != "off") {
         return Some(
-            "Search and read status changes require inbox listing. Select List inbox messages, or choose No search and clear Mark INBOX messages as read or unread.",
+            "Search and read status changes require inbox listing. Select List inbox messages, or turn off search and read status changes.",
         );
     }
     if !reads.body && search == "full" {
@@ -813,12 +844,13 @@ fn inbox_controls(
         reads.body,
         None,
     );
+    let owner = preview.is_some();
     let basics;
     let (grants, preview) = if let Some(selected) = preview {
         basics = grants.clone().without_preview();
         let control = checkbox(
             "inboxPreview",
-            "Include short previews in listings and field searches",
+            "Include previews in lists and searches",
             true,
             selected,
             None,
@@ -828,11 +860,27 @@ fn inbox_controls(
         (grants, String::new())
     };
     let allowed = rights(grants, false);
-    let search = inbox_search(grants, search);
-    let marking = read_state_choice(
-        grants,
-        (grants.can_list() && grants.can_change_read_state()).then_some(mark),
-    );
+    let search = inbox_search(grants, search, owner);
+    let can_mark = grants.can_list() && grants.can_change_read_state();
+    if owner {
+        let marking = checkbox(
+            "inboxReadState",
+            "Mark messages as read or unread",
+            can_mark,
+            mark,
+            Some("read-state-hint"),
+        );
+        return format!(
+            r#"<fieldset class="mail-choice mail-access inbox"><legend>Inbox</legend>
+{listing}{preview}{body}{marking}{search}
+<p class="listing-needed" role="status">Select List inbox messages for previews, search or read status changes.</p>
+<p class="text-needed" role="status">Select Open message text to search it.</p>
+<details class="learn"><summary>Learn more about inbox access</summary>
+<ul>{allowed}</ul><p>These permissions apply to current and future messages. Previews can reveal part of a message even if you leave Open message text off.</p>
+<p id="read-state-hint">Opening a message leaves its read status unchanged.</p></details></fieldset>"#
+        );
+    }
+    let marking = read_state_choice(grants, can_mark.then_some(mark));
     let hint = if grants.can_change_read_state() || !search.is_empty() {
         "<p>Listing is required for search and read status changes. Body search also needs access to message text.</p><p class=\"listing-needed\" role=\"status\">Select List inbox messages or turn off search and read status changes.</p><p class=\"text-needed\" role=\"status\">Select Open message text or turn off body search.</p>"
     } else {
@@ -864,6 +912,10 @@ pub(super) fn account(
             PasswordPrompt::Rejected {
                 saved: review.has_credential,
             }
+        } else if options.prepared && options.preview.is_some() {
+            PasswordPrompt::VerifiedOwner {
+                replacing: options.replacing_password,
+            }
         } else if options.prepared {
             PasswordPrompt::Verified
         } else if review.has_credential {
@@ -877,7 +929,7 @@ pub(super) fn account(
         );
         let check = if options.can_check {
             let hint = if options.prepared {
-                "Checking again replaces unsaved folder and calendar choices with eligible saved choices."
+                "Checking again resets unsaved folder and calendar changes to your saved choices."
             } else if review
                 .suggestions
                 .as_ref()
@@ -885,11 +937,11 @@ pub(super) fn account(
             {
                 "Check folders and calendars to restore your saved choices. If you skip this step, this connection gets inbox access only."
             } else {
-                "Check for private folders, drafts, calendars and tasks. Checking grants no access."
+                "To choose folders, drafts, calendars or tasks, check what’s available first. Checking grants no access."
             };
             format!(
-                r#"<p>{hint}</p>
-<button type="submit" name="decision" value="checkAccess">Check folders and calendars</button>"#
+                r#"<div class="discovery"><p>{hint}</p>
+<button type="submit" name="decision" value="checkAccess">Check folders and calendars</button></div>"#
             )
         } else {
             String::new()
@@ -911,7 +963,11 @@ pub(super) fn account(
             review.offers_notifications && options.task_read,
             connection.alerts(offline, options.list, options.selected_calendar_permissions),
         );
-        format!(r#"{password}{check}{inbox}{extra}{notifications}"#)
+        format!(
+            r#"<section class="account"><h2>Mailbox sign-in</h2>{password}{check}</section>
+<div class="permissions"><h2>Mail access</h2><p>Leave permissions you don’t need off. Review any saved choices.</p></div>
+{inbox}{extra}{notifications}"#
+        )
     };
     ConsentPage {
         settings,
@@ -953,7 +1009,7 @@ impl ConsentPage<'_> {
             String::new()
         } else {
             format!(
-                "<h2>Review new tools</h2><ul>{additions}</ul><p>Your choices below control access. After reconnecting, refresh the app’s tool list and set up subscriptions and pairing again.</p>"
+                "<h2>Review new tools</h2><ul>{additions}</ul><p>After reconnecting, refresh the app’s tool list and set up subscriptions and pairing again.</p>"
             )
         };
         let duration = if can_allow {
@@ -971,20 +1027,19 @@ impl ConsentPage<'_> {
             r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Allow access · Ponsonby</title><style>{STYLE}</style></head><body>
-<main><header>Ponsonby</header><h1>Allow access</h1>
-<p>Connect <strong><bdi>{mailbox}</bdi></strong> to the app below.</p>
-<dl><dt>Client ID</dt><dd><bdi>{client}</bdi></dd><dt>MCP server</dt><dd><bdi>{resource}</bdi></dd></dl>
-<p>Choose what the app can do with this mailbox. It cannot send email or open attachments.</p>
+<main class="consent"><header>Ponsonby</header><h1>Allow access</h1>
+<dl><dt>Mailbox</dt><dd><strong><bdi>{mailbox}</bdi></strong></dd><dt>App (client ID)</dt><dd><bdi>{client}</bdi></dd><dt>MCP server</dt><dd><bdi>{resource}</bdi></dd></dl>
+<p>Check the mailbox, app and server before continuing. The app cannot send email or open attachments.</p>
 {review_notice}
 <form method="post" action="/authorize">
 <input type="hidden" name="state" value="{state}">
 <input type="hidden" name="csrf" value="{csrf}">
 {options}
 {duration}
-{allow}
-<button type="submit" name="decision" value="deny" formnovalidate>Deny</button>
+<div class="actions">{allow}
+<button type="submit" name="decision" value="deny" formnovalidate>Deny</button></div>
 </form>
-<p><a href="/authorize?view=connections" target="_blank" rel="noopener noreferrer">Check your existing connections</a> in a new tab. Sign in with Mailcow to see your sessions.</p>
+<p class="connections"><a href="/authorize?view=connections" target="_blank" rel="noopener noreferrer">Check your existing connections</a> in a new tab. Sign in with Mailcow to see your sessions.</p>
 </main></body></html>"#
         );
         browser_page(
@@ -1038,15 +1093,15 @@ pub(super) fn connections_error(clear_cookie: &str, status: u16) -> Result<Reply
 }
 
 fn browser_page(document: String, cookie: &str, status: u16) -> Result<Reply, Failure> {
-    let hash = BASE64_STANDARD.encode(digest(&SHA256, STYLE.as_bytes()));
     Response::builder()
         .status(status)
         .header(header::SET_COOKIE, cookie)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::REFERRER_POLICY, "strict-origin")
-        .header(header::CONTENT_SECURITY_POLICY,format!("default-src 'none'; frame-ancestors 'none'; base-uri 'none'; style-src 'sha256-{hash}'"))
-        .body(Full::from(document)).map_err(|_|Failure::Unavailable)
+        .header(header::CONTENT_SECURITY_POLICY, style_policy())
+        .body(Full::from(document))
+        .map_err(|_| Failure::Unavailable)
 }
 
 pub(super) fn login_unavailable() -> Result<Reply, Failure> {
@@ -1055,18 +1110,22 @@ pub(super) fn login_unavailable() -> Result<Reply, Failure> {
     )
 }
 
+fn style_policy() -> String {
+    let hash = BASE64_STANDARD.encode(digest(&SHA256, STYLE.as_bytes()));
+    format!(
+        "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; style-src 'sha256-{hash}'"
+    )
+}
+
 pub(super) fn account_error(reason: &'static str) -> Result<Reply, Failure> {
     let html = format!(
-        r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Inbox access · Ponsonby</title><main><h1>Inbox not connected</h1><p>{reason}</p><p>Go back to review your choices, or start sign-in again from the app.</p></main></html>"#
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Review access · Ponsonby</title><style>{STYLE}</style></head><body><main><header>Ponsonby</header><h1>Review your choices</h1><p>{reason}</p><p>Go back to review your choices, or start sign-in again from the app.</p></main></body></html>"#
     );
     Response::builder()
         .status(400)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-store")
-        .header(
-            header::CONTENT_SECURITY_POLICY,
-            "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
-        )
+        .header(header::CONTENT_SECURITY_POLICY, style_policy())
         .body(Full::from(html))
         .map_err(|_| Failure::Unavailable)
 }
