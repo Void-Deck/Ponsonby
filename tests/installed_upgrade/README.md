@@ -46,6 +46,28 @@ paths of the compiled stage executables as `--previous` and `--candidate`.
 Keep `--public-source` on the same rc.3 checkout. Native mode exercises
 the same protocol and storage assertions without testing the containers.
 
+## Trace a packaged image upgrade
+
+Run `bash Scripts/check-image-upgrade "$image_id"` with a local Linux AMD64
+image ID from the image build. Each rehearsal logs its candidate ID,
+baseline digest (or `none` for the calendar rehearsal) and exit status.
+The script stops on the first failure.
+
+For a failure, use the rehearsal, synthetic scenario, operation, phase and
+outcome to identify the failing exchange. A coincident cleanup or peer
+failure can help distinguish a request failure from shutdown. Keep the
+original failure when investigating. Do not print peer payloads, paths,
+credentials or exception messages. Repeat with the same images and local
+peers before attributing a failure to the packaged service.
+
+Run both checks without Docker. The second uses a local stand-in that
+fails while copying the executable and again during cleanup.
+
+```sh
+python3 -I -B tests/installed_upgrade/check_rehearsal_diagnostics.py
+python3 -I -B tests/installed_upgrade/check_upgrade_packaging.py
+```
+
 ## Rehearse an upgrade from a fresh rc.3 installation
 
 Use the released Linux AMD64 rc.3 image by the digest in the

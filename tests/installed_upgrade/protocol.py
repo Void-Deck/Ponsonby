@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Fictional peers and public OAuth/MCP probes for the installed-image rehearsal."""
+from __future__ import annotations
+
 from base64 import b64encode, urlsafe_b64encode
 from collections import namedtuple
 from contextlib import contextmanager
@@ -16,6 +18,8 @@ import shlex
 import socket
 import threading
 from urllib.parse import parse_qs, urlencode, urlsplit
+
+from rehearsal_diagnostics import Operation, rehearsal_cleanup, rehearsal_operation
 
 ISSUER = "https://sign-in.example.test"
 RESOURCE = "https://mcp.example.test/mcp"
@@ -41,6 +45,26 @@ class RehearsalError(Exception):
     """An operator-safe stage and failure reason."""
 
 
+class RehearsalTimeout(RehearsalError):
+    """A rehearsal operation exceeded its existing deadline."""
+
+
+class ReaderOutcome(Enum):
+    EXITED = "reader-exited"
+    LISTENER_TIMEOUT = "listener-timeout"
+    NOT_RUNNING = "reader-not-running"
+    ABNORMAL_SHUTDOWN = "abnormal-shutdown"
+
+
+class ReaderLifecycleError(RehearsalError):
+    """A reader lifecycle failure with its exit status when observed."""
+
+    def __init__(self, reason: str, outcome: ReaderOutcome, *, exit_status: int | None = None):
+        super().__init__(reason)
+        self.outcome = outcome
+        self.exit_status = exit_status
+
+
 class RequestLineClosed(RehearsalError):
     """The peer received EOF before any request-line bytes."""
 
@@ -48,8 +72,23 @@ class RequestLineClosed(RehearsalError):
 class PeerOutcome(Enum):
     REQUEST_LINE_CLOSED = "connection closed before its request line"
     PROTOCOL_CHECK_FAILED = "protocol check failed"
+    INVALID_DATA = "invalid data"
     TRANSPORT_FAILED = "transport failed"
+    BROKEN_PIPE = "broken pipe"
+    CONNECTION_RESET = "connection reset"
+    TIMEOUT = "timeout"
+    FIXTURE_FAILED = "fixture failed"
     WORKER_DID_NOT_STOP = "worker did not stop"
+
+    @classmethod
+    def from_transport_error(cls, error):
+        if isinstance(error, BrokenPipeError):
+            return cls.BROKEN_PIPE
+        if isinstance(error, ConnectionResetError):
+            return cls.CONNECTION_RESET
+        if isinstance(error, TimeoutError):
+            return cls.TIMEOUT
+        return cls.TRANSPORT_FAILED
 
 
 @dataclass(frozen=True)
@@ -121,23 +160,33 @@ def request(address, method, path, *, headers=None, body=None, form=None, on_sen
     if form is not None:
         body = urlencode(form).encode("ascii")
         headers["Content-Type"] = "application/x-www-form-urlencoded"
+    send, read = HTTP_OPERATIONS.get(path.partition("?")[0], (Operation.HTTP_SEND, Operation.HTTP_READ))
     with request_connection(address) as connection:
-        connection.request(method, path, body=body, headers=headers)
-        if on_sent is not None:
-            on_sent(connection.sock)
-        response = connection.getresponse()
-        data = response.read(MAX_HTTP + 1)
-        require(len(data) <= MAX_HTTP, "oversized reader HTTP response")
-        return response.status, response.headers, data
+        with rehearsal_operation(send):
+            connection.request(method, path, body=body, headers=headers)
+            if on_sent is not None:
+                on_sent(connection.sock)
+        with rehearsal_operation(read):
+            response = connection.getresponse()
+            data = response.read(MAX_HTTP + 1)
+            require(len(data) <= MAX_HTTP, "oversized reader HTTP response")
+            return response.status, response.headers, data
+
+
+HTTP_OPERATIONS = {
+    "/mcp": (Operation.MCP_SEND, Operation.MCP_READ),
+    "/authorize": (Operation.OAUTH_AUTHORIZE_SEND, Operation.OAUTH_AUTHORIZE_READ),
+    "/callback": (Operation.OAUTH_CALLBACK_SEND, Operation.OAUTH_CALLBACK_READ),
+    "/token": (Operation.OAUTH_TOKEN_SEND, Operation.OAUTH_TOKEN_READ),
+    "/revoke": (Operation.OAUTH_REVOKE_SEND, Operation.OAUTH_REVOKE_READ),
+}
 
 
 @contextmanager
 def request_connection(address):
     connection = UnixHTTP(address)
-    try:
+    with rehearsal_cleanup(connection.close, Operation.HTTP_CLOSE):
         yield connection
-    finally:
-        connection.close()
 
 
 def redirect(status, headers, expected):
@@ -248,30 +297,39 @@ class SyntheticPeers:
             except socket.timeout:
                 continue
             except OSError as error:
-                self.errors.append(self.peer_failure(name, self.reader_lifetime, PeerOutcome.TRANSPORT_FAILED,
+                outcome = PeerOutcome.from_transport_error(error)
+                self.errors.append(self.peer_failure(name, self.reader_lifetime, outcome,
                                                      type(error).__name__))
                 return
-            with connection:
-                # An accept already in progress can return after retirement begins.
-                if stop.is_set():
-                    return
-                started = self.reader_lifetime
-                if name == "imaps":
-                    self.imap_connections += 1
-                connection.settimeout(5)
-                try:
+            started = self.reader_lifetime
+            try:
+                with connection:
+                    # An accept already in progress can return after retirement begins.
+                    if stop.is_set():
+                        return
+                    self.exchange_phase("connection-setup")
+                    if name == "imaps":
+                        self.imap_connections += 1
+                    connection.settimeout(5)
                     self.exchange_phase("tls-handshake")
                     with self.context.wrap_socket(connection, server_side=True) as tls:
                         self.exchange_phase("request")
                         protocol(tls)
-                except RehearsalError as error:
-                    outcome = PeerOutcome.PROTOCOL_CHECK_FAILED
-                    if isinstance(error, RequestLineClosed):
-                        outcome = PeerOutcome.REQUEST_LINE_CLOSED
-                    self.errors.append(self.peer_failure(name, started, outcome, str(error)))
-                except (OSError, ValueError) as error:
-                    self.errors.append(self.peer_failure(name, started, PeerOutcome.TRANSPORT_FAILED,
-                                                         f"transport failed ({type(error).__name__})"))
+                        self.exchange_phase("connection-close")
+            except RehearsalError as error:
+                outcome = PeerOutcome.PROTOCOL_CHECK_FAILED
+                if isinstance(error, RequestLineClosed):
+                    outcome = PeerOutcome.REQUEST_LINE_CLOSED
+                self.errors.append(self.peer_failure(name, started, outcome, str(error)))
+            except OSError as error:
+                outcome = PeerOutcome.from_transport_error(error)
+                self.errors.append(self.peer_failure(name, started, outcome,
+                                                     f"transport failed ({type(error).__name__})"))
+            except ValueError as error:
+                self.errors.append(self.peer_failure(name, started, PeerOutcome.INVALID_DATA,
+                                                     f"transport failed ({type(error).__name__})"))
+            except Exception:
+                self.errors.append(self.peer_failure(name, started, PeerOutcome.FIXTURE_FAILED, "fixture failed"))
 
     def approve(self, account, challenge):
         require(self.approved_transaction is None and self.pending_profile is None,
@@ -281,9 +339,12 @@ class SyntheticPeers:
         return code
 
     def https(self, tls):
+        self.exchange_phase("https-request-line")
         with tls.makefile("rb") as stream:
-            first_line = stream.readline(2049).decode("ascii")
-            method, path, version = first_line.strip().split()
+            first_line = stream.readline(2049)
+            if not first_line:
+                raise RequestLineClosed("synthetic HTTPS connection closed before its request line")
+            method, path, version = first_line.decode("ascii").strip().split()
             require(version == "HTTP/1.1", "unexpected synthetic HTTP version")
             headers = {}
             for _ in range(30):
@@ -314,6 +375,7 @@ class SyntheticPeers:
             self.pending_profile = (account, token)
             self.events.append(("upstream-token", account.address))
             reply = {"token_type": "Bearer", "access_token": token}
+            self.exchange_phase("oauth-token-response")
         elif (method, path) == ("GET", "/oauth/profile"):
             require(self.pending_profile is not None and not body, "unexpected synthetic profile request")
             account, token = self.pending_profile
@@ -322,6 +384,7 @@ class SyntheticPeers:
             self.pending_profile = None
             self.events.append(("upstream-profile", account.address))
             reply = {"success": True, "active": True, "username": account.address, "email": account.address}
+            self.exchange_phase("oauth-profile-response")
         else:
             raise RehearsalError("unexpected synthetic provider route")
         data = json.dumps(reply).encode("ascii")

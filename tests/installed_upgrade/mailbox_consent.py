@@ -7,7 +7,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from functools import partial
-from http.client import HTTPException
 import importlib
 import json
 import os
@@ -17,7 +16,6 @@ import secrets
 import shutil
 import sqlite3
 import stat
-import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -36,9 +34,12 @@ from mailbox_folders import (
 from mailbox_peers import ALICE, BOB, HOLDER_REPLACEMENT, REPLACEMENT, MailboxPeers
 from protocol import (
     Consent, HOLDER, ISSUER, MAILCOW, REDIRECT, RESOURCE, SCOPE, UPSTREAM_ID, Reader,
-    RehearsalError, basic, cookie, form_query, pkce, redirect, request, require,
+    basic, cookie, form_query, pkce, redirect, request, require,
 )
 from rehearse import Execution, result_stdout
+from rehearsal_diagnostics import (
+    Operation, Rehearsal, has_rehearsal_case, rehearsal_case, rehearsal_operation, report_failure,
+)
 
 LIST = frozenset({"list_messages"})
 OPEN = frozenset({"get_message"})
@@ -377,8 +378,9 @@ class ConsentReader(Reader):
 
 
 def owner(runtime, stage, *arguments, stdin=None):
-    result = runtime.command(stage, "owner", runtime.install.stage_owner_file, *arguments, stdin=stdin)
-    return result_stdout(result, "owner " + arguments[0])
+    with rehearsal_operation(Operation.OWNER_COMMAND):
+        result = runtime.command(stage, "owner", runtime.install.stage_owner_file, *arguments, stdin=stdin)
+        return result_stdout(result, "owner " + arguments[0])
 
 
 def install_runtime(work, stage, *, legacy=False, search=False, read_state=False,
@@ -400,6 +402,8 @@ def install_runtime(work, stage, *, legacy=False, search=False, read_state=False
     require(enrollment["mailcowOrigin"] == MAILCOW, "fixture Mailcow origin differs")
     client_secret = (install.data / "reader" / "client-secret").read_text(encoding="ascii").strip()
     peers = peer_type(context)
+    if has_rehearsal_case():
+        runtime.diagnostic_peers = peers
     reader = ConsentReader(runtime.mcp_socket, runtime.oauth_socket, enrollment["clientId"], client_secret, peers)
     return runtime, reader
 
@@ -1252,11 +1256,12 @@ def main():
         for name, scenario, stages in cases:
             if options.case and name not in options.case:
                 continue
-            work = root / name
-            require(len(os.fsencode(work / "relay" / "https.sock")) < 104,
-                    "socket path too long; use a short scratch root")
-            work.mkdir(mode=0o700)
-            scenario(*stages, work)
+            with rehearsal_case(name):
+                work = root / name
+                require(len(os.fsencode(work / "relay" / "https.sock")) < 104,
+                        "socket path too long; use a short scratch root")
+                work.mkdir(mode=0o700)
+                scenario(*stages, work)
     if previous is None and not options.case:
         print("SKIP upgrade coverage without --previous", flush=True)
 
@@ -1264,7 +1269,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (RehearsalError, OSError, HTTPException, ValueError, AttributeError, TypeError, KeyError, ImportError,
-            sqlite3.Error, subprocess.SubprocessError) as error:
-        reason = str(error) if isinstance(error, RehearsalError) else type(error).__name__
-        raise SystemExit(f"FAIL: {reason}") from None
+    except Exception as failure:
+        report_failure(Rehearsal.MAILBOX_CONSENT, failure)
+        raise SystemExit(1) from None

@@ -9,7 +9,6 @@ from pathlib import Path
 import re
 import shutil
 import stat
-from subprocess import TimeoutExpired
 import sys
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -20,9 +19,10 @@ sys.path[:0] = [str(SOURCE), str(SOURCE.parent)]
 from check_migration import DIRECTORIES, snapshot
 import mailbox_consent as consent
 from mailbox_peers import ALICE, BOB
-from protocol import REDIRECT, Account, RehearsalError, Session, TOOLS, form_query, redirect, require
+from protocol import REDIRECT, Account, Session, TOOLS, form_query, redirect, require
+from rehearsal_diagnostics import Rehearsal, rehearsal_case, report_failure
 from renewable_access import (
-    CheckFailed, INTERACTIVE, discover_scope, refuse_refresh, require_access, token_request,
+    INTERACTIVE, discover_scope, refuse_refresh, require_access, token_request,
 )
 
 
@@ -265,12 +265,10 @@ def main():
         require(previous != candidate, "supply distinct rc.3 and candidate executables")
         os.umask(0o077)
         with TemporaryDirectory(prefix="p3-", dir=options.scratch_root.resolve(strict=True)) as scratch:
-            exercise(previous, candidate, Path(scratch))
-    except (CheckFailed, RehearsalError) as error:
-        print(f"FAIL fresh rc.3 upgrade: {error}", file=sys.stderr)
-        return 1
-    except (OSError, ValueError, TypeError, TimeoutExpired) as error:
-        print(f"FAIL fresh rc.3 upgrade: {type(error).__name__}", file=sys.stderr)
+            with rehearsal_case("upgrade"):
+                exercise(previous, candidate, Path(scratch))
+    except Exception as failure:
+        report_failure(Rehearsal.FRESH_RC3_UPGRADE, failure)
         return 1
     return 0
 

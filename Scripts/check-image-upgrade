@@ -8,13 +8,27 @@ set -euo pipefail
 }
 candidate=$1
 previous=ghcr.io/void-deck/ponsonby-server@sha256:9d4217aa0527396a2753504859aed7eaea51af7c2372c5847dffcc5c65ae6eeb
-scratch=$(mktemp -d)
+# Docker errors can include host paths. Only pass fixed operation names to this helper.
+package_step() {
+    local operation=$1 status
+    shift
+    "$@" 2>/dev/null || {
+        status=$?
+        printf 'FAIL rehearsal=packaging operation=%s exit=%d\n' "$operation" "$status" >&2
+        return "$status"
+    }
+}
+
+scratch=$(package_step create-scratch mktemp -d)
 container=
 cleanup() {
+    local status=$? cleanup_status=0
     if [[ -n $container ]]; then
-        docker rm "$container" >/dev/null || :
+        package_step remove-container docker rm "$container" >/dev/null || cleanup_status=$?
     fi
-    rm -rf -- "$scratch"
+    package_step remove-scratch rm -rf -- "$scratch" || cleanup_status=$?
+    if (( status != 0 )); then exit "$status"; fi
+    exit "$cleanup_status"
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -22,31 +36,39 @@ trap 'exit 1' HUP INT TERM
 # Run both packaged programs as the unprivileged runner with the same
 # disposable provider fixtures. Neither extraction container starts.
 extract_stage() {
-    container=$(docker create --pull=never --platform linux/amd64 --network none "$1")
-    docker cp "$container:/opt/ponsonby/ponsonby-stage" "$2"
-    docker rm "$container" >/dev/null
+    container=$(package_step create-container docker create --pull=never --platform linux/amd64 --network none "$1")
+    package_step copy-stage docker cp "$container:/opt/ponsonby/ponsonby-stage" "$2" >/dev/null
+    package_step remove-container docker rm "$container" >/dev/null
     container=
 }
 
+# Only fixed rehearsal names and immutable image identities belong in the log.
+rehearse() {
+    local name=$1 baseline=$2 status=0
+    shift 2
+    printf 'START rehearsal=%s candidate=%s baseline=%s\n' "$name" "$candidate" "$baseline"
+    python3 -I -B "tests/installed_upgrade/${name//-/_}.py" --candidate "$scratch/candidate" "$@" || status=$?
+    printf 'END rehearsal=%s exit=%d\n' "$name" "$status"
+    return "$status"
+}
+
 export DOCKER_CONFIG="$scratch/anonymous"
-mkdir -m 700 "$DOCKER_CONFIG"
-docker pull --platform linux/amd64 "$previous"
+package_step create-config mkdir -m 700 "$DOCKER_CONFIG"
+package_step pull-rc3 docker pull --platform linux/amd64 "$previous" >/dev/null
 extract_stage "$previous" "$scratch/previous"
 extract_stage "$candidate" "$scratch/candidate"
-python3 -I -B tests/installed_upgrade/mailbox_consent.py \
-    --previous "$scratch/previous" --candidate "$scratch/candidate"
-python3 -I -B tests/installed_upgrade/account_calendar.py --candidate "$scratch/candidate"
-python3 -I -B tests/installed_upgrade/fresh_rc3_upgrade.py \
-    --previous "$scratch/previous" --candidate "$scratch/candidate" --scratch-root "$scratch"
+rehearse mailbox-consent "$previous" --previous "$scratch/previous"
+rehearse account-calendar none
+rehearse fresh-rc3-upgrade "$previous" --previous "$scratch/previous" --scratch-root "$scratch"
 
 # Keep the last pre-SQLite release as the source of real pending deliveries.
 stable=ghcr.io/void-deck/ponsonby-server@sha256:a4c082a6a765b573ef8f862efe04ff29269e6a68f2cd68a98ce441696d611f2f
-docker pull --platform linux/amd64 "$stable"
-[[ $(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$stable") == 0f99cc1db4e0ef9658ea280f888618ffebbf830f ]] || {
+package_step pull-notifications docker pull --platform linux/amd64 "$stable" >/dev/null
+revision=$(package_step inspect-notifications docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$stable")
+[[ $revision == 0f99cc1db4e0ef9658ea280f888618ffebbf830f ]] || {
     echo 'Unexpected source revision for the notification upgrade baseline.' >&2
     exit 1
 }
 extract_stage "$stable" "$scratch/previous-notifications"
-python3 -I -B tests/installed_upgrade/live_events.py \
-    --previous "$scratch/previous-notifications" --candidate "$scratch/candidate" \
+rehearse live-events "$stable" --previous "$scratch/previous-notifications" \
     --scratch-root "$(cd /tmp && pwd -P)"
