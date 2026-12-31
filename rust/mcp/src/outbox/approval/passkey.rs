@@ -11,7 +11,7 @@ use ring::{
 use serde::Deserialize;
 use url::Url;
 
-use super::{ApprovalError, Choice, object};
+use super::{ApprovalError, ReviewStamp};
 
 /// Trusted pairing evidence. Require a dedicated app origin and a distinct,
 /// opaque user handle. Never obtain these fields from the pending decision.
@@ -26,7 +26,13 @@ pub struct Passkey<'a> {
 }
 
 impl Passkey<'_> {
-    pub(super) fn rp_id(self) -> Option<String> {
+    // The caller supplies a validated enrollment. These profile checks
+    // cannot establish key validity or ownership.
+    pub(crate) fn has_supported_shape(self, key: &[u8]) -> bool {
+        key.len() == 65 && key[0] == 4 && self.rp_id().is_some()
+    }
+
+    pub(crate) fn rp_id(self) -> Option<String> {
         if !(1..=1023).contains(&self.credential_id.len())
             || !(1..=64).contains(&self.user_handle.len())
             || self
@@ -38,7 +44,7 @@ impl Passkey<'_> {
         dns_host(self.origin)
     }
 
-    pub(super) fn id(self) -> String {
+    pub(crate) fn id(self) -> String {
         URL64.encode(self.credential_id)
     }
 }
@@ -66,7 +72,7 @@ fn dns_host(origin: &str) -> Option<String> {
 
 /// Snapshot the original registration as well as its full public key. Updating
 /// the pairing after the preview requires starting a new review.
-pub(super) struct Registration {
+pub(crate) struct Registration {
     key: Vec<u8>,
     id: Vec<u8>,
     handle: Vec<u8>,
@@ -76,7 +82,7 @@ pub(super) struct Registration {
 }
 
 impl Registration {
-    pub(super) fn new(key: &[u8], passkey: Passkey<'_>) -> Self {
+    pub(crate) fn new(key: &[u8], passkey: Passkey<'_>) -> Self {
         Self {
             key: key.to_vec(),
             id: passkey.credential_id.to_vec(),
@@ -87,7 +93,7 @@ impl Registration {
         }
     }
 
-    pub(super) fn matches(&self, key: &[u8], passkey: Passkey<'_>) -> bool {
+    pub(crate) fn matches(&self, key: &[u8], passkey: Passkey<'_>) -> bool {
         self.key == key
             && self.id == passkey.credential_id
             && self.handle == passkey.user_handle
@@ -98,10 +104,10 @@ impl Registration {
 
     /// WebAuthn Level 3, §7.2. Verify the original binary authenticator data
     /// and hash of the original client bytes, never re-encoded JSON.
-    pub(super) fn verify(
+    pub(crate) fn verify(
         &self,
         nonce: &str,
-        review: &str,
+        review: Review<'_>,
         args: &[u8],
     ) -> Result<Choice, ApprovalError> {
         if !object(args, 8192) {
@@ -130,7 +136,7 @@ impl Registration {
             || client.origin != self.origin
             || client.cross_origin != self.top.is_some()
             || client.top_origin != self.top
-            || client.challenge != challenge(&proof.decision, review)
+            || client.challenge != review.challenge(choice)
         {
             return Err(ApprovalError::Denied);
         }
@@ -172,17 +178,53 @@ impl Registration {
     }
 }
 
+// Serde also accepts positional arrays for structs. Require named arguments.
+fn object(bytes: &[u8], limit: usize) -> bool {
+    bytes.len() <= limit && bytes.trim_ascii_start().starts_with(b"{")
+}
+
 fn decode(text: String) -> Result<Vec<u8>, ApprovalError> {
     URL64.decode(text).map_err(|_| ApprovalError::Denied)
 }
 
-fn challenge(decision: &str, review: &str) -> String {
-    let mut hash = Context::new(&SHA256);
-    hash.update(b"ponsonby/chat-send/v1\n");
-    hash.update(decision.as_bytes());
-    hash.update(b"\n");
-    hash.update(review.as_bytes());
-    URL64.encode(hash.finish().as_ref())
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Choice {
+    Send,
+    Decline,
+}
+
+/// A card signs the exact JSON it displayed. The holder site already has
+/// a keyed stamp over the request and snapshot, plus a nonce per page.
+#[derive(Clone, Copy)]
+pub(crate) enum Review<'a> {
+    Card(&'a str),
+    Browser {
+        proof: &'a str,
+        stamp: &'a ReviewStamp,
+    },
+}
+
+impl Review<'_> {
+    pub(crate) fn challenge(self, choice: Choice) -> String {
+        let mut hash = Context::new(&SHA256);
+        match self {
+            Self::Card(_) => hash.update(b"ponsonby/chat-send/v1\n"),
+            Self::Browser { .. } => hash.update(b"ponsonby/browser-send/v1\n"),
+        }
+        match choice {
+            Choice::Send => hash.update(b"send\n"),
+            Choice::Decline => hash.update(b"decline\n"),
+        }
+        match self {
+            Self::Card(raw) => hash.update(raw.as_bytes()),
+            Self::Browser { proof, stamp } => {
+                hash.update(proof.as_bytes());
+                hash.update(b"\n");
+                hash.update(stamp.as_str().as_bytes());
+            }
+        }
+        URL64.encode(hash.finish().as_ref())
+    }
 }
 
 #[derive(Deserialize)]

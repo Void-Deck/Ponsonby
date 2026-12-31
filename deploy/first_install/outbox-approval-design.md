@@ -2,8 +2,8 @@
 
 This design covers approval and the guarded SMTP component for
 [issue #135](https://github.com/Void-Deck/Ponsonby/issues/135).
-Saving a draft still never sends mail. The running service has no approval
-route, MCP send tool, submission permission or configured SMTP transport.
+Saving a draft still never sends mail. The installed service accepts consent to
+request a review. It has no active send tools, approval route or SMTP transport.
 
 ## Approval boundary
 
@@ -27,7 +27,7 @@ must claim the same pending request so only one can submit it.
 
 A mailbox holder can review the exact saved message in an embedded
 card. The offline rehearsal uses a simulated passkey and a local mail
-server. The installed service has no send tools or submission grant.
+server. The installed service keeps both send tools disabled.
 
 The Rust adapter describes two tools for a future host.
 
@@ -195,6 +195,15 @@ restored state from reviving approval or permitting repeat submission after a
 possible effect. The activation caller must also coordinate local withdrawal
 and draft edits at the final effect boundary. SQLite does not lock Mailcow.
 
+A backup can contain a pending request for a message that Mailcow
+accepted after the backup finished. Checking the restored database key,
+schema and draft revision would still succeed. The original installation
+must preserve the later submission record across recovery and invalidate
+pending reviews. If it cannot prove that history, keep sending off for
+the affected drafts. Neither signing in again nor an empty Sent folder
+proves a previous submission failed. The installed recovery path has
+not yet qualified for sending.
+
 ## Guarded SMTP submission
 
 The component connects only to a configured IPv4 loopback port. It verifies
@@ -248,24 +257,49 @@ an interrupted submission, restart behavior, and private-data handling.
 
 ## Browser review component
 
-`http::send_review::SendReview` renders the pending plain-text message after
-the caller verifies a Mailcow browser sign-in. It shows the sender, each
-recipient list, the subject, the complete message and any reply headers.
-Each preview has its own form proof. Keep its state in memory for less than
-five minutes and discard it when the browser session ends. Reloading a
-preview does not reserve or submit the message.
+The fallback for [issue #169](https://github.com/Void-Deck/Ponsonby/issues/169)
+requires the same level of verification as the chat card. After a separate
+Mailcow sign-in, the caller supplies the current holder, a private login
+secret, the configured HTTPS origin and the holder’s paired credential to
+`http::send_review::SendReview`. A tool call or a link cannot supply this
+authority. The caller must verify the public key during enrollment and
+authenticate the stored pairing and its holder before showing a preview.
+The preview checks the supported credential format. The decision verifies
+the signature against the paired key. The site needs a DNS name and a
+passkey enrolled for that name.
+IP addresses and embedded pages are ineligible.
 
-Decline closes the request and keeps the draft. Sending requires both the
-confirmation box and the **Send this message** button. The component checks
-the same holder, browser session, configured HTTPS origin and form proof
-before calling the guarded submission. The caller must authenticate again
-on each request, supply a fresh secret per login, cap the form at 256 bytes
-before buffering, and recheck live authority and the exact saved message
-at the claim. Keep the browser session secret on the server.
+The preview shows the complete saved plain-text message, including all
+recipients and reply context. Opening it does not prompt for a passkey or
+reserve the message. **Send this message** requires the review checkbox.
+Both **Send this message** and **Decline** require the holder to verify
+that decision with their passkey. Cancellation sends no form. If the
+browser cannot verify a passkey, keep the draft. Never accept a checkbox
+or form proof alone.
 
-This component has no installed HTTP route. Before enabling it, bind the
-request to the authenticated mailbox owner, bound the number of pending
-views, and check the complete browser and proxy path with a mail sink.
+Each page has a fresh random proof. The server supplies a different
+[WebAuthn challenge](https://www.w3.org/TR/webauthn-3/#sctn-verifying-assertion)
+for each button. Hash the UTF-8 bytes of `ponsonby/browser-send/v1`, the
+decision (`send` or `decline`), the proof and the private ledger review stamp
+with SHA-256. Put one LF between fields and no trailing LF. The keyed stamp
+binds the request to the precise saved snapshot. The page receives the
+challenges and proof. The stamp stays on the server. The static script submits the proof, decision,
+confirmation for sending and an unpadded base64url encoding of the assertion
+JSON in the `assertion` field. Its nonce must equal the page proof.
+
+The server checks the authenticated holder and session, exact origin,
+current pairing, proof, signed challenge and decision. Apply the chat
+credential checks with a top-level origin and no embedding host. Reject
+proofs from another page, action or the chat card. Check the live grant
+and snapshot again inside the shared ledger transaction for both actions.
+An open page cannot extend the original five-minute deadline.
+
+There is no installed HTTP route yet. Before activation, enroll the key
+through the verified holder account. Rotate the grant generation when
+pairing changes. Authenticate each request, keep the login secret on
+the server, cap forms at 8 KiB before buffering and bound outstanding
+views. Discard views on expiry, sign-out and restart. Qualify the complete
+browser and proxy path with a captured mail sink.
 
 ## Run the offline checks
 
@@ -273,6 +307,30 @@ From the `rust` directory on a Unix host, run
 `cargo test --frozen --release --test outbox_approval --test outbox_delivery`.
 The tests use fictional messages, temporary databases and a local TLS capture
 server. They need no provider account and deliver no mail to real addresses.
+
+### Test the browser fallback
+
+Use Node.js 24, OpenSSL and a Chromium executable. From the repository
+root, set `CHROME` to that executable. Build the test binary.
+
+```sh
+cd rust
+cargo test --frozen --release --test outbox_delivery --no-run
+```
+
+Set `OUTBOX_DELIVERY_TEST_BINARY` to the absolute executable path
+printed by Cargo. Run the browser rehearsal from the repository root.
+
+```sh
+cd ..
+node tests/send_review_browser.mjs "$CHROME" "$OUTBOX_DELIVERY_TEST_BINARY"
+```
+
+The fixture uses a disposable profile and a loopback HTTPS site. It runs
+the production page, drives the keyboard and passes the browser’s form
+back to the Rust component. A simulated authenticator signs with a
+temporary key. The test checks that only a verified send reaches the
+local TLS mail sink. It does not test a physical device or Mailcow login.
 
 ### Try the card locally
 

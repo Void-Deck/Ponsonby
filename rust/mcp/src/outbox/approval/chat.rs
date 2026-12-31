@@ -5,12 +5,11 @@
 //! No installed connection offers submission until pairing is available.
 
 mod component;
-mod passkey;
 
+pub use super::passkey::Passkey;
 pub use component::{resource, tools};
-pub use passkey::Passkey;
 
-use passkey::Registration;
+use super::passkey::{Choice, Registration, Review};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -46,9 +45,7 @@ impl CardAccess<'_> {
             && [self.holder_id, self.connection_id, self.session_id]
                 .iter()
                 .all(|id| (1..=512).contains(&id.len()))
-            && self.paired_key.len() == 65
-            && self.paired_key[0] == 4
-            && self.passkey.rp_id().is_some()
+            && self.passkey.has_supported_shape(self.paired_key)
     }
 
     fn matches(self, live: &FreshDraft<'_>) -> bool {
@@ -89,7 +86,10 @@ impl ChatReview {
         arguments: &[u8],
         fresh: impl FnOnce() -> Option<FreshDraft<'a>>,
     ) -> Result<(Self, Value), ApprovalError> {
-        if !access.available() || !object(arguments, 1024) {
+        if !access.available()
+            || arguments.len() > 1024
+            || !arguments.trim_ascii_start().starts_with(b"{")
+        {
             return Err(ApprovalError::Denied);
         }
         let request: Request =
@@ -160,7 +160,7 @@ impl ChatReview {
             return Err(ApprovalError::Closed);
         }
         self.registration
-            .verify(&self.nonce, &self.review, arguments)
+            .verify(&self.nonce, Review::Card(&self.review), arguments)
     }
 
     /// Supply the current grant and freshly read draft under the ledger claim.
@@ -206,14 +206,4 @@ impl ChatReview {
         };
         Ok(json!({"content":[{"type":"text","text":text}]}))
     }
-}
-
-// Serde also accepts positional arrays for structs. Only named arguments count.
-fn object(bytes: &[u8], limit: usize) -> bool {
-    bytes.len() <= limit && bytes.trim_ascii_start().starts_with(b"{")
-}
-
-enum Choice {
-    Send,
-    Decline,
 }

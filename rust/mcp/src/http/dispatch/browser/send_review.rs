@@ -5,14 +5,16 @@
 
 mod document;
 
+use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use hyper::{Method, Request, Response, header};
-use ring::rand::{SecureRandom, SystemRandom};
+use ring::rand::{self, SystemRandom};
 use std::fmt::Write;
 use subtle::ConstantTimeEq;
 
 use crate::outbox::approval::{
-    ApprovalError, ApprovalId, ApprovalLedger, Cancellation, FreshDraft, ReviewStamp,
-    SmtpCredential, SmtpEndpoint, SubmissionOutcome,
+    ApprovalError, ApprovalId, ApprovalLedger, FreshDraft, ReviewStamp, SmtpCredential,
+    SmtpEndpoint, SubmissionOutcome,
+    passkey::{Choice, Passkey, Registration, Review},
 };
 
 const WINDOW_SECONDS: i64 = 300;
@@ -25,6 +27,12 @@ pub struct ReviewLogin<'a> {
     pub browser_secret: &'a [u8; 32],
     pub origin: &'a str,
     pub now: i64,
+    /// The caller must authenticate the stored pairing and its binding to
+    /// this holder. Supply only a previously validated, uncompressed P-256
+    /// public key from that enrollment. Preview checks its encoding shape.
+    /// Signature verification at decision checks the actual public point.
+    pub paired_key: &'a [u8],
+    pub passkey: Passkey<'a>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -44,6 +52,7 @@ pub struct SendReview {
     origin: String,
     opened: i64,
     proof: String,
+    registration: Registration,
 }
 
 impl SendReview {
@@ -58,7 +67,9 @@ impl SendReview {
             || login.holder_id.is_empty()
             || login.holder_id.len() > 512
             || login.browser_secret == &[0; 32]
-            || !valid_origin(login.origin)
+            || login.passkey.origin != login.origin
+            || login.passkey.top_origin.is_some()
+            || !login.passkey.has_supported_shape(login.paired_key)
         {
             return Err(ApprovalError::Denied);
         }
@@ -72,15 +83,14 @@ impl SendReview {
             Some(live)
         })?;
         let (saved, opened) = shown.ok_or(ApprovalError::Changed)?;
-        let mut random = [0; 32];
-        SystemRandom::new()
-            .fill(&mut random)
-            .map_err(|_| ApprovalError::Unavailable)?;
+        let random = rand::generate::<[u8; 32]>(&SystemRandom::new())
+            .map_err(|_| ApprovalError::Unavailable)?
+            .expose();
         let mut proof = String::with_capacity(64);
         for byte in random {
             write!(proof, "{byte:02x}").map_err(|_| ApprovalError::Unavailable)?;
         }
-        let response = document::render(saved, &proof)?;
+        let response = document::render(saved, &proof, &stamp, login.passkey)?;
         Ok((
             Self {
                 id: id.clone(),
@@ -90,6 +100,7 @@ impl SendReview {
                 origin: login.origin.to_owned(),
                 opened,
                 proof,
+                registration: Registration::new(login.paired_key, login.passkey),
             },
             response,
         ))
@@ -107,6 +118,7 @@ impl SendReview {
     ) -> Result<ReviewOutcome, ApprovalError> {
         if self.holder_id != login.holder_id
             || self.origin != login.origin
+            || !self.registration.matches(login.paired_key, login.passkey)
             || !bool::from(self.browser_secret.ct_eq(login.browser_secret))
         {
             return Err(ApprovalError::Denied);
@@ -114,23 +126,32 @@ impl SendReview {
         if !in_window(self.opened, login.now) {
             return Err(ApprovalError::Closed);
         }
-        match decision(request, &self.origin, &self.proof).ok_or(ApprovalError::Denied)? {
-            Decision::Decline => {
-                ledger.cancel(&self.id, login.holder_id, login.now, Cancellation::Decline)?;
+        let form = decision(request, &self.origin, &self.proof).ok_or(ApprovalError::Denied)?;
+        let review = Review::Browser {
+            proof: &self.proof,
+            stamp: &self.stamp,
+        };
+        let signed = self
+            .registration
+            .verify(&self.proof, review, &form.assertion)?;
+        if signed != form.choice {
+            return Err(ApprovalError::Denied);
+        }
+        let current =
+            || fresh().filter(|live| live.now >= login.now && in_window(self.opened, live.now));
+        match signed {
+            Choice::Decline => {
+                ledger.decline_reviewed(&self.id, login.holder_id, &self.stamp, current)?;
                 Ok(ReviewOutcome::Declined)
             }
-            Decision::Send => {
+            Choice::Send => {
                 let (endpoint, credential) = transport.ok_or(ApprovalError::Unavailable)?;
                 let result = ledger
                     .submit_approved(
                         &self.id,
                         login.holder_id,
                         &self.stamp,
-                        || {
-                            fresh().filter(|live| {
-                                live.now >= login.now && in_window(self.opened, live.now)
-                            })
-                        },
+                        current,
                         endpoint,
                         credential,
                     )
@@ -141,22 +162,13 @@ impl SendReview {
     }
 }
 
-fn valid_origin(origin: &str) -> bool {
-    origin.len() <= 300
-        && url::Url::parse(origin).is_ok_and(|url| {
-            url.scheme() == "https"
-                && url.has_host()
-                && url.origin().ascii_serialization() == origin
-        })
-}
-
 fn in_window(start: i64, now: i64) -> bool {
     now >= start && now - start < WINDOW_SECONDS
 }
 
-enum Decision {
-    Decline,
-    Send,
+struct Decision {
+    choice: Choice,
+    assertion: Vec<u8>,
 }
 
 // Only the literal ASCII controls emitted by this form are valid. In
@@ -173,7 +185,7 @@ fn decision(request: &Request<Vec<u8>>, origin: &str, proof: &str) -> Option<Dec
     let body = request.body();
     if request.method() != Method::POST
         || request.uri() != ACTION
-        || body.len() > 256
+        || body.len() > 8192
         || !exact(header::HOST, origin.strip_prefix("https://")?)
         || !exact(header::ORIGIN, origin)
         || !exact(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
@@ -191,11 +203,15 @@ fn decision(request: &Request<Vec<u8>>, origin: &str, proof: &str) -> Option<Dec
     let mut confirmed = false;
     let mut choice = None;
     let mut provided = None;
+    let mut assertion = None;
     for field in std::str::from_utf8(body).ok()?.split('&') {
         match field.split_once('=')? {
+            ("assertion", value) if assertion.is_none() => {
+                assertion = Some(BASE64_URL_SAFE_NO_PAD.decode(value).ok()?);
+            }
             ("proof", value) if provided.is_none() => provided = Some(value),
-            ("decision", "send") if choice.is_none() => choice = Some(Decision::Send),
-            ("decision", "decline") if choice.is_none() => choice = Some(Decision::Decline),
+            ("decision", "send") if choice.is_none() => choice = Some(Choice::Send),
+            ("decision", "decline") if choice.is_none() => choice = Some(Choice::Decline),
             ("confirm", "yes") if !confirmed => confirmed = true,
             _ => return None,
         }
@@ -203,8 +219,12 @@ fn decision(request: &Request<Vec<u8>>, origin: &str, proof: &str) -> Option<Dec
     if !bool::from(proof.as_bytes().ct_eq(provided?.as_bytes())) {
         return None;
     }
-    match choice? {
-        Decision::Send if !confirmed => None,
-        decision => Some(decision),
+    let choice = choice?;
+    if choice == Choice::Send && !confirmed {
+        return None;
     }
+    Some(Decision {
+        choice,
+        assertion: assertion?,
+    })
 }

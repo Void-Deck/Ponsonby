@@ -4,6 +4,7 @@
 
 pub mod chat;
 mod ledger;
+pub(crate) mod passkey;
 mod smtp;
 
 pub use ledger::ApprovalLedger;
