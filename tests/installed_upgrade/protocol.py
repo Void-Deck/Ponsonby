@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Fictional peers and public OAuth/MCP probes for the installed-image rehearsal."""
+from __future__ import annotations
+
 from base64 import b64encode, urlsafe_b64encode
 from collections import namedtuple
 from contextlib import contextmanager
@@ -43,6 +45,26 @@ class RehearsalError(Exception):
     """An operator-safe stage and failure reason."""
 
 
+class RehearsalTimeout(RehearsalError):
+    """A rehearsal operation exceeded its existing deadline."""
+
+
+class ReaderOutcome(Enum):
+    EXITED = "reader-exited"
+    LISTENER_TIMEOUT = "listener-timeout"
+    NOT_RUNNING = "reader-not-running"
+    ABNORMAL_SHUTDOWN = "abnormal-shutdown"
+
+
+class ReaderLifecycleError(RehearsalError):
+    """A reader lifecycle failure with its exit status when observed."""
+
+    def __init__(self, reason: str, outcome: ReaderOutcome, *, exit_status: int | None = None):
+        super().__init__(reason)
+        self.outcome = outcome
+        self.exit_status = exit_status
+
+
 class RequestLineClosed(RehearsalError):
     """The peer received EOF before any request-line bytes."""
 
@@ -53,8 +75,20 @@ class PeerOutcome(Enum):
     INVALID_DATA = "invalid data"
     TRANSPORT_FAILED = "transport failed"
     BROKEN_PIPE = "broken pipe"
+    CONNECTION_RESET = "connection reset"
+    TIMEOUT = "timeout"
     FIXTURE_FAILED = "fixture failed"
     WORKER_DID_NOT_STOP = "worker did not stop"
+
+    @classmethod
+    def from_transport_error(cls, error):
+        if isinstance(error, BrokenPipeError):
+            return cls.BROKEN_PIPE
+        if isinstance(error, ConnectionResetError):
+            return cls.CONNECTION_RESET
+        if isinstance(error, TimeoutError):
+            return cls.TIMEOUT
+        return cls.TRANSPORT_FAILED
 
 
 @dataclass(frozen=True)
@@ -263,7 +297,7 @@ class SyntheticPeers:
             except socket.timeout:
                 continue
             except OSError as error:
-                outcome = PeerOutcome.BROKEN_PIPE if isinstance(error, BrokenPipeError) else PeerOutcome.TRANSPORT_FAILED
+                outcome = PeerOutcome.from_transport_error(error)
                 self.errors.append(self.peer_failure(name, self.reader_lifetime, outcome,
                                                      type(error).__name__))
                 return
@@ -288,11 +322,12 @@ class SyntheticPeers:
                     outcome = PeerOutcome.REQUEST_LINE_CLOSED
                 self.errors.append(self.peer_failure(name, started, outcome, str(error)))
             except OSError as error:
-                outcome = PeerOutcome.BROKEN_PIPE if isinstance(error, BrokenPipeError) else PeerOutcome.TRANSPORT_FAILED
+                outcome = PeerOutcome.from_transport_error(error)
                 self.errors.append(self.peer_failure(name, started, outcome,
                                                      f"transport failed ({type(error).__name__})"))
-            except ValueError:
-                self.errors.append(self.peer_failure(name, started, PeerOutcome.INVALID_DATA, "invalid data"))
+            except ValueError as error:
+                self.errors.append(self.peer_failure(name, started, PeerOutcome.INVALID_DATA,
+                                                     f"transport failed ({type(error).__name__})"))
             except Exception:
                 self.errors.append(self.peer_failure(name, started, PeerOutcome.FIXTURE_FAILED, "fixture failed"))
 

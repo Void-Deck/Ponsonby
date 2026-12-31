@@ -11,6 +11,13 @@ from pathlib import Path
 # Isolated Python mode leaves the script directory off the import path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from protocol import (
+    PeerFailure,
+    PeerOutcome,
+    ReaderLifecycleError,
+    ReaderLifetime,
+    ReaderOutcome,
+)
 from rehearsal_diagnostics import (
     Operation,
     Rehearsal,
@@ -85,6 +92,7 @@ class RehearsalDiagnosticsTests(unittest.TestCase):
         fictional_details = "/fictional/mailbox/state reader@example.invalid"
         private_error_type = type(f"Private record {fictional_details}", (RuntimeError,), {})
         failure = private_error_type(f"fictional exception text\n{fictional_details}")
+        failure.exit_status = 42
         try:
             with rehearsal_case(f"unrecognized case\n{fictional_details}"):
                 raise failure
@@ -98,6 +106,56 @@ class RehearsalDiagnosticsTests(unittest.TestCase):
             )
         else:
             self.fail("The unrecognized case suppressed the original exception")
+
+    def test_reader_lifecycle_reports_only_observed_exit_status(self):
+        observations = (
+            (
+                Operation.READER_STARTUP,
+                ReaderOutcome.EXITED,
+                -15,
+                "phase=startup outcome=reader-exited exit-status=-15",
+            ),
+            (
+                Operation.READER_STARTUP,
+                ReaderOutcome.LISTENER_TIMEOUT,
+                None,
+                "phase=startup outcome=listener-timeout",
+            ),
+            (
+                Operation.READER_STARTUP,
+                ReaderOutcome.EXITED,
+                None,
+                "phase=startup outcome=reader-exited",
+            ),
+            (
+                Operation.READER_SHUTDOWN,
+                ReaderOutcome.NOT_RUNNING,
+                None,
+                "phase=shutdown outcome=reader-not-running",
+            ),
+            (
+                Operation.READER_SHUTDOWN,
+                ReaderOutcome.ABNORMAL_SHUTDOWN,
+                19,
+                "phase=shutdown outcome=abnormal-shutdown exit-status=19",
+            ),
+        )
+        for operation, outcome, exit_status, expected in observations:
+            with self.subTest(outcome=outcome):
+                failure = ReaderLifecycleError(
+                    "fictional reader detail at /fictional/reader/state",
+                    outcome,
+                    exit_status=exit_status,
+                )
+                with self.assertRaises(ReaderLifecycleError) as raised:
+                    with rehearsal_operation(operation):
+                        raise failure
+                self.assertIs(raised.exception, failure)
+                self.assert_report(
+                    Rehearsal.LIVE_EVENTS,
+                    raised.exception,
+                    f"FAIL rehearsal=live-events scenario=preflight operation=reader {expected}\n",
+                )
 
     def test_cleanup_failure_keeps_the_primary_transport_error(self):
         primary_failure = BrokenPipeError("fictional shutdown failure")
@@ -115,6 +173,35 @@ class RehearsalDiagnosticsTests(unittest.TestCase):
             raised.exception,
             "FAIL rehearsal=fresh-rc3-upgrade scenario=preflight "
             "operation=reader phase=shutdown outcome=broken-pipe\n"
+            "Coincident operation=reader phase=cleanup outcome=check-failed\n",
+        )
+
+    def test_coincident_peer_failure_precedes_coincident_cleanup_failure(self):
+        primary_failure = BrokenPipeError("fictional reader shutdown failure")
+        primary_failure.coincident_peer_failure = PeerFailure(
+            "imaps",
+            "imap-reply",
+            ReaderLifetime(1, "running"),
+            ReaderLifetime(1, "stopping"),
+            PeerOutcome.CONNECTION_RESET,
+            "fictional peer failure at /fictional/mailbox/state",
+        )
+
+        def cleanup():
+            raise RuntimeError("fictional cleanup failure for reader@example.invalid")
+
+        with self.assertRaises(BrokenPipeError) as raised:
+            with rehearsal_cleanup(cleanup, Operation.READER_CLEANUP):
+                with rehearsal_operation(Operation.READER_SHUTDOWN):
+                    raise primary_failure
+        self.assertIs(raised.exception, primary_failure)
+        self.assert_report(
+            Rehearsal.MAILBOX_CONSENT,
+            raised.exception,
+            "FAIL rehearsal=mailbox-consent scenario=preflight "
+            "operation=reader phase=shutdown outcome=broken-pipe\n"
+            "Coincident operation=synthetic-imaps phase=imap-reply outcome=connection-reset "
+            "reader-started=1-running reader-observed=1-stopping\n"
             "Coincident operation=reader phase=cleanup outcome=check-failed\n",
         )
 

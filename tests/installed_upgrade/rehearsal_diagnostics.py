@@ -110,11 +110,15 @@ def rehearsal_cleanup(cleanup, operation):
 
 
 def failure_outcome(failure):
+    from protocol import ReaderLifecycleError, ReaderOutcome, RehearsalTimeout
+
+    if isinstance(failure, ReaderLifecycleError) and isinstance(failure.outcome, ReaderOutcome):
+        return failure.outcome.value
     if isinstance(failure, BrokenPipeError):
         return "broken-pipe"
     if isinstance(failure, ConnectionResetError):
         return "connection-reset"
-    if isinstance(failure, (TimeoutError, TimeoutExpired)):
+    if isinstance(failure, (TimeoutError, TimeoutExpired, RehearsalTimeout)):
         return "timeout"
     if isinstance(failure, (ConnectionError, HTTPException)):
         return "transport-failed"
@@ -142,14 +146,22 @@ def report_failure(rehearsal, failure):
     cleanup = getattr(failure, "rehearsal_cleanup_failure", None)
     if isinstance(peer, PeerFailure):
         print(f"Coincident {peer_diagnostic(peer)}", file=sys.stderr)
-    elif isinstance(cleanup, Exception):
+    if isinstance(cleanup, Exception):
         print(f"Coincident {operation_diagnostic(cleanup)}", file=sys.stderr)
 
 
 def operation_diagnostic(failure):
+    from protocol import ReaderLifecycleError, ReaderOutcome
+
     step = getattr(failure, "rehearsal_operation", None)
     operation, phase = step.value if isinstance(step, Operation) else Operation.PREFLIGHT.value
-    return f"operation={operation} phase={phase} outcome={failure_outcome(failure)}"
+    diagnostic = f"operation={operation} phase={phase} outcome={failure_outcome(failure)}"
+    exit_outcomes = (ReaderOutcome.EXITED, ReaderOutcome.ABNORMAL_SHUTDOWN)
+    if isinstance(failure, ReaderLifecycleError) and failure.outcome in exit_outcomes:
+        status = failure.exit_status
+        if type(status) is int and -(2 ** 31) <= status < 2 ** 31:
+            diagnostic += f" exit-status={status}"
+    return diagnostic
 
 
 def peer_diagnostic(failure):

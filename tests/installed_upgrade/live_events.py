@@ -33,7 +33,7 @@ import reconnect_forms as forms
 from mailbox_peers import MailboxPeers
 from oauth_diagnostics import exchange_rendered_approval
 from protocol import (
-    Account, HOLDER, ISSUER, MAILCOW, REDIRECT, RehearsalError, Session, basic, cookie, form_query,
+    Account, HOLDER, ISSUER, MAILCOW, REDIRECT, RehearsalError, RehearsalTimeout, Session, basic, cookie, form_query,
     redirect, request, require,
 )
 from rehearsal_diagnostics import Operation, Rehearsal, rehearsal_case, rehearsal_operation, report_failure
@@ -174,7 +174,7 @@ def notification_frame(listener):
         try:
             connection, _ = listener.accept()
         except TimeoutError:
-            raise RehearsalError("no notification exchange reached the local peer") from None
+            raise RehearsalTimeout("no notification exchange reached the local peer") from None
     with connection:
         with rehearsal_operation(Operation.NOTIFICATION_FRAME):
             connection.settimeout(WAIT)

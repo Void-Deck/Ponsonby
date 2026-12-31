@@ -60,8 +60,13 @@ original failure when investigating. Do not print peer payloads, paths,
 credentials or exception messages. Repeat with the same images and local
 peers before attributing a failure to the packaged service.
 
-Run `python3 -I -B tests/installed_upgrade/check_rehearsal_diagnostics.py`
-to check failure reporting without Docker.
+Run both checks without Docker. The second uses a local stand-in that
+fails while copying the executable and again during cleanup.
+
+```sh
+python3 -I -B tests/installed_upgrade/check_rehearsal_diagnostics.py
+python3 -I -B tests/installed_upgrade/check_upgrade_packaging.py
+```
 
 ## Rehearse an upgrade from a fresh rc.3 installation
 

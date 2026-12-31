@@ -71,6 +71,10 @@ jobs:
           python3 -I -B tests/check_build_tools.py
           python3 -I -B tests/check_publish_image.py
           python3 -I -B tests/check_publish_setup.py
+      - name: Check upgrade diagnostic privacy and failure handling offline
+        run: |
+          python3 -I -B tests/installed_upgrade/check_rehearsal_diagnostics.py
+          python3 -I -B tests/installed_upgrade/check_upgrade_packaging.py
       - name: Build, test and stage the image without registry credentials
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"

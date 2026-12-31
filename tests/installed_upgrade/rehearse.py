@@ -22,7 +22,8 @@ SOURCE = Path(__file__).resolve().parent
 sys.path.insert(0, str(SOURCE))
 
 from protocol import (
-    ConsentFlow, HOLDER, MAILCOW, OTHER, TOOLS, Reader, ReaderLifetime, RehearsalError, SyntheticPeers, require,
+    ConsentFlow, HOLDER, MAILCOW, OTHER, TOOLS, Reader, ReaderLifecycleError, ReaderLifetime, ReaderOutcome,
+    RehearsalError, SyntheticPeers, require,
 )
 from rehearsal_diagnostics import Operation, rehearsal_cleanup, rehearsal_operation
 
@@ -195,12 +196,21 @@ class Execution:
                     process.kill()
                     process.wait(timeout=5)
 
+            def require_running(reason):
+                exit_status = process.poll()
+                if exit_status is not None:
+                    raise ReaderLifecycleError(reason, ReaderOutcome.EXITED, exit_status=exit_status)
+                return True
+
             with rehearsal_cleanup(kill_if_running, Operation.READER_CLEANUP):
-                self.wait_ready(lambda: process.poll() is None)
+                self.wait_ready(lambda: require_running("installed reader stopped before creating its listeners"))
                 yield
-                require(process.poll() is None, "native reader stopped before shutdown")
+                require_running("native reader stopped before shutdown")
                 process.terminate()
-                require(process.wait(timeout=10) == 0, "native reader did not stop cleanly")
+                exit_status = process.wait(timeout=10)
+                if exit_status != 0:
+                    raise ReaderLifecycleError("native reader did not stop cleanly", ReaderOutcome.ABNORMAL_SHUTDOWN,
+                                               exit_status=exit_status)
             return
 
         require(environment is None and stdout == stderr == subprocess.DEVNULL,
@@ -210,29 +220,48 @@ class Execution:
         mounts = self.mount(self.mcp, INGRESS, read_only=False)
         mounts += self.mount(self.oauth, SIGN_IN, read_only=False)
         mounts += self.mount(self.relay, RELAY, read_only=True)
+
+        def container_running():
+            state = (self.container_status(name) or {}).get("State", {})
+            if state.get("Running", False):
+                return True
+            if state.get("Status") == "exited":
+                raise ReaderLifecycleError("installed reader stopped before creating its listeners", ReaderOutcome.EXITED,
+                                           exit_status=state.get("ExitCode"))
+            return False
+
         with rehearsal_cleanup(lambda: self.remove_owned_container(name), Operation.READER_CLEANUP):
             result_stdout(docker("run", "--detach", *mounts, *options, *self.docker_reader_options(),
                                  image, "serve-installed",
                                  WORK_DATA, REHEARSAL_CA, INGRESS + "/mcp.sock", SIGN_IN + "/oauth.sock", RELAY),
                           "start installed reader")
             row = self.container_status(name)
-            require(row and row["Image"] == image and row["HostConfig"]["NetworkMode"] == "none" and
+            if row is None:
+                raise ReaderLifecycleError("installed reader container was missing", ReaderOutcome.NOT_RUNNING)
+            require(row["Image"] == image and row["HostConfig"]["NetworkMode"] == "none" and
                     not row["HostConfig"]["PortBindings"], "installed reader image or isolation differs")
-            self.wait_ready(lambda: (self.container_status(name) or {}).get("State", {}).get("Running", False))
+            self.wait_ready(container_running)
             yield row
             result_stdout(docker("container", "stop", "--timeout", "10", row["Id"]), "stop installed reader")
-            state = self.container_status(name)["State"]
-            require(not state["Running"] and state["ExitCode"] == 0, "installed reader did not stop cleanly")
+            state = (self.container_status(name) or {}).get("State")
+            if state is None or state["Running"] or state["ExitCode"] != 0:
+                observed_exit = state and not state["Running"] and state.get("Status") == "exited"
+                exit_status = state["ExitCode"] if observed_exit else None
+                raise ReaderLifecycleError("installed reader did not stop cleanly", ReaderOutcome.ABNORMAL_SHUTDOWN,
+                                           exit_status=exit_status)
 
     def wait_ready(self, running):
         deadline = monotonic() + 12
         while monotonic() < deadline:
-            require(running(), "installed reader stopped before creating its listeners")
+            if not running():
+                raise ReaderLifecycleError("installed reader stopped before creating its listeners",
+                                           ReaderOutcome.NOT_RUNNING)
             if all(path.exists() and stat.S_ISSOCK(path.lstat().st_mode)
                    for path in (self.mcp_socket, self.oauth_socket)):
                 return
             sleep(0.15)
-        raise RehearsalError("installed reader did not create both Unix listeners in time")
+        raise ReaderLifecycleError("installed reader did not create both Unix listeners in time",
+                                   ReaderOutcome.LISTENER_TIMEOUT)
 
 
 def clone_sessions(source, destination, snapshot):
