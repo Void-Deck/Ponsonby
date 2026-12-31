@@ -118,9 +118,6 @@ jobs:
           previous_032=ghcr.io/void-deck/ponsonby-server@sha256:ea4a9bfc2fedb048c65602b166e765ec293d81bd77be7e00ec52cda6c2d3c287
           docker pull --platform linux/amd64 "$previous_031"
           docker pull --platform linux/amd64 "$previous_032"
-          revision='{{index .Config.Labels "org.opencontainers.image.revision"}}'
-          test "$(docker image inspect --format "$revision" "$previous_031")" = "$(git -C source-031 rev-parse HEAD)"
-          test "$(docker image inspect --format "$revision" "$previous_032")" = "$(git -C source-032 rev-parse HEAD)"
           python3 -I -B tests/check_first_stack.py --docker --image "$image_id" \
             --previous-image "$(docker image inspect --format '{{.Id}}' "$previous_031")" --previous-source "$GITHUB_WORKSPACE/source-031" \
             --previous-image "$(docker image inspect --format '{{.Id}}' "$previous_032")" --previous-source "$GITHUB_WORKSPACE/source-032"

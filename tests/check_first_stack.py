@@ -186,6 +186,16 @@ def object_inspect(kind, identifier):
     return json.loads(docker(kind, "inspect", identifier))[0]
 
 
+def release_checkout_matches(source, revision):
+    completed = subprocess.run(("git", "-C", source, "rev-parse", "--show-toplevel", "HEAD"),
+                               capture_output=True, timeout=15, check=False)
+    rows = os.fsdecode(completed.stdout).splitlines()
+    if completed.returncode != 0 or len(rows) != 2:
+        return False
+    root, head = rows
+    return Path(root).resolve() == source.resolve() and head == revision
+
+
 @contextmanager
 def record_docker_runs(*modules):
     runs = []
@@ -1529,7 +1539,14 @@ fixture.enroll_advanced_wizard()
         for index, (image, source_checkout) in enumerate(PREVIOUS_RELEASES, start=1):
             with self.subTest(release_image=image):
                 release = object_inspect("image", image)
-                self.assertEqual((release["Id"], release["Os"], release["Architecture"]), (image, "linux", "amd64"))
+                self.assertTrue((release["Id"], release["Os"], release["Architecture"]) == (image, "linux", "amd64"),
+                                "the previous image must be the requested Linux AMD64 image")
+                labels = release["Config"].get("Labels") or {}
+                revision = labels.get("org.opencontainers.image.revision")
+                self.assertTrue(isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{40}", revision) is not None,
+                                "the previous image must declare a full source revision")
+                self.assertTrue(release_checkout_matches(source_checkout, revision),
+                                "the previous source checkout must match the previous image revision")
                 self.host = replace(original, directory=original.directory.with_name(f"release-{index}"), image=image)
                 try:
                     self.enroll_release_wizard(source_checkout)
@@ -1544,8 +1561,10 @@ fixture.enroll_advanced_wizard()
                     self.assert_installed_owner_status(installed, source)
                     self.compose("stop")
                     self.assertEqual(self.running_services(), {})
-                    self.assert_offline_owner_checks(installed, source)
-                    self.assert_offline_owner_checks(installed, target)
+                    source_checks = self.assert_offline_owner_checks(installed, source)
+                    target_checks = self.assert_offline_owner_checks(installed, target)
+                    self.assertTrue(source_checks == target_checks,
+                                    "the candidate must preserve the offline owner check results")
                     self.assert_stopped_owner_activation(installed, target)
                 finally:
                     self.remove_project_containers()
