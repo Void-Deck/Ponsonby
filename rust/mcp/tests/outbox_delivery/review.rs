@@ -764,6 +764,67 @@ async fn malformed_http_and_forms_fail_before_freshness_or_smtp() {
 }
 
 #[tokio::test]
+async fn browser_form_accepts_8192_wire_bytes_and_refuses_8193() {
+    const FORM_BYTE_LIMIT: usize = 8192;
+
+    let database = TemporaryDirectory::new();
+    let mut ledger = database.ledger();
+    let snapshot = Snapshot::new("browser-form-limit", "Check the encoded form size");
+    let saved = snapshot.saved();
+    let id = snapshot.request(&mut ledger).unwrap();
+    let listener = idle_listener();
+    let destination = endpoint(listener.local_addr().unwrap().port(), SMTP_BUDGET);
+    let credential = SmtpCredential::new(SENDER, SECRET).unwrap();
+    let transport = Some((&destination, &credential));
+
+    let decline_form = |proof: &BrowserProof, wire_bytes: usize| {
+        let assertion = proof.sign("decline", TRUSTED_ORIGIN, TRUSTED_HOST);
+        let prefix = format!("proof={}&decision=decline&assertion=", proof.value);
+        let encoded_bytes = wire_bytes - prefix.len();
+        let decoded_bytes = encoded_bytes * 3 / 4;
+        let mut json = serde_json::to_vec(&assertion).unwrap();
+        assert!(json.len() < decoded_bytes && decoded_bytes < FORM_BYTE_LIMIT);
+        // JSON permits trailing whitespace. It preserves the assertion fields and signed bytes.
+        json.resize(decoded_bytes, b' ');
+        let body = format!("{prefix}{}", URL_SAFE_NO_PAD.encode(json));
+        assert_eq!(body.len(), wire_bytes);
+        form(body)
+    };
+
+    let (over_limit, proof) = open(&ledger, &id, &snapshot);
+    assert!(
+        over_limit
+            .decide(
+                &mut ledger,
+                login(NOW),
+                &decline_form(&proof, FORM_BYTE_LIMIT + 1),
+                || panic!("over-limit form performed a live read"),
+                transport,
+            )
+            .await
+            .is_err()
+    );
+    assert_state(&ledger, &id, ApprovalState::Pending);
+    assert_no_connection(&listener);
+
+    let (at_limit, proof) = open(&ledger, &id, &snapshot);
+    assert_eq!(
+        at_limit
+            .decide(
+                &mut ledger,
+                login(NOW),
+                &decline_form(&proof, FORM_BYTE_LIMIT),
+                || Some(snapshot.fresh(&saved)),
+                transport,
+            )
+            .await,
+        Ok(ReviewOutcome::Declined)
+    );
+    assert_state(&ledger, &id, ApprovalState::Declined);
+    assert_no_connection(&listener);
+}
+
+#[tokio::test]
 async fn unsigned_browser_automation_cannot_send_or_decline() {
     let database = TemporaryDirectory::new();
     let mut ledger = database.ledger();

@@ -27,7 +27,10 @@ pub struct ReviewLogin<'a> {
     pub browser_secret: &'a [u8; 32],
     pub origin: &'a str,
     pub now: i64,
-    /// Current pairing from independent holder enrollment, never from a form.
+    /// The caller must authenticate the stored pairing and its binding to
+    /// this holder. Supply only a previously validated, uncompressed P-256
+    /// public key from that enrollment. Preview checks its encoding shape.
+    /// Signature verification at decision checks the actual public point.
     pub paired_key: &'a [u8],
     pub passkey: Passkey<'a>,
 }
@@ -66,7 +69,7 @@ impl SendReview {
             || login.browser_secret == &[0; 32]
             || login.passkey.origin != login.origin
             || login.passkey.top_origin.is_some()
-            || !login.passkey.supported(login.paired_key)
+            || !login.passkey.has_supported_shape(login.paired_key)
         {
             return Err(ApprovalError::Denied);
         }

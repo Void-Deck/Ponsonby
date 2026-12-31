@@ -386,6 +386,19 @@ async function exercisePage(send, sessionId, server, origin, phase) {
     assert.equal((await evidence()).calls, 0, 'preview must not prompt on load');
     noPost('on load');
 
+    let uncheckedActivations = 0;
+    if (phase.decision === 'send') {
+        await focusWithKeyboard(evaluate, tab, target);
+        await activate();
+        const unchecked = await evidence();
+        assert.equal(unchecked.trusted, 1, 'unchecked Send control did not receive a trusted activation');
+        assert.equal(unchecked.calls, 0, 'unchecked Send must not prompt');
+        assert.equal(await evaluate('unchecked confirmation', (selector) =>
+            document.querySelector(selector).checked, confirmation), false, 'unchecked Send must not check the box');
+        noPost('after activation without confirming');
+        uncheckedActivations = unchecked.trusted;
+    }
+
     await focusWithKeyboard(evaluate, tab, confirmation);
     if (phase.decision === 'send') {
         await press(send, sessionId, ' ', 'Space', 32, ' ');
@@ -400,7 +413,8 @@ async function exercisePage(send, sessionId, server, origin, phase) {
     await focusWithKeyboard(evaluate, tab, target);
     await activate();
     const prompt = await evidence();
-    assert(prompt.optionsMatch && prompt.promptPending && prompt.calls === 1 && prompt.trusted === 1,
+    assert(prompt.optionsMatch && prompt.promptPending && prompt.calls === 1
+        && prompt.trusted === uncheckedActivations + 1,
         'first trusted keyboard activation should request the displayed user-verified passkey');
     noPost('while verification is pending');
 

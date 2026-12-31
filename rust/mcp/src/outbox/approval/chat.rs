@@ -45,7 +45,7 @@ impl CardAccess<'_> {
             && [self.holder_id, self.connection_id, self.session_id]
                 .iter()
                 .all(|id| (1..=512).contains(&id.len()))
-            && self.passkey.supported(self.paired_key)
+            && self.passkey.has_supported_shape(self.paired_key)
     }
 
     fn matches(self, live: &FreshDraft<'_>) -> bool {

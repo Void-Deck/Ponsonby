@@ -26,7 +26,9 @@ pub struct Passkey<'a> {
 }
 
 impl Passkey<'_> {
-    pub(crate) fn supported(self, key: &[u8]) -> bool {
+    // The caller supplies a validated enrollment. These profile checks
+    // cannot establish key validity or ownership.
+    pub(crate) fn has_supported_shape(self, key: &[u8]) -> bool {
         key.len() == 65 && key[0] == 4 && self.rp_id().is_some()
     }
 

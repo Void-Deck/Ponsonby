@@ -262,7 +262,11 @@ requires the same level of verification as the chat card. After a separate
 Mailcow sign-in, the caller supplies the current holder, a private login
 secret, the configured HTTPS origin and the holder’s paired credential to
 `http::send_review::SendReview`. A tool call or a link cannot supply this
-authority. The site needs a DNS name and a passkey enrolled for that name.
+authority. The caller must verify the public key during enrollment and
+authenticate the stored pairing and its holder before showing a preview.
+The preview checks the supported credential format. The decision verifies
+the signature against the paired key. The site needs a DNS name and a
+passkey enrolled for that name.
 IP addresses and embedded pages are ineligible.
 
 The preview shows the complete saved plain-text message, including all
