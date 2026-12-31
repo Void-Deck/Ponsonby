@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Offline approval for one exact saved Outbox draft.
+//! Approval and submission for one exact saved Outbox draft.
 
 mod ledger;
+mod smtp;
 
 pub use ledger::ApprovalLedger;
+pub use smtp::{SmtpAccess, SmtpCredential, SmtpEndpoint};
 
 use std::fmt;
 
 use ring::hmac;
 
 use super::{
-    Draft, Reference, Scope, is_lowercase_hex, message, valid_enrollment, valid_request_id,
+    Draft, Reference, ReplyContext, Scope, is_lowercase_hex, message, valid_enrollment,
+    valid_request_id,
 };
 
 /// Exact managed Outbox source and its canonical, reviewable contents.
@@ -21,6 +24,7 @@ pub struct SavedDraft<'a> {
     sender: &'a str,
     source: &'a [u8],
     draft: Draft,
+    reply: Option<ReplyContext>,
 }
 
 impl<'a> SavedDraft<'a> {
@@ -35,7 +39,7 @@ impl<'a> SavedDraft<'a> {
         if !valid_request_id(root_reference) || !reference.is_valid() {
             return None;
         }
-        let draft = message::decode(sender, message_id, source)?;
+        let (draft, reply) = message::decode_version(sender, message_id, source)?;
         let has_recipients = [&draft.to, &draft.cc, &draft.bcc]
             .iter()
             .any(|addresses| !addresses.is_empty());
@@ -48,6 +52,7 @@ impl<'a> SavedDraft<'a> {
             sender,
             source,
             draft,
+            reply,
         })
     }
 
@@ -57,6 +62,10 @@ impl<'a> SavedDraft<'a> {
 
     pub fn draft(&self) -> &Draft {
         &self.draft
+    }
+
+    pub fn reply(&self) -> Option<&ReplyContext> {
+        self.reply.as_ref()
     }
 
     pub fn source(&self) -> &'a [u8] {
