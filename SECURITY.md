@@ -45,49 +45,65 @@ boundary. Revisit the decision if the input or packaging changes.
    source package versions against the distribution's security tracker for
    that release. Include bundled SQLite separately. Record fixes available
    for the distribution and any unresolved matches for private review.
-3. Check GitHub's CodeQL default setup. Expect uploaded analyses for Rust,
-   Go, Python, C/C++ and GitHub Actions on the reviewed revision. Check pull
-   requests, pushes to `main` and weekly scans separately. Treat a missing
-   analysis as unknown coverage.
-4. Check secret scanning and push protection settings. An empty alert queue
-   alone cannot establish that the history scan finished.
+3. Verify the [managed checks](#verify-the-managed-checks) for the
+   revision under review. Keep any missing evidence open in the private
+   record.
+4. Check [Git history locally](#check-git-history-privately) for a second
+   signal that does not depend on GitHub's scan history.
+
+### Verify the managed checks
+
+Use the repository's **Security** and **Actions** views from a private
+maintainer session. Record each run URL, trigger, commit, time and result.
+Keep alert contents, job logs and notification details out of public reports.
+
+- **Code scanning.** Check the configured languages in CodeQL default setup.
+  Expect Rust, Go, Python, C/C++, GitHub Actions and JavaScript/TypeScript.
+  Check pull requests, pushes to `main` and the weekly run separately.
+  Select the run named `Scheduled` on `main` for the weekly check. A setup
+  run or push at the same commit does not demonstrate scheduled coverage.
+  Match the [uploaded analyses](https://docs.github.com/en/rest/code-scanning/code-scanning#list-code-scanning-analyses-for-a-repository)
+  to the run's commit, language categories and time window. Check for errors
+  and partial coverage. Record any missing or ambiguous result as unknown.
+- **Secret scanning.** Confirm secret scanning and push protection are on
+  and the private alert queue is accessible. Check the
+  [scan history](https://docs.github.com/en/rest/secret-scanning/secret-scanning#get-secret-scanning-scan-history-for-a-repository)
+  for processing of both history and new commits. If access is unavailable,
+  record that limitation. An empty queue does not establish completion.
+  Confirm that a maintainer received the private notification when a real
+  alert is available. Never push a test credential to a public branch.
+- **Private reporting.** Verify that the repository accepts private
+  vulnerability reports. Confirm the intended maintainer can access the
+  reporting channel. Record notification delivery separately from access
+  to the channel.
+- **Permissions and logs.** Review the effective token permissions in each
+  managed job's setup log. Compare them with the job's purpose, including
+  security event uploads. Check checkout credential handling and cleanup.
+  Repository workflow defaults alone do not describe GitHub-managed jobs.
+  Inspect the logs privately for source excerpts, findings, credentials and
+  signed download parameters. Do not open or copy signed links. Escalate
+  unexpected access or output privately. Record any service-side permissions
+  that could not be checked.
 
 ### Check Git history privately
 
 Use a fresh, complete clone with all branch heads and tags. Record the
-reviewed refs and commit IDs privately. Run the following block as a separate
-`sh` script at the clone root. Set `GITLEAKS` to the absolute path of a
-trusted [Gitleaks 8.30.1](https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1)
-binary after verifying the release archive checksum. Use Git 2.31 or newer on
-`PATH`. Keep the output in the operator's private terminal.
+reviewed refs and commit IDs privately. Use Git 2.31 or newer. Verify the
+release archive checksum for [Gitleaks 8.30.1](https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1).
+Set `GITLEAKS` to the absolute path of that executable and export it.
+Run the [history check](Scripts/check-secret-history) from the clone root
+in a private terminal.
 
 ```sh
-scan_history() {
-    [ "$(git rev-parse --is-shallow-repository)" = false ] || return 2
-    git rev-parse --verify HEAD >/dev/null || return 2
-    case "$GITLEAKS" in /*) ;; *) return 2 ;; esac
-    version=$("$GITLEAKS" version) || return 2
-    [ "$version" = 8.30.1 ] || return 2
-    env -i PATH="$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-        GITLEAKS_CONFIG_TOML='[extend]
-useDefault = true' \
-        "$GITLEAKS" git --log-opts='--all --root --diff-merges=first-parent' \
-        --ignore-gitleaks-allow --gitleaks-ignore-path=/dev/null \
-        --redact=100 --exit-code=42 .
-}
-status=0
-scan_history >/dev/null 2>&1 || status=$?
-case "$status" in
-    0)  echo 'No matches' ;;
-    42) echo 'Private review required'
-        exit 42 ;;
-    *)  echo 'Scan unavailable'
-        exit 2 ;;
-esac
+export GITLEAKS
+sh Scripts/check-secret-history
 ```
 
-This checks committed changes against the default rules. It cannot attest
-to GitHub's own scans. For a match, investigate locally under private access.
+The script uses the default rules for committed changes across all local
+refs. It suppresses scanner output and reports one status line. Exit 0
+means no matches, 42 requires private review, and 2 means the check was
+unavailable. Investigate matches only under private access. This check
+cannot attest to GitHub's own scans.
 
 Use a disposable Git repository without remotes for these controls. Run the
 script after each step. Only the status line should appear.
