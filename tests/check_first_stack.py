@@ -1413,12 +1413,31 @@ exec /opt/ponsonby/ponsonby-stage owner-installed "$installation" verify-install
         code = secrets.token_urlsafe(24)
         captured = io.StringIO()
         failures = []
+        stages = {}
+
+        def observe(owner, method, label):
+            original = getattr(owner, method)
+
+            def call(*args, **kwargs):
+                stages[label] = "entered"
+                result = original(*args, **kwargs)
+                stages[label] = "completed"
+                return result
+
+            return patch.object(owner, method, call)
 
         # The native enrollment test verifies provider TLS. Bypass only that check here so the
         # actual browser, installation and Compose startup can run on isolated Docker networks.
-        with redirect_stdout(captured), redirect_stderr(captured), patch.object(
-            Registration, "check", autospec=True,
-        ) as provider_check, open_wizard(self.host, code, port=0, lifetime=60) as server:
+        with (
+            redirect_stdout(captured), redirect_stderr(captured),
+            patch.object(Registration, "check", autospec=True) as provider_check,
+            observe(Stack, "prepare", "stack preparation"),
+            observe(Registration, "install", "registration installation"),
+            observe(Stack, "run_private", "private helper"),
+            observe(Stack, "activate_mailbox_owners", "mailbox owner activation"),
+            observe(Stack, "start", "stack startup"),
+            open_wizard(self.host, code, port=0, lifetime=60) as server,
+        ):
             self.assertEqual(server.server_address[0], "127.0.0.1")
 
             def serve():
@@ -1441,7 +1460,9 @@ exec /opt/ponsonby/ponsonby-stage owner-installed "$installation" verify-install
                     "history_unlimited": "on", "zone": "America/Los_Angeles",
                 }
                 status, _, _ = post_wizard(server.server_address, "/install", form, cookie=cookie)
-                self.assertLess(status, 400)
+                if status >= 400:
+                    progress = ", ".join(f"{label} {state}" for label, state in stages.items())
+                    self.fail(f"enrollment HTTP {status} ({progress or 'no enrollment operation entered'})")
                 worker.join(timeout=10)
                 self.assertTrue(server.completed, "the advanced wizard did not install and start the stack")
                 provider_check.assert_called_once()

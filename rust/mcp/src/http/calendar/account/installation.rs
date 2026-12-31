@@ -15,6 +15,7 @@ use super::{
 use crate::{
     calendar_claim::setup,
     event_calendar::valid_zone,
+    grant_snapshot::installed::require_separate_from_managed_key,
     http::{
         Settings,
         calendar::setup::{PolicyInput, Setup},
@@ -128,7 +129,8 @@ fn storage(root: &Path, uid: u32) -> Result<CalendarDirectories, Unavailable> {
     let state = PrivateDirectory::open(&state_dir, uid)?;
     let anchor = PrivateDirectory::open(&anchor_dir, uid)?;
     state.require_separate(&anchor)?;
-    for name in ["config", "reader", "key", "grants", "anchor", "sessions"] {
+    require_separate_from_managed_key(root, uid, &[&state, &anchor]).map_err(|_| Unavailable)?;
+    for name in ["config", "reader", "grants", "anchor", "sessions"] {
         let other = PrivateDirectory::open(&root.join(name), uid)?;
         state.require_separate(&other)?;
         anchor.require_separate(&other)?;
