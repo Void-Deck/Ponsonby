@@ -59,13 +59,7 @@ def _absolute_file(value: str, error: str) -> Path:
     return path
 
 
-def _read_identity(value: str, *, owner: int | None = None,
-                   tools: tuple[str, str] | None = None) -> RecoveryIdentity:
-    if owner is None:
-        owner = os.geteuid()
-    age, keygen = tools if tools is not None else (shutil.which("age"), shutil.which("age-keygen"))
-    if not age or not keygen:
-        raise SetupError("Install age and age-keygen to use an encrypted upgrade backup.")
+def _identity_bytes(value: str, owner: int) -> bytes:
     path = _absolute_file(value, _IDENTITY_ERROR)
     try:
         with _trusted_parent(path, owner=owner) as parent:
@@ -80,7 +74,18 @@ def _read_identity(value: str, *, owner: int | None = None,
         if (len(key_file) > _IDENTITY_LIMIT or len(keys) != 1
                 or not re.fullmatch(b"AGE-SECRET-KEY-1[A-Z0-9]{58}", keys[0])):
             raise SetupError(_IDENTITY_ERROR)
-        identity = keys[0] + b"\n"
+        return keys[0] + b"\n"
+    except (SetupError, OSError):
+        raise SetupError(_IDENTITY_ERROR) from None
+
+
+def _read_identity(value: str, *, owner: int | None = None,
+                   tools: tuple[str, str] | None = None) -> RecoveryIdentity:
+    age, keygen = tools if tools is not None else (shutil.which("age"), shutil.which("age-keygen"))
+    if not age or not keygen:
+        raise SetupError("Install age and age-keygen to use an encrypted upgrade backup.")
+    identity = _identity_bytes(value, os.geteuid() if owner is None else owner)
+    try:
         result = subprocess.run([keygen, "-y"], input=identity, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, check=True, timeout=10, start_new_session=True)
         if not re.fullmatch(b"age1[a-z0-9]{58}\n", result.stdout):
@@ -126,11 +131,22 @@ def review_encrypted_backup(options, directory: Path, installation_fd: int) -> E
                                _file_identity(os.fstat(parent)))
 
 
+def recheck_backup_inputs(backup: EncryptedBackup, identity_path: str):
+    """Confirm the selected files without starting another process at the stop boundary."""
+    if (_identity_bytes(identity_path, os.geteuid()) != backup.key.identity
+            or shutil.which("age") != backup.key.age):
+        raise SetupError(_IDENTITY_ERROR)
+    with _destination_parent(backup.path) as parent:
+        if _file_identity(os.fstat(parent)) != backup.parent_identity:
+            raise SetupError(_DESTINATION_ERROR)
+        _require_unused(parent, backup.path.name)
+
+
 class _AgePipe(io.RawIOBase):
-    def __init__(self, stream, events):
+    def __init__(self, stream, events, timeout=_ARCHIVE_TIMEOUT):
         self.fd = stream.fileno()
         self.events = events
-        self.deadline = time.monotonic() + _ARCHIVE_TIMEOUT
+        self.deadline = time.monotonic() + timeout
         self.selector = DefaultSelector()
         try:
             os.set_blocking(self.fd, False)
@@ -255,6 +271,24 @@ def _age_process(command, **options):
         finally:
             if process.poll() is None:
                 process.kill()
+
+
+def check_age_round_trip(key: RecoveryIdentity):
+    """Exercise both age commands on a disposable sample before planned downtime."""
+    sample = secrets.token_bytes(32)
+    with _age_process([key.age, "--encrypt", "--recipient", key.recipient],
+                      stdin=subprocess.PIPE, stdout=subprocess.PIPE) as writer:
+        writer.stdin.write(sample)
+        writer.stdin.close()
+        source = writer.stdout.fileno()
+        with _age_process([key.age, "--decrypt", "--identity", "-", f"/dev/fd/{source}"],
+                          pass_fds=(source,), stdin=subprocess.PIPE, stdout=subprocess.PIPE) as reader:
+            reader.stdin.write(key.identity)
+            reader.stdin.close()
+            with _AgePipe(reader.stdout, EVENT_READ, timeout=10) as pipe, io.BufferedReader(pipe) as stream:
+                if (stream.read(len(sample) + 1) != sample or reader.wait(timeout=pipe.remaining()) != 0
+                        or writer.wait(timeout=pipe.remaining()) != 0):
+                    raise SetupError(_VERIFY_ERROR)
 
 
 def _decrypt(source, key: RecoveryIdentity, expected_compose: bytes | dict[str, bytes] | None = None, *,
@@ -382,6 +416,24 @@ def save_encrypted_backup(stack, archive: StagedArchive) -> str:
         return checksum
     except (SetupError, OSError, ValueError, subprocess.SubprocessError):
         raise SetupError(_SAVE_ERROR) from None
+
+
+def verify_published_backup(backup: EncryptedBackup, saved, checksum):
+    """Reopen the final name after removing the staging link and restarting services."""
+    with _destination_parent(backup.path) as parent:
+        if _file_identity(os.fstat(parent)) != backup.parent_identity:
+            raise SetupError(_VERIFY_ERROR)
+        with _private_file(parent, backup.path.name) as source:
+            opened = os.fstat(source.fileno())
+            # Unlinking the temporary name changes ctime on the shared inode.
+            if (not os.path.samestat(opened, saved) or opened.st_size != saved.st_size
+                    or opened.st_mtime_ns != saved.st_mtime_ns
+                    or file_digest(source, "sha256").hexdigest() != checksum):
+                raise SetupError(_VERIFY_ERROR)
+            with _destination_parent(backup.path) as current:
+                if (_file_identity(os.fstat(current)) != backup.parent_identity
+                        or not _same_file(opened, os.stat(backup.path.name, dir_fd=current, follow_symlinks=False))):
+                    raise SetupError(_VERIFY_ERROR)
 
 
 def _same_file(staged, current):

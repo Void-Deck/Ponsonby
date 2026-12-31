@@ -83,7 +83,8 @@ upgrade and verify with the existing key first.
 
 ### Other ways to get started
 
-- **Existing installation** — [Upgrade a wizard installation](setup/README.md#upgrade-a-wizard-installation)
+- **Existing installation** — With a 0.4 installer, [check for a stable release](setup/README.md#check-for-a-stable-release).
+  [Upgrade a wizard installation](setup/README.md#upgrade-a-wizard-installation)
   over SSH, [run a downloaded installer from your computer](setup/README.md#run-a-downloaded-installer-from-your-computer)
   or [review a plan with an agent](setup/README.md#upgrade-with-an-agent).
   An [rc.1 installation](rust/packaging/README.md#enable-more-mailboxes-on-an-rc1-installation)

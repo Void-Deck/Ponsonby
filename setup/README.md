@@ -95,8 +95,8 @@ its OAuth flow have been verified with another port.
 
 ## Check an existing installation
 
-These controls are in development for 0.4. The v0.3.2 installer does
-not include them. Use a downloaded build that lists `manage` in `--help`.
+These controls are in development for 0.4. Use a downloaded build that
+lists the command you need in `--help`.
 
 Run `./ponsonby-setup` in a private terminal on the Docker host. If
 `$HOME/ponsonby/compose.yaml` exists, the installer opens **Manage Ponsonby**.
@@ -108,8 +108,15 @@ Add `--plain` for numbered prompts. Choose **Done** to exit after a check.
 | --- | --- | --- |
 | System status | `./ponsonby-setup status` | Checks local services and compares the running image with this installer’s image. |
 | Run diagnostics | `./ponsonby-setup doctor` | Also checks the public MCP challenge and sign-in discovery over HTTPS, then checks the installation again. |
+| Check for updates | `./ponsonby-setup check-updates` | Checks the installation and looks up Ponsonby’s current stable release on GitHub. |
+| Backup verification and recovery | `upgrade verify-backup`, `restore plan` and `restore apply`, or `recover plan` and `recover apply` | [Verify the backup or review the exact offline recovery plan](#use-the-recovery-menu). |
+| Restart services | `restart plan`, then `restart apply` | [Restart the reviewed containers in place](#restart-the-installed-services). |
 | Upgrade existing installation | `upgrade plan`, then `upgrade apply` | [Review the plan and approve the exact upgrade](#upgrade-with-an-agent). |
 | Start a new installation | `inspect`, `plan`, then `apply` | Prepare a separate installation and follow the setup instructions. |
+| Create an encrypted backup | `backup plan`, then `backup apply` | [Back up the existing installation without upgrading](#back-up-without-upgrading). |
+| Server settings | `./ponsonby-setup settings show` | [Inspect the running installation](#view-server-settings) without making changes. |
+
+### Read local status and run diagnostics
 
 Use the same account that owns the installation. Both checks support
 wizard installations and [compatible direct installations](#which-direct-projects-can-use-the-installer).
@@ -139,6 +146,135 @@ Read the exit code and the single JSON object on standard output.
   `message`. When known, `check` identifies `installation`, `docker`,
   `services` or `route`, and `role` names the affected service. Stop and
   review the cause before making any changes.
+
+### View server settings
+
+Choose **Server settings** in the menu or run the same check over SSH.
+
+```sh
+./ponsonby-setup settings show --directory /srv/ponsonby </dev/null
+```
+
+The installer checks the local Compose files, running services and storage.
+On success the command exits 0 and prints one JSON object.
+
+- `status` is `verified`. The `layout` is `wizard` or `direct`.
+- `eventDelivery` is true when the event delivery service is enabled.
+- `calendarStorage` is true when both calendar state volumes are present.
+
+These settings do not establish calendar eligibility, mailbox permissions
+or active subscriptions. The check leaves mailbox data and settings alone.
+If verification fails, the command exits nonzero and returns `status` set
+to `error` with a message. It omits the unverified settings.
+
+### Check for a stable release
+
+Choose **Check for updates** to look up the stable release. Setup first
+verifies the local installation, then reads public release metadata directly
+from `api.github.com` without signing in. GitHub sees the server’s IP address.
+The request includes no installation details. Use **System status** to do
+only the local check.
+
+```sh
+./ponsonby-setup check-updates --directory /srv/ponsonby </dev/null
+```
+
+Omit `--directory` for `$HOME/ponsonby`. The command emits a single JSON
+object and needs no terminal, input or approval code.
+
+- Exit 0 sets `status` to `checked`. `releaseTag` and `releaseURL` identify
+  the stable release for which GitHub lists both installer assets.
+  `currentImage`, `installerImage` and `matchesInstaller` give the same
+  exact comparison as local status. The metadata carries no image digest
+  for the release. Use the link to review the release and select an installer.
+  An image difference alone does not establish whether an upgrade is available.
+- Exit 1 sets `status` to `error` with a `message`. When `check` is
+  `release`, no stable release was verified. Follow the message and try
+  again, or inspect the [Ponsonby releases page](https://github.com/Void-Deck/Ponsonby/releases).
+  Local verification failures use the same fields as `status`.
+
+The check skips asset downloads and leaves the installation unchanged.
+When you choose a release, [verify its installer](#download-a-release-over-ssh)
+and [review the upgrade plan](#upgrade-with-an-agent) before applying it.
+
+### Back up without upgrading
+
+Use **Manage Ponsonby → Create an encrypted backup** in a private terminal.
+Before downtime, the installer encrypts and decrypts a small random sample
+and checks the recovery key and destination again.
+The installer stops the existing services briefly to copy the files together.
+It checks the encrypted archive against the stopped installation, starts
+the same containers and checks the public HTTPS routes. It then reopens
+the saved file and verifies its identity and checksum.
+
+Prepare a [separate recovery identity](#make-an-encrypted-upgrade-backup).
+Choose a new backup filename in a private directory outside the installation.
+Keep the key separate from the archive. Review the image, services, destination
+and public recovery key before choosing **Create backup**. Cancel is the default.
+
+An agent can use the same operation over SSH. Set `INSTALL`, `ARCHIVE` and
+`IDENTITY` to absolute paths on the Docker host. Supply the path to the key
+file. Keep its contents out of commands, logs and chat.
+
+```sh
+./ponsonby-setup backup plan --directory "$INSTALL" \
+  --backup-file "$ARCHIVE" --recovery-identity "$IDENTITY" </dev/null
+```
+
+Check for exit 0 and a single JSON object with `status` equal to `ready`.
+Show the operator the `services`, `currentImage`, `downtime` and
+`encryptedBackup` details. The latter includes the destination and the
+public recipient. After approval, use the exact `approval` value for
+`APPROVAL` with the same paths.
+
+```sh
+./ponsonby-setup backup apply --directory "$INSTALL" \
+  --backup-file "$ARCHIVE" --recovery-identity "$IDENTITY" \
+  --approve "$APPROVAL" </dev/null
+```
+
+Exit 0 with `status` equal to `backedUp` and `route` equal to `verified`
+confirms completion. Keep the returned `backupDigest` (SHA-256) in a trusted
+record separate from the archive. Use `upgrade verify-backup` for a later check.
+
+On a nonzero exit, read the error message. After an interruption, check
+the original containers and verify any new archive before continuing.
+Keep the previous backup. Never repeat the operation automatically or
+overwrite a destination. This operation preserves the installed image,
+Compose files and existing access settings.
+
+### Restart the installed services
+
+Use **Manage Ponsonby → Restart services** in a private terminal. Review the
+service names, installed image and downtime. Choose **Restart these services**
+only when the interruption is acceptable. Cancel is the default.
+
+An agent can review and apply the same operation without a terminal.
+
+```sh
+./ponsonby-setup restart plan --directory "$INSTALL"
+./ponsonby-setup restart apply --directory "$INSTALL" --approve "$APPROVAL"
+```
+
+Set `INSTALL` to the absolute path of the selected private installation.
+Each command returns one JSON object. Check the exit status first. A successful
+plan reports `status` as `ready`, the sorted `services`, `currentImage`,
+`downtime` set to true and an `approval` digest. Show the plan to the operator
+and use that digest as `APPROVAL` only after approval.
+
+Setup checks the project, Docker engine, original containers, networks,
+volume identities and start times. Apply checks public HTTPS and rechecks
+the reviewed state before stopping services. It starts those same containers
+in dependency order. It keeps the Compose files, images and volumes in place.
+Healthy services with new start times and a successful public route check
+produce `status` of `restarted` with `route` of `verified` and exit zero.
+
+On failure, expect a nonzero exit and an error message. If the installation
+changed before the restart, review a fresh plan. If the connection dropped
+or a stop or start could have occurred, check the original containers on
+the Docker host. Keep the original volumes and configuration. Run `status`
+and `doctor` to check health and routing before taking further action.
+Never repeat the restart automatically.
 
 ## Start with one command
 
@@ -695,6 +831,42 @@ This protection applies to account history. After activation, each owner
 chooses their own folders during sign-in. Older configuration files and
 backups can still contain folder names and previous destination records.
 Keep the volumes and backups private.
+
+### Use the recovery menu
+
+In the operator menu, choose **Backup verification and recovery**. You can
+also open the recovery menu on a host with no existing installation.
+Use a verified installer that supports the `recovery` command.
+
+```sh
+./ponsonby-setup recovery
+sudo ./ponsonby-setup recovery
+```
+
+Use the first command as the account that owns the backup to check an existing
+archive. Use the second from the installation account for offline restore or
+replacement recovery. The menu runs in a private terminal. Add `--plain` for
+simple prompts. Enter absolute paths to the archive and separate recovery
+identity file. Keep the key in its file. Backup verification needs no Docker
+access and checks decryption and archive structure.
+
+For **Restore on the original host**, prepare the stopped installation using
+the [offline restore steps](#restore-a-verified-encrypted-backup). The menu uses
+the selected installation directory or asks for its absolute path when opened
+directly. Review both image pins, the changed-file counts for the original
+volumes, the archive checksum and warnings. Keep the displayed plan approval
+privately in case you need the documented CLI procedure to finish an
+interrupted restore.
+
+For **Recover on a replacement host**, follow the
+[replacement host preparation](#recover-after-losing-the-original-host).
+Supply the empty target directory and the archive checksum from your independent
+record. Review the selected directory, project, archived image and warnings.
+
+Both write actions default to **Cancel** and check the same plan again when
+you approve it. They leave services offline for review before any restart.
+Follow the recovery instructions for your operation if completion is uncertain.
+The CLI commands in these sections return JSON and exit status for automation.
 
 ### Recover after losing the original host
 

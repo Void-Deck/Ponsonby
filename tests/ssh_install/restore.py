@@ -6,13 +6,14 @@ from hashlib import file_digest
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import tarfile
 from tempfile import TemporaryDirectory
 from time import time_ns
 
-from ssh_session import OUTPUT_LIMIT, RehearsalError, idle_installation, require, run, running
+from ssh_session import OUTPUT_LIMIT, RehearsalError, idle_installation, require, run, running, terminal
 from upgrade import (
     APPROVAL, compose_command, compose_config, durable_roles, new_encrypted_recovery, project_snapshot,
 )
@@ -379,6 +380,42 @@ class RestoreRehearsal:
         require(self.snapshot() == before, f"{stage} (modified installation state)")
         return plan["approval"]
 
+    def cancel_guided_restore(self, backup_digest):
+        before = self.snapshot()
+        forbidden = (self.backup.name, self.identity.name, "AGE-SECRET-KEY-", *MAILBOXES)
+        with terminal(self.login, "sudo", "-n", self.binary, "manage", "--directory", self.directory,
+                      forbidden_output=forbidden) as session:
+            recovery = "Backup verification and recovery"
+            manage = session.screen("Check for updates", recovery, stage="show recovery on the managed installation")
+            row = re.search(rf"(?m)^\s*(4)[.)]\s+{re.escape(recovery)}\s*$", manage)
+            require(row, "offer recovery as the fourth choice after updates")
+            session.answer(row[1])
+            restore = "Restore on the original host"
+            menu = session.screen(restore, "Recover on a replacement host", "Cancel",
+                                  stage="offer original and replacement recovery as distinct actions")
+            row = re.search(rf"(?m)^\s*(\d+)[.)]\s+{re.escape(restore)}\s*$", menu)
+            require(row, "offer original-host restore as a keyboard choice")
+            session.answer(row[1])
+            session.expect(r"(?s)Encrypted backup file.*?[>:]\s*$", "prompt privately for the backup path")
+            session.answer(str(self.backup))
+            session.expect(r"(?s)Recovery identity file.*?[>:]\s*$", "prompt privately for the recovery identity")
+            session.answer(str(self.identity))
+            review = session.screen(
+                "Apply this offline restore?", "Restore now", "Cancel", str(self.directory), self.project,
+                self.fixture.upgrade_image, self.fixture.image, backup_digest,
+                stage="review the selected directory, images and backup before acknowledging downtime",
+            )
+            require("Original installation directory" not in review,
+                    "reuse the selected managed directory without prompting for another")
+            cancel = re.search(r"(?m)^\s*1[.)]\s+Cancel\s*$", review)
+            apply = re.search(r"(?m)^\s*2[.)]\s+Restore now\s*$", review)
+            require(cancel and apply, "put the safe choice before applying the approved restore")
+            require(self.snapshot() == before, "leave the original installation untouched before confirmation")
+            session.answer("")
+            session.expect(r"Recovery canceled before changes\.", "report default cancellation before changes")
+            session.finish(successful=False)
+        require(self.snapshot() == before, "leave the stopped installation and archive untouched after cancellation")
+
     def refuse_attached_container(self):
         name = run(self.login.command(
             "docker", "container", "create", "--pull=never", "--network=none", "--entrypoint", "/bin/true",
@@ -491,6 +528,7 @@ def exercise_restore(login, fixture, binary, directory, project):
             "start with the archived contents of the disposable reader file")
     rehearsal.volume_probe("post-upgrade")
     approval = rehearsal.plan("review the original backup against the changed fixture data", backup_digest)
+    rehearsal.cancel_guided_restore(backup_digest)
     rehearsal.refuse_attached_container()
     rehearsal.refuse_bad_archives(compose)
     rehearsal.refuse_changed_storage(approval)

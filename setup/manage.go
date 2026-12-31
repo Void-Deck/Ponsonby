@@ -13,8 +13,13 @@ func manageInstallation(directory string, plain bool) error {
 	choices := []setupChoice{
 		{"System status", "status"},
 		{"Run diagnostics", "doctor"},
+		{"Check for updates", "check-updates"},
+		{"Backup verification and recovery", "recovery"},
+		{"Restart services", "restart"},
 		{"Upgrade existing installation", "upgrade"},
 		{"Start a new installation", "install"},
+		{"Create an encrypted backup", "backup"},
+		{"Server settings", "settings"},
 		{"Done", "done"},
 		{"Cancel", "cancel"},
 	}
@@ -23,14 +28,23 @@ func manageInstallation(directory string, plain bool) error {
 	for {
 		action, err := menu.choose("Choose what to do", "", "cancel", choices)
 		if errors.Is(err, errSetupCanceled) || (err == nil && action == "cancel") {
-			return errors.New("Setup canceled before any changes.")
+			return errors.New("Management canceled. Any completed actions remain in effect.")
 		}
 		if err != nil {
 			return err
 		}
 		switch action {
+		case "restart":
+			result, err = prompt.restartServices(directory)
+			if err != nil {
+				return err
+			}
+		case "backup":
+			return prompt.createBackup(directory)
 		case "upgrade":
 			return guidedUpgrade(directory, prompt)
+		case "recovery":
+			return guidedRecovery(directory, prompt)
 		case "install":
 			return startInstallation(plain)
 		case "done":
@@ -48,13 +62,20 @@ func manageInstallation(directory string, plain bool) error {
 			}
 			report, err := checkInstallation(action, directory)
 			result = installationSummary(report, err)
-			if prompt.plain {
-				for _, line := range result {
-					prompt.line(line)
-				}
-			} else {
-				menu.summary = strings.Join(result, "\n")
+		case "settings":
+			prompt.line("Checking local server settings…")
+			result = settingsSummary(readServerSettings(directory))
+		case "check-updates":
+			prompt.line("Checking the local installation and GitHub’s public release metadata…")
+			report, err := checkForUpdates(directory, nil)
+			result = updateSummary(report, err)
+		}
+		if prompt.plain {
+			for _, line := range result {
+				prompt.line(line)
 			}
+		} else {
+			menu.summary = strings.Join(result, "\n")
 		}
 	}
 }
@@ -65,13 +86,47 @@ func installationSummary(report installationReport, err error) []string {
 	}
 	services := fmt.Sprintf("%d services healthy (%s).",
 		len(report.Services), safeTerminalText(strings.Join(report.Services, ", ")))
-	image := "The installed image differs from the image in this installer."
-	if report.MatchesInstaller {
-		image = "The installed image matches the image in this installer."
-	}
 	route := "Local checks only. Run diagnostics to check public HTTPS routes."
 	if report.Route == "verified" {
 		route = "Public HTTPS routes verified."
 	}
-	return []string{services, image, route}
+	return []string{services, installerImageSummary(report.MatchesInstaller), route}
+}
+
+func updateSummary(report updateReport, err error) []string {
+	if err != nil {
+		return []string{safeTerminalText(err.Error())}
+	}
+	return []string{
+		"GitHub lists stable release " + report.ReleaseTag + " with both installer assets.",
+		installerImageSummary(report.MatchesInstaller),
+		"Release metadata does not identify its image. Review the release before choosing an installer.",
+		report.ReleaseURL,
+	}
+}
+
+func installerImageSummary(matchesInstaller bool) string {
+	if matchesInstaller {
+		return "The installed image matches the image in this installer."
+	}
+	return "The installed image differs from the image in this installer."
+}
+
+func settingsSummary(settings serverSettingsReport, err error) []string {
+	if err != nil {
+		return []string{safeTerminalText(err.Error())}
+	}
+	delivery, storage := "disabled", "absent"
+	if settings.EventDelivery {
+		delivery = "enabled"
+	}
+	if settings.CalendarStorage {
+		storage = "present"
+	}
+	return []string{
+		"Installation type: " + settings.Layout,
+		"Event delivery: " + delivery,
+		"Calendar storage: " + storage,
+		"This check does not show mailbox permissions or notification subscriptions.",
+	}
 }

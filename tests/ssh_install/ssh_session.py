@@ -122,7 +122,7 @@ def recorded_command(login, pid_path, *arguments, stderr=subprocess.DEVNULL, tra
 
 
 @contextmanager
-def guarded_apply(login, control, *arguments, stderr=subprocess.DEVNULL):
+def guarded_apply(login, control, *arguments, stderr=subprocess.DEVNULL, successful=True):
     control.mkdir(mode=0o700)
     (control / "lease").touch(mode=0o600, exist_ok=False)
     helper = Path(__file__).with_name("apply_session.py").resolve()
@@ -131,7 +131,9 @@ def guarded_apply(login, control, *arguments, stderr=subprocess.DEVNULL):
         with running(login.command(*command, "run", control, *arguments),
                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr) as process:
             yield process
-            require(process.returncode == 0 and (control / "settled").exists(),
+            status = process.returncode
+            normal_exit = status is not None and 0 <= status < 126
+            require(normal_exit and (status == 0) == successful and (control / "settled").is_file(),
                     "finish the remote installer and its helpers")
     except BaseException:
         # The local SSH command may already be gone. Settle over a fresh pinned connection.

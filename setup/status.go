@@ -50,14 +50,25 @@ func runManagement(command string, args []string) error {
 	}
 	if command == "manage" {
 		if !privateTerminal() {
-			return errors.New("Open the menu in a private terminal. For JSON, run ponsonby-setup status or doctor.")
+			return errors.New("Open the menu in a private terminal. For JSON commands, run ponsonby-setup --help.")
 		}
 		if !hasComposeFile(directory) {
 			return errors.New("No installation found. Choose the directory containing compose.yaml.")
 		}
 		return manageInstallation(directory, plain || os.Getenv("TERM") == "dumb")
 	}
+	if command == "settings" {
+		return writeManagementReport(readServerSettings(directory))
+	}
+	if command == "check-updates" {
+		report, err := checkForUpdates(directory, nil)
+		return writeManagementReport(report, err)
+	}
 	report, err := checkInstallation(command, directory)
+	return writeManagementReport(report, err)
+}
+
+func writeManagementReport(report any, err error) error {
 	if err != nil {
 		var problem *installationProblem
 		if errors.As(err, &problem) {
@@ -72,17 +83,27 @@ func runManagement(command string, args []string) error {
 	return nil
 }
 
-var imagePin = regexp.MustCompile(`^(ghcr\.io/void-deck/ponsonby-server@)?sha256:[a-f0-9]{64}$`)
+const sha256DigestPattern = `sha256:[a-f0-9]{64}`
+
+var imagePin = regexp.MustCompile(`^(ghcr\.io/void-deck/ponsonby-server@)?` + sha256DigestPattern + `$`)
+
+type installationObservation struct {
+	installationReport
+	Layout          string
+	CalendarStorage *bool
+	Check           string
+	Service         string
+}
+
+func checkInstallation(command, directory string) (installationReport, error) {
+	result, err := observeInstallation(command, directory)
+	return result.installationReport, err
+}
 
 // Only the two supported service sets and image pins may reach either display.
 // Never relay a Docker diagnostic or a host-supplied service name verbatim.
-func checkInstallation(command, directory string) (installationReport, error) {
-	var result struct {
-		installationReport
-		Check   string
-		Service string
-	}
-	var empty installationReport
+func observeInstallation(command, directory string) (installationObservation, error) {
+	var result, empty installationObservation
 	unverified := errors.New("Could not verify this installation. Check the installation folder and Docker access.")
 	if err := runHost([]string{command, "--directory", directory}, nil, &result); err != nil {
 		if errors.Is(err, pythonRequired) {
@@ -121,5 +142,29 @@ func checkInstallation(command, directory string) (installationReport, error) {
 		(!slices.Equal(result.Services, roles) && !slices.Equal(result.Services, roles[1:])) {
 		return empty, unverified
 	}
-	return result.installationReport, nil
+	return result, nil
+}
+
+// Keep the settings output independent of the status and diagnostics formats.
+type serverSettingsReport struct {
+	Status          string `json:"status"`
+	Layout          string `json:"layout"`
+	EventDelivery   bool   `json:"eventDelivery"`
+	CalendarStorage bool   `json:"calendarStorage"`
+}
+
+func readServerSettings(directory string) (serverSettingsReport, error) {
+	local, err := observeInstallation("settings", directory)
+	if err != nil {
+		return serverSettingsReport{}, err
+	}
+	if (local.Layout != "wizard" && local.Layout != "direct") || local.CalendarStorage == nil {
+		return serverSettingsReport{}, errors.New("Could not verify the installed server settings.")
+	}
+	return serverSettingsReport{
+		Status:          "verified",
+		Layout:          local.Layout,
+		EventDelivery:   slices.Contains(local.Services, "event-delivery"),
+		CalendarStorage: *local.CalendarStorage,
+	}, nil
 }

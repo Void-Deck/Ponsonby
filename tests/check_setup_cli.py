@@ -25,7 +25,7 @@ import sys
 import tempfile
 import termios
 import time
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import urlencode
@@ -507,13 +507,13 @@ def has_terminal_color(content):
     return False
 
 
-def rendered_safe_mail_choice(content):
+def rendered_menu_choice(content, choice):
     # Preserve text markers and non-color styling for the choice, independent of cursor moves.
     without_cursor_controls = TERMINAL_CSI.sub(
         lambda match: match[0] if match[0].endswith(b"m") else b"", content,
     )
     for line in reversed(without_cursor_controls.splitlines()):
-        if SAFE_MAIL_CHOICE in terminal_text(line):
+        if choice in terminal_text(line):
             return line.strip()
     return None
 
@@ -689,7 +689,7 @@ class SetupCLI(unittest.TestCase):
     def test_help_and_noninteractive_default(self):
         help_result = self.command("--help")
         self.assertEqual(help_result.returncode, 0)
-        for command in (b"inspect", b"plan", b"apply", b"upgrade"):
+        for command in (b"inspect", b"plan", b"apply", b"upgrade", b"check-updates"):
             self.assertIn(command, help_result.stdout + help_result.stderr)
         default_result = self.command()
         self.assertNotEqual(default_result.returncode, 0)
@@ -953,7 +953,7 @@ class SetupCLI(unittest.TestCase):
             ("--directory", private, "--url", "https://private-option.example.invalid"),
             ("--plain",),
         )
-        for operation in ("status", "doctor"):
+        for operation in ("status", "doctor", "check-updates"):
             for arguments in invalid:
                 with self.subTest(operation=operation, arguments=arguments):
                     result = self.command(operation, *arguments)
@@ -964,7 +964,7 @@ class SetupCLI(unittest.TestCase):
         self.assertEqual(self.dns_lookups(), [])
 
     def test_operator_agent_commands_do_not_wait_for_stdin(self):
-        for operation in ("status", "doctor"):
+        for operation in ("status", "doctor", "check-updates"):
             with self.subTest(operation=operation), subprocess.Popen(
                 [BINARY, operation], env=self.env, cwd=self.root, start_new_session=True,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -990,12 +990,145 @@ class SetupCLI(unittest.TestCase):
         changed["services"]["mail-link"]["labels"]["fixture-private"] = private_value
         self.direct_files(changed, direct_address_override())
         before = self.direct_files_snapshot()
-        for operation in ("status", "doctor"):
+        for operation in ("status", "doctor", "check-updates"):
             with self.subTest(operation=operation):
                 result = self.command(operation, "--directory", str(self.installation))
                 self.assert_operator_error(result, str(self.installation), private_value, DIRECT_PROJECT)
                 self.assertEqual(self.direct_files_snapshot(), before)
                 self.assertEqual(self.dns_lookups(), [])
+
+    def assert_settings_error(self, result, *private_values):
+        self.assertEqual(result.stderr, b"", "Settings must return one machine response")
+        report = self.machine_response(result, error=True)
+        self.assertTrue({"layout", "eventDelivery", "calendarStorage"}.isdisjoint(report),
+                        "A refused settings request exposed partial installation facts")
+        for value in private_values:
+            self.assertFalse(value.encode() in result.stdout, "Settings exposed private fixture data")
+
+    def test_settings_cli_requires_show_and_accepts_closed_stdin(self):
+        private = "PRIVATE-SETTINGS-ARGUMENT"
+        for arguments in (
+            (), ("update",), ("show", private), ("show", "--directory"), ("show", "--directory", private),
+            ("show", "--url", private), ("show",),
+        ):
+            with self.subTest(arguments=arguments):
+                result = subprocess.run(
+                    [BINARY, "settings", *arguments], stdin=subprocess.DEVNULL,
+                    capture_output=True, env=self.env, cwd=self.root, timeout=5,
+                )
+                self.assert_settings_error(result, private, str(self.root))
+        self.assertFalse((self.root / "home" / "ponsonby").exists())
+        self.assertEqual(list(self.private.iterdir()), [])
+        self.assertEqual(self.dns_lookups(), [])
+        self.assert_docker_calls_read_only()
+
+    def test_settings_cli_refuses_untrusted_recipe_and_redacts_private_fields(self):
+        private_value = "PRIVATE-SETTINGS-COMPOSE-INCLUDE"
+        self.installation = self.root / "PRIVATE-SETTINGS-DIRECTORY"
+        changed = direct_compose_fixture() | {"include": [f"{private_value}.yaml"]}
+        self.direct_files(changed, direct_address_override())
+        before = self.direct_files_snapshot()
+
+        result = self.command("settings", "show", "--directory", str(self.installation))
+
+        self.assert_settings_error(result, str(self.installation), private_value, DIRECT_PROJECT, DIRECT_IMAGE)
+        self.assertEqual(self.direct_files_snapshot(), before)
+        self.assertEqual(self.dns_lookups(), [])
+
+    def assert_restart_error(self, result, *private_values):
+        self.assertEqual(result.stderr, b"", "The restart CLI must return one machine response")
+        response = self.machine_response(result, error=True)
+        self.assertLessEqual(set(response), {"status", "message", "check"})
+        self.assertIsInstance(response.get("message"), str)
+        self.assertTrue(response["message"].strip())
+        for value in private_values:
+            self.assertFalse(value.encode() in result.stdout, "Restart output exposed a private value")
+        return response
+
+    def test_restart_cli_rejects_invalid_options_without_inspecting_or_writing(self):
+        self.installation = self.root / "PRIVATE-RESTART-DIRECTORY"
+        self.direct_files(direct_compose_fixture(), direct_address_override())
+        before = set(self.root.rglob("*")), self.direct_files_snapshot()
+        directory = ("--directory", str(self.installation))
+        approval = ("--approve", "ab" * 32)
+        unexpected = "PRIVATE-RESTART-EXTRA"
+        for label, arguments in (
+            ("operation missing", ()),
+            ("directory missing", ("plan",)),
+            ("directory value missing", ("plan", "--directory")),
+            ("directory empty", ("plan", "--directory", "")),
+            ("directory relative", ("plan", "--directory", self.installation.name)),
+            ("directory noncanonical", ("plan", "--directory", f"{self.installation}/../{self.installation.name}")),
+            ("directory duplicated", ("plan", *directory, *directory)),
+            ("extra option", ("plan", *directory, "--surprise", unexpected)),
+            ("approval on a plan", ("plan", *directory, *approval)),
+            ("approval missing", ("apply", *directory)),
+            ("approval value missing", ("apply", *directory, "--approve")),
+            ("approval empty", ("apply", *directory, "--approve", "")),
+            ("approval too short", ("apply", *directory, "--approve", approval[1][:-1])),
+            ("approval too long", ("apply", *directory, "--approve", approval[1] + "a")),
+            ("approval uppercase", ("apply", *directory, "--approve", approval[1].upper())),
+            ("approval nonhex", ("apply", *directory, "--approve", "z" + approval[1][1:])),
+            ("approval duplicated", ("apply", *directory, *approval, *approval)),
+            ("apply directory missing", ("apply", *approval)),
+        ):
+            with self.subTest(label=label):
+                result = self.command("restart", *arguments)
+                self.assert_restart_error(result, self.installation.name, unexpected, approval[1])
+                self.assertEqual((set(self.root.rglob("*")), self.direct_files_snapshot()), before)
+        self.assertEqual(self.dns_lookups(), [])
+
+    def test_restart_cli_refuses_a_missing_installation_without_reading_stdin(self):
+        missing = self.root / "PRIVATE-RESTART-MISSING"
+        before = set(self.root.rglob("*"))
+        directory = ("--directory", str(missing))
+        for arguments in (("plan", *directory), ("apply", *directory, "--approve", "a" * 64)):
+            with self.subTest(operation=arguments[0]):
+                closed_input = self.assert_restart_error(self.command("restart", *arguments), missing.name)
+                with self.start_interactive("restart", *arguments) as (terminal, process):
+                    output = read_terminal(terminal, timeout=5)
+                    status = process.wait(timeout=5)
+                    open_input = self.assert_restart_error(
+                        subprocess.CompletedProcess(process.args, status, output, b""), missing.name,
+                    )
+                self.assertEqual(open_input, closed_input, "An idle terminal must not alter the machine response")
+        self.assertEqual(set(self.root.rglob("*")), before)
+        self.assertEqual(self.dns_lookups(), [])
+
+    def test_restart_cli_and_menu_refuse_a_changed_installation_without_disclosing_it(self):
+        private_source = self.private / "PRIVATE-RESTART-BIND-SOURCE"
+        private_contents = b"synthetic host data outside the installation\n"
+        private_source.write_bytes(private_contents)
+        private_source.chmod(0o600)
+        self.installation = self.root / "PRIVATE-RESTART-DIRECTORY"
+        changed = direct_compose_fixture()
+        changed["services"]["mail-link"]["volumes"].append({
+            "type": "bind", "source": str(private_source), "target": "/fixture", "read_only": True,
+        })
+        self.direct_files(changed, direct_address_override())
+        before = self.direct_files_snapshot()
+        directory = ("--directory", str(self.installation))
+        private_values = (str(self.installation), private_source.name, private_contents.decode().strip(), DIRECT_PROJECT)
+        for operation in (("plan",), ("apply", "--approve", "a" * 64)):
+            response = self.command("restart", *operation, *directory)
+            self.assert_restart_error(response, *private_values)
+        with self.start_interactive("manage", *directory, "--plain") as (terminal, process):
+            action = "Restart services"
+            screen = plain_setup_prompt(terminal, action, option="Cancel")
+            self.assertRegex(screen, r"(?m)^\s*2[.)]\s+Run diagnostics\s*$")
+            self.assertRegex(screen, r"(?m)^\s*5[.)]\s+Restart services\s*$")
+            choose_setup_option(terminal, screen, action)
+            returned = plain_setup_prompt(terminal, action, option="Cancel")
+            self.assertRegex(returned, r"(?i)refus|unable|could not|cannot|failed|support|changed|invalid|attention")
+            for value in (*private_values, "Restart these services"):
+                self.assertFalse(value in returned, "Unverified restart showed a private value or requested approval")
+            os.write(terminal, b"\r")
+            read_terminal(terminal)
+            self.assertNotEqual(process.wait(timeout=5), 0)
+        self.assertEqual(self.direct_files_snapshot(), before)
+        self.assertEqual(private_source.read_bytes(), private_contents)
+        self.assertEqual(self.dns_lookups(), [])
+        self.assert_docker_calls_read_only()
 
     def test_manage_requires_a_terminal_and_does_not_offer_new_setup_for_a_missing_folder(self):
         default = self.root / "home" / "ponsonby"
@@ -1028,9 +1161,15 @@ class SetupCLI(unittest.TestCase):
         before = self.direct_files_snapshot()
         with self.start_interactive("--plain") as (terminal, process):
             screen = plain_setup_prompt(terminal, "System status", option="Cancel")
-            for action in ("System status", "Run diagnostics"):
-                self.assertIn("Upgrade existing installation", screen)
-                self.assertIn("Start a new installation", screen)
+            options = (
+                "System status", "Run diagnostics", "Check for updates", "Backup verification and recovery",
+                "Restart services", "Upgrade existing installation", "Start a new installation",
+                "Create an encrypted backup", "Server settings", "Done", "Cancel",
+            )
+            for action in (*options[:3], "Server settings"):
+                for number, option in enumerate(options, start=1):
+                    row = rf"(?m)^[ \t]*{number}[.)]\s+{re.escape(option)}(?=\s|$)"
+                    self.assertRegex(screen, row)
                 choose_setup_option(terminal, screen, action)
                 screen = plain_setup_prompt(terminal, "System status", option="Cancel")
                 self.assertRegex(screen, r"(?i)refus|unable|could not|cannot|failed|support|changed|invalid|attention")
@@ -2114,10 +2253,10 @@ class SetupCLI(unittest.TestCase):
                 self.assertRegex(terminal_text(safety), r"(?i)\bmail\s+safety\b")
                 selection = b""
                 if no_color:
-                    initial_choice = rendered_safe_mail_choice(safety)
+                    initial_choice = rendered_menu_choice(safety, SAFE_MAIL_CHOICE)
 
                     def choice_appearance_changed(content):
-                        current_choice = rendered_safe_mail_choice(content)
+                        current_choice = rendered_menu_choice(content, SAFE_MAIL_CHOICE)
                         return current_choice is not None and current_choice != initial_choice
 
                     # Either arrow can be blocked when the initial choice is at a list boundary.
@@ -2331,6 +2470,219 @@ class OperatorReportTests(unittest.TestCase):
                 for private in (container, initial["startedAt"], str(observed)):
                     self.assertNotIn(private, rendered)
                 self.assert_healthy(self.report(), route="unchecked")
+
+
+class RestartSimulation:
+    START_GROUPS = [{"mail-link"}, {"ponsonby"}, {"mcp", "sign-in"}]
+    ENGINE = "restart-fixture-engine"
+
+    def setUp(self):
+        checkout = Path(__file__).resolve().parents[1]
+        module_paths = [str(checkout / "setup" / "bundle"), str(checkout / "deploy")]
+        with patch.object(sys, "path", module_paths + sys.path):
+            self.restart = import_module("restart")
+            self.installed = import_module("installed")
+            self.status = import_module("status")
+            self.stack = import_module("first_install.stack")
+        workspace = tempfile.TemporaryDirectory(prefix="ponsonby-restart-safety-")
+        self.addCleanup(workspace.cleanup)
+        self.directory = Path(workspace.name).resolve()
+        self.compose = self.directory / "compose.yaml"
+        self.compose_bytes = b"name: restart-fixture\n"
+        self.compose.write_bytes(self.compose_bytes)
+        self.compose.chmod(0o600)
+
+    def reset_deployment(self):
+        self.containers = {"mail-link": "1" * 64, "ponsonby": "2" * 64, "mcp": "3" * 64, "sign-in": "4" * 64}
+        self.roles = {container: role for role, container in self.containers.items()}
+        self.bridges = {"mail-client": "5" * 64, "direct-clients": "6" * 64, "ingress-client": "7" * 64}
+        self.exits = {role: 0 for role in self.containers}
+        self.running = set(self.containers)
+        self.starts = {role: "2026-06-02T03:04:05.123456789Z" for role in self.containers}
+        networks = {"mail-link": "mail-client", "mcp": "direct-clients", "sign-in": "ingress-client"}
+        self.configurations = {}
+        for role, container in self.containers.items():
+            network = networks.get(role)
+            endpoints = {}
+            if network is not None:
+                ipam = {"IPv4Address": DIRECT_ADDRESS} if role == "mcp" else None
+                endpoints[network] = {"IPAMConfig": ipam, "NetworkID": self.bridges[network]}
+            self.configurations[role] = {
+                "id": container, "networks": endpoints,
+                "host": {"RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0}, "Memory": 0},
+            }
+        host = SimpleNamespace(
+            directory=self.directory, project="restart-fixture", image=DIRECT_IMAGE,
+            mcp="mcp.example.invalid", issuer="login.example.invalid",
+        )
+        self.project = SimpleNamespace(
+            host=host, observe=self.observe, _compose_bytes=self.compose_bytes,
+            stop_reviewed=self.stop_reviewed, check_stopped=self.check_stopped, _inspect_bridge=self.inspect_bridge,
+        )
+        self.project.restart_reviewed = MethodType(self.installed.InstalledProject.restart_reviewed, self.project)
+        self.stop_calls = 0
+        self.start_calls = []
+        self.probe_states = []
+
+    def observe(self):
+        return {
+            "engine": self.ENGINE, "containers": self.containers.copy(), "networks": self.bridges.copy(),
+            "volumes": {}, "imageId": "sha256:" + "e" * 64, "compose": "f" * 64,
+        }
+
+    def inspect_bridge(self, name, error):
+        return {"Name": name, "Id": self.bridges[name], "Driver": "bridge", "Scope": "local", "Internal": False}
+
+    def stop_reviewed(self, reviewed):
+        self.assertEqual(reviewed["containers"], self.containers)
+        self.assertTrue(self.probe_states, "Apply stopped the project before checking public HTTPS")
+        self.assertEqual(self.probe_states[-1], set(self.containers))
+        self.stop_calls += 1
+        self.running.clear()
+        if self.after_stop is not None:
+            self.after_stop()
+
+    def check_stopped(self, reviewed):
+        self.installed.verify_service_shutdown(tuple(reviewed["containers"].values()))
+
+    def probe_route(self, host):
+        self.assertIs(host, self.project.host)
+        self.probe_states.append(self.running.copy())
+        return self.running == set(self.containers)
+
+    def docker(self, *arguments, error, **options):
+        if arguments[:2] == ("compose", "version"):
+            return b"Docker Compose version v2.32.4\n"
+        if arguments[:2] == ("info", "--format"):
+            return (self.ENGINE + "\n").encode()
+        if arguments[:3] == ("network", "inspect", "--format"):
+            bridge = self.inspect_bridge(arguments[-1], error)
+            return (json.dumps(bridge) + "\n").encode()
+
+        command = arguments[1:] if arguments[:1] == ("container",) else arguments
+        if command[:1] == ("start",):
+            roles = [self.roles[value] for value in command[1:] if value != "--"]
+            self.assertTrue(roles)
+            self.assertEqual(len(roles), len(set(roles)), "A start repeated a container ID")
+            self.start_calls.append(set(roles))
+            for role in roles:
+                self.running.add(role)
+                self.starts[role] = "2026-06-02T03:04:10.123456789Z"
+            if len(self.start_calls) == 1 and self.after_first_start is not None:
+                self.after_first_start()
+            return b"".join((self.containers[role] + "\n").encode() for role in roles)
+
+        if command[:2] == ("inspect", "--format"):
+            template = command[2]
+            roles = [self.roles[value] for value in command[3:] if value != "--"]
+            self.assertTrue(roles)
+            return b"".join(self.inspect_container(role, template) for role in roles)
+        self.fail(f"Unexpected Docker operation in the restart fixture: {arguments[:2]!r}")
+
+    def inspect_container(self, role, template):
+        status = "running" if role in self.running else "exited"
+        health = "healthy" if role in self.running else "unhealthy"
+        if ".HostConfig" in template and ".NetworkSettings.Networks" in template:
+            value = json.dumps(self.configurations[role])
+        elif ".State.OOMKilled" in template and ".State.ExitCode" in template:
+            value = f"{status} {self.exits[role]} false"
+        elif ".State.StartedAt" in template and ".RestartCount" in template:
+            value = json.dumps({"status": status, "health": health, "startedAt": self.starts[role], "restartCount": 0})
+        elif ".State.Health" in template and ".State.Status" in template:
+            value = f"{status} {health}"
+        elif ".State.Health" in template:
+            value = health
+        else:
+            self.fail(f"Unexpected container inspection in the restart fixture: {template!r}")
+        return (value + "\n").encode()
+
+
+class RestartSafetyTests(RestartSimulation, unittest.TestCase):
+    def apply_reviewed_restart(self, *, after_stop=None, after_first_start=None):
+        self.reset_deployment()
+        self.after_stop = after_stop
+        self.after_first_start = after_first_start
+        arguments = {"--directory": str(self.directory)}
+        with (
+            patch.object(self.restart, "installed_project", return_value=self.project),
+            patch.object(self.restart, "docker_engine_id", return_value=self.ENGINE),
+            patch.object(self.restart, "_docker", side_effect=self.docker),
+            patch.object(self.installed, "_docker", side_effect=self.docker),
+            patch.object(self.status, "installed_project", return_value=self.project),
+            patch.object(self.status, "docker_engine_id", return_value=self.ENGINE),
+            patch.object(self.status, "_docker", side_effect=self.docker),
+            patch.object(self.stack, "_docker", side_effect=self.docker),
+        ):
+            plan = self.restart.restart("restart-plan", arguments, self.probe_route)
+            self.assertEqual(plan.get("status"), "ready", "The unchanged fixture must produce an approved scope")
+            self.assertEqual(plan.get("services"), sorted(self.containers))
+            self.assertEqual(plan.get("currentImage"), DIRECT_IMAGE)
+            self.assertIs(plan.get("downtime"), True)
+            self.assertRegex(plan["approval"], r"\A[0-9a-f]{64}\Z")
+            self.assertEqual(self.stop_calls, 0)
+            self.assertEqual(self.start_calls, [])
+            self.probe_states.clear()
+            outcome = self.restart.restart(
+                "restart-apply", arguments | {"--approve": plan["approval"]}, self.probe_route,
+            )
+        self.assertEqual(self.stop_calls, 1, "Apply must reach the reviewed stop exactly once")
+        self.assertEqual(self.probe_states[0], set(self.containers))
+        self.assertEqual(self.compose.read_bytes(), self.compose_bytes)
+        return outcome
+
+    def assert_safe_failure(self, outcome):
+        self.assertEqual(outcome.get("status"), "error")
+        self.assertTrue(outcome.get("check"))
+        rendered = json.dumps(outcome)
+        for private in (
+            str(self.directory), *self.containers.values(), *self.bridges.values(),
+            DIRECT_ADDRESS, "10.77.0.41", "mcp.example.invalid", "login.example.invalid",
+        ):
+            self.assertFalse(private in rendered, "The refusal disclosed private deployment evidence")
+
+    def test_unchanged_stopped_services_restart_in_reviewed_groups(self):
+        outcome = self.apply_reviewed_restart()
+        self.assertEqual(outcome, {
+            "status": "restarted", "services": sorted(self.containers),
+            "currentImage": DIRECT_IMAGE, "route": "verified",
+        })
+        self.assertEqual(self.start_calls, self.START_GROUPS)
+        self.assertEqual(self.running, set(self.containers))
+        self.assertGreaterEqual(len(self.probe_states), 2)
+        self.assertEqual(self.probe_states[-1], set(self.containers))
+
+    def test_drift_detected_after_stop_leaves_all_groups_stopped(self):
+        def change_restart_policy():
+            self.configurations["mcp"]["host"]["RestartPolicy"]["Name"] = "no"
+
+        def change_memory_limit():
+            self.configurations["mcp"]["host"]["Memory"] = 64 * 1024 ** 2
+
+        def change_ip_request():
+            endpoint = self.configurations["mcp"]["networks"]["direct-clients"]
+            endpoint["IPAMConfig"]["IPv4Address"] = "10.77.0.41"
+
+        for change in (change_restart_policy, change_memory_limit, change_ip_request):
+            with self.subTest(change=change.__name__):
+                self.assert_safe_failure(self.apply_reviewed_restart(after_stop=change))
+                self.assertEqual(self.start_calls, [])
+                self.assertFalse(self.running)
+
+    def test_drift_during_earlier_start_blocks_later_groups(self):
+        def change_exit():
+            self.exits["ponsonby"] = 137
+
+        def change_configuration():
+            self.configurations["ponsonby"]["host"]["Memory"] = 64 * 1024 ** 2
+
+        def replace_bridge():
+            self.bridges["direct-clients"] = "8" * 64
+
+        for change in (change_exit, change_configuration, replace_bridge):
+            with self.subTest(change=change.__name__):
+                self.assert_safe_failure(self.apply_reviewed_restart(after_first_start=change))
+                self.assertEqual(self.start_calls, [{"mail-link"}])
+                self.assertEqual(self.running, {"mail-link"})
 
 
 class UpgradeSafetyTests(unittest.TestCase):
