@@ -845,12 +845,14 @@ def decline_encrypted_backup_in_charm(login, binary, directory, project, before,
 
 def exercise_guided_refusals(login, binary, directory, project, before, current, target):
     no_apply = ("Apply this upgrade?",)
+    root_entries = set(binary.parent.iterdir())
     with terminal(login, binary, "upgrade", "--directory", directory, forbidden_output=no_apply) as session:
         session.expect(BACKUP_CHOICE, "offer an unencrypted recovery copy")
         session.answer("4")
         confirm_sign_in(session, approved=False)
         session.finish(successful=False)
-    require(project_snapshot(login, directory, project) == before,
+    require(project_snapshot(login, directory, project) == before
+            and set(binary.parent.iterdir()) == root_entries,
             "keep all services and the backup destination untouched on the sign-in No default")
 
     with terminal(login, binary, forbidden_output=no_apply + ("Encrypted backup file",)) as session:
@@ -1104,8 +1106,12 @@ def exercise_upgrade(login, fixture, binary, directory, project, services, *, ch
                                     fixture.image, fixture.upgrade_image)
         refuse_recreated_mcp(login, binary, directory, project)
         settle_route(login, "verify the restored MCP HTTPS challenge and OAuth discovery after recreating MCP")
+        # This fixture rewrote Compose and recreated MCP, even after restoring the recipe.
+        before = project_snapshot(login, directory, project)
         approval = review_upgrade(login, binary, directory, project, fixture.image, fixture.upgrade_image, services,
                                   stage="review the guided upgrade after recreating MCP from the original recipe")
+        require(project_snapshot(login, directory, project) == before,
+                "review the restored installation without changing its files or running services")
 
     recovery = None
     encrypted_options = ()
@@ -1123,10 +1129,14 @@ def exercise_upgrade(login, fixture, binary, directory, project, services, *, ch
         expected="error", stage="refuse the approved upgrade without server-wide sign-in confirmation",
         private_identities=private_identities,
     )
-    require(len(unconfirmed) == 1 and set(root.iterdir()) == root_entries
-            and project_snapshot(login, directory, project) == before
-            and (recovery is None or not recovery.backup.exists()),
-            "preserve the running project and recovery destination without sign-in confirmation")
+    require(len(unconfirmed) == 1, "refuse without reporting any upgrade progress")
+    require(project_snapshot(login, directory, project) == before,
+            "preserve the running project without sign-in confirmation")
+    require(set(root.iterdir()) == root_entries,
+            "leave the fallback backup parent unchanged without sign-in confirmation")
+    if recovery is not None:
+        require(not list(recovery.backup.parent.iterdir()),
+                "leave the encrypted backup directory empty without sign-in confirmation")
     receipts = upgrade_command(login, binary, directory, "apply", "--approve", approval, CONFIRM_SERVER_WIDE_SIGN_IN, *encrypted_options,
                                expected="verified", stage=f"apply the reviewed {layout} upgrade", timeout=150,
                                private_identities=private_identities)
