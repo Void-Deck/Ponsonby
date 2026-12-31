@@ -289,8 +289,18 @@ class InstalledProject(Stack):
             if _docker("container", "ls", "--quiet", "--filter", "volume=" + self._volume(role), error=_CHANGED):
                 raise SetupError("Another container is using Ponsonby's storage. Leave the installation stopped.")
 
+    def mailbox_owners_active(self):
+        """A matching image does not establish which OAuth profile is in use."""
+        error = "Could not verify mailbox-owner activation. Check the installation before continuing."
+        status = self._installed_owner("mailbox-owners-status", error=error)
+        if status == {"status": "activation-required"}:
+            return False
+        if status != {"status": "mailbox-owners-active"}:
+            raise SetupError(error)
+        return True
+
     def activate_mailbox_owners(self):
-        """Activate the verified stopped project after the backup and image switch."""
+        """Activate the verified stopped project before switching the Compose image."""
         self._activate_mailbox_owners()
 
     def owner_checks(self):

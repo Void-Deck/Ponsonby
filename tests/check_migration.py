@@ -308,6 +308,10 @@ class MigrationTests(unittest.TestCase):
                 self.assert_installed_access(install, OPTIONS.candidate, grants)
                 before = snapshot(install.data)
 
+                waiting = install.installed(OPTIONS.candidate, "mailbox-owners-status")
+                self.assertEqual(self.read_json(waiting, "mailbox-owners-status"), {"status": "activation-required"})
+                self.assert_snapshot(install.data, before, "status check changed inactive installed state")
+
                 refused = install.installed(OPTIONS.candidate, "activate-mailbox-owners", "extra-argument",
                                             writable=("sessions",))
                 self.assertGreater(refused.returncode, 0, "activation accepted an extra argument")
@@ -323,6 +327,10 @@ class MigrationTests(unittest.TestCase):
                                 "mailbox-owner activation changed protected enrollment or grants")
                 self.assertTrue(after != before, "activation did not persist a change to sessions")
                 self.assert_installed_access(install, OPTIONS.candidate, grants)
+
+                ready = install.installed(OPTIONS.candidate, "mailbox-owners-status")
+                self.assertEqual(self.read_json(ready, "mailbox-owners-status"), active)
+                self.assert_snapshot(install.data, after, "status check changed active installed state")
 
                 repeated = install.installed(OPTIONS.candidate, "activate-mailbox-owners", writable=("sessions",))
                 self.assertEqual(self.read_json(repeated, "repeat activate-mailbox-owners"), active)

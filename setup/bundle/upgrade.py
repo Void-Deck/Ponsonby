@@ -68,6 +68,9 @@ def review(installed, target, observed, encrypted=None):
     if encrypted is not None:
         plan.update(backupParent=str(encrypted.path.parent), encryptedBackup=encrypted.review())
     if host.image == target.host.image:
+        if not installed.mailbox_owners_active():
+            raise SetupError("This image still needs mailbox-owner activation. "
+                             "Follow the offline recovery guide before starting the new service.")
         plan.update(status="current", downtime=False, warnings=[])
     else:
         plan["requiresServerWideSignInConfirmation"] = True
@@ -100,6 +103,23 @@ def write_compose(fd, content):
 
 def _interrupted(_signal, _frame):
     raise KeyboardInterrupt
+
+
+def activate_stopped_project(target):
+    """Wait for the offline writer to exit before honoring termination."""
+    terminated = False
+
+    def request_stop(_signal, _frame):
+        nonlocal terminated
+        terminated = True
+
+    previous = signal.signal(signal.SIGTERM, request_stop)
+    try:
+        target.activate_mailbox_owners()
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    if terminated:
+        raise SetupError("Termination requested during mailbox-owner activation.")
 
 
 def perform(fd, installed, target, observed, notify, route, encrypted=None):
@@ -165,16 +185,8 @@ def perform(fd, installed, target, observed, notify, route, encrypted=None):
         stage = "targetEnrollment"
         if target.owner_checks() != baseline:
             raise SetupError("The new image reported different sign-in or mailbox permissions.")
-        stage = "compose"
         installed.check_stopped(observed)
         unchanged()
-        try:
-            if isinstance(installed, DirectProject):
-                exchange_project(directory, fd, installed.files, target.files)
-            else:
-                write_compose(fd, target._compose_bytes)
-        except OSError:
-            raise SetupError("Could not save the new Compose file. Check disk space and permissions.") from None
     except (SetupError, OSError, ValueError, KeyError, TypeError) as failure:
         if stage is None:
             raise
@@ -198,13 +210,19 @@ def perform(fd, installed, target, observed, notify, route, encrypted=None):
         ) from None
 
     try:
-        # Persist the candidate pin before changing sessions so ordinary
-        # restarts use an image that understands mailbox-owner access.
-        os.fsync(fd)
+        # From this point a lost reply can mean the ledger already changed.
+        # An older image refuses that schema. Never publish the new image with
+        # an unconverted ledger or automatically restart the previous reader.
         stage = "mailboxOwners"
+        activate_stopped_project(target)
         installed.check_stopped(observed)
-        unchanged(target)
-        target.activate_mailbox_owners()
+        unchanged()
+        stage = "compose"
+        if isinstance(installed, DirectProject):
+            exchange_project(directory, fd, installed.files, target.files)
+        else:
+            write_compose(fd, target._compose_bytes)
+        os.fsync(fd)
         installed.check_stopped(observed)
         unchanged(target)
         stage = "start"
@@ -221,7 +239,7 @@ def perform(fd, installed, target, observed, notify, route, encrypted=None):
     except (SetupError, OSError, ValueError, KeyError, TypeError) as failure:
         # The activation may already have changed sessions, even without a receipt.
         reason = str(failure) if isinstance(failure, SetupError) else "Could not verify the upgrade."
-        if stage == "mailboxOwners":
+        if stage in {"mailboxOwners", "compose"}:
             try:
                 installed.check_stopped(observed)
             except (SetupError, OSError, ValueError, KeyError, TypeError):

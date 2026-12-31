@@ -1877,7 +1877,41 @@ class UpgradeSafetyTests(unittest.TestCase):
                 self.assertEqual(enrollment.read_bytes(), original_state)
                 self.assertEqual((compose.stat().st_ino, enrollment.stat().st_ino), original_identities)
 
-    def test_upgrade_preserves_state_when_shutdown_or_discovery_fails(self):
+    def test_same_image_requires_active_mailbox_owners(self):
+        with tempfile.TemporaryDirectory(prefix="ponsonby-same-image-") as folder:
+            directory = Path(folder).resolve()
+            compose = directory / "compose.yaml"
+            original = b"name: wizard-stack\nservices: {}\n"
+            compose.write_bytes(original)
+            compose.chmod(0o600)
+            host = SimpleNamespace(directory=directory, project="wizard-stack", image=DIRECT_IMAGE)
+            observed = {"containers": {"mcp": "c" * 64}}
+            target = SimpleNamespace(host=host)
+            for active in (True, False):
+                with self.subTest(active=active):
+                    installed = SimpleNamespace(
+                        host=host, mailbox_owners_active=Mock(return_value=active),
+                        stop_reviewed=Mock(), restart_reviewed=Mock(),
+                    )
+                    if active:
+                        plan = self.upgrade.review(installed, target, observed)
+                        self.assertEqual(plan["status"], "current")
+                        self.assertIs(plan["downtime"], False)
+                        self.assertEqual(plan["warnings"], [])
+                        self.assertNotIn("approval", plan)
+                    else:
+                        with self.assertRaises(self.setup_error) as refusal:
+                            self.upgrade.review(installed, target, observed)
+                        message = str(refusal.exception)
+                        self.assertRegex(message, r"(?i)activat")
+                        self.assertRegex(message, r"(?i)offline.{0,80}recover")
+                    installed.mailbox_owners_active.assert_called_once_with()
+                    installed.stop_reviewed.assert_not_called()
+                    installed.restart_reviewed.assert_not_called()
+                    self.assertEqual(list(directory.iterdir()), [compose])
+                    self.assertEqual(compose.read_bytes(), original)
+
+    def test_upgrade_failure_preserves_recovery_state(self):
         services = ("mcp", "sign-in", "event-delivery", "ponsonby", "mail-link")
         connection_services = {"mcp", "sign-in", "event-delivery"}
         resources = {"engine": "fixture-engine", "networks": {}, "volumes": {}}
@@ -1892,9 +1926,14 @@ class UpgradeSafetyTests(unittest.TestCase):
         current_compose = b"name: wizard-stack\nservices: {mcp: {image: original}}\n"
         target_compose = b"name: wizard-stack\nservices: {mcp: {image: candidate}}\n"
         target_state = b"fixture state written by the active target\n"
+        activated_state = b"fixture session state after mailbox-owner activation\n"
+        backup_contents = b"fixture copy of the original state\n"
+        sync = os.fsync
         for scenario, stage, recovery in (
             ("forced shutdown", "stop", "checkOriginal"),
-            ("activation failure after a write", "mailboxOwners", "stopped"),
+            ("lost activation receipt after a write", "mailboxOwners", "stopped"),
+            ("interrupted activation after a write", "mailboxOwners", "stopped"),
+            ("Compose sync failure after activation", "compose", "stopped"),
             ("discovery failure with isolation", "discovery", "isolated"),
             ("discovery and isolation failure", "discovery", "isolateNow"),
         ):
@@ -1921,7 +1960,9 @@ class UpgradeSafetyTests(unittest.TestCase):
                 def start_target(*args, **kwargs):
                     self.assertEqual(args[0], "up")
                     self.assertIn("current discovery passed", events)
+                    self.assertIn("synced target Compose directory", events)
                     self.assertEqual(compose.read_bytes(), target_compose)
+                    self.assertEqual(state_marker.read_bytes(), activated_state)
                     state_marker.write_bytes(target_state)
                     events.append("target started")
 
@@ -1949,16 +1990,40 @@ class UpgradeSafetyTests(unittest.TestCase):
                     if stage == "stop":
                         raise self.setup_error("Fixture service exited with status 137")
 
-                backup = Mock()
+                def write_backup(_stack, path):
+                    if recovery == "stopped":
+                        path = Path(path)
+                        path.mkdir(mode=0o700, exist_ok=True)
+                        (path / "state.tar").write_bytes(backup_contents)
+
+                backup = Mock(side_effect=write_backup)
 
                 def activate_mailbox_owners():
                     backup.assert_called_once()
                     current.owner_checks.assert_called()
                     target.owner_checks.assert_called()
-                    self.assertEqual(compose.read_bytes(), target_compose)
-                    if stage == "mailboxOwners":
-                        state_marker.write_bytes(target_state)
-                        raise self.setup_error("Fixture activation failed after writing sessions")
+                    self.assertEqual(compose.read_bytes(), current_compose)
+                    state_marker.write_bytes(activated_state)
+                    if scenario == "lost activation receipt after a write":
+                        raise self.setup_error("Fixture activation receipt lost after writing sessions")
+                    if scenario == "interrupted activation after a write":
+                        interrupt = signal.getsignal(signal.SIGTERM)
+                        self.assertTrue(callable(interrupt), "Upgrade did not install an interruption handler")
+                        interrupt(signal.SIGTERM, None)
+                    events.append("activation returned")
+
+                def sync_compose(descriptor):
+                    metadata = os.fstat(descriptor)
+                    if stat.S_ISREG(metadata.st_mode):
+                        self.assertIn("activation returned", events)
+                        self.assertEqual(state_marker.read_bytes(), activated_state)
+                        self.assertEqual(compose.read_bytes(), current_compose)
+                        events.append("syncing staged Compose")
+                        if stage == "compose":
+                            raise OSError(errno.ENOSPC, "fixture Compose sync failure")
+                    sync(descriptor)
+                    if stat.S_ISDIR(metadata.st_mode) and compose.read_bytes() == target_compose:
+                        events.append("synced target Compose directory")
 
                 current = SimpleNamespace(
                     host=current_host, _compose_bytes=current_compose,
@@ -1981,6 +2046,7 @@ class UpgradeSafetyTests(unittest.TestCase):
                 try:
                     with (
                         patch.object(self.upgrade, "save_backup", backup),
+                        patch.object(os, "fsync", side_effect=sync_compose),
                         self.assertRaises(self.upgrade.UpgradeFailure) as failure,
                     ):
                         self.upgrade.perform(
@@ -2005,12 +2071,13 @@ class UpgradeSafetyTests(unittest.TestCase):
                     self.assertFalse(state_marker.exists())
                     target.activate_mailbox_owners.assert_not_called()
                     backup_path = outcome.get("backup")
-                elif stage == "mailboxOwners":
+                elif recovery == "stopped":
                     target.activate_mailbox_owners.assert_called_once()
                     self.assertNotIn("target started", events)
                     target._stop_connections.assert_not_called()
-                    self.assertEqual(compose.read_bytes(), target_compose)
-                    self.assertEqual(state_marker.read_bytes(), target_state)
+                    self.assertEqual(compose.read_bytes(), current_compose)
+                    self.assertEqual(state_marker.read_bytes(), activated_state)
+                    self.assertEqual("syncing staged Compose" in events, stage == "compose")
                     backed_up_stack, backup_path = backup.call_args.args
                     self.assertIs(backed_up_stack, current)
                     self.assertEqual(outcome.get("backup"), str(backup_path))
@@ -2027,11 +2094,17 @@ class UpgradeSafetyTests(unittest.TestCase):
                     backup_directory = Path(backup_path)
                     self.assertEqual(backup_directory.parent, parent)
                     self.assertNotEqual(backup_directory, directory)
+                    if recovery == "stopped":
+                        self.assertIn(backup_directory, siblings)
                     if backup_directory in siblings:
                         self.assertTrue(backup_directory.is_dir())
                         self.assertFalse(backup_directory.is_symlink())
                         self.assertEqual(stat.S_IMODE(backup_directory.stat().st_mode) & 0o077, 0)
-                        self.assertEqual(list(backup_directory.iterdir()), [])
+                        contents = backup_directory / "state.tar"
+                        expected = [contents] if recovery == "stopped" else []
+                        self.assertEqual(list(backup_directory.iterdir()), expected)
+                        if recovery == "stopped":
+                            self.assertEqual(contents.read_bytes(), backup_contents)
                         siblings.remove(backup_directory)
                 self.assertEqual(siblings, set())
 

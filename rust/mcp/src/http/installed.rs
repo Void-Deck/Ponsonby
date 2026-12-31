@@ -274,6 +274,24 @@ pub fn enable_multi_mailbox(root: &Path, uid: u32) -> Option<()> {
     current.verify()
 }
 
+/// Check the live ledger rather than inferring the sign-in mode from the image.
+/// Only expose the mode after verifying the enrolled stores and consent records.
+pub fn mailbox_owners_active(root: &Path, uid: u32) -> Option<bool> {
+    let (settings, files) = reader(root, uid, RootCertStore::empty())?;
+    let current = installed::Current::pin(root, uid, &files)?;
+    let sessions = open_grants(&settings)?
+        .open_sign_in(
+            &settings.session_dir,
+            uid,
+            &settings.session_binding,
+            &settings.mailbox,
+        )
+        .ok()?;
+    sessions.verify_consent(&settings.mail_key).ok()?;
+    current.verify()?;
+    Some(sessions.mailbox_owners())
+}
+
 /// Change the OAuth profile on a stopped installation. Return success only
 /// after the activated profile and its consent records can be read back.
 pub fn activate_mailbox_owners(root: &Path, uid: u32) -> Option<()> {

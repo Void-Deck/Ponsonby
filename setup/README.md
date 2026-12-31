@@ -456,7 +456,10 @@ INSTALL="$HOME/ponsonby"
 ./ponsonby-setup upgrade plan --directory "$INSTALL"
 ```
 
-The read-only command prints one JSON object. On `current`, stop. On `ready`,
+The read-only command prints one JSON object. A `current` result requires
+both the requested image and verified mailbox-owner activation. If the
+image matches but activation is missing, follow the offline steps below.
+On `current`, stop. On `ready`,
 show the operator `project`, `directory`, `services`, `currentImage`, `image`,
 `backupParent`, `downtime` and `warnings`. Obtain approval for those exact
 changes. Set `APPROVAL` to the returned `approval` value only for that plan.
@@ -602,10 +605,18 @@ direct settings. It checks
 service health, storage, the anonymous MCP challenge and both discovery
 documents. This does not sign in to Mailcow or verify delivery to an assistant.
 [Reconnect each mailbox and check its alerts](../deploy/notifications.md#after-an-upgrade-adds-tools).
-If activation fails at `mailboxOwners`, keep the stack stopped. Never start
-the older image on a potentially upgraded database. Verify the installed
-image and volumes. Follow the [offline steps](../rust/packaging/README.md#upgrade-a-direct-rc3-installation)
-to finish activation or review recovery from the stopped backup.
+After verifying the backup, the installer uses the target image offline
+to activate the session ledger **before** it changes the Compose files.
+If the installer stops at `mailboxOwners` or `compose`, keep the project
+stopped. The ledger may have changed even if Compose still shows the old
+image. Never start the older image on that database.
+
+Verify the stopped backup, keys, volumes and **all** image pins. If the
+approved switch can be completed, follow the [offline steps](../rust/packaging/README.md#upgrade-a-direct-rc3-installation)
+with the approved target image and original project settings. Repeating
+activation checks a completed transition without revoking newer sessions.
+Otherwise keep the project offline and [recover the matching backup](#recover-a-stopped-installation).
+Never substitute just the previous Compose files or just the session store.
 
 ### Keep access to existing drafts
 
@@ -622,10 +633,10 @@ destination records from that backup. Keep the original draft ledgers
 in place. Stop if you cannot match the records to the ledgers, or if
 the recorded choices have changed since the backup.
 
-This protection applies to account history. Operator configuration can
-still name the allowed folders. Earlier backups and files left by a
-previous interrupted setup can contain older records. Keep the volumes
-and backups private.
+This protection applies to account history. After activation, each owner
+chooses their own folders during sign-in. Older configuration files and
+backups can still contain folder names and previous destination records.
+Keep the volumes and backups private.
 
 ### Recover after losing the original host
 
@@ -838,10 +849,12 @@ draft history under `sessions/account-outboxes`. Replacing a file with a
 byte-for-byte copy can make its drafts inaccessible. The checksums verify
 the backup contents. They cannot recover lost file identities.
 
-If a check or a file write fails before setup replaces the Compose file,
-setup tries to restart the original containers only if the stopped project
-still matches. After replacement, setup tries to stop public access and
-event delivery on failure. Verify both are isolated. An upgrade never
+If a check fails before activation starts, setup tries to restart the
+original containers only if the stopped project still matches. Once
+activation starts, a failure leaves the project stopped or isolates
+public access and event delivery. A termination request during activation
+lets the offline writer exit and stops the switch before Compose changes.
+Verify that both public access and event delivery are isolated. An upgrade never
 restores an older snapshot automatically. Only an explicitly approved
 offline restore can reinstate earlier access.
 

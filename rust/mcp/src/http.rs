@@ -11,7 +11,7 @@ mod installed;
 pub mod trial_callback;
 pub use installed::{
     InstalledReader, InstalledRoute, MailcowCheck, activate_mailbox_owners, enable_multi_mailbox,
-    inspect_installed, revoke_installed, verify_mailcow, verify_upgrade,
+    inspect_installed, mailbox_owners_active, revoke_installed, verify_mailcow, verify_upgrade,
 };
 mod transport;
 
