@@ -608,7 +608,9 @@ fn response_literal_limit(command: &CommandBody<'_>) -> u32 {
                 partial: Some((0, count)),
                 peek: true,
             },
-        ] => count.get().min(crate::outbox::MAX_REPLY_HEADERS as u32 + 1),
+        ] => count
+            .get()
+            .min(crate::outbox::MAX_ORIGINAL_HEADERS as u32 + 1),
         [
             Uid,
             BodyExt {

@@ -199,6 +199,14 @@ peer records the header requests and draft appends. It provides no delivery
 route. This check exercises the installed MCP service with simulated mail
 providers. It does not establish compatibility with a particular mail client.
 
+The same rehearsal [saves plain-text forwards](../../rust/README.md#forward-a-message-as-an-unsent-draft)
+from the inbox and an approved private folder. It checks the explicit
+recipients and text, subject defaults, absence of reply headers, and stable
+lineage across reopening, editing and exact retries. The simulated IMAP
+server checks that Ponsonby peeks only at the source subject. Cases also
+cover a source that disappears before append, stale folder consent, a
+destination that becomes shared and attempts to change or remove lineage.
+
 ## Check the 0.3.2 consent screen
 
 Run the mailbox-owner rehearsal above with the candidate. It also exercises

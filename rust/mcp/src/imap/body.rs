@@ -145,21 +145,26 @@ impl<'a> BodyReader<'a> {
         Ok(bytes)
     }
 
-    pub(super) fn reply_headers(&mut self) -> Result<Vec<u8>, BodyFailure> {
-        // Never fetch Bcc, the message text or attachments to prepare a reply.
-        let fields = header_fields(&[
-            "FROM",
-            "REPLY-TO",
-            "TO",
-            "CC",
-            "SUBJECT",
-            "MESSAGE-ID",
-            "IN-REPLY-TO",
-            "REFERENCES",
-        ])?;
+    pub(super) fn original_headers(
+        &mut self,
+        fields: super::OriginalHeaders,
+    ) -> Result<Vec<u8>, BodyFailure> {
+        let fields = header_fields(match fields {
+            super::OriginalHeaders::Reply => &[
+                "FROM",
+                "REPLY-TO",
+                "TO",
+                "CC",
+                "SUBJECT",
+                "MESSAGE-ID",
+                "IN-REPLY-TO",
+                "REFERENCES",
+            ],
+            super::OriginalHeaders::Forward => &["SUBJECT"],
+        })?;
         self.bytes(
             Section::HeaderFields(None, fields),
-            crate::outbox::MAX_REPLY_HEADERS,
+            crate::outbox::MAX_ORIGINAL_HEADERS,
         )
     }
 

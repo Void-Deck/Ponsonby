@@ -82,6 +82,12 @@ pub struct ImapAccount<'a> {
     pub password: &'a str,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum OriginalHeaders {
+    Reply,
+    Forward,
+}
+
 impl ImapAccount<'_> {
     /// Check only the supplied mailbox login, without selecting a folder.
     pub(crate) fn check_login(&self) -> Result<(), LoginFailure> {
@@ -280,11 +286,12 @@ impl ImapAccount<'_> {
         Ok((session, proof))
     }
 
-    pub(crate) fn reply_headers(
+    pub(crate) fn original_headers(
         &self,
         key: MessageKey,
         folder: Folder<'_>,
         provider_id: Option<&str>,
+        fields: OriginalHeaders,
         current: impl Fn() -> bool,
     ) -> Option<Vec<u8>> {
         current().then_some(())?;
@@ -307,7 +314,7 @@ impl ImapAccount<'_> {
                 .ok_or(body::BodyFailure::Unavailable)
         };
         let bytes = BodyReader::authorized(&mut session, key.uid, &before_fetch)
-            .reply_headers()
+            .original_headers(fields)
             .ok()?;
         confirm_read(&mut session, private.as_ref(), key, &current)?;
         current().then_some(bytes)

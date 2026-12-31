@@ -54,6 +54,7 @@ The approval component verifies the canonical saved source against the draft
 revision. It accepts only managed plain-text drafts with at least one
 recipient. For a reply the review must show the reply mode, the parent
 message identifier and the thread references from that exact source.
+Forward drafts are ineligible until the review can show their source lineage.
 It compares the approval with a fresh observation of the holder, connection,
 session, grant, mailbox, qualified folder and UIDVALIDITY, enrollment, managed
 root, draft UID, revision, sender and exact persisted bytes. The bytes include

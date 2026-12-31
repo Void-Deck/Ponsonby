@@ -2,10 +2,10 @@
 
 //! Authorize native drafts against the active operator, holder and destination.
 
-mod thread;
+mod original;
 
+use original::{Original, SourceOptions};
 use serde_json::{Value, json};
-use thread::{Original, ReplyOptions};
 
 use super::{Decision, StoredSearch, StoredSession};
 use crate::{
@@ -323,7 +323,7 @@ impl Authority for DraftAuthority<'_> {
 struct Save {
     request_id: String,
     draft: Draft,
-    thread: Option<ReplyOptions>,
+    source: Option<SourceOptions>,
     reference: Option<String>,
     expected_revision: Option<String>,
 }
@@ -374,7 +374,7 @@ impl Call {
                 if !input.is_object() {
                     return None;
                 }
-                let thread = ReplyOptions::parse(fields, &mut input)?;
+                let source = SourceOptions::parse(fields, &mut input)?;
                 let draft: Draft = serde_json::from_value(input).ok()?;
                 if draft.subject.encode_utf16().count() > 998
                     || draft.body.encode_utf16().count() > 32768
@@ -397,7 +397,7 @@ impl Call {
                 Some(Self::Save(Save {
                     request_id: identifier("requestId")?,
                     draft,
-                    thread,
+                    source,
                     reference,
                     expected_revision,
                 }))
@@ -426,8 +426,8 @@ fn tools(grant: &Grant) -> Vec<Value> {
         let recipients = json!({"type":"array","maxItems":25,"items":{"type":"string","minLength":1,"maxLength":254}});
         tools.push(json!({
             "name":"save_draft",
-            "description":"Save a private plain-text draft without sending. For new mail supply subject, body, to, cc and bcc. For mode reply or replyAll include originalReference from a message you can open with sender and subject visible. Supply body and optionally subject. Omit all recipient lists for reply defaults or supply all three to replace them. To edit, include the draft reference, expectedRevision, all five fields and the same mode and original if replying. Earlier versions stay in Outbox. Use a unique requestId per change. Retry only the exact request after a lost reply. Missing IMAP receipts stay unknown.",
-            "inputSchema":{"type":"object","properties":{"requestId":identifier,"mode":{"type":"string","enum":["new","reply","replyAll"]},"originalReference":{"type":"string","minLength":1,"maxLength":256},"reference":identifier,"expectedRevision":identifier,"draft":{
+            "description":"Save a private plain-text draft without sending. For new mail supply subject, body, to, cc and bcc. For mode reply or replyAll include originalReference from a message you can open with sender and subject visible. Supply body and optionally subject. Omit all recipient lists for reply defaults or supply all three to replace them. For mode forward, include originalReference from a message you can open with its subject visible, all three recipient lists and the body you want saved. Ponsonby can default the forward subject. To edit, include the draft reference, expectedRevision, all five fields and the original mode and source. Earlier versions stay in Outbox. Use a unique requestId per change. Retry only the exact request after a lost reply. Missing IMAP receipts stay unknown.",
+            "inputSchema":{"type":"object","properties":{"requestId":identifier,"mode":{"type":"string","enum":["new","reply","replyAll","forward"]},"originalReference":{"type":"string","minLength":1,"maxLength":256},"reference":identifier,"expectedRevision":identifier,"draft":{
                 "type":"object","properties":{"subject":{"type":"string","maxLength":998},"body":{"type":"string","maxLength":32768},"to":recipients,"cc":recipients,"bcc":recipients},
                 "required":["body"],"additionalProperties":false}},"required":["requestId","draft"],"additionalProperties":false},
             "annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},
@@ -463,19 +463,23 @@ impl StoredSearch<'_> {
             return Some(());
         };
         let access = call.access();
-        let is_reply = matches!(
-            &call,
-            Call::Save(Save {
-                thread: Some(_),
-                ..
-            })
-        );
+        let original = match &call {
+            Call::Save(input) => input.source.as_ref(),
+            Call::Open(_) => None,
+        };
+        let is_forward = original.is_some_and(SourceOptions::is_forward);
+        let has_original = original.is_some();
         let denied = || match access {
             Access::Read => {
                 let outcome = json!({"status":"unavailable","message":"Draft unavailable."});
                 json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":outcome.to_string()}]}}).to_string().into_bytes()
             }
-            Access::Write if is_reply => reply(
+            Access::Write if is_forward => reply(
+                &id,
+                "unavailable",
+                json!({"message":"Ponsonby could not verify the forward. Check access to the original message, its subject and the draft folder."}),
+            ),
+            Access::Write if has_original => reply(
                 &id,
                 "unavailable",
                 json!({"message":"Ponsonby could not verify the reply. Check access to the original message and draft folder, and verify that the message has thread headers."}),
@@ -499,12 +503,9 @@ impl StoredSearch<'_> {
                 {
                     return None;
                 }
-                let original = match &call {
-                    Call::Save(Save {
-                        thread: Some(thread),
-                        ..
-                    }) => Some(Original::resolve(self, &decision, thread)?),
-                    _ => None,
+                let original = match original {
+                    Some(source) => Some(Original::resolve(self, &decision, source)?),
+                    None => None,
                 };
                 source.with_grant(self.session, &decision, |enrollment, initial| {
                     let allowed = match access {
@@ -551,7 +552,9 @@ impl StoredSearch<'_> {
         let mut send = Some(send);
         match call {
             Call::Open(reference) => {
-                if let Some(opened) = outbox.open(&mut mailbox, &reference) {
+                if let Some((opened, forward_binding)) =
+                    outbox.open_with_forward_binding(&mut mailbox, &reference)
+                {
                     let mut content = json!({"draft":opened.draft,"revision":opened.revision});
                     if let Some(context) = opened.reply {
                         content["mode"] = json!(match context.mode() {
@@ -560,6 +563,9 @@ impl StoredSearch<'_> {
                         });
                         content["inReplyTo"] = json!(context.in_reply_to());
                         content["references"] = json!(context.references());
+                    } else if let Some(binding) = forward_binding {
+                        content["mode"] = json!("forward");
+                        content["originalBinding"] = json!(binding);
                     }
                     let response = reply(&id, "found", content);
                     authority.with_grant(&authority.initial, || {
@@ -577,7 +583,7 @@ impl StoredSearch<'_> {
             Call::Save(args) => {
                 let reference = args.reference.as_deref();
                 let revision = args.expected_revision.as_deref();
-                let outcome = match (args.thread, &authority.original) {
+                let outcome = match (&args.source, &authority.original) {
                     (None, None) => outbox.save(
                         &mut mailbox,
                         &args.request_id,
@@ -585,17 +591,8 @@ impl StoredSearch<'_> {
                         reference,
                         revision,
                     ),
-                    (Some(thread), Some(original)) => {
-                        match original.prepare(&outbox, &thread, args.draft, current) {
-                            Some(reply) => outbox.save_reply(
-                                &mut mailbox,
-                                &args.request_id,
-                                &reply,
-                                reference,
-                                revision,
-                            ),
-                            None => SaveOutcome::Unavailable,
-                        }
+                    (Some(source), Some(original)) => {
+                        original.save(&outbox, &mut mailbox, &args, source, current)
                     }
                     _ => SaveOutcome::Unavailable,
                 };
