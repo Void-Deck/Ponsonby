@@ -268,6 +268,22 @@ jobs:
           python3 -I -B ../tests/installed_upgrade/unavailable_records.py --candidate "$stage" --scratch-root /tmp
       - name: Test the workspace
         run: cargo test --frozen --release --workspace --all-targets --all-features
+      - name: Check the direct Compose contract
+        shell: bash
+        run: |
+          scratch="$(mktemp -d)"
+          trap 'rm -rf -- "$scratch"' EXIT
+          bash ../Scripts/download-test-compose "$scratch/compose"
+
+          contract=direct_package_preserves_installed_state_and_route_boundaries
+          PONSONBY_COMPOSE="$scratch/compose/docker-compose" cargo test --frozen --release --all-features \
+            -p ponsonby-mcp --test direct_package "$contract" \
+            -- --exact --ignored --color never --format pretty | tee "$scratch/direct-compose.log"
+          if [[ "$(grep -Fxc -- "test $contract ... ok" "$scratch/direct-compose.log")" != 1 ]] ||
+            [[ "$(grep -c '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured;' "$scratch/direct-compose.log")" != 1 ]]; then
+            echo "Expected one passing direct Compose test named $contract." >&2
+            exit 1
+          fi
       - name: Test documentation
         run: cargo test --frozen --release --workspace --doc --all-features
       - name: Rehearse review of a newly added tool for two mailboxes

@@ -43,6 +43,61 @@ start. The proxy must listen and stop cleanly on a termination signal.
 The [image workflow](../../.github/workflows/image.yml) runs the build on
 GitHub-hosted Linux. Building and testing need no registry login or live mailbox.
 
+## Check the direct Compose layout
+
+The **Verify Rust** job runs the direct Compose contract with the official
+standalone Docker Compose 5.8.1 executable. The contract renders the base
+recipe, calendar overlay and private address override, then checks that
+omitting each required input fails. This check uses fictional settings
+and needs no Docker daemon.
+
+On Linux x86-64, install curl and GNU coreutils and
+[fetch the locked Rust dependencies](../../README.md#build-and-test).
+Run this block from the repository root with Bash. The download helper
+checks the pinned SHA-256 before making Compose executable.
+
+```bash
+(
+    set -e
+    scratch="$(mktemp -d)"
+    trap 'rm -rf -- "$scratch"' EXIT
+    bash Scripts/download-test-compose "$scratch/compose"
+    export PONSONBY_COMPOSE="$scratch/compose/docker-compose"
+    cd rust
+    cargo test --frozen --release --all-features -p ponsonby-mcp --test direct_package \
+        direct_package_preserves_installed_state_and_route_boundaries -- --exact --ignored
+)
+```
+
+Expect one passing test with that name. An absent or unusable
+`PONSONBY_COMPOSE` fails the selected test. The regular workspace test
+command skips it so the workspace can run without Compose.
+
+The [image workflow](../../.github/workflows/image.yml) also checks the
+rendered direct service roles against the exact installed image it built
+and smoke-tested. For a local check, [build the image](#build-and-check-the-image)
+from a clean checkout and run this block from the repository root.
+
+```bash
+(
+    set -e
+    scratch="$(mktemp -d)"
+    trap 'rm -rf -- "$scratch"' EXIT
+    bash Scripts/download-test-compose "$scratch/compose"
+    image_id="$(docker image inspect --format '{{.Id}}' "ponsonby:git-$(git rev-parse HEAD)")"
+    PONSONBY_COMPOSE="$scratch/compose/docker-compose" \
+        python3 -I -B tests/check_direct_image.py "$image_id"
+)
+```
+
+The [standalone proxy recipe](socket-proxy.Dockerfile) assembles separate
+images from staged Linux AMD64 binaries. The published application image
+and direct Compose services use the installed target of
+[`reader.Dockerfile`](reader.Dockerfile). The standalone recipe remains
+available while external use is unresolved. Its dedicated CLI test checks
+the declared commands. CI builds and runs the proxy from the installed
+application image.
+
 ## Installed runtime
 
 The installed Linux AMD64 image uses Debian 13 (Trixie) slim. We selected
