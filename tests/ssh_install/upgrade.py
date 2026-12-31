@@ -24,8 +24,11 @@ BACKUP_FILES = ("compose.yaml", "state.tar")
 PRIVATE_OVERRIDE = b"x-fixture-private: private-override-contents\n"
 MACHINE_STATUSES = ("ready", "current", "preparing", "stopping", "backedUp", "installed", "verified", "error")
 PREFLIGHT_CHECKS = ("image", "existingRoute", "installation", "backupDirectory")
-ERROR_STAGES = ("stop", "backup", "originalEnrollment", "targetEnrollment", "compose", "start", "health", "discovery")
-RECOVERY_OUTCOMES = ("originalVerified", "checkOriginal", "isolated", "isolateNow")
+ERROR_STAGES = (
+    "stop", "backup", "originalEnrollment", "targetEnrollment", "mailboxOwners", "compose", "start", "health", "discovery",
+)
+RECOVERY_OUTCOMES = ("originalVerified", "checkOriginal", "stopped", "isolated", "isolateNow")
+CONFIRM_SERVER_WIDE_SIGN_IN = "--confirm-server-wide-sign-in"
 ADMISSION_CHECKS = (
     "recipe", "configuration", "runtime", "restart", "limits", "mounts", "identity", "labels",
     "health", "entrypoint", "command", "user", "security",
@@ -40,6 +43,10 @@ BACKUP_CHOICE = (
     r"1[.)][^\n]*\bCancel\b.*?2[.)][^\n]*Encrypted backup \(recommended\).*?"
     r"3[.)][^\n]*\bEncrypted age archive\b.*?4[.)][^\n]*\bUnencrypted backup folder\b"
     r".*?Choose a number[^\n]*:\s*$"
+)
+SERVER_WIDE_SIGN_IN_CHOICE = (
+    r"(?s)(.*?)Confirm server-wide sign-in\?.*?1[.)][^\n]*\bNo\b.*?"
+    r"2[.)][^\n]*Confirm server-wide sign-in.*?Choose a number[^\n]*:\s*$"
 )
 APPLY_CHOICE = (
     r"Apply this upgrade\?.*?1[.)][^\n]*\bNo\b.*?"
@@ -274,7 +281,7 @@ def refuse_changed_installation(login, binary, directory, project, approval, ori
     unrelated = directory / "notes.txt"
     wrong = ("0" if approval[0] != "0" else "1") + approval[1:]
     ready = project_snapshot(login, directory, project)
-    upgrade_command(login, binary, directory, "apply", "--approve", wrong, expected="error",
+    upgrade_command(login, binary, directory, "apply", "--approve", wrong, CONFIRM_SERVER_WIDE_SIGN_IN, expected="error",
                     stage="reject wrong approval")
     require(project_snapshot(login, directory, project) == ready, "reject wrong approval without downtime")
 
@@ -283,7 +290,7 @@ def refuse_changed_installation(login, binary, directory, project, approval, ori
         try:
             changed = project_snapshot(login, directory, project)
             upgrade_command(login, binary, directory, "plan", expected="error", stage="reject extra install file")
-            upgrade_command(login, binary, directory, "apply", "--approve", approval, expected="error",
+            upgrade_command(login, binary, directory, "apply", "--approve", approval, CONFIRM_SERVER_WIDE_SIGN_IN, expected="error",
                             stage="reject approval made stale by an extra install file")
             require(project_snapshot(login, directory, project) == changed,
                     "reject a stale approval with extra files without downtime")
@@ -313,6 +320,9 @@ def reviewed_plan(login, binary, directory, project, current_image, target_image
             and plan.get("directory") == str(directory) and plan.get("currentImage") == current_image
             and plan.get("image") == target_image and plan.get("services") == sorted(services),
             f"{stage} (plan did not match the existing and target installations)")
+    require(plan.get("requiresServerWideSignInConfirmation") is True,
+            f"{stage} (missing server-wide sign-in confirmation requirement)")
+    check_sign_in_warning(" ".join(plan.get("warnings", [])))
     return plan
 
 
@@ -344,7 +354,7 @@ def refuse_runtime_drift(login, binary, directory, project, approval):
                         stage="refuse changed restart policy during fresh planning")
         require(project_snapshot(login, directory, project) == changed,
                 "keep the live restart policy and running services after plan refusal")
-        upgrade_command(login, binary, directory, "apply", "--approve", approval, expected="error",
+        upgrade_command(login, binary, directory, "apply", "--approve", approval, CONFIRM_SERVER_WIDE_SIGN_IN, expected="error",
                         stage="refuse changed restart policy with prior approval")
         require(project_snapshot(login, directory, project) == changed,
                 "keep the live restart policy and running services after apply refusal")
@@ -461,7 +471,7 @@ def exercise_offline_failure(login, fixture, binary, directory, project, service
                 "plan encryption when the target will fail after shutdown")
     require(project_snapshot(login, directory, project) == before, "plan the failing target without downtime")
     root_entries = set(binary.parent.iterdir())
-    records = upgrade_command(login, binary, directory, "apply", "--approve", plan["approval"], *options,
+    records = upgrade_command(login, binary, directory, "apply", "--approve", plan["approval"], CONFIRM_SERVER_WIDE_SIGN_IN, *options,
                               expected="error", stage="reject the target after offline verification", timeout=150,
                               private_identities=private_identities)
     outcome = error_outcome(records[-1])
@@ -603,7 +613,7 @@ sys.exit(1)
         run(login.command("python3", "-I", "-B", "-c", write_probe, destination / "write-probe"),
             "observe EROFS when the SSH operator tries to create a new file")
         records = upgrade_command(
-            login, binary, directory, "apply", "--approve", approval, *recovery.options(),
+            login, binary, directory, "apply", "--approve", approval, CONFIRM_SERVER_WIDE_SIGN_IN, *recovery.options(),
             expected="error", stage="refuse the read-only recovery destination",
             private_identities=(recovery.identity,),
         )
@@ -647,12 +657,12 @@ def prepare_encrypted_upgrade(login, fixture, binary, directory, project, servic
         ("destination through a symlink", ("--backup-file", linked / "original.age", *options[2:])),
     )
     for label, refused in refused_options:
-        for operation, approval in (("plan", ()), ("apply", ("--approve", plan["approval"]))):
+        for operation, approval in (("plan", ()), ("apply", ("--approve", plan["approval"], CONFIRM_SERVER_WIDE_SIGN_IN))):
             upgrade_command(login, binary, directory, operation, *approval, *refused, expected="error",
                             stage=f"refuse {label} during upgrade {operation}", private_identities=(identity,))
 
     records = upgrade_command(
-        login, binary, directory, "apply", "--approve", plan["approval"],
+        login, binary, directory, "apply", "--approve", plan["approval"], CONFIRM_SERVER_WIDE_SIGN_IN,
         *options[:2], "--recovery-identity", alternate,
         expected="error", stage="refuse the reviewed approval after changing recovery keys",
         private_identities=(identity, alternate),
@@ -670,7 +680,7 @@ def prepare_encrypted_upgrade(login, fixture, binary, directory, project, servic
             and alternate_plan["approval"] != plan["approval"],
             "bind approval to the exact destination even when the recipient stays the same")
     records = upgrade_command(
-        login, binary, directory, "apply", "--approve", plan["approval"], *alternate_recovery.options(),
+        login, binary, directory, "apply", "--approve", plan["approval"], CONFIRM_SERVER_WIDE_SIGN_IN, *alternate_recovery.options(),
         expected="error", stage="refuse the reviewed approval at another valid destination",
         private_identities=(identity,),
     )
@@ -684,7 +694,7 @@ def prepare_encrypted_upgrade(login, fixture, binary, directory, project, servic
         occupied.write(b"existing fixture archive")
     backup.chmod(0o600)
     old_inode = backup.stat().st_ino
-    upgrade_command(login, binary, directory, "apply", "--approve", plan["approval"], *options, expected="error",
+    upgrade_command(login, binary, directory, "apply", "--approve", plan["approval"], CONFIRM_SERVER_WIDE_SIGN_IN, *options, expected="error",
                     stage="refuse to replace a destination occupied after review", private_identities=(identity,))
     require(backup.stat().st_ino == old_inode and backup.read_bytes() == b"existing fixture archive"
             and project_snapshot(login, directory, project) == before,
@@ -758,13 +768,37 @@ def enter_encrypted_backup(session, recovery):
     session.answer(str(recovery.identity))
 
 
+def check_sign_in_warning(display):
+    warning = " ".join(TERMINAL_CSI.sub("", display).split())
+    require(re.search(r"(?i)server.wide", warning) is not None
+            and re.search(r"(?i)(?:all|every)(?:\s+existing)?\s+mailbox(?:es)?\b.{0,80}\breconnect\b", warning) is not None,
+            "explain server-wide sign-in and reconnection for all mailboxes")
+
+
+def confirm_sign_in(session, *, plain=True, approved=True):
+    if plain:
+        review = session.expect(SERVER_WIDE_SIGN_IN_CHOICE, "review and confirm server-wide sign-in")[1]
+        check_sign_in_warning(review)
+        session.answer("2" if approved else "")
+    else:
+        review = session.screen("Confirm server-wide sign-in?", "No", stage="confirm server-wide sign-in in Charm")
+        check_sign_in_warning(review)
+        if approved:
+            session.send_keys(b"\x1b[B")
+            session.screen(stage="settle the server-wide sign-in selection")
+        session.answer("")
+    return review
+
+
 def review_encrypted_backup(session, recovery, directory, current, target):
-    review = session.expect(r"(?s)(.*?)\bReview upgrade\b(.*?)" + APPLY_CHOICE,
-                            "review the encrypted backup and confirm the exact installation upgrade")
-    require_hidden_values(review[1], (recovery.backup.name, recovery.backup.parent.name),
+    preview = confirm_sign_in(session)
+    session.expect(r"(?s)" + APPLY_CHOICE, "confirm the exact installation upgrade")
+    before_review, _, review = preview.partition("Review upgrade")
+    require_hidden_values(before_review, (recovery.backup.name, recovery.backup.parent.name),
                           "hide the archive input until review")
-    require_hidden_values(review[0], recovery.private_output(), "keep the recovery identity out of the review")
-    require_encrypted_review(review[2], recovery, directory, current, target)
+    require_hidden_values(preview, recovery.private_output(), "keep the recovery identity out of the review")
+    require_encrypted_review(review, recovery, directory, current, target)
+
 
 
 def decline_encrypted_backup_in_charm(login, binary, directory, project, before, recovery, current, target):
@@ -788,18 +822,17 @@ def decline_encrypted_backup_in_charm(login, binary, directory, project, before,
         identity_edit = session.screen(stage="observe the recovery identity field while editing")
         session.answer("")
 
-        rendered = session.screen(
-            "Review upgrade", "Apply this upgrade?", "Upgrade now",
-            stage="show the reviewed encrypted backup and confirmation in Charm",
-        )
-        before_review, _, review = rendered.partition("Review upgrade")
+        preview = confirm_sign_in(session, plain=False)
+        rendered = session.screen("Apply this upgrade?", "Upgrade now",
+                                  stage="show the upgrade confirmation in Charm")
+        before_review, _, review = preview.partition("Review upgrade")
         inputs = archive_edit + identity_prompt + identity_edit + before_review
         require_hidden_values(inputs, (recovery.backup.name, recovery.backup.parent.name),
                               "hide the encrypted archive path while editing in Charm")
         require_hidden_values(inputs + review, recovery.private_output(),
                               "hide the recovery identity path and contents in Charm")
         require_encrypted_review(review, recovery, directory, current, target)
-        require(re.search(r"\bNo\b", review.partition("Apply this upgrade?")[2]) is not None,
+        require(re.search(r"\bNo\b", rendered.partition("Apply this upgrade?")[2]) is not None,
                 "offer No at the Charm upgrade confirmation")
         session.answer("")
         session.finish(successful=False)
@@ -812,6 +845,16 @@ def decline_encrypted_backup_in_charm(login, binary, directory, project, before,
 
 def exercise_guided_refusals(login, binary, directory, project, before, current, target):
     no_apply = ("Apply this upgrade?",)
+    root_entries = set(binary.parent.iterdir())
+    with terminal(login, binary, "upgrade", "--directory", directory, forbidden_output=no_apply) as session:
+        session.expect(BACKUP_CHOICE, "offer an unencrypted recovery copy")
+        session.answer("4")
+        confirm_sign_in(session, approved=False)
+        session.finish(successful=False)
+    require(project_snapshot(login, directory, project) == before
+            and set(binary.parent.iterdir()) == root_entries,
+            "keep all services and the backup destination untouched on the sign-in No default")
+
     with terminal(login, binary, forbidden_output=no_apply + ("Encrypted backup file",)) as session:
         choice = session.expect(
             r"(?s)^[ \t]*([0-9]+)[.)][ \t]*Upgrade existing installation\b.*?Choose a number[^\n]*:\s*$",
@@ -841,9 +884,9 @@ def exercise_guided_refusals(login, binary, directory, project, before, current,
                   forbidden_output=("AGE-SECRET-KEY-", "Recovery identity file")) as session:
         session.expect(BACKUP_CHOICE, "offer automatic recovery before interrupting the plain upgrade")
         session.answer("2")
-        review = session.expect(r"(?s)\bReview upgrade\b(.*?)" + APPLY_CHOICE,
-                                "reach the plain upgrade confirmation before sending Ctrl+C")
-        reviewed_automatic_recovery(login, directory, review[1], before)
+        preview = confirm_sign_in(session)
+        session.expect(r"(?s)" + APPLY_CHOICE, "reach the plain upgrade confirmation before sending Ctrl+C")
+        reviewed_automatic_recovery(login, directory, preview, before)
         session.send_keys(b"\x03")
         session.finish(successful=False)
     require(project_snapshot(login, directory, project) == before,
@@ -995,10 +1038,11 @@ def exercise_automatic_encrypted_upgrade(login, fixture, binary, directory, proj
         session.send_keys(b"\x1b[B")
         session.screen(stage="settle the Charm backup selection")
         session.answer("")
-        review = session.screen("Review upgrade", "Recovery key file", "Apply this upgrade?", "Upgrade now",
-                                stage="review automatic recovery paths without typing paths")
-        require_visible_value(review, fixture.upgrade_image, "automatic upgrade image")
-        recovery = reviewed_automatic_recovery(login, directory, review, before)
+        preview = confirm_sign_in(session, plain=False)
+        session.screen("Apply this upgrade?", "Upgrade now",
+                       stage="review automatic recovery paths without typing paths")
+        require_visible_value(preview, fixture.upgrade_image, "automatic upgrade image")
+        recovery = reviewed_automatic_recovery(login, directory, preview, before)
         key_at_review = recovery.identity.lstat()
         during = project_snapshot(login, directory, project)
         require(replace(during, home_paths=before.home_paths) == before,
@@ -1045,12 +1089,12 @@ def exercise_upgrade(login, fixture, binary, directory, project, services, *, ch
         with terminal(login, binary, "upgrade", "--directory", directory) as session:
             session.expect(BACKUP_CHOICE, "offer an explicit unencrypted backup choice")
             session.answer("4")
-            review = session.expect(r"(?s)\bReview upgrade\b(.*?)" + APPLY_CHOICE,
-                                    "show the default No choice at the unencrypted SSH upgrade preview")
-            require("Backup parent" in review[1]
-                    and re.search(r"\b(?:sensitive|private|secrets?|credentials)\b", review[1], re.I),
+            preview = confirm_sign_in(session)
+            session.expect(r"(?s)" + APPLY_CHOICE, "show the default No choice after the unencrypted SSH preview")
+            require("Backup parent" in preview
+                    and re.search(r"\b(?:sensitive|private|secrets?|credentials)\b", preview, re.I),
                     "disclose the unencrypted backup parent and the sensitive-data warning")
-            require_visible_value(review[1], directory.parent, "unencrypted backup parent")
+            require_visible_value(preview, directory.parent, "unencrypted backup parent")
             session.answer("")
             session.finish(successful=False)
         require(project_snapshot(login, directory, project) == before,
@@ -1062,8 +1106,12 @@ def exercise_upgrade(login, fixture, binary, directory, project, services, *, ch
                                     fixture.image, fixture.upgrade_image)
         refuse_recreated_mcp(login, binary, directory, project)
         settle_route(login, "verify the restored MCP HTTPS challenge and OAuth discovery after recreating MCP")
+        # This fixture rewrote Compose and recreated MCP, even after restoring the recipe.
+        before = project_snapshot(login, directory, project)
         approval = review_upgrade(login, binary, directory, project, fixture.image, fixture.upgrade_image, services,
                                   stage="review the guided upgrade after recreating MCP from the original recipe")
+        require(project_snapshot(login, directory, project) == before,
+                "review the restored installation without changing its files or running services")
 
     recovery = None
     encrypted_options = ()
@@ -1076,7 +1124,20 @@ def exercise_upgrade(login, fixture, binary, directory, project, services, *, ch
         private_identities = (recovery.identity,)
         require(approval != unencrypted_approval, "bind encryption to a new upgrade approval")
     root_entries = set(root.iterdir())
-    receipts = upgrade_command(login, binary, directory, "apply", "--approve", approval, *encrypted_options,
+    unconfirmed = upgrade_command(
+        login, binary, directory, "apply", "--approve", approval, *encrypted_options,
+        expected="error", stage="refuse the approved upgrade without server-wide sign-in confirmation",
+        private_identities=private_identities,
+    )
+    require(len(unconfirmed) == 1, "refuse without reporting any upgrade progress")
+    require(project_snapshot(login, directory, project) == before,
+            "preserve the running project without sign-in confirmation")
+    require(set(root.iterdir()) == root_entries,
+            "leave the fallback backup parent unchanged without sign-in confirmation")
+    if recovery is not None:
+        require(not list(recovery.backup.parent.iterdir()),
+                "leave the encrypted backup directory empty without sign-in confirmation")
+    receipts = upgrade_command(login, binary, directory, "apply", "--approve", approval, CONFIRM_SERVER_WIDE_SIGN_IN, *encrypted_options,
                                expected="verified", stage=f"apply the reviewed {layout} upgrade", timeout=150,
                                private_identities=private_identities)
     receipt = receipts[-1]
@@ -1099,7 +1160,9 @@ def exercise_upgrade(login, fixture, binary, directory, project, services, *, ch
     else:
         check_backup(root, receipt, original_compose, roles, enrollment)
     after = check_upgraded_installation(login, directory, project, original, before, enrollment, fixture.upgrade_image)
-    upgrade_command(login, binary, directory, "plan", expected="current",
-                    stage=f"plan with the {layout} target already installed")
+    current_plan, = upgrade_command(login, binary, directory, "plan", expected="current",
+                                    stage=f"plan with the {layout} target already installed")
+    require("requiresServerWideSignInConfirmation" not in current_plan,
+            "omit the sign-in confirmation requirement for a current installation")
     require(project_snapshot(login, directory, project) == after, "read the current plan without downtime or changes")
     return recovery

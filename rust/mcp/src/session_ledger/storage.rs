@@ -2,7 +2,6 @@
 
 use std::{
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -17,9 +16,13 @@ use crate::{
 
 const MAILBOX_SCHEMA: i64 = 3;
 const SERVER_SCHEMA: i64 = 4;
-pub(super) const MIXED_SCHEMA: i64 = 5;
+const MIXED_SCHEMA: i64 = 5;
 const EXTENDED_SERVER: i64 = 6;
-pub(super) const EXTENDED_MIXED: i64 = 7;
+const EXTENDED_MIXED: i64 = 7;
+const OWNER_SERVER: i64 = 8;
+const OWNER_MIXED: i64 = 9;
+const EXTENDED_OWNER_SERVER: i64 = 10;
+const EXTENDED_OWNER_MIXED: i64 = 11;
 
 /// Upgrade only when a new consent needs more than the initial two flags.
 /// This runs in the same transaction as approval and preserves all sessions.
@@ -27,7 +30,11 @@ pub(super) fn ensure_account_capacity(db: &Transaction<'_>) -> Result<(), Ledger
     let next = match check_schema(db)? {
         SERVER_SCHEMA => EXTENDED_SERVER,
         MIXED_SCHEMA => EXTENDED_MIXED,
-        EXTENDED_SERVER | EXTENDED_MIXED => return Ok(()),
+        OWNER_SERVER => EXTENDED_OWNER_SERVER,
+        OWNER_MIXED => EXTENDED_OWNER_MIXED,
+        EXTENDED_SERVER | EXTENDED_MIXED | EXTENDED_OWNER_SERVER | EXTENDED_OWNER_MIXED => {
+            return Ok(());
+        }
         _ => return Err(LedgerUnavailable),
     };
     db.execute_batch(include_str!("accounts/expand.sql"))?;
@@ -40,7 +47,11 @@ pub(super) fn ensure_account_capacity(db: &Transaction<'_>) -> Result<(), Ledger
 
 pub(super) fn has_mixed_schema(db: &Connection) -> Result<bool, LedgerUnavailable> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    Ok(matches!(version, MIXED_SCHEMA | EXTENDED_MIXED))
+    Ok(is_mixed_schema(version))
+}
+
+pub(super) fn is_mixed_schema(version: i64) -> bool {
+    matches!(Profile::for_version(version), Some(Profile::Mixed { .. }))
 }
 
 pub(super) fn require_active_request() -> Result<(), LedgerUnavailable> {
@@ -84,19 +95,41 @@ pub(super) struct LedgerFile {
     profile: Profile,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Profile {
-    Mailbox { migrated: AtomicBool },
-    Server,
+    Mailbox,
+    Mixed { mailbox_owners: bool },
+    Server { mailbox_owners: bool },
 }
 
 impl Profile {
-    fn supports(&self, version: i64) -> bool {
+    fn for_version(version: i64) -> Option<Self> {
+        match version {
+            1..=MAILBOX_SCHEMA => Some(Self::Mailbox),
+            MIXED_SCHEMA | EXTENDED_MIXED => Some(Self::Mixed {
+                mailbox_owners: false,
+            }),
+            SERVER_SCHEMA | EXTENDED_SERVER => Some(Self::Server {
+                mailbox_owners: false,
+            }),
+            OWNER_MIXED | EXTENDED_OWNER_MIXED => Some(Self::Mixed {
+                mailbox_owners: true,
+            }),
+            OWNER_SERVER | EXTENDED_OWNER_SERVER => Some(Self::Server {
+                mailbox_owners: true,
+            }),
+            _ => None,
+        }
+    }
+
+    fn supports(self, version: i64) -> bool {
+        Self::for_version(version) == Some(self)
+    }
+
+    fn mailbox_owners(self) -> bool {
         match self {
-            Self::Mailbox { migrated } if migrated.load(Ordering::Acquire) => {
-                matches!(version, MIXED_SCHEMA | EXTENDED_MIXED)
-            }
-            Self::Mailbox { .. } => (1..=MAILBOX_SCHEMA).contains(&version),
-            Self::Server => matches!(version, SERVER_SCHEMA | EXTENDED_SERVER),
+            Self::Mailbox => false,
+            Self::Mixed { mailbox_owners } | Self::Server { mailbox_owners } => mailbox_owners,
         }
     }
 }
@@ -114,16 +147,19 @@ impl super::SessionLedger {
     /// Preserve the entire mailbox ledger and verify both consent records
     /// before publishing the new profile in memory.
     pub(crate) fn enable_multi_mailbox(
-        &self,
+        &mut self,
         mail_key: &[u8; 32],
         is_current: impl Fn() -> bool,
     ) -> Result<(), LedgerUnavailable> {
-        let Profile::Mailbox { migrated } = &self.file.profile else {
+        if self.is_server() {
             return Err(LedgerUnavailable);
-        };
-        self.file.write_in(
+        }
+        let profile = self.file.write_in(
             &self.holder,
-            |version| matches!(version, MAILBOX_SCHEMA | MIXED_SCHEMA | EXTENDED_MIXED),
+            |version| {
+                version == MAILBOX_SCHEMA
+                    || matches!(Profile::for_version(version), Some(Profile::Mixed { .. }))
+            },
             || false,
             |transaction, version| {
                 if !is_current() {
@@ -131,28 +167,86 @@ impl super::SessionLedger {
                 }
                 check_integrity(transaction)?;
                 mail_consent::read(transaction, mail_key)?.ok_or(LedgerUnavailable)?;
-                if version == MAILBOX_SCHEMA {
-                    transaction.execute_batch(include_str!("accounts/migrate.sql"))?;
-                    transaction.execute_batch(include_str!("accounts/tables.sql"))?;
-                    let tag = accounts::installation_tag(&self.holder, mail_key)?;
-                    transaction.execute(
-                        "INSERT INTO account_installation VALUES (1, ?)",
-                        [tag.as_ref()],
-                    )?;
-                    if check_schema(transaction)? != MIXED_SCHEMA {
-                        return Err(LedgerUnavailable);
-                    }
-                }
+                let profile = if version == MAILBOX_SCHEMA {
+                    add_account_storage(transaction, &self.holder, mail_key)?;
+                    Profile::for_version(MIXED_SCHEMA)
+                } else {
+                    Profile::for_version(version)
+                };
                 accounts::verify(transaction, &self.holder, mail_key)?;
                 if !is_current() {
                     return Err(LedgerUnavailable);
                 }
-                Ok(())
+                profile.ok_or(LedgerUnavailable)
             },
         )?;
-        migrated.store(true, Ordering::Release);
+        self.file.profile = profile;
         Ok(())
     }
+
+    pub(crate) fn activate_mailbox_owners(
+        &mut self,
+        mail_key: &[u8; 32],
+        is_current: impl Fn() -> bool,
+    ) -> Result<(), LedgerUnavailable> {
+        let profile = self.file.write_in(
+            &self.holder,
+            |version| version >= MAILBOX_SCHEMA && self.file.profile.supports(version),
+            || false,
+            |transaction, version| {
+                if !is_current() {
+                    return Err(LedgerUnavailable);
+                }
+                check_integrity(transaction)?;
+                self.verify_consent_records(transaction, mail_key)?;
+
+                // An activated ledger may already contain new connections.
+                // A retry must validate it without retiring those connections.
+                let activated = match version {
+                    MAILBOX_SCHEMA | MIXED_SCHEMA => OWNER_MIXED,
+                    SERVER_SCHEMA => OWNER_SERVER,
+                    EXTENDED_MIXED => EXTENDED_OWNER_MIXED,
+                    EXTENDED_SERVER => EXTENDED_OWNER_SERVER,
+                    _ => version,
+                };
+                if activated != version {
+                    self.withdraw_all_sessions(transaction, mail_key)?;
+                    if version == MAILBOX_SCHEMA {
+                        add_account_storage(transaction, &self.holder, mail_key)?;
+                    }
+                    transaction.pragma_update(None, "user_version", activated)?;
+                    if check_schema(transaction)? != activated {
+                        return Err(LedgerUnavailable);
+                    }
+                    check_integrity(transaction)?;
+                }
+                if !is_current() {
+                    return Err(LedgerUnavailable);
+                }
+                Profile::for_version(activated).ok_or(LedgerUnavailable)
+            },
+        )?;
+        self.file.profile = profile;
+        Ok(())
+    }
+}
+
+fn add_account_storage(
+    transaction: &Transaction<'_>,
+    holder: &str,
+    mail_key: &[u8; 32],
+) -> Result<(), LedgerUnavailable> {
+    transaction.execute_batch(include_str!("accounts/migrate.sql"))?;
+    transaction.execute_batch(include_str!("accounts/tables.sql"))?;
+    let tag = accounts::installation_tag(holder, mail_key)?;
+    transaction.execute(
+        "INSERT INTO account_installation VALUES (1, ?)",
+        [tag.as_ref()],
+    )?;
+    if check_schema(transaction)? != MIXED_SCHEMA {
+        return Err(LedgerUnavailable);
+    }
+    Ok(())
 }
 
 impl LedgerFile {
@@ -166,37 +260,41 @@ impl LedgerFile {
             database: DatabaseFile::open(directory, owner_uid, Database::SignIn)?,
             installed: None,
             profile: if server {
-                Profile::Server
-            } else {
-                Profile::Mailbox {
-                    migrated: AtomicBool::new(false),
+                Profile::Server {
+                    mailbox_owners: false,
                 }
+            } else {
+                Profile::Mailbox
             },
         };
         let version = {
             let mut db = ledger.database.connect()?;
             let transaction = db.transaction()?;
-            let version = ledger.check_ledger(&transaction, holder, |version| {
-                ledger.profile.supports(version)
-                    || (!server && matches!(version, MIXED_SCHEMA | EXTENDED_MIXED))
-            })?;
+            let version =
+                ledger.check_ledger(&transaction, holder, |version| match Profile::for_version(
+                    version,
+                ) {
+                    Some(Profile::Server { .. }) => server,
+                    Some(Profile::Mailbox | Profile::Mixed { .. }) => !server,
+                    None => false,
+                })?;
             check_integrity(&transaction)?;
             version
         };
-        if matches!(version, MIXED_SCHEMA | EXTENDED_MIXED) {
-            ledger.profile = Profile::Mailbox {
-                migrated: AtomicBool::new(true),
-            };
-        }
+        ledger.profile = Profile::for_version(version).ok_or(LedgerUnavailable)?;
         Ok(ledger)
     }
 
     pub(super) fn is_server(&self) -> bool {
-        matches!(self.profile, Profile::Server)
+        matches!(self.profile, Profile::Server { .. })
     }
 
     pub(super) fn is_migrated(&self) -> bool {
-        matches!(&self.profile, Profile::Mailbox { migrated } if migrated.load(Ordering::Acquire))
+        matches!(self.profile, Profile::Mixed { .. })
+    }
+
+    pub(super) fn mailbox_owners(&self) -> bool {
+        self.profile.mailbox_owners()
     }
 
     fn verify_installation(&self) -> Result<(), LedgerUnavailable> {
@@ -348,19 +446,19 @@ fn check_schema(transaction: &Transaction<'_>) -> Result<i64, LedgerUnavailable>
             "47af9ffbf4900337d6beb93aa7ec914ac274f939bc15e0c817524a7132ca33c7",
             13,
         ),
-        EXTENDED_SERVER => (
+        EXTENDED_SERVER | EXTENDED_OWNER_SERVER => (
             "5012b9c8d6d0ef09ff3e6ae02f443fc2fb7fa8bdb045b876dbf15d70ec8cfd2c",
             16,
         ),
-        EXTENDED_MIXED => (
+        EXTENDED_MIXED | EXTENDED_OWNER_MIXED => (
             "215eeeef3a9c83648110f596cc0e01d11a6cbe1516b49c34570385fbc48292a2",
             19,
         ),
-        SERVER_SCHEMA => (
+        SERVER_SCHEMA | OWNER_SERVER => (
             "b3d32aed26013ee413a28e9b8516e481f0f30debed64cd590258aa090b831bc9",
             16,
         ),
-        MIXED_SCHEMA => (
+        MIXED_SCHEMA | OWNER_MIXED => (
             "40765998b6bea44410b95137037b60890fe3ef1bf2d86e53577ec331337cce49",
             19,
         ),

@@ -8,7 +8,7 @@ use super::super::page::{rights, search_fields, text};
 use crate::{
     account_folders::{
         AccountDraftChoice, AccountFolder, AccountFolderChoice, AccountMailOffer,
-        AccountMailPermissions,
+        AccountMailPermissions, DraftCreation, FolderPolicy, MAX_FOLDERS, SEPARATE_DRAFTS,
     },
     imap::ImapAccount,
     inbox_grants::SearchField,
@@ -27,16 +27,78 @@ pub(super) fn discover(
     current: impl Fn() -> bool,
 ) -> Option<AccountMailOffer> {
     let settings = &source?.settings;
-    let (policy, version) = settings.account_policy()?;
+    let (mut policy, version) = settings.account_policy()?;
     let exclusions = settings.account_exclusions(imap.username, &policy, history)?;
     let mut offer = AccountMailOffer {
         policy: version,
         folders: Vec::new(),
         drafts: Vec::new(),
+        creation: None,
+        owner_choices: policy.owner_choices,
     };
 
     let mut drafts = Vec::new();
-    for path in &policy.drafts.folders {
+    let claimed = !settings.can_attempt_draft_creation(imap.username)?;
+    let saved = if policy.owner_choices {
+        settings.saved_draft_destinations(imap.username, history)?
+    } else {
+        Vec::new()
+    };
+    let previously_used = saved
+        .iter()
+        .any(|folder| folder.path.eq_ignore_ascii_case(SEPARATE_DRAFTS));
+    if policy.drafts.create
+        && policy.drafts.write
+        && !claimed
+        && !previously_used
+        && imap.draft_folder_absent(SEPARATE_DRAFTS, deadline, &current)
+    {
+        offer.creation = Some(if policy.drafts.read {
+            DraftCreation::OpenAndSave
+        } else {
+            DraftCreation::Save
+        });
+    }
+    let mut dedicated = claimed || previously_used;
+    if policy.owner_choices {
+        let mut candidates = imap
+            .personal_folder_paths(deadline, &current)
+            .unwrap_or_default();
+        candidates.sort_by_key(|(_, drafts_role)| !drafts_role);
+        // Check prior bindings even when LIST omits them. Exact discovery
+        // verifies the same identity before offering a previously used path.
+        for folder in &saved {
+            if !folder.path.eq_ignore_ascii_case(SEPARATE_DRAFTS)
+                && !policy.drafts.folders.contains(&folder.path)
+            {
+                policy.drafts.folders.push(folder.path.clone());
+            }
+        }
+        for (path, drafts_role) in candidates {
+            if path.eq_ignore_ascii_case(SEPARATE_DRAFTS) {
+                // A pre-existing private destination still needs exact inspection
+                // and explicit approval. Never infer ownership from the name.
+                offer.creation = None;
+                dedicated |= path == SEPARATE_DRAFTS;
+                continue;
+            }
+            if !drafts_role
+                && policy.folders.len() < MAX_FOLDERS
+                && let Some(rule) = FolderPolicy::discovered(&path)
+            {
+                policy.folders.push(rule);
+            }
+            if policy.drafts.folders.len() < MAX_FOLDERS && !policy.drafts.folders.contains(&path) {
+                policy.drafts.folders.push(path);
+            }
+        }
+    }
+    let existing = (policy.drafts.create && dedicated).then_some(SEPARATE_DRAFTS);
+    for path in existing
+        .into_iter()
+        .chain(policy.drafts.folders.iter().map(String::as_str))
+        .take(MAX_FOLDERS)
+    {
         let mut write = policy.drafts.write;
         let verified = if write {
             imap.inspect_draft_folder(path, Access::Write, deadline, &current)
@@ -55,12 +117,22 @@ pub(super) fn discover(
         let Some((uid_validity, provider_id, _)) = found else {
             continue;
         };
+        let folder = AccountFolder {
+            path: path.to_owned(),
+            uid_validity,
+            provider_id,
+        };
+        if saved.iter().any(|prior| prior.aliases(&folder)) && !saved.contains(&folder) {
+            continue;
+        }
+        if claimed
+            && path == SEPARATE_DRAFTS
+            && !settings.confirms_draft_creation(imap.username, &folder)
+        {
+            continue;
+        }
         drafts.push(AccountDraftChoice {
-            folder: AccountFolder {
-                path: path.clone(),
-                uid_validity,
-                provider_id,
-            },
+            folder,
             read: policy.drafts.read,
             write,
         });
@@ -93,7 +165,8 @@ pub(super) fn discover(
                 provider_id,
             };
             if exclusions.contains(folder.target(&rule.key), folder.provider_id.as_deref())
-                || drafts.iter().any(|option| option.folder.overlaps(&folder))
+                || !policy.owner_choices
+                    && drafts.iter().any(|option| option.folder.overlaps(&folder))
             {
                 continue;
             }
@@ -174,6 +247,46 @@ pub(super) fn verify_selection(
     current() && same_policy()
 }
 
+pub(super) fn create(
+    source: &DraftSource<'_>,
+    imap: &ImapAccount<'_>,
+    offer: &AccountMailOffer,
+    requested: DraftCreation,
+    deadline: Instant,
+    current: impl Fn() -> bool,
+    reserve: impl FnOnce() -> Option<String>,
+) -> Option<AccountDraftChoice> {
+    let settings = &source.settings;
+    let read = requested == DraftCreation::OpenAndSave;
+    let authorized = || {
+        current()
+            && settings.account_policy().is_some_and(|(policy, version)| {
+                version == offer.policy
+                    && policy.drafts.create
+                    && policy.drafts.write
+                    && (!read || policy.drafts.read)
+            })
+    };
+    let mut reservation = None;
+    let (uid_validity, provider_id, _) = imap
+        .create_draft_folder(SEPARATE_DRAFTS, deadline, authorized, || {
+            reservation = reserve();
+            reservation.is_some()
+        })
+        .ok()?;
+    let folder = AccountFolder {
+        path: SEPARATE_DRAFTS.to_owned(),
+        uid_validity,
+        provider_id,
+    };
+    settings.confirm_draft_creation(imap.username, &reservation?, &folder)?;
+    authorized().then_some(AccountDraftChoice {
+        folder,
+        read,
+        write: true,
+    })
+}
+
 fn bounded(offer: &AccountMailOffer) -> bool {
     offer.is_valid() && serde_json::to_vec(offer).is_ok_and(|bytes| bytes.len() <= MAX_OFFER_BYTES)
 }
@@ -181,7 +294,7 @@ fn bounded(offer: &AccountMailOffer) -> bool {
 pub(super) fn select(
     offer: &AccountMailOffer,
     fields: &mut BTreeMap<Cow<'_, str>, Cow<'_, str>>,
-) -> Option<AccountMailPermissions> {
+) -> Option<(AccountMailPermissions, Option<DraftCreation>)> {
     if !bounded(offer) {
         return None;
     }
@@ -199,6 +312,15 @@ pub(super) fn select(
     if let Some(value) = fields.remove("account-drafts")
         && value != "off"
     {
+        if let Some(mode) = value.strip_prefix("create-") {
+            let creation = match mode {
+                "write" => DraftCreation::Save,
+                "both" => DraftCreation::OpenAndSave,
+                _ => return None,
+            };
+            return (offer.creation?.permits(creation) && result.is_valid())
+                .then_some((result, Some(creation)));
+        }
         let (index, mode) = value.split_once('-')?;
         let index = index.parse::<usize>().ok()?;
         let choice = offer.drafts.get(index)?;
@@ -214,14 +336,19 @@ pub(super) fn select(
             write,
         });
     }
-    result.is_valid().then_some(result)
+    result.is_valid().then_some((result, None))
 }
+
+pub(super) const UNAVAILABLE: &str = "<p>Draft access is unavailable. Ponsonby could not verify a private folder for drafts. You can still connect without drafts.</p>";
 
 pub(super) fn render(offer: &AccountMailOffer, saved: Option<&MailSuggestions>) -> String {
     let saved = saved.filter(|saved| saved.policy == offer.policy);
     let mut html = String::new();
     if !offer.folders.is_empty() {
         html.push_str(r#"<fieldset class="mail-choice"><legend>Private mail folders</legend>"#);
+        if offer.owner_choices {
+            html.push_str("<p>Choose separate folders for reading mail and saving drafts. A folder used for drafts stays out of mail search.</p>");
+        }
         for (index, option) in offer.folders.iter().enumerate() {
             let id = format!("account-folder-{index}");
             let path = text(&option.folder.path);
@@ -286,7 +413,7 @@ pub(super) fn render(offer: &AccountMailOffer, saved: Option<&MailSuggestions>) 
         }
         html.push_str("</fieldset>");
     }
-    if !offer.drafts.is_empty() {
+    if !offer.drafts.is_empty() || offer.creation.is_some() {
         html.push_str(
             r#"<fieldset class="mail-choice"><legend>Drafts</legend>
 <p>Saving a draft never sends mail. The app can access only drafts managed by Ponsonby in the selected folder.</p>
@@ -315,7 +442,28 @@ pub(super) fn render(offer: &AccountMailOffer, saved: Option<&MailSuggestions>) 
                 }
             }
         }
-        html.push_str("</select></fieldset>");
+        if let Some(creation) = offer.creation {
+            let _ = write!(
+                html,
+                r#"<option value="create-write">Create {SEPARATE_DRAFTS} and save drafts</option>"#
+            );
+            if creation == DraftCreation::OpenAndSave {
+                let _ = write!(
+                    html,
+                    r#"<option value="create-both">Create {SEPARATE_DRAFTS} and open and save drafts</option>"#
+                );
+            }
+        }
+        html.push_str("</select>");
+        if offer.creation.is_some() {
+            let _ = write!(
+                html,
+                "<p>If you choose to create {SEPARATE_DRAFTS}, selecting Allow access adds that private folder to this mailbox. It stays there if you disconnect.</p>"
+            );
+        }
+        html.push_str("</fieldset>");
+    } else {
+        html.push_str(UNAVAILABLE);
     }
     html
 }

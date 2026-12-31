@@ -66,6 +66,8 @@ class MailboxPeers(SyntheticPeers):
                 else:
                     require(account is not None, "IMAP sent a mailbox command before authenticating")
                     reply = self.mailbox_command(tls, stream, account, selection, tag, verb, argument)
+                    if reply is None:
+                        return
                 tls.sendall(reply.encode("ascii"))
         require(False, "too many commands in a consent fixture IMAP exchange")
 

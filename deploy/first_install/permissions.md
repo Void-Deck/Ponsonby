@@ -1,6 +1,6 @@
 # Permissions for each mailbox
 
-These instructions apply to Ponsonby 0.3.0. The
+These instructions apply to Ponsonby 0.3.1. The
 [setup wizard](README.md) sets limits for the installation. Signing in
 through Mailcow selects one mailbox. A token carries only the choices that
 holder approved for that connection. A second mailbox needs its own sign-in,
@@ -8,8 +8,6 @@ app password and approval. A client with both connections can use both.
 Choose the connection carefully when giving instructions.
 
 ## Check your existing connections
-
-This view is in development. It is unavailable in v0.3.0.
 
 On **Allow access**, choose **Check your existing connections** to open a
 new tab. You can also visit `/authorize?view=connections` on your
@@ -34,12 +32,12 @@ also sign out of Mailcow.
    Include CalDAV for tasks and appointments. Return to the HTTPS sign-in
    page and paste the password. If Mailcow asks you to sign in again,
    check the account and open **App passwords** in user settings.
-2. Select inbox listing, text, search and read status as needed. Listing
-   can expose previews even when opening a full message is off. Field
-   search uses the offered fields. Searching bodies also requires text
-   access. Opening a message leaves its read status alone.
-3. If you see **Check folders and calendars**, use it to discover eligible
-   resources. If your saved password stopped working, expand **Change
+2. Select inbox listing, text, search and read status as needed. Previews
+   start off. If you include short previews, listing and field searches can
+   expose snippets even when opening a full message is off. Searching
+   bodies requires text access. Opening a message leaves its read status alone.
+3. Choose **Check folders and calendars** to see eligible private resources.
+   If your saved password stopped working, expand **Change
    app password**, enter a replacement and confirm the checkbox. Check
    folders and calendars again before choosing access. Your saved password
    stays in use until you approve.
@@ -59,6 +57,32 @@ also sign out of Mailcow.
 6. Review the choices and select **Allow access**. Refresh the client’s
    tools. Existing sessions gain no new rights. Disconnect an older
    session separately if it should lose access.
+
+### Choose a drafts folder
+
+Choose **No access**, an eligible existing private folder, or an option
+to create **Ponsonby Drafts**. You can allow saving alone or opening and
+saving together. An existing destination also supports opening alone.
+Only **Allow access** with a creation option selected creates the folder.
+Checking folders, declining access and opening drafts alone create nothing.
+The folder stays in Mailcow if you disconnect.
+
+Ponsonby checks the folder identity, privacy and rights. If **Ponsonby
+Drafts** already exists and passes these checks, you can select it without
+creating another folder. If a previous creation could not be confirmed or Mailcow
+cannot verify a destination, connect without draft access or choose a
+different verified folder. Check the result in Mailcow before taking any
+recovery action. Never delete a folder or retry creation to test ownership.
+An earlier draft reference requires the same verified destination.
+Selecting another destination leaves old messages in Mailcow.
+
+The review checks up to 12 draft destinations and 12 mail folders.
+Previously used draft destinations take priority. New folder discovery
+currently supports plain ASCII paths without an ampersand. Creating
+**Ponsonby Drafts** requires a personal namespace at the mailbox root.
+Shared folders and folders whose privacy cannot be verified stay unavailable.
+
+### Choose a calendar
 
 Creating a calendar is a separate action in the browser. Read the warning
 before confirming it. Server defaults can expose a new empty calendar or
@@ -122,34 +146,16 @@ earlier approval. It does not tell you which older sessions are still active.
 Some older records lack deletion history. Ponsonby omits the reminder
 when it cannot verify that approval.
 
-For a new installation or an additional mailbox, **Check folders and
-calendars** loads saved choices for resources the server can still verify.
-If you skip this step, the new connection gets only the inbox permissions
-you select. The original mailbox of a migrated installation shows eligible
-folders, draft destinations and calendar choices directly on **Allow access**.
-Review all choices before approving. A changed policy, a replacement
-app password or an unavailable resource can leave a choice blank.
+**Check folders and calendars** loads saved choices for resources the
+server can still verify. If you skip this step, the new connection gets
+only the inbox permissions you select. Review the choices before approving.
+A changed password or an unavailable resource can leave a choice blank.
 
-If a saved calendar is missing, check its settings and try **Check folders
-and calendars** again. Ponsonby can suggest its alerts once it verifies the
-same calendar. If you use **Recheck calendars** on the original mailbox,
-review the calendar permissions and alerts again before approving.
-
-Ponsonby saves suggestions with the encrypted consent or account record
-when the client exchanges the authorization code. This also works on a
-single-mailbox installation that has an encrypted consent record. Older
-installations without that record leave these optional choices unchecked.
-
-Ponsonby uses the most recent successful exchange for this mailbox, client
-and policy. A refresh never changes those choices. Revoking the associated
-session clears its suggestions without choosing an older session.
-For the migrated original mailbox, clearing a
-permission and approving the change can withdraw access immediately.
-If you turn listing or message text back on, only the new connection
-receives the restored access. Renewing an older token keeps its limits.
-Revocations made before this upgrade may be indistinguishable from expired
-sessions in the original mailbox’s record. Check suggestions carefully on
-its first reconnect. A suggestion alone never restores access.
+Ponsonby saves suggestions when the client exchanges the authorization
+code. It uses the most recent successful exchange for this mailbox, client
+and policy. Refreshing a token leaves those choices unchanged. Revoking
+the associated session clears its suggestions. An older connection can
+keep its own permissions until you revoke it or it expires.
 
 ### Diagnose inbox search after reconnecting
 
@@ -157,15 +163,12 @@ Use fictional mailboxes and reconnect one at a time.
 
 1. On the final **Allow access** page, note the **Search INBOX** selection
    and whether the hint includes subject. If the selector or subject is
-   missing, check the operator's [inbox limits](#existing-installations).
+   missing, verify that you enabled listing and completed the [upgrade](#existing-installations).
 2. Check that the client exchanged the new authorization code. The
    [private OAuth watch](#diagnose-renewal) can confirm the server issued
    a credential. It cannot show which credential the client uses or
    which search choice the holder approved. Select the new connection
-   in the client and refresh its tools. An older connection to the
-   migrated original mailbox can still list messages after a new approval
-   has replaced its search access. Waiting for the old access token to
-   expire is insufficient if the client continues renewing that connection.
+   in the client and refresh its tools. An older connection has its own permissions.
 3. Check for `search_messages`, then run a subject search in `INBOX` with
    a fictional string known to be absent and a limit of one. Omit the
    cursor and date filters. An empty `messages` array is a successful
@@ -212,10 +215,9 @@ scope and permissions. The app must store and use the refresh token.
 Revocation, reuse of a spent token or reaching the server’s credential
 limits can require an earlier sign-in.
 
-When the tool list stays the same, an upgrade preserves existing sessions
-and their original deadlines. A code approved before that upgrade keeps
-the lifetime you saw. If an old consent page is still open, restart sign-in.
-Reconnect each mailbox once to choose the new lifetime.
+The first upgrade to 0.3.1 ends every existing connection. Reconnect each
+mailbox and review its choices. A normal restart after activation keeps
+the approved session deadlines.
 
 When an upgrade [adds tools](../notifications.md#after-an-upgrade-adds-tools),
 each mailbox needs fresh approval. Old access tokens, refresh tokens and
@@ -286,93 +288,26 @@ needed for the investigation. Never collect headers, tokens or request bodies.
 
 ## Existing installations
 
-Keep the existing enrollment. Do not repeat the first-install wizard.
-Before changing versions, stop the stack and take an offline backup of the
-complete installation, including sessions, credentials, grants, configuration
-and both task volumes. Keep the previous image and Compose files.
-Older builds may reject the updated encrypted consent records. Restore
-a consistent set for offline rollback. A stale backup can revive old grants
-and sessions. Review access before reconnecting clients.
+Use the [upgrade and recovery guide](../../setup/README.md#upgrade-to-v031-over-ssh).
+Keep the original enrollment, keys, grants, draft ledgers and both task
+volumes. Do not repeat first installation.
 
-Some older account records lack saved choices. When a record identifies
-the exact earlier approval, Ponsonby can recover its notification and
-renewal choices from the matching session. If that evidence is missing,
-select the choices again. The operator’s limits alone cannot preselect them.
-If the encrypted record reaches its size limit, the credential and draft
-history take priority over suggestions.
+Version 0.3.1 requires operator confirmation that every active Mailcow
+mailbox can sign in. The installer verifies a stopped backup and then
+activates mailbox-owner sign-in. This ends all existing sessions, unused
+codes and pending approvals, including those for the first mailbox.
 
-The operator’s inbox limits apply to all accounts. An image upgrade keeps
-these limits. Check `owner inbox-access --status` for `searchFields` and
-`fullTextSearch`. Missing fields mean that form of search is off. Check
-`owner inbox-read-state status` for `readState`. These commands report
-the limits. The installed owner profile has no command to raise them.
-Leave disabled options off during an upgrade. Never edit the grant files directly.
-
-A migrated original mailbox retains its original folder choices.
-Additional accounts do not inherit its folders or its consent.
-To offer private IMAP folders to other accounts, install a private
-service-owned file at
-`config/account-mail-policy.json` in the configuration volume. For example
-
-```json
-{
-  "version": 1,
-  "folders": [{
-    "key": "archive",
-    "path": "Archive",
-    "listFields": ["from", "subject", "receivedAt", "read"],
-    "plainTextBody": true,
-    "searchFields": ["from", "subject", "receivedAt"],
-    "fullTextSearch": true
-  }],
-  "drafts": {"folders": ["Drafts"], "read": true, "write": true}
-}
-```
-
-Paths are resolved inside each signed-in account. Use existing private
-folders that retain drafts without sending them. Without this file, these
-additional folder options stay off. Preserve `sessions/account-outboxes`
-with the sessions database. If draft history is missing, private folder
-access can stop. Restore that history before granting access again.
-
-Ponsonby can use an existing installed calendar policy as
-the ceiling for additional accounts. An explicit service-owned
-`config/account-calendars.json` takes precedence. Verify unlimited DAV
-history on the server before setting `davHistoryDays` to zero. For example,
-to offer just availability and appointment details
-
-```json
-{
-  "version": 1,
-  "zone": "UTC",
-  "davHistoryDays": 0,
-  "availability": true,
-  "details": true,
-  "location": false,
-  "write": false,
-  "allowCreation": false,
-  "taskRead": false,
-  "taskWrite": false,
-  "taskDelete": false
-}
-```
-
-Appointment writes, calendar creation and tasks also require the matching
-`storeId` and both private `task-state` and `task-anchor` volumes.
-Reuse the existing pair and its identifier if present. Never initialize
-over an existing store or replace only one volume. For an installation
-without either store, mount two distinct empty directories owned by the
-service with mode 0700 under the installation root. With the stack stopped,
-use the reviewed image and the service identity to run
-`ponsonby-stage owner-installed /var/lib/ponsonby initialize-account-calendar-storage`
-once. Supply the returned `storeId` in the policy. Keep configuration files
-private to the service and read-only at runtime. Mount both volumes writable
-by the reader. The setup wizard handles these steps on new installations.
-
-Restart with the reviewed configuration. Verify local and route diagnostics,
-then reconnect with a fictional account. Check the offered choices and
-the resulting tools. A successful diagnostic alone cannot prove consent,
-IMAP authentication or calendar eligibility.
+1. Reconnect each mailbox separately from your assistant. Check its
+   identity and supply a dedicated app password if asked.
+2. Choose **Check folders and calendars**. Review access to your own
+   inbox, private folders, drafts, calendar and tasks. Older operator
+   settings and folder lists no longer grant or limit these choices.
+   Calendar features require a verified DAV configuration. Tasks and
+   writes require the paired storage volumes.
+3. Select the same verified draft destination to reopen an existing
+   Ponsonby draft. Check a known reference before changing destinations.
+4. Reconnect other apps separately. Check alerts and subscribe again
+   where required. Previous approvals cannot be renewed.
 
 ## Design proposals
 

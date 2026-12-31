@@ -29,9 +29,10 @@ PRODUCTION_RELAY = "/run/ponsonby-mail-link"
 PRODUCTION_CA = "/etc/ssl/certs/ca-certificates.crt"
 STATE_DIRECTORIES = ("grants", "anchor", "config", "key", "reader", "sessions")
 LOCAL_IMAGE = "sha256:" + "a" * 64
-LIST_FIELDS = ["from", "subject", "receivedAt", "read"]
 VERIFIED = b'{"status":"providers-verified"}\n'
 INSTALLATION_KEY_VERIFIED = b'{"status":"installation-key-verified"}\n'
+MAILBOX_OWNERS_ACTIVE = {"status": "mailbox-owners-active"}
+NO_INSTALLED_GRANTS = {"listEnabled": False, "plainTextBody": False}
 INSTALLED_OWNER_REFUSED = b"Installed owner command refused.\n"
 
 
@@ -92,7 +93,7 @@ class NativeStack:
                 names.add(member.name)
                 with original.extractfile(member) as source:
                     contents = source.read()
-                if member.name in {"owner.json", "config.json", "access.json"}:
+                if member.name in {"owner.json", "config.json"}:
                     enrollment_files[member.name] = contents
                     value = json.loads(contents)
                     if member.name == "owner.json":
@@ -110,9 +111,10 @@ class NativeStack:
                 relocated.uid = os.getuid()
                 relocated.gid = os.getgid()
                 translated.addfile(relocated, io.BytesIO(contents))
-        if "imap-password" in names:
-            raise AssertionError("server enrollment includes a mailbox password")
-        if not {"owner.json", "config.json", "access.json"} <= names:
+        for forbidden in ("imap-password", "access.json", "account-mail-policy.json"):
+            if forbidden in names:
+                raise AssertionError(f"server enrollment includes mailbox-specific file {forbidden}")
+        if not {"owner.json", "config.json"} <= names:
             raise AssertionError("enrollment archive is missing owner or configuration data")
         self.enrollment_files = {name: json.loads(value) for name, value in enrollment_files.items()}
         return native.getvalue()
@@ -132,6 +134,21 @@ class NativeStack:
 
     def verify(self):
         return self.command("verify-server-install", self.data, self.relay, self.ca_file)
+
+    def activate_mailbox_owners(self):
+        before = self.snapshot()
+        completed = self.command("owner-installed", self.data, "activate-mailbox-owners")
+        if completed.returncode != 0:
+            raise SetupError(f"native mailbox-owner activation failed with exit {completed.returncode}")
+        if json.loads(completed.stdout) != MAILBOX_OWNERS_ACTIVE:
+            raise AssertionError("activation returned an unexpected receipt")
+        after = self.snapshot()
+        protected_before = {path: value for path, value in before.items() if path.parts[0] != "sessions"}
+        protected_after = {path: value for path, value in after.items() if path.parts[0] != "sessions"}
+        if protected_before != protected_after:
+            raise AssertionError("activation changed state outside the sessions directory")
+        if before == after:
+            raise AssertionError("fresh activation did not persist mailbox-owner mode")
 
     def doctor_local(self):
         completed = self.command("owner-installed", self.data, "doctor-local")
@@ -256,21 +273,19 @@ class EnrollmentTests(unittest.TestCase):
             entrypoint="websecure",
             image=LOCAL_IMAGE,
         )
-        self.mailcow = MailcowRegistration(client_id="upstream", client_secret="fictional-secret",
-                                           listing=True, body=True)
+        self.mailcow = MailcowRegistration(client_id="upstream", client_secret="fictional-secret")
 
-    def test_installs_read_only_permissions_and_refuses_reinitialization(self):
+    def test_activates_mailbox_owners_without_installation_grants_and_refuses_reinitialization(self):
         registration = Registration.generate(self.host, self.mailcow)
         registration.install(self.stack)
 
-        expected_permissions = {"listEnabled": True, "plainTextBody": True}
-        self.assertEqual(self.stack.doctor_local(), expected_permissions)
+        self.assertEqual(self.stack.doctor_local(), NO_INSTALLED_GRANTS)
         original = self.stack.snapshot()
         self.assertTrue(original)
         with self.assertRaises(SetupError):
             Registration.generate(self.host, self.mailcow).install(self.stack)
         self.assertTrue(original == self.stack.snapshot(), "refused enrollment changed the installed files")
-        self.assertEqual(self.stack.doctor_local(), expected_permissions)
+        self.assertEqual(self.stack.doctor_local(), NO_INSTALLED_GRANTS)
 
     def install_with_mounted_grant_key(self):
         Registration.generate(self.host, self.mailcow).install(self.stack)
@@ -373,34 +388,24 @@ class EnrollmentTests(unittest.TestCase):
             with self.subTest(case=case):
                 self.assert_installation_key_command(*arguments, accepted=False)
 
-    def test_enrollment_stores_only_server_settings_and_independent_permission_ceilings(self):
-        for listing, body in ((False, False), (True, False), (False, True), (True, True)):
-            with self.subTest(listing=listing, body=body):
-                directory = self.root / f"permissions-{listing}-{body}"
-                directory.mkdir(mode=0o700)
-                stack = NativeStack(directory, STAGE_BINARY)
-                mailcow = MailcowRegistration(client_id="upstream", client_secret="fictional-secret",
-                                              listing=listing, body=body)
-                Registration.generate(self.host, mailcow).install(stack)
+    def test_enrollment_stores_server_settings_without_mailbox_policy(self):
+        Registration.generate(self.host, self.mailcow).install(self.stack)
 
-                direct = json.loads((stack.data / "config" / "config.json").read_bytes())
-                self.assertIs(type(direct["schema"]), int)
-                self.assertEqual(direct["schema"], 2)
-                self.assertNotIn("user", direct["imap"])
-                self.assertNotIn("passwordFile", direct["imap"])
-                self.assertNotIn("mailcowOwner", direct["oauth"])
-                owner = stack.enrollment_files["owner.json"]["enrollment"]
-                self.assertIs(type(owner["schema"]), int)
-                self.assertEqual(owner["schema"], 2)
-                self.assertNotIn("mailbox", owner)
-                self.assertNotIn("mailcowOwner", owner)
-                self.assertFalse((stack.data / "reader" / "imap-password").exists())
-
-                access = stack.enrollment_files["access.json"]
-                self.assertIs(access["listEnabled"], listing)
-                self.assertEqual(access["listFields"], LIST_FIELDS if listing else [])
-                self.assertIs(access["plainTextBody"], body)
-                self.assertEqual(stack.doctor_local(), {"listEnabled": listing, "plainTextBody": body})
+        direct = json.loads((self.stack.data / "config" / "config.json").read_bytes())
+        self.assertIs(type(direct["schema"]), int)
+        self.assertEqual(direct["schema"], 2)
+        self.assertNotIn("user", direct["imap"])
+        self.assertNotIn("passwordFile", direct["imap"])
+        self.assertNotIn("mailcowOwner", direct["oauth"])
+        owner = self.stack.enrollment_files["owner.json"]["enrollment"]
+        self.assertIs(type(owner["schema"]), int)
+        self.assertEqual(owner["schema"], 2)
+        self.assertNotIn("mailbox", owner)
+        self.assertNotIn("mailcowOwner", owner)
+        self.assertFalse((self.stack.data / "reader" / "imap-password").exists())
+        for filename in ("access.json", "account-mail-policy.json"):
+            self.assertFalse((self.stack.data / "config" / filename).exists())
+        self.assertEqual(self.stack.doctor_local(), NO_INSTALLED_GRANTS)
 
     def test_checks_both_tls_providers_without_application_data_or_installing(self):
         context = tls_context(self.root / "valid-tls", self.stack.ca_file, self.host.mailcow,
@@ -416,7 +421,7 @@ class EnrollmentTests(unittest.TestCase):
         context = tls_context(self.root / "valid-tls", self.stack.ca_file, self.host.mailcow,
                               create_authority=True)
         mailcow = MailcowRegistration(client_id="upstream", client_secret="fictional-secret",
-                                      listing=True, body=True, redirect="https://0x7f000001/callback")
+                                      redirect="https://0x7f000001/callback")
         registration = Registration.generate(self.host, mailcow)
 
         with relay_peers(self.stack.relay, https=context, imaps=context) as peers:

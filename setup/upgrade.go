@@ -23,16 +23,18 @@ type directPreview struct {
 }
 
 type upgradePreview struct {
-	Direct          *directPreview
-	EncryptedBackup *encryptedBackupPreview `json:"encryptedBackup"`
-	Status          string                  `json:"status"`
-	Project         string                  `json:"project"`
-	Directory       string                  `json:"directory"`
-	CurrentImage    string                  `json:"currentImage"`
-	Image           string                  `json:"image"`
-	Services        []string                `json:"services"`
-	BackupParent    string                  `json:"backupParent"`
-	Approval        string                  `json:"approval"`
+	Direct                     *directPreview
+	EncryptedBackup            *encryptedBackupPreview `json:"encryptedBackup"`
+	Status                     string                  `json:"status"`
+	Project                    string                  `json:"project"`
+	Directory                  string                  `json:"directory"`
+	CurrentImage               string                  `json:"currentImage"`
+	Image                      string                  `json:"image"`
+	Services                   []string                `json:"services"`
+	BackupParent               string                  `json:"backupParent"`
+	Approval                   string                  `json:"approval"`
+	Warnings                   []string                `json:"warnings"`
+	RequiresSignInConfirmation bool                    `json:"requiresServerWideSignInConfirmation"`
 }
 
 func defaultInstallDirectory() string {
@@ -72,7 +74,7 @@ func runUpgrade(args []string, machine bool) error {
 	}
 
 	var directory, approval, backupFile, recoveryIdentity string
-	var plain, adopt bool
+	var plain, adopt, confirmSignIn bool
 	for len(args) > 0 {
 		option := args[0]
 		args = args[1:]
@@ -82,6 +84,11 @@ func runUpgrade(args []string, machine bool) error {
 				return errors.New("Use --adopt once, only when applying a reviewed direct upgrade.")
 			}
 			adopt = true
+		case "--confirm-server-wide-sign-in":
+			if command != "apply" || confirmSignIn {
+				return errors.New("Use --confirm-server-wide-sign-in once, only when applying a reviewed upgrade.")
+			}
+			confirmSignIn = true
 		case "--plain":
 			if machine || plain {
 				return errors.New("Use --plain once for a guided upgrade. See --help.")
@@ -126,7 +133,10 @@ func runUpgrade(args []string, machine bool) error {
 		}
 		hostArgs = append(hostArgs, "--directory", directory)
 		if command == "apply" {
-			hostArgs = append(hostArgs, "--approve", approval)
+			if !confirmSignIn {
+				return errors.New("Review the upgrade plan and supply --confirm-server-wide-sign-in to approve server-wide sign-in.")
+			}
+			hostArgs = append(hostArgs, "--approve", approval, "--confirm-server-wide-sign-in", "yes")
 			if adopt {
 				hostArgs = append(hostArgs, "--adopt", "yes")
 			}
@@ -157,6 +167,7 @@ func readUpgradePreview(directory string, backup *encryptedBackupPaths) (upgrade
 	if preview.Status != "ready" || preview.Project == "" || !validUpgradePath(preview.Directory) ||
 		preview.CurrentImage == "" || preview.Image == "" || len(preview.Services) == 0 ||
 		!validUpgradePath(preview.BackupParent) || !validUpgradeApproval(preview.Approval) ||
+		!preview.RequiresSignInConfirmation || len(preview.Warnings) == 0 ||
 		!preview.EncryptedBackup.matches(backup) {
 		return upgradePreview{}, errors.New("Setup could not read the upgrade plan.")
 	}
@@ -289,9 +300,20 @@ func guidedUpgrade(directory string, prompt setupPrompt) error {
 		prompt.line("Setup will make and verify an unencrypted backup folder beside the install directory before changing the image. The private folder contains readable private keys and mailbox access.")
 	}
 	prompt.line("Ponsonby will be temporarily unavailable during the upgrade.")
+	for _, warning := range preview.Warnings {
+		prompt.line(safeTerminalText(warning))
+	}
+	choice, err = prompt.choose("Confirm server-wide sign-in?", "", "no",
+		[]setupChoice{{"No", "no"}, {"Confirm server-wide sign-in", "yes"}})
+	if errors.Is(err, errSetupCanceled) || (err == nil && choice != "yes") {
+		return errUpgradeCanceled
+	}
+	if err != nil {
+		return err
+	}
 	adopt := preview.Direct != nil && preview.Direct.AdoptionRequired
 	if adopt {
-		prompt.line("Setup will record these settings in compose.yaml and change the image. Your routing, storage and mailbox access stay in place.")
+		prompt.line("Setup will record these settings in compose.yaml and change the image. Your routing, storage and saved records stay in place.")
 		choice, err = prompt.choose("Use the installer for future upgrades?", "You still need to approve this upgrade separately.", "no",
 			[]setupChoice{{"No", "no"}, {"Adopt this installation", "yes"}})
 		if errors.Is(err, errSetupCanceled) || (err == nil && choice != "yes") {
@@ -303,7 +325,6 @@ func guidedUpgrade(directory string, prompt setupPrompt) error {
 	} else {
 		prompt.line("The Compose file will retain your existing settings and change only the Ponsonby image.")
 	}
-	prompt.line("If the available tools change, mailbox holders may need to review consent again and resubscribe to alerts.")
 	choice, err = prompt.choose("Apply this upgrade?", "", "no", []setupChoice{{"No", "no"}, {"Upgrade now", "yes"}})
 	if errors.Is(err, errSetupCanceled) {
 		return errUpgradeCanceled
@@ -314,7 +335,8 @@ func guidedUpgrade(directory string, prompt setupPrompt) error {
 	if choice != "yes" {
 		return errUpgradeCanceled
 	}
-	args := []string{"upgrade-interactive", "--directory", directory, "--approve", preview.Approval}
+	args := []string{"upgrade-interactive", "--directory", directory, "--approve", preview.Approval,
+		"--confirm-server-wide-sign-in", "yes"}
 	if adopt {
 		args = append(args, "--adopt", "yes")
 	}

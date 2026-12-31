@@ -14,7 +14,7 @@ launcher and setup require Python 3.11 or newer as `python3`. The launcher
 also needs curl. Setup uses OpenSSL.
 Anyone with Docker access can read installed secrets.
 
-The v0.3.0 wizard checks for missing tools before asking for settings.
+The v0.3.1 wizard checks for missing tools before asking for settings.
 On Debian and Ubuntu it can install OpenSSL. A downloaded installer can
 also offer the system Python package on Debian 12 or later and Ubuntu
 24.04 or later. If your server offers a version older than 3.11, choose
@@ -95,7 +95,7 @@ its OAuth flow have been verified with another port.
 
 ## Check an existing installation
 
-These controls are in development for 0.4. The v0.3.0 installer does
+These controls are in development for 0.4. The v0.3.1 installer does
 not include them. Use a downloaded build that lists `manage` in `--help`.
 
 Run `./ponsonby-setup` in a private terminal on the Docker host. If
@@ -168,24 +168,36 @@ metadata come from GitHub. For an independent comparison, pass
 
 [Finish setup in your own browser](#finish-in-your-own-browser). For a wizard
 project at `$HOME/ponsonby`, choose **Upgrade existing installation**.
-For other directories, [start an upgrade with the installation path](#upgrade-to-v030-over-ssh).
+For other directories, [start an upgrade with the installation path](#upgrade-to-v031-over-ssh).
 
-To request **only v0.3.0**, use the following command. If the release or its
+To request **only v0.3.1**, use the following command. If the release or its
 assets are missing, setup stops. Wait for publication or use the manual
 instructions if GitHub limits API requests.
 
 ```sh
-curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh -s -- --release v0.3.0
+curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh -s -- --release v0.3.1
 ```
 
-### Upgrade to v0.3.0 over SSH
+### Upgrade to v0.3.1 over SSH
+
+**All mailbox owners must reconnect once.** Review this change before
+scheduling downtime. Every active Mailcow mailbox can sign in through the
+existing OAuth registration. Only its owner can approve access to that
+mailbox. Upgrade stops before making changes if you decline server-wide
+sign-in. No folder names or permissions are needed from the operator.
+
+Keep the previous image and a verified backup of the stopped installation.
+The installer checks both enrollments and activates mailbox-owner access
+before starting the new image. Activation invalidates old sessions, refresh
+tokens, unused codes and incomplete approvals. Running activation again
+preserves connections made since the first successful activation.
 
 Run this from outside the installation on the Docker host as the installation
 owner. Replace `/srv/ponsonby` with the absolute path to the directory that
 contains your active Compose file.
 
 ```sh
-curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh -s -- --release v0.3.0 -- upgrade --directory /srv/ponsonby
+curl -qfsS https://void-deck.github.io/Ponsonby/install.sh | sh -s -- --release v0.3.1 -- upgrade --directory /srv/ponsonby
 ```
 
 Check the target image before approving. The wizard can install an older
@@ -234,7 +246,7 @@ applying changes. For offline recovery keep a verified local installer.
 
 ## Download a release over SSH
 
-Find `v0.3.0` in [GitHub Releases](https://github.com/Void-Deck/Ponsonby/releases).
+Find `v0.3.1` in [GitHub Releases](https://github.com/Void-Deck/Ponsonby/releases).
 Wait until **Assets** lists both `ponsonby-setup` and `SHA256SUMS`. The
 installer uses the verified Docker image for that release. You do not need
 a GitHub login or Go. Releases through `v0.1.0-rc.3` have no installer.
@@ -244,7 +256,7 @@ change `VERSION` to its exact tag first. The commands download both files
 into a private directory and verify the checksum. Stop if any command fails.
 
 ```sh
-VERSION='v0.3.0'
+VERSION='v0.3.1'
 URL="https://github.com/Void-Deck/Ponsonby/releases/download/$VERSION"
 mkdir -m 700 ponsonby-download &&
   cd ponsonby-download &&
@@ -348,8 +360,8 @@ Already running Ponsonby behind your own HTTPS proxy? Check the running
 installation first. You can keep the project, proxy address, networks,
 mailboxes and storage without repeating browser setup.
 
-Use the [v0.3.0 upgrade command](#upgrade-to-v030-over-ssh)
-or [download the v0.3.0 installer](#download-a-release-over-ssh).
+Use the [v0.3.1 upgrade command](#upgrade-to-v031-over-ssh)
+or [download the v0.3.1 installer](#download-a-release-over-ssh).
 The v0.2.1 installer cannot do this. The guided upgrade starts with a
 read-only check. To inspect the plan separately, run the following command
 from a separate folder on the Docker host as the installation owner.
@@ -375,8 +387,8 @@ If you downloaded the installer yourself, start the same wizard during a mainten
 ```
 
 Choose an [encrypted backup](#make-an-encrypted-upgrade-backup). Review
-the settings and choose **Adopt this installation** once, then **Upgrade now**.
-Both questions default to **No**. Setup rechecks the plan and the public
+the settings, confirm server-wide sign-in, choose **Adopt this installation**
+once, then **Upgrade now**. Confirmations default to **No**. Setup rechecks the plan and the public
 routes, stops the services and verifies a backup before switching images.
 It replaces the old layout comments and upgrade receipt with an
 `x-ponsonby-guided` record in `compose.yaml`. This ties future upgrades to
@@ -393,7 +405,7 @@ permission when `direct.adoptionRequired` is true.
 ./ponsonby-setup upgrade plan --directory "$INSTALL" \
   --backup-file "$BACKUP" --recovery-identity "$RECOVERY_IDENTITY"
 # After both approvals, for the first upgrade only
-./ponsonby-setup upgrade apply --directory "$INSTALL" --approve "$APPROVAL" --adopt \
+./ponsonby-setup upgrade apply --directory "$INSTALL" --approve "$APPROVAL" --confirm-server-wide-sign-in --adopt \
   --backup-file "$BACKUP" --recovery-identity "$RECOVERY_IDENTITY"
 ```
 
@@ -434,7 +446,7 @@ Replacement-host recovery is limited to wizard installations.
 ## Upgrade a wizard installation
 
 Use the **new version's installer** on the same host and as the same operator.
-[Start the v0.3.0 upgrade over SSH](#upgrade-to-v030-over-ssh) or
+[Start the v0.3.1 upgrade over SSH](#upgrade-to-v031-over-ssh) or
 [try a development build](#upgrade-directly-on-the-server).
 For a manual download, verify the [release](#download-a-release-over-ssh) or
 [development build](#download-from-github-yourself) in a separate private folder.
@@ -461,7 +473,9 @@ default. **Unencrypted backup folder** stores readable private keys and
 mailbox access. The installer never falls back to this option automatically.
 
 Review the folder, project, services, installed image, target and backup
-location. **No** cancels. Choose **Upgrade now** during a maintenance window.
+location. Choose **Confirm server-wide sign-in** only if all active
+Mailcow mailboxes may sign in. **No** cancels. Choose **Upgrade now**
+during a maintenance window.
 No browser, mailbox credentials or one-time code are needed.
 
 Use this only for a healthy installation with the original wizard layout and
@@ -489,14 +503,20 @@ INSTALL="$HOME/ponsonby"
 ./ponsonby-setup upgrade plan --directory "$INSTALL"
 ```
 
-The read-only command prints one JSON object. On `current`, stop. On `ready`,
+The read-only command prints one JSON object. A `current` result requires
+both the requested image and verified mailbox-owner activation. If the
+image matches but activation is missing, follow the offline steps below.
+On `current`, stop. On `ready`,
 show the operator `project`, `directory`, `services`, `currentImage`, `image`,
 `backupParent`, `downtime` and `warnings`. Obtain approval for those exact
 changes. Set `APPROVAL` to the returned `approval` value only for that plan.
 The value detects changes. It does not grant permission.
+If `requiresServerWideSignInConfirmation` is true, get separate operator
+confirmation that every active mailbox on the server may sign in. Include
+`--confirm-server-wide-sign-in` only after that confirmation.
 
 ```sh
-./ponsonby-setup upgrade apply --directory "$INSTALL" --approve "$APPROVAL"
+./ponsonby-setup upgrade apply --directory "$INSTALL" --approve "$APPROVAL" --confirm-server-wide-sign-in
 ```
 
 Read one JSON object per line. A changed project or target requires a fresh
@@ -521,13 +541,14 @@ is complete.
 | --- | --- |
 | `originalVerified` | The original services passed the checks. Resolve the reported issue before trying again. |
 | `checkOriginal` | Check the original Compose file and each service. A restart could not be confirmed. |
+| `stopped` | Keep the project stopped. Check the backup and the activation result before retrying or recovering. |
 | `isolated` | Verify public access and notifications are stopped. Review the backup before recovery. |
 | `isolateNow` | Immediately isolate public access and notifications. The installer could not confirm shutdown. |
 
 ### Make an encrypted upgrade backup
 
 Both encrypted options need [age](https://age-encryption.org/) and
-`age-keygen` on the Docker host. The v0.3.0 wizard shows missing tools
+`age-keygen` on the Docker host. The v0.3.1 wizard shows missing tools
 before you choose a backup. On [supported hosts](#prepare-the-host), select
 either encrypted option and choose **Install packages** to get both tools
 from the `age` package. This does not approve the upgrade. If you decline,
@@ -535,7 +556,7 @@ installation fails or either tool is still missing, setup stops before
 preparing keys or applying the upgrade. For agent upgrades, install both tools
 from a trusted source first.
 
-**Let setup prepare the backup.** In the v0.3.0 installer, choose
+**Let setup prepare the backup.** In the v0.3.1 installer, choose
 **Encrypted backup (recommended)**. Setup creates a private folder for
 `before.age` and a new, separate recovery key file in your home folder.
 It shows both paths and the public recipient. Copy the key file to protected
@@ -570,7 +591,7 @@ supply both options when planning and applying the upgrade.
 ./ponsonby-setup upgrade plan --directory "$INSTALL" \
   --backup-file "$BACKUP" --recovery-identity "$RECOVERY_IDENTITY"
 
-./ponsonby-setup upgrade apply --directory "$INSTALL" --approve "$APPROVAL" \
+./ponsonby-setup upgrade apply --directory "$INSTALL" --approve "$APPROVAL" --confirm-server-wide-sign-in \
   --backup-file "$BACKUP" --recovery-identity "$RECOVERY_IDENTITY"
 ```
 
@@ -630,14 +651,31 @@ and optional event delivery. On first adoption it also records the approved
 direct settings. It checks
 service health, storage, the anonymous MCP challenge and both discovery
 documents. This does not sign in to Mailcow or verify delivery to an assistant.
-If the tool catalog changed, [reconnect each mailbox and check its alerts](../deploy/notifications.md#after-an-upgrade-adds-tools).
+[Reconnect each mailbox and check its alerts](../deploy/notifications.md#after-an-upgrade-adds-tools).
+After verifying the backup, the installer uses the target image offline
+to activate the session ledger **before** it changes the Compose files.
+If the installer stops at `mailboxOwners` or `compose`, keep the project
+stopped. The ledger may have changed even if Compose still shows the old
+image. Never start the older image on that database.
+
+Verify the stopped backup, keys, volumes and **all** image pins. If you can
+complete the approved switch, use the backup that setup already verified.
+Resume at **step 3** of the [offline upgrade](../rust/packaging/README.md#upgrade-a-direct-rc3-installation).
+Skip the old image's checks in step 2. They can reject the converted database.
+Keep the original project settings and switch all image references to the
+approved target while offline. Repeat activation and run the owner checks
+with the target image before starting services. Repeating activation preserves
+newer sessions.
+Otherwise keep the project offline and [recover the matching backup](#recover-a-stopped-installation).
+Never substitute just the previous Compose files or just the session store.
 
 ### Keep access to existing drafts
 
 Version 0.2.1 encrypts the saved draft destination for each account.
 The first time Ponsonby verifies an existing destination, it converts
 that record in place. Open a saved draft to exercise the upgrade for
-that mailbox. This keeps the draft reference, version and permissions.
+that mailbox. Choose the same verified folder and approve opening drafts
+again to use the original reference and revision.
 An unused destination can stay in the old format until the next check.
 
 Keep your stopped backup. A 0.2.0 reader cannot use a converted record.
@@ -646,10 +684,10 @@ destination records from that backup. Keep the original draft ledgers
 in place. Stop if you cannot match the records to the ledgers, or if
 the recorded choices have changed since the backup.
 
-This protection applies to account history. Operator configuration can
-still name the allowed folders. Earlier backups and files left by a
-previous interrupted setup can contain older records. Keep the volumes
-and backups private.
+This protection applies to account history. After activation, each owner
+chooses their own folders during sign-in. Older configuration files and
+backups can still contain folder names and previous destination records.
+Keep the volumes and backups private.
 
 ### Recover after losing the original host
 
@@ -862,10 +900,12 @@ draft history under `sessions/account-outboxes`. Replacing a file with a
 byte-for-byte copy can make its drafts inaccessible. The checksums verify
 the backup contents. They cannot recover lost file identities.
 
-If a check or a file write fails before setup replaces the Compose file,
-setup tries to restart the original containers only if the stopped project
-still matches. After replacement, setup tries to stop public access and
-event delivery on failure. Verify both are isolated. An upgrade never
+If a check fails before activation starts, setup tries to restart the
+original containers only if the stopped project still matches. Once
+activation starts, a failure leaves the project stopped or isolates
+public access and event delivery. A termination request during activation
+lets the offline writer exit and stops the switch before Compose changes.
+Verify that both public access and event delivery are isolated. An upgrade never
 restores an older snapshot automatically. Only an explicitly approved
 offline restore can reinstate earlier access.
 
@@ -927,8 +967,8 @@ project name or Traefik settings. Choose **Continue to browser setup** when read
    from the first terminal. [Complete enrollment](../deploy/first_install/README.md#complete-enrollment)
    within 15 minutes. While waiting for your input, the terminal updates
    the time left once a minute without repeating the code. Enter credentials
-   and choose which permissions
-   mailbox holders can grant in the browser.
+   and verify the global DAV history setting and time zone.
+   Each mailbox owner chooses permissions when connecting an assistant.
 4. After you submit the page, setup checks the image and Mailcow connections,
    starts the services and checks both public addresses. Close the tunnel
    with Ctrl+C. Wait for both public checks to pass in the installer

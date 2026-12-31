@@ -15,6 +15,7 @@ use crate::{
 };
 
 pub(crate) const MAX_FOLDERS: usize = 12;
+pub(crate) const SEPARATE_DRAFTS: &str = "Ponsonby Drafts";
 
 #[derive(Clone, Default, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -61,6 +62,22 @@ pub(crate) struct AccountMailOffer {
     pub(crate) policy: String,
     pub(crate) folders: Vec<AccountFolderChoice>,
     pub(crate) drafts: Vec<AccountDraftChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) creation: Option<DraftCreation>,
+    #[serde(default)]
+    pub(crate) owner_choices: bool,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Deserialize, Serialize)]
+pub(crate) enum DraftCreation {
+    Save,
+    OpenAndSave,
+}
+
+impl DraftCreation {
+    pub(crate) fn permits(self, choice: Self) -> bool {
+        choice == Self::Save || self == Self::OpenAndSave
+    }
 }
 
 impl AccountMailPermissions {
@@ -103,7 +120,7 @@ impl AccountMailOffer {
     pub(crate) fn is_valid(&self) -> bool {
         outbox::is_lowercase_hex(&self.policy, 64)
             && self.folders.len() <= MAX_FOLDERS
-            && self.drafts.len() <= MAX_FOLDERS
+            && self.drafts.len() + usize::from(self.creation.is_some()) <= MAX_FOLDERS
             && unique_folders(&self.folders)
             && self.drafts.iter().enumerate().all(|(index, draft)| {
                 draft.is_valid()
@@ -111,12 +128,13 @@ impl AccountMailOffer {
                         .iter()
                         .any(|other| draft.folder.aliases(&other.folder))
             })
-            && self.folders.iter().all(|choice| {
-                !self
-                    .drafts
-                    .iter()
-                    .any(|draft| draft.folder.overlaps(&choice.folder))
-            })
+            && (self.owner_choices
+                || self.folders.iter().all(|choice| {
+                    !self
+                        .drafts
+                        .iter()
+                        .any(|draft| draft.folder.overlaps(&choice.folder))
+                }))
     }
 }
 
@@ -227,6 +245,8 @@ impl FolderRights {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct AccountMailPolicy {
+    #[serde(skip)]
+    pub(crate) owner_choices: bool,
     version: u8,
     pub(crate) folders: Vec<FolderPolicy>,
     pub(crate) drafts: DraftPolicy,
@@ -270,15 +290,34 @@ pub(crate) struct DraftPolicy {
     pub(crate) folders: Vec<String>,
     pub(crate) read: bool,
     pub(crate) write: bool,
+    #[serde(default)]
+    pub(crate) create: bool,
 }
 
 impl AccountMailPolicy {
+    /// Activated servers derive the choices from the authenticated mailbox.
+    /// An old configuration file cannot opt into this mode.
+    pub(crate) fn for_mailbox_owner() -> Self {
+        Self {
+            owner_choices: true,
+            version: 1,
+            folders: Vec::new(),
+            drafts: DraftPolicy {
+                folders: Vec::new(),
+                read: true,
+                write: true,
+                create: true,
+            },
+        }
+    }
+
     pub(crate) fn is_valid(&self) -> bool {
         let mut keys = HashSet::new();
         let mut paths = HashSet::new();
         self.version == 1
             && self.folders.len() <= MAX_FOLDERS
-            && self.drafts.folders.len() <= MAX_FOLDERS
+            && self.drafts.folders.len() + usize::from(self.drafts.create) <= MAX_FOLDERS
+            && (!self.drafts.create || paths.insert(normalized(SEPARATE_DRAFTS)))
             && (self.drafts.folders.is_empty() || self.drafts.read || self.drafts.write)
             && self.folders.iter().all(|folder| {
                 valid_folder_key(&folder.key)
@@ -299,6 +338,14 @@ impl AccountMailPolicy {
     }
 
     pub(crate) fn permits_folder(&self, choice: &AccountFolderChoice) -> bool {
+        if self.owner_choices {
+            return FolderPolicy::discovered(&choice.folder.path).is_some_and(|rule| {
+                rule.key == choice.key
+                    && rule
+                        .rights()
+                        .is_some_and(|rights| rights.includes(choice.rights))
+            });
+        }
         self.folders.iter().any(|folder| {
             folder.key == choice.key
                 && folder.path == choice.folder.path
@@ -311,11 +358,45 @@ impl AccountMailPolicy {
     pub(crate) fn permits_draft(&self, choice: &AccountDraftChoice) -> bool {
         (!choice.read || self.drafts.read)
             && (!choice.write || self.drafts.write)
-            && self.drafts.folders.contains(&choice.folder.path)
+            && self.permits_draft_path(&choice.folder.path)
+    }
+
+    pub(crate) fn permits_draft_path(&self, path: &str) -> bool {
+        (self.owner_choices && outbox::valid_folder(path))
+            || (self.drafts.create && path == SEPARATE_DRAFTS)
+            || self.drafts.folders.iter().any(|allowed| allowed == path)
     }
 }
 
 impl FolderPolicy {
+    pub(crate) fn discovered(path: &str) -> Option<Self> {
+        if !crate::mail_read::valid_private_folder_path(path)
+            || !path.is_ascii()
+            || path.contains('&')
+            || path.eq_ignore_ascii_case(SEPARATE_DRAFTS)
+        {
+            return None;
+        }
+        let key = format!("folder-{}", &outbox::revision(path.as_bytes())[..24]);
+        Some(Self {
+            key,
+            path: path.to_owned(),
+            list_fields: vec![
+                ListPermission::From,
+                ListPermission::Subject,
+                ListPermission::ReceivedAt,
+                ListPermission::Read,
+            ],
+            plain_text_body: true,
+            search_fields: vec![
+                SearchPermission::From,
+                SearchPermission::Subject,
+                SearchPermission::ReceivedAt,
+            ],
+            full_text_search: true,
+        })
+    }
+
     pub(crate) fn rights(&self) -> Option<FolderRights> {
         if self.list_fields.len() > 5 || self.search_fields.len() > 4 {
             return None;

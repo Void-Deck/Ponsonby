@@ -6,7 +6,8 @@ use super::{Decision, DraftSource, StoredSession, TaskIdentity, tasks::TaskRight
 use crate::{
     caldav::{CalDavAccount, DiscoveryPolicy},
     calendar_claim::{
-        CalendarClaim, CalendarObservationGuard, CalendarOperation, attempts::Attempts,
+        CalendarClaim, CalendarObservationGuard, CalendarOperation,
+        attempts::{Attempts, CalendarAttemptIdentity},
         setup::ExistingAuthority,
     },
     discovery::{InventoryAccess, NotificationTools, ToolSet},
@@ -33,6 +34,7 @@ pub(crate) struct CalendarSource<'a> {
     pub location: bool,
     pub write: bool,
     pub tasks: Option<&'a TaskIdentity>,
+    pub legacy_write_identity: Option<CalendarAttemptIdentity<'a>>,
 }
 
 pub(crate) enum CalendarAuthority<'a> {

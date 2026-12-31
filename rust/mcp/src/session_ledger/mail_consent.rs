@@ -23,10 +23,8 @@ use unicode_normalization::UnicodeNormalization;
 
 use super::{
     CalendarChoice, HolderChoices, InboxConsent, LedgerUnavailable, SearchChoice,
-    accounts::valid_password,
-    calendar_consent::CalendarPermissions,
-    opaque_id,
-    storage::{EXTENDED_MIXED, MIXED_SCHEMA},
+    accounts::valid_password, calendar_consent::CalendarPermissions, opaque_id,
+    storage::is_mixed_schema,
 };
 
 const NONCE_BYTES: usize = 12;
@@ -38,10 +36,11 @@ pub(super) fn read(
     mail_key: &[u8; 32],
 ) -> Result<Option<SavedMail>, LedgerUnavailable> {
     let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    match version {
-        1 | 2 => return Ok(None),
-        3 | MIXED_SCHEMA | EXTENDED_MIXED => {}
-        _ => return Err(LedgerUnavailable),
+    if matches!(version, 1 | 2) {
+        return Ok(None);
+    }
+    if version != 3 && !is_mixed_schema(version) {
+        return Err(LedgerUnavailable);
     }
 
     // Check the SQLite type and length before materializing the BLOB.
