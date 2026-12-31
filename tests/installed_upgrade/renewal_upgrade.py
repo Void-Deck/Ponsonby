@@ -118,7 +118,7 @@ def check_after_upgrade(reader, account, grants):
     require_invalid_grant(status, tokens, "Replaying the predecessor code with the wrong verifier")
 
     reader.list_message(grants.renewable.access, account)
-    renewed = rotate(reader, grants.renewable)
+    renewed = rotate(reader, grants.renewable, client_card=False)
     reader.list_message(renewed.access, account)
 
     tokens = receive_code_grant(reader, grants.unspent_code, OFFLINE_SCOPE, "Predecessor unspent offline grant")
@@ -130,7 +130,7 @@ def check_after_upgrade(reader, account, grants):
     reader.expect_revoked(renewed)
 
     # The replay must not revoke a different family from the same mailbox.
-    survivor = rotate(reader, unspent_family)
+    survivor = rotate(reader, unspent_family, client_card=False)
     reader.list_message(survivor.access, account)
 
 
@@ -161,7 +161,7 @@ def exercise(candidate, previous, work):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--candidate", required=True, help="Absolute candidate native stage path")
+    parser.add_argument("--candidate", required=True, help="Absolute native target with the same historical catalog, before the capabilities card")
     parser.add_argument("--previous", required=True, help="Absolute prior native stage with fixed offline renewal")
     parser.add_argument("--scratch-root", required=True, type=Path)
     options = parser.parse_args()

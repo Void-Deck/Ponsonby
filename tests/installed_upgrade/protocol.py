@@ -514,12 +514,15 @@ class Reader:
                 f"MCP {method} did not return its JSON-RPC result")
         return envelope["result"]
 
-    def check_tools(self, token, expected):
+    def check_tools(self, token, expected, *, client_card=True):
+        if client_card:
+            expected = expected | {"check_client_capabilities"}
         self.rpc(None, "tools/list", status=401)
         self.rpc("synthetic-invalid-token", "tools/list", status=401)
         tools = self.rpc(token, "tools/list").get("tools")
-        require(isinstance(tools, list) and {entry.get("name") for entry in tools} == expected,
-                "session tool permissions differ")
+        require(isinstance(tools, list) and len(tools) == len(expected) and
+                all(isinstance(entry, dict) for entry in tools) and
+                {entry.get("name") for entry in tools} == expected, "session tool permissions differ")
 
     @staticmethod
     def check_read(events, account, operation):

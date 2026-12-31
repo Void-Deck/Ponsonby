@@ -2,6 +2,7 @@
 
 //! Approval and submission for one exact saved Outbox draft.
 
+pub mod chat;
 mod ledger;
 mod smtp;
 
@@ -16,6 +17,25 @@ use super::{
     Draft, DraftAssociation, Reference, ReplyContext, Scope, is_lowercase_hex, message,
     valid_enrollment, valid_request_id,
 };
+
+// Reject hidden control sequences on both human review surfaces.
+pub(crate) fn reviewable_text(value: &str) -> bool {
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' if chars.peek() == Some(&'\n') => (),
+            '\n' | '\t' => (),
+            '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => return false,
+            _ if ch.is_control() => return false,
+            _ => (),
+        }
+    }
+    true
+}
 
 /// Exact managed Outbox source and its canonical, reviewable contents.
 pub struct SavedDraft<'a> {

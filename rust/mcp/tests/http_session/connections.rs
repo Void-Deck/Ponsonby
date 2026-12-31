@@ -22,7 +22,7 @@ use crate::browser_fixture::{
     BrowserFixture, IMAP_PASSWORD, ISSUER, MAILBOX, MAILCOW, REDIRECT, SECRET, SUBJECT,
     UPSTREAM_CLIENT, UPSTREAM_SECRET,
 };
-use crate::client::{Response, discover, receive, rpc, send, tool_names};
+use crate::client::{Response, assert_tool_catalog, discover, receive, rpc, send};
 
 use super::{
     ALICE, BOB, LISTING, PasswordEntry, Session, approve, assert_revoked, assert_tools,
@@ -112,10 +112,7 @@ async fn connections_counts_current_sessions_for_the_verified_mailbox_only() {
             overview(&fixture, MAILBOX, 1, 1, &secrets).await;
             overview(&fixture, BOB.mailbox, 2, 1, &secrets).await;
             assert_tools(&fixture, &bob, &["get_message", "list_messages"]).await;
-            assert_eq!(
-                tool_names(&discover(fixture.mcp, &short_bearer).await),
-                LISTING
-            );
+            assert_tool_catalog(&discover(fixture.mcp, &short_bearer).await, LISTING);
 
             NOW.store(EPOCH + expires_after, Ordering::SeqCst);
             let expired =
@@ -727,10 +724,7 @@ async fn connections_revokes_only_the_reviewed_connection_for_the_verified_mailb
             )
             .await;
             assert_tools(&fixture, &bob, &["get_message", "list_messages"]).await;
-            assert_eq!(
-                tool_names(&discover(fixture.mcp, &short_bearer).await),
-                LISTING
-            );
+            assert_tool_catalog(&discover(fixture.mcp, &short_bearer).await, LISTING);
 
             for invalid_cookie in [&bob_cookie, &holder_cookie] {
                 let refusal = disconnect.submit(&fixture, invalid_cookie).await;
@@ -765,10 +759,7 @@ async fn connections_revokes_only_the_reviewed_connection_for_the_verified_mailb
             assert_control_refused(replay, &secrets);
             assert_revoked(&fixture, &bob).await;
             assert_rejected(refresh(&fixture, &bob).await);
-            assert_eq!(
-                tool_names(&discover(fixture.mcp, &short_bearer).await),
-                LISTING
-            );
+            assert_tool_catalog(&discover(fixture.mcp, &short_bearer).await, LISTING);
 
             let renewed_holder = Session::issued(refresh(&fixture, &holder).await);
             assert_tools(
@@ -1010,7 +1001,7 @@ async fn connections_refuses_review_when_the_selected_session_expires_in_flight(
             let deadline = issued_at + expires_in;
 
             CLOCK.advance_to(deadline - 1);
-            assert_eq!(tool_names(&discover(fixture.mcp, &bearer).await), LISTING);
+            assert_tool_catalog(&discover(fixture.mcp, &bearer).await, LISTING);
             let surviving = Session::issued(refresh(&fixture, &surviving).await);
             let mut secrets = session_secrets(&surviving).to_vec();
             secrets.push(access);

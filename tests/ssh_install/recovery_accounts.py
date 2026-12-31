@@ -434,7 +434,7 @@ def account_stage(stage):
         raise RehearsalError(f"{stage} ({type(error).__name__})") from None
 
 
-def connect_recovery_accounts(volumes, mounts, project, image, *, expect_calendar_discovery):
+def connect_recovery_accounts(volumes, mounts, project, image, *, expect_calendar_discovery, client_card=True):
     upstream_secret = read_private(mounts["reader"] / "mailcow-client-secret").decode("ascii").strip()
     with offline_reader(volumes, mounts, project, image) as reader:
         provider = {"ISSUER": ISSUER, "RESOURCE": RESOURCE, "MAILCOW": MAILCOW, "UPSTREAM_ID": MAILCOW_CLIENT_ID}
@@ -443,7 +443,8 @@ def connect_recovery_accounts(volumes, mounts, project, image, *, expect_calenda
             clients = []
             for index, account in enumerate(ACCOUNTS, start=1):
                 with account_stage(f"approve fictional mailbox {index} through the installed OAuth issuer"):
-                    session = approve_owner_inbox(reader, account, expect_calendar_discovery=expect_calendar_discovery)
+                    session = approve_owner_inbox(reader, account, expect_calendar_discovery=expect_calendar_discovery,
+                                                  client_card=client_card)
                 with account_stage(f"list fictional mailbox {index} before taking the backup"):
                     reference = reader.list_message(session.access, account)
                 clients.append(MailboxClient(session, reference))
@@ -452,13 +453,15 @@ def connect_recovery_accounts(volumes, mounts, project, image, *, expect_calenda
             return clients
 
 
-def seed_recovery_accounts(login, directory, project, image, client_file=None, *, expect_calendar_discovery):
+def seed_recovery_accounts(login, directory, project, image, client_file=None, *, expect_calendar_discovery,
+                           client_card=True):
     with account_stage("connect and verify the two original fictional mailboxes"):
         volumes, _ = role_mounts(login, directory, project)
         mounts = volume_mounts(volumes)
         with stopped_wizard_reader(login, directory, project, image):
             clients = connect_recovery_accounts(volumes, mounts, project, image,
-                                                expect_calendar_discovery=expect_calendar_discovery)
+                                                expect_calendar_discovery=expect_calendar_discovery,
+                                                client_card=client_card)
         if client_file is not None:
             write_clients(client_file, clients)
     print("Both fictional mailboxes approved their own access and stayed isolated.", flush=True)

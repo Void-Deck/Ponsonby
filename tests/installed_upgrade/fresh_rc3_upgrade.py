@@ -76,10 +76,10 @@ def establish_inbox(reader, account, *, body):
     return InboxApproval(account, session, reader.list_message(session.access, account))
 
 
-def check_inboxes(reader, full, limited, *, full_session, limited_session):
+def check_inboxes(reader, full, limited, *, full_session, limited_session, client_card=True):
     start = len(reader.peers.events)
-    reader.check_tools(full_session.access, TOOLS)
-    reader.check_tools(limited_session.access, LIST_ONLY)
+    reader.check_tools(full_session.access, TOOLS, client_card=client_card)
+    reader.check_tools(limited_session.access, LIST_ONLY, client_card=client_card)
     require(reader.peers.checked_events(start) == [], "tool discovery contacted a synthetic provider")
 
     reader.message_body(full_session.access, full.reference, full.account)
@@ -190,7 +190,7 @@ def exercise(previous, candidate, work):
         full = establish_inbox(reader, ALICE, body=True)
         limited = establish_inbox(reader, BOB, body=False)
         require(full.reference != limited.reference, "fresh accounts shared a message reference")
-        check_inboxes(reader, full, limited, full_session=full.session, limited_session=limited.session)
+        check_inboxes(reader, full, limited, full_session=full.session, limited_session=limited.session, client_card=False)
     print("PASS fresh rc.3 enrollment and distinct mailbox approvals", flush=True)
 
     state_backup = work / "stopped-data"
@@ -245,9 +245,9 @@ def exercise(previous, candidate, work):
             candidate_only += (active_full, active_limited)
         for session in candidate_only:
             reader.expect_revoked(session)
-        check_inboxes(reader, full, limited, full_session=full.session, limited_session=limited.session)
+        check_inboxes(reader, full, limited, full_session=full.session, limited_session=limited.session, client_card=False)
         check_inboxes(reader, full, limited, full_session=reader.refresh(full.session),
-                      limited_session=reader.refresh(limited.session))
+                      limited_session=reader.refresh(limited.session), client_card=False)
     print("PASS complete stopped backup restored rc.3 approvals and renewal", flush=True)
 
 

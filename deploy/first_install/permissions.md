@@ -138,6 +138,34 @@ Each connection can select **one calendar**. To use a task calendar and a
 different appointment calendar, connect the same mailbox twice. Select
 one calendar on each connection and grant only the permissions needed there.
 
+## Check chat compatibility
+
+In the development version, review three new tools once per existing
+connection. Keep using the same app. On **Allow access**, review the
+mailbox and your previous choices. After approval, [refresh the app’s tool
+list](https://developers.openai.com/plugins/deploy/connect-chatgpt#refresh-metadata).
+Set up your notification subscriptions and pairing again.
+
+Ask the assistant to run `check_client_capabilities`. You can do this
+without granting draft access. The card checks the browser settings inside
+this chat. It never opens mail, prompts for a passkey or sends the result
+back to the assistant. Read the headline and four rows on the card.
+
+- **Secure context** and **Passkey API** should both say **Yes**.
+- **Passkey verification** tells you whether the chat allows a request to
+  use a passkey. **Passkey registration** covers creating one separately.
+- **Allowed** is a reason to test further. It cannot confirm that a real
+  passkey will work. **Blocked** means this chat prevents that operation.
+  **Unknown** or a missing card leaves support unconfirmed.
+
+The same review lists `request_send_draft` and `decide_send_draft`.
+Neither is available for sending yet. If you want to allow future review
+requests, choose **Check folders and calendars**, select a draft folder,
+allow both saving and reopening drafts, then select **Allow send requests**.
+This choice starts unchecked on every consent screen. Checking folders
+again clears it. You would still need to pair a passkey and approve each
+message separately. You can leave the choice off to test the card.
+
 ## Change an app password
 
 Every mailbox uses the same password control on **Allow access**. On

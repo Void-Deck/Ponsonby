@@ -22,6 +22,9 @@ pub(crate) const SEPARATE_DRAFTS: &str = "Ponsonby Drafts";
 pub(crate) struct AccountMailPermissions {
     pub(crate) folders: Vec<AccountFolderChoice>,
     pub(crate) draft: Option<AccountDraftChoice>,
+    // This belongs to the sealed connection approval, never to mailbox suggestions.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    send_requests: bool,
 }
 
 #[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
@@ -82,18 +85,34 @@ impl DraftCreation {
 
 impl AccountMailPermissions {
     pub(crate) fn is_empty(&self) -> bool {
-        self.folders.is_empty() && self.draft.is_none()
+        self.folders.is_empty() && self.draft.is_none() && !self.send_requests
     }
 
     pub(crate) fn is_valid(&self) -> bool {
         self.folders.len() <= MAX_FOLDERS
             && self.draft.as_ref().is_none_or(AccountDraftChoice::is_valid)
+            && (!self.send_requests || self.send_request_destination().is_some())
             && unique_folders(&self.folders)
             && self.folders.iter().all(|choice| {
                 self.draft
                     .as_ref()
                     .is_none_or(|draft| !draft.folder.overlaps(&choice.folder))
             })
+    }
+
+    pub(crate) fn allow_send_requests(&mut self) -> Option<()> {
+        self.draft
+            .as_ref()
+            .filter(|draft| draft.can_open_and_save() && draft.is_valid())?;
+        self.send_requests = true;
+        Some(())
+    }
+
+    /// The approved destination. A future request still needs live authority checks.
+    pub(crate) fn send_request_destination(&self) -> Option<&AccountFolder> {
+        let draft = self.draft.as_ref()?;
+        (self.send_requests && draft.can_open_and_save() && draft.is_valid())
+            .then_some(&draft.folder)
     }
 
     pub(crate) fn folder_choices(
@@ -117,6 +136,15 @@ impl AccountMailPermissions {
 }
 
 impl AccountMailOffer {
+    pub(crate) fn offers_send_requests(&self) -> bool {
+        self.owner_choices
+            && (self.creation == Some(DraftCreation::OpenAndSave)
+                || self
+                    .drafts
+                    .iter()
+                    .any(AccountDraftChoice::can_open_and_save))
+    }
+
     pub(crate) fn is_valid(&self) -> bool {
         outbox::is_lowercase_hex(&self.policy, 64)
             && self.folders.len() <= MAX_FOLDERS
@@ -199,6 +227,10 @@ fn normalized(path: &str) -> String {
 }
 
 impl AccountDraftChoice {
+    pub(crate) fn can_open_and_save(&self) -> bool {
+        self.read && self.write
+    }
+
     fn is_valid(&self) -> bool {
         (self.read || self.write)
             && outbox::valid_folder(&self.folder.path)

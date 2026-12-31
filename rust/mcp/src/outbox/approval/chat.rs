@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Hold a pending MCP Apps review separately from the model's tool call.
+//! Only a key paired by a separately authenticated holder may decide.
+//! No installed connection offers submission until pairing is available.
+
+mod component;
+mod passkey;
+
+pub use component::{resource, tools};
+pub use passkey::Passkey;
+
+use passkey::Registration;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{
+    ApprovalError, ApprovalId, ApprovalLedger, FreshDraft, ReviewStamp, SmtpCredential,
+    SmtpEndpoint, SubmissionOutcome, is_lowercase_hex, valid_request_id,
+};
+
+pub(crate) const REQUEST_TOOL: &str = "request_send_draft";
+pub(crate) const DECISION_TOOL: &str = "decide_send_draft";
+
+const LIFETIME: i64 = 300;
+
+/// Trusted, current server evidence. Never deserialize this from tool input.
+/// The caller binds pairing to the opted-in connection. Unpairing or replacing
+/// a key must revoke the grant generation, including inside the final claim.
+#[derive(Clone, Copy)]
+pub struct CardAccess<'a> {
+    pub holder_id: &'a str,
+    pub connection_id: &'a str,
+    pub session_id: &'a str,
+    pub paired_key: &'a [u8],
+    pub passkey: Passkey<'a>,
+    pub enabled: bool,
+    pub now: i64,
+}
+
+impl CardAccess<'_> {
+    fn available(self) -> bool {
+        self.enabled
+            && self.now >= 0
+            && self.now.checked_add(LIFETIME).is_some()
+            && [self.holder_id, self.connection_id, self.session_id]
+                .iter()
+                .all(|id| (1..=512).contains(&id.len()))
+            && self.paired_key.len() == 65
+            && self.paired_key[0] == 4
+            && self.passkey.rp_id().is_some()
+    }
+
+    fn matches(self, live: &FreshDraft<'_>) -> bool {
+        live.scope.owner_id == self.holder_id
+            && live.scope.connection_id == self.connection_id
+            && live.session_id == self.session_id
+            && live.now >= self.now
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Request {
+    reference: String,
+    expected_revision: String,
+}
+
+/// Short-lived, non-serializable server state. Discard on expiry or restart.
+/// The ledger retains the durable one-shot claim shared with browser review.
+pub struct ChatReview {
+    id: ApprovalId,
+    stamp: ReviewStamp,
+    opened: i64,
+    holder: String,
+    connection: String,
+    session: String,
+    registration: Registration,
+    nonce: String,
+    review: String,
+}
+
+impl ChatReview {
+    /// Bind a model request to the live managed root and return the tool result.
+    /// The resource is static. Only the private component sees the review data.
+    pub fn request<'a>(
+        ledger: &mut ApprovalLedger,
+        access: CardAccess<'_>,
+        arguments: &[u8],
+        fresh: impl FnOnce() -> Option<FreshDraft<'a>>,
+    ) -> Result<(Self, Value), ApprovalError> {
+        if !access.available() || !object(arguments, 1024) {
+            return Err(ApprovalError::Denied);
+        }
+        let request: Request =
+            serde_json::from_slice(arguments).map_err(|_| ApprovalError::Denied)?;
+        if !valid_request_id(&request.reference)
+            || !is_lowercase_hex(&request.expected_revision, 64)
+        {
+            return Err(ApprovalError::Denied);
+        }
+
+        let nonce = component::nonce()?;
+        let expires = access.now + LIFETIME;
+        let mut preview = None;
+        let id = ledger.request(&request.expected_revision, expires, || {
+            let live = fresh()?;
+            if !access.matches(&live) || live.saved.root_reference != request.reference {
+                return None;
+            }
+            let review = component::review(live.saved, &nonce, access)?;
+            // Keep the very same evidence for ledger.review. A later IMAP read
+            // must never replace the displayed bytes under the original stamp.
+            preview = Some((review, FreshDraft { ..live }));
+            Some(live)
+        })?;
+        let (review, live) = preview.ok_or(ApprovalError::Unavailable)?;
+        let opened = live.now;
+        let stamp = ledger.review(&id, access.holder_id, || Some(live))?;
+        let result = json!({
+            "content": [{"type":"text", "text":"Waiting for the mailbox holder to review this draft. Nothing has been sent."}],
+            "_meta": {"ponsonby/review": review}
+        });
+        Ok((
+            Self {
+                id,
+                stamp,
+                opened,
+                holder: access.holder_id.to_owned(),
+                connection: access.connection_id.to_owned(),
+                session: access.session_id.to_owned(),
+                registration: Registration::new(access.paired_key, access.passkey),
+                nonce,
+                review,
+            },
+            result,
+        ))
+    }
+
+    pub fn id(&self) -> &ApprovalId {
+        &self.id
+    }
+
+    /// Verify the decision even if the caller bypasses host tool visibility.
+    /// A nonce identifies a card. By itself it grants no authority.
+    fn authenticate(
+        &self,
+        access: CardAccess<'_>,
+        arguments: &[u8],
+    ) -> Result<Choice, ApprovalError> {
+        if !access.available()
+            || self.holder != access.holder_id
+            || self.connection != access.connection_id
+            || self.session != access.session_id
+            || !self.registration.matches(access.paired_key, access.passkey)
+        {
+            return Err(ApprovalError::Denied);
+        }
+        if access.now < self.opened || access.now - self.opened >= LIFETIME {
+            return Err(ApprovalError::Closed);
+        }
+        self.registration
+            .verify(&self.nonce, &self.review, arguments)
+    }
+
+    /// Supply the current grant and freshly read draft under the ledger claim.
+    pub async fn decide<'a>(
+        &self,
+        ledger: &mut ApprovalLedger,
+        access: CardAccess<'_>,
+        arguments: &[u8],
+        fresh: impl FnOnce() -> Option<FreshDraft<'a>>,
+        transport: Option<(&SmtpEndpoint, &SmtpCredential<'_>)>,
+    ) -> Result<Value, ApprovalError> {
+        let choice = self.authenticate(access, arguments)?;
+        let current = || fresh().filter(|live| access.matches(live));
+        let text = match choice {
+            Choice::Decline => {
+                ledger.decline_reviewed(&self.id, &self.holder, &self.stamp, current)?;
+                "Declined. The draft remains in the Outbox."
+            }
+            Choice::Send => {
+                let (endpoint, credential) = transport.ok_or(ApprovalError::Unavailable)?;
+                let outcome = ledger
+                    .submit_approved(
+                        &self.id,
+                        &self.holder,
+                        &self.stamp,
+                        current,
+                        endpoint,
+                        credential,
+                    )
+                    .await?;
+                match outcome {
+                    SubmissionOutcome::Accepted => {
+                        "The mail server accepted the message. Final delivery is unconfirmed."
+                    }
+                    SubmissionOutcome::Rejected => {
+                        "The mail server rejected the submission. A new review is required."
+                    }
+                    SubmissionOutcome::Unknown => {
+                        "Submission outcome unknown. Do not retry. Check with the mailbox holder."
+                    }
+                }
+            }
+        };
+        Ok(json!({"content":[{"type":"text","text":text}]}))
+    }
+}
+
+// Serde also accepts positional arrays for structs. Only named arguments count.
+fn object(bytes: &[u8], limit: usize) -> bool {
+    bytes.len() <= limit && bytes.trim_ascii_start().starts_with(b"{")
+}
+
+enum Choice {
+    Send,
+    Decline,
+}

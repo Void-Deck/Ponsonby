@@ -192,10 +192,10 @@ async fn assert_earlier_session(enrollment: &Enrollment) {
     // but only the latest exchanged calendar decision can reveal tasks.
     let earlier = &enrollment.first.bearer;
     let discovery = rpc(enrollment.mcp, earlier, "tools/list", None).await;
-    assert_eq!(
-        quick_response(discovery).await.rpc_result()["tools"],
-        json!([])
-    );
+    let catalog = quick_response(discovery).await.rpc_result();
+    let tools = catalog["tools"].as_array().expect("installed tool catalog");
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "check_client_capabilities");
     let refused = call(enrollment.mcp, earlier, "list_task_lists", json!({})).await;
     assert_eq!(
         quick_response(refused).await.tool_result(),

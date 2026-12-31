@@ -1147,7 +1147,7 @@ def rehearse_release_upgrade(login, fixture, release_setup, candidate_setup, roo
     original = compose_config(login, directory, project)
     require({"task-state", "task-anchor"} <= durable_roles(original),
             "provision both durable calendar storage volumes during release enrollment")
-    seed_recovery_accounts(login, directory, project, fixture.image, expect_calendar_discovery=True)
+    seed_recovery_accounts(login, directory, project, fixture.image, expect_calendar_discovery=True, client_card=False)
     runtime = release_runtime_boundaries(login, directory, project, original)
     storage = release_storage_identity(login, directory, project)
 

@@ -22,7 +22,10 @@ STAGE = "public HTTPS"
 DEADLINE = 10
 PRIVATE_TEXT = "::warning::fictional-private-value"
 SSH_NOISE = "Warning: fictional SSH stderr"
-PROOF = b'[["get_message", "list_messages"], ["get_message", "list_messages"]]\n'
+PROOF = (
+    b'[["check_client_capabilities", "get_message", "list_messages"], '
+    b'["check_client_capabilities", "get_message", "list_messages"]]\n'
+)
 READER = "https://mcp.example.org"
 LOGIN = "https://login.example.org"
 RESOURCE_METADATA = "/.well-known/oauth-protected-resource/mcp"

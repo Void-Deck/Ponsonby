@@ -194,7 +194,7 @@ impl Request<'_> {
 
     fn current<T>(&self, work: impl FnOnce() -> Result<T, Failure>) -> Result<T, Failure> {
         self.session
-            .with_event_access(work)
+            .with_current_access(work)
             .ok_or(Failure::Unauthorized)?
     }
 

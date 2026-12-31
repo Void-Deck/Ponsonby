@@ -13,7 +13,7 @@ use crate::browser::{
     issuer_request, parameter, redirect, verified_profile, verified_profile_with_scope,
 };
 use crate::browser_fixture::{BrowserFixture, IMAP_PASSWORD, MAILBOX, SUBJECT};
-use crate::client::{Response, discover, receive, rpc, tool_names};
+use crate::client::{Response, assert_tool_catalog, discover, receive, rpc};
 
 use super::{
     LISTING_AND_BODY, Session, allow_fields, assert_body, assert_no_code, assert_no_passwords,
@@ -226,14 +226,14 @@ async fn journey_interactive_renewal_is_opt_in_and_idle_sessions_expire_from_con
                 let (bearer, _) = interactive_access(&reply);
                 assert!(reply.json().get("refresh_token").is_none());
                 let available = discover(fixture.mcp, &bearer).await;
-                assert_eq!(tool_names(&available), tools);
+                assert_tool_catalog(&available, tools);
                 short_bearers.push(bearer);
             }
 
             TIME.store(bob_deadline + ACCESS_SECONDS - 1, Ordering::SeqCst);
             for (bearer, tools) in short_bearers.iter().zip([HOLDER_TOOLS, LISTING_AND_BODY]) {
                 let available = discover(fixture.mcp, bearer).await;
-                assert_eq!(tool_names(&available), tools);
+                assert_tool_catalog(&available, tools);
             }
             TIME.store(bob_deadline + ACCESS_SECONDS, Ordering::SeqCst);
             for bearer in &short_bearers {

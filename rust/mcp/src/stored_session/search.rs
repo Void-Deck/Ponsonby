@@ -252,6 +252,8 @@ impl StoredSearch<'_> {
 }
 
 impl InventoryAccess for StoredSearch<'_> {
+    const SERVES_APPS: bool = true;
+
     fn release_inventory(
         &self,
         notifications: NotificationTools,

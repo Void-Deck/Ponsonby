@@ -214,7 +214,7 @@ def ensure_access(runtime, image, expected):
 
 
 def verify_holder(reader, original, original_reference):
-    reader.check_tools(original, TOOLS)
+    reader.check_tools(original, TOOLS, client_card=False)
     reader.list_message(original, HOLDER)
     reader.message_body(original, original_reference, HOLDER)
 
@@ -257,7 +257,7 @@ def run_rehearsal(options, work, fixture):
     with peers.serve(runtime.relay):
         with runtime.listening(previous):
             original = reader.connect(HOLDER)
-            reader.check_tools(original.access, TOOLS)
+            reader.check_tools(original.access, TOOLS, client_card=False)
             original_reference = reader.list_message(original.access, HOLDER)
             reader.message_body(original.access, original_reference, HOLDER)
         require((sessions / "sign-in.sqlite").is_file() and (sessions / "sign-in.sqlite").stat().st_size > 0,
@@ -287,7 +287,7 @@ def run_rehearsal(options, work, fixture):
             verify_holder(reader, original.access, original_reference)
             other_session = reader.connect(OTHER, flow=ConsentFlow.LIST_ONLY)
             require(other_session.access != original.access, "second mailbox did not receive a distinct bearer")
-            reader.check_tools(other_session.access, frozenset({"list_messages"}))
+            reader.check_tools(other_session.access, frozenset({"list_messages"}), client_card=False)
             other_reference = reader.list_message(other_session.access, OTHER)
             require(other_reference != original_reference, "different mailboxes reused a message reference")
             reader.denied_body(other_session.access, original_reference)
@@ -295,7 +295,7 @@ def run_rehearsal(options, work, fixture):
             other_body_session = reader.connect(OTHER, flow=ConsentFlow.RECONNECT_FOR_BODY)
             require(other_body_session.access not in {original.access, other_session.access},
                     "secondary reconnect did not issue a distinct bearer")
-            reader.check_tools(other_body_session.access, TOOLS)
+            reader.check_tools(other_body_session.access, TOOLS, client_card=False)
             reader.message_body(other_body_session.access, other_reference, OTHER)
             reader.denied_body(other_body_session.access, original_reference)
             reader.denied_body(original.access, other_reference)

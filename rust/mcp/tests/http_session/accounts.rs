@@ -12,8 +12,10 @@ use super::browser::{
     exchange, issuer_request, parameter, post, redirect, verified_profile,
 };
 use super::browser_fixture::{BrowserFixture, ISSUER, REDIRECT};
-use super::client::{Response, call, discover, receive, rpc, tool_names};
+use super::client::{Response, assert_tool_catalog, call, discover, receive, rpc};
 
+#[path = "client_capabilities.rs"]
+mod client_capabilities;
 #[path = "connections.rs"]
 mod connections;
 #[path = "interactive_renewal.rs"]
@@ -631,10 +633,7 @@ fn assert_no_passwords(text: &str) {
 }
 
 async fn assert_tools(fixture: &BrowserFixture, session: &Session, expected: &[&str]) {
-    assert_eq!(
-        tool_names(&discover(fixture.mcp, &session.bearer).await),
-        expected
-    );
+    assert_tool_catalog(&discover(fixture.mcp, &session.bearer).await, expected);
 }
 
 async fn list(fixture: &BrowserFixture, session: &Session, account: Account) -> String {

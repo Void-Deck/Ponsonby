@@ -129,7 +129,7 @@ def approve_holder_read_only(reader, foreign_choice, task_list, task):
 
     review, own_choice = prepare_holder_read_only(reader)
     holder = grant(reader, HOLDER, review, own_choice, {"calendarDetails": "on"})
-    reader.check_tools(holder.access, LIST | DETAILS)
+    reader.check_tools(holder.access, LIST | DETAILS, client_card=False)
     read_empty_calendar(reader, holder, HOLDER, LIST_EVENTS, {"status": "listed", "events": []})
     deny_calendar_write(reader, holder, "save_calendar_event", {
         **APPOINTMENT_WINDOW, "title": "Fictional unauthorized appointment", "requestId": SAVE_EVENT_ID,
@@ -173,14 +173,14 @@ def exercise_owner_calendar_upgrade(previous, candidate, work, *, install_runtim
             reader.expect_revoked(old_owner)
             _, review, _ = prepare(reader, BOB)
             no_calendar = reader.finish_prepared(BOB, review, {**LISTING, "calendarChoice": "off"})
-            reader.check_tools(no_calendar.access, LIST)
+            reader.check_tools(no_calendar.access, LIST, client_card=False)
             deny_task_read(reader, no_calendar, task_args)
 
             _, review, _ = prepare(reader, BOB)
             managed_choice = review.controls.choice_for("Ponsonby")
             approve_holder_read_only(reader, managed_choice, list_ref, task)
             owner = grant(reader, BOB, review, managed_choice, TASK_READ)
-            reader.check_tools(owner.access, LIST | TASKS)
+            reader.check_tools(owner.access, LIST | TASKS, client_card=False)
             require(native_task_list_ref(reader, owner) == list_ref,
                     "reapproval returned a different identity for the managed task list")
             reopen_task(reader, owner, list_ref, task)

@@ -284,12 +284,12 @@ def request_refresh(reader, refresh_token):
     return token_request(reader, {"grant_type": "refresh_token", "refresh_token": refresh_token})
 
 
-def rotate(reader, session):
+def rotate(reader, session, *, client_card=True):
     status, tokens = request_refresh(reader, session.refresh)
     require(status == 200, "A current refresh token could not renew access")
     successor = require_renewable(tokens, "Refresh grant")
     require(successor.refresh != session.refresh, "Refresh did not rotate the credential")
-    reader.check_tools(successor.access, mc.LIST)
+    reader.check_tools(successor.access, mc.LIST, client_card=client_card)
     return successor
 
 

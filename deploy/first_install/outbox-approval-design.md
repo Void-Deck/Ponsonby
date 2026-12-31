@@ -8,7 +8,10 @@ route, MCP send tool, submission permission or configured SMTP transport.
 ## Approval boundary
 
 A future assistant request can name only a saved managed draft and its expected
-revision. Live opt-in will be per connection and off by default.
+revision. **Allow send requests** starts unchecked for each connection.
+The mailbox owner must choose a verified draft destination and grant
+both save and open access. Checking folders again clears the request choice.
+The signed-in connections view shows the choice. It authorizes no submission.
 
 Prefer a review card inside the conversation. The mailbox holder makes the
 decision. The assistant may request review and report the result. A chat
@@ -20,24 +23,99 @@ message** or **Decline**. Do not let the assistant supply replacement fields
 at approval. Reopen a changed message for a new decision. Both review paths
 must claim the same pending request so only one can submit it.
 
-### In-chat review proposal
+### In-chat review component
 
-Some hosts [allow tools to run without a prompt](https://help.openai.com/en/articles/20001495-managing-app-permissions-in-chatgpt).
-A generic host confirmation cannot establish that the holder saw these
-exact bytes. For ChatGPT, evaluate an [embedded component](https://developers.openai.com/plugins/build/chatgpt-ui)
-with an [app-only action and component-only result metadata](https://developers.openai.com/plugins/reference).
-Keep the proof out of the transcript, model-visible fields and tool arguments
-the model can supply. Never treat a visibility flag or a conversation ID
-as authentication.
+A mailbox holder can review the exact saved message in an embedded
+card. The offline rehearsal uses a simulated passkey and a local mail
+server. The installed service has no send tools or submission grant.
 
-Before enabling that path, establish which authenticated host can keep the
-decision separate from the assistant. Bind a fresh one-use proof to that
-holder, connection, review surface and exact saved snapshot. Check it on
-the server. Test a preview without interaction, a forged tool call, copied
-proof, account switch, edit, withdrawal, expiry and simultaneous decisions
-from the card and browser. Use two fictional accounts and a captured sink.
-Only an explicit holder action may submit, at most once. The installed
-service does not support this card yet.
+The Rust adapter describes two tools for a future host.
+
+- `request_send_draft` accepts only a managed root `reference` and
+  `expectedRevision`. Resolve these in the authenticated mailbox.
+  Verify explicit permission to request submission and present this
+  draft in the host. A request opens a review for at most five minutes.
+  It cannot contact SMTP. The assistant receives a pending status.
+- `decide_send_draft` accepts one decision with a passkey assertion.
+  Even a caller with the entire review and both tool definitions must
+  prove the holder verified that specific decision. A chat reply,
+  automation or button click alone cannot do that.
+
+The [MCP Apps bridge](https://developers.openai.com/plugins/build/chatgpt-ui)
+carries the message and challenge in [component metadata](https://developers.openai.com/plugins/reference).
+The decision tool has app-only visibility. Treat all client data as
+untrusted. Tool visibility and host prompts cannot authorize a send.
+The card displays plain text. It offers **Send this message** and
+**Decline**. Both require passkey verification. A decline leaves the
+draft intact.
+
+#### What the server verifies
+
+The [WebAuthn assertion](https://www.w3.org/TR/webauthn-3/#sctn-verifying-assertion)
+must match the registered credential, app origin and embedding origin.
+The relying party ID is the full host of the dedicated app origin.
+This adapter accepts previously verified, counterless ES256 credentials
+without extensions. It requires the registered backup eligibility, user
+presence and user verification. Unsupported credentials fail closed.
+
+The challenge is SHA-256 of the UTF-8 bytes of `ponsonby/chat-send/v1`,
+LF, the literal decision (`send` or `decline`), LF and the exact review
+JSON string. This string includes a fresh random nonce and every field
+presented for review. Do not reserialize it. A proof for another decision,
+message or card fails without consuming the pending review.
+
+Keep `ChatReview` only in memory, bound to the holder, connection, session
+and pairing. Discard it at expiry or restart. Bound outstanding views
+and cap decision requests at 8 KiB before buffering. Keep all review and
+assertion data out of logs. For either choice recheck the live draft and
+grant generation under the writer lock. A changed version or renewed
+grant needs a new review. Browser and chat share the same claim.
+If the result is uncertain, check the request before any further
+action. Never resubmit automatically.
+
+#### Before enabling a host
+
+1. Provide separate mailbox-holder enrollment through Mailcow. Register
+   the passkey with a fresh challenge, an opaque user handle and verified
+   ownership. No tool or MCP bearer credential may register, replace or
+   recover it. Let the holder remove it. Change the grant generation on
+   replacement, withdrawal or regrant. Recheck it inside the claim.
+2. Require an isolated origin, trusted host and complete, unobscured
+   display. Confirm passkey support in the embedded frame, including
+   permission to use `publickey-credentials-get`. For a cross-origin
+   frame require the signed top origin to match the configured host.
+   A passkey confirms user verification. The host must protect what
+   the holder sees. Do not enable a client that can silently authorize
+   decisions or substitute a different review.
+3. Enforce that connection’s request permission and the separate holder
+   pairing when exposing the registered tools. The browser fallback
+   needs its own trusted holder session. It must not become an
+   alternative a browser-controlling assistant can approve by itself.
+   Test enrollment, withdrawal and both review surfaces before activation.
+
+#### ChatGPT compatibility
+
+The [catalog](../../CONTRIBUTING.md#adding-an-mcp-tool) includes
+`check_client_capabilities` and both send tool names in one change.
+Previous sessions must review the additions together. Only the check
+is discoverable and callable on an installed reader. The send adapter
+has no trusted enrollment or submission binding there.
+
+The [compatibility check](permissions.md#check-chat-compatibility) loads
+a static MCP App resource under the same authentication rules as the tool.
+It inspects the effective browser policy locally. The card exchanges only
+initialization and sizing messages with the host. No tool argument,
+reported capability or affirmative result is proof of a holder action.
+
+ChatGPT assigns each remote app a [sandbox origin](https://developers.openai.com/plugins/build/chatgpt-ui#widget-origins).
+An app cannot select its passkey origin by declaring a domain.
+The [MCP Apps permission list](https://apps.extensions.modelcontextprotocol.io/api/variables/app.McpUiResourcePermissionsSchema.html)
+does not promise access to passkeys. A cross-origin frame needs
+[permission from its ancestors](https://www.w3.org/TR/webauthn-3/#sctn-permissions-policy).
+A passkey enrolled for the installation website cannot simply be used
+on the generated origin. Check the actual origin, frame permission,
+enrollment and a user-verified assertion in each host. Keep the inline
+route disabled until they pass.
 
 ### Browser fallback
 
@@ -165,3 +243,35 @@ From the `rust` directory on a Unix host, run
 `cargo test --frozen --release --test outbox_approval --test outbox_delivery`.
 The tests use fictional messages, temporary databases and a local TLS capture
 server. They need no provider account and deliver no mail to real addresses.
+
+### Try the card locally
+
+Use a disposable browser profile and two terminals in `rust/`. This
+loopback host supplies a fictional credential and a simulated authenticator.
+It does not test device enrollment, real passkeys or ChatGPT frame permissions.
+
+In the first terminal, start the host and note the directory and local URL.
+
+```sh
+state=$(mktemp -d)
+printf '%s\n' "$state"
+python3 -I -B ../tests/chat_review_host.py --decision send "$state"
+```
+
+In the second terminal, use that directory and start the Rust test.
+
+```sh
+PONSONBY_CHAT_JOURNEY_DIR=/path/printed/above cargo test --frozen --release \
+  --test outbox_delivery chat_journey::sandboxed_card_requires_a_verified_passkey \
+  -- --ignored --exact
+```
+
+Open the local URL. The host checks that a scripted click has no effect.
+When prompted, click **Send this message**. The simulated authenticator
+refuses. Wait for the host to confirm no tool call. Click again to simulate
+verification. The server checks the exact message against the capture.
+Stop the host with Ctrl+C and discard the temporary directory. Repeat in
+a new directory with `--decision decline` and **Decline**. That test expects
+no connection to the mail server. The host checks all displayed addresses,
+the subject, the message and the final result. The decline case includes
+a subject made up of spaces. A separate cue marks it as blank.

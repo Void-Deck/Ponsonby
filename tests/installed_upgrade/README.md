@@ -170,28 +170,36 @@ These local clients cannot establish which scopes a hosted app requests.
 
 ## Check mailbox owner activation in 0.3.1
 
-Use the absolute paths to native v0.3.0 and candidate `ponsonby-stage`
-executables. Run each command as a non-root user with the two loopback
-relay ports free. These checks use fictional mailboxes and local providers.
+Use the absolute paths to the native v0.3.0 and v0.3.1
+`ponsonby-stage` executables. Run each command as a non-root user with the
+two loopback relay ports free. These checks use fictional mailboxes and
+local providers.
 
 ```sh
-python3 -I -B tests/installed_upgrade/mailbox_consent.py --case draft-create --case mailbox-owners \
-  --candidate "$stage" --scratch-root /tmp
 python3 -I -B tests/installed_upgrade/mailbox_consent.py --case owner-calendars-upgrade \
-  --previous "$previous_stage" --candidate "$stage" --scratch-root /tmp
+  --previous "$stage_030" --candidate "$stage_031" --scratch-root /tmp
 python3 -I -B tests/installed_upgrade/original_history.py \
-  --previous "$previous_stage" --candidate "$stage" --scratch-root /tmp
+  --previous "$stage_030" --candidate "$stage_031" --scratch-root /tmp
 ```
 
-The first command checks explicit draft creation, reuse, uncertain
-outcomes and independent permissions on fresh, single-mailbox and mixed
-installations. The next two commands create and edit a managed task on
-v0.3.0 for an additional mailbox and the original mailbox respectively.
+The commands create and edit a managed task on v0.3.0 for an additional
+mailbox and the original mailbox respectively.
 Check that only the same owner can reopen the original task reference,
 revision and saved progress after reconnecting and granting task access.
 Use the installer tests separately for operator confirmation and recovery.
 
-The mailbox-owner rehearsal also saves an unsent reply from the inbox and
+## Check current mailbox owner consent, drafts and replies
+
+Use the current native stage with the same relay ports free.
+
+```sh
+python3 -I -B tests/installed_upgrade/mailbox_consent.py --case draft-create --case mailbox-owners \
+  --candidate "$stage" --scratch-root /tmp
+```
+
+The rehearsal checks explicit draft creation, reuse, uncertain outcomes
+and independent permissions on fresh, single-mailbox and mixed installations.
+It also saves an unsent reply from the inbox and
 a reply-all from an approved private folder. It checks the native thread
 headers, recipient changes, reopening and exact retries. The two fictional
 accounts try stale, cross-account and unauthorized references. The IMAP
@@ -209,11 +217,11 @@ destination that becomes shared and attempts to change or remove lineage.
 
 ## Check the 0.3.2 consent screen
 
-Run the mailbox-owner rehearsal above with the candidate. It also exercises
-different permissions for Archive and Notes, a choice of draft destination
-before permissions, denial, saved choices and a form with more than 32 fields.
+The current mailbox-owner rehearsal also exercises independent permissions
+for Archive and Notes, a choice of draft destination before permissions,
+denial, saved choices and a form with more than 32 fields.
 
-For existing owner connections, set `stage_031` to the absolute path of the
+Set `stage_031` to the absolute path of the
 native v0.3.1 stage. Use the same relay ports and an empty scratch directory.
 
 ```sh
@@ -221,8 +229,11 @@ python3 -I -B tests/installed_upgrade/owner_consent_continuity.py \
   --previous "$stage_031" --candidate "$stage" --scratch-root /tmp
 ```
 
-This check keeps the original approval through activation, reads the same
-message and draft, renews the connection and checks the new form's defaults.
+This check reads the same message and draft, renews the connection and checks
+the new form's saved choices. The current candidate requires a tool review before
+the old tokens can be replaced. To reproduce the same-catalog upgrade to v0.3.2,
+pass `--historical-catalog` with the v0.3.2 candidate. That run requires
+the original tokens to remain usable across the upgrade.
 
 ## Check draft destinations across an upgrade
 
@@ -243,8 +254,8 @@ excluded, and a private folder that aliases the drafts folder stays unreadable.
 
 ## Check renewal across an upgrade
 
-Use two builds with the same tool catalog for this historical renewal check.
-Build them in separate directories. The previous version needs multi-mailbox
+Use two historical builds with the same tool catalog from before the
+capabilities card. Build them in separate directories. The previous version needs multi-mailbox
 support and fixed offline renewal. For a catalog change, use the
 [tool review checks](#check-tool-review-across-an-upgrade) instead.
 Keep both native executables available. With absolute paths, run
@@ -300,8 +311,9 @@ This exercises the native reader with local peers and one OAuth app.
 Hosted reconnect prompts and browser rendering require separate verification.
 See the [tool-review contract](https://github.com/Void-Deck/Ponsonby/issues/44).
 
-For the notification status catalog change, run the same two-mailbox
-journey against a previous build without `get_notification_status`:
+For the historical notification status catalog change, run the same
+two-mailbox journey with a previous build without `get_notification_status`
+and a target that adds it. Both builds predate the capabilities card.
 
 ```sh
 python3 -I -B tests/installed_upgrade/tool_review_upgrade.py --status-catalog-upgrade \
@@ -312,6 +324,43 @@ Both approval screens describe the new tool. The original mailbox keeps
 its inbox alert approval and the other mailbox keeps it off. The journey
 verifies discovery and direct status calls after each mailbox reviews
 access and after renewal and restart.
+
+### Check the capabilities card and send-request consent
+
+Build the previous stage from the last supported source without
+`check_client_capabilities`, `request_send_draft` or `decide_send_draft`. Build
+the candidate with all three catalog entries. Use the same relay ports and no
+live providers.
+
+```sh
+python3 -I -B tests/installed_upgrade/client_catalog_upgrade.py \
+  --previous "$previous_stage" --candidate "$stage" --scratch-root /tmp
+```
+
+Two existing mailboxes review all three names in a single approval each.
+Their previous access, renewal, pending consent forms and unused approvals
+cannot bypass review. The rehearsal reads the installed UI resource and tests
+invalid requests, checks inbox and draft isolation, and verifies that an
+explicit send-request choice appears only on the approved mailbox's
+Connections page. Both send tools are unavailable even after opting in. The
+approved capabilities tool remains available after credential rotation and a
+same-build restart. This HTTPS and IMAP fixture does not exercise a chat host
+or passkey device.
+
+The installed runtime comparison starts with the published v0.3.2 server.
+For its two inbox-only approvals, the exact tools are `list_messages` and
+`get_message`. The candidate must also offer `check_client_capabilities`.
+To check both catalogs locally, set `stage_032` to the absolute path of
+the native v0.3.2 stage executable.
+
+```sh
+python3 -I -B tests/installed_upgrade/owner_inbox_recovery.py --previous "$stage_032"
+python3 -I -B tests/installed_upgrade/mailbox_consent.py --candidate "$stage" --case owner-inbox-recovery
+```
+
+Both commands cover limited and unlimited calendar history, separate
+mailboxes and refusal of cross-mailbox references. The hosted SSH check
+also runs the upgrade and restores the encrypted backup.
 
 ### Check notification subscriptions and pairing
 
@@ -366,6 +415,24 @@ python3 -I -B tests/installed_upgrade/calendar_reminder_overlap.py --candidate "
 python3 -I -B tests/installed_upgrade/task_progress.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 python3 -I -B tests/installed_upgrade/unavailable_records.py --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
 ```
+
+To check inbox delivery across the change in available tools, set
+`previous` to the absolute path of the native v0.2.1 stage executable.
+Keep `stage` set to the current build.
+
+```sh
+python3 -I -B tests/installed_upgrade/live_events.py --previous "$previous" --candidate "$stage" --scratch-root "$(cd /tmp && pwd -P)"
+```
+
+The v0.2.1 reader retries an unacknowledged arrival after a restart.
+The new reader converts the notification store to SQLite. It refuses
+previous credentials and pairings. Neither pending nor new alerts may
+reach the receiver before both approval and registration. Each mailbox
+approves access and registers again. The new reader must retry a fresh
+pending arrival with the same event ID after a restart.
+Use `--same-catalog` with `--previous` only when testing a historical
+upgrade that preserved the tool catalog. That path requires the same
+pending arrival to survive the upgrade.
 
 The task progress check saves single- and multi-sentence notes with monitoring
 active. It also holds a calendar read open during a save. It verifies that the
@@ -611,13 +678,34 @@ images must be available by the exact public digest in the workflow.
 The test creates two fictional connections on v0.2.1. It reopens drafts
 and checks inbox delivery as the installed reader moves to a pinned
 development image. That version adopts a separate read-only copy of
-the original key. The test takes a stopped backup of the active data
-without the key. It then changes the image while the key stays external,
-restarts the reader and switches back to the retained managed key.
+the original key. The same sessions and subscriptions remain usable after
+adoption. The test takes a stopped backup of the active data without the key.
+
+The candidate opens that layout and rejects both mailboxes' old access and
+renewal credentials. Arrivals through the old subscriptions stay quiet.
+Each mailbox holder reviews access using the saved mailbox credentials and
+reopens the same unsent draft before pairing a new subscription. The new
+subscriptions have distinct IDs. They retain their permissions and delivery
+state when the candidate restarts and when the key returns to managed storage.
 Each mailbox receives a separate message while the other stays unchanged.
 Local peers stand in for the mail server and event receiver.
 
-The test compares image identities and source revisions. Two builds
-can contain the same reader code when only the installer or tests
-changed. A switch back to managed storage keeps the candidate image.
-This rehearsal does not roll back the notification database to v0.2.1.
+For a candidate with the same historical catalog as the pinned development
+image, pass `--historical-catalog`. This mode requires the original credentials
+and subscriptions to work on every image and after key changes. The Docker
+rehearsal compares image identities and source revisions. Returning to managed
+storage keeps the candidate image and its notification database.
+
+For supplemental native evidence on macOS or Linux, use the same source
+revisions for all three stage executables and pass their absolute paths:
+
+```sh
+python3.12 -I -B tests/installed_upgrade/installation_key_upgrade.py \
+  --native-stages "$stage_021" "$stage_f7df179" --candidate "$stage"
+```
+
+Run with both loopback relay ports free for the fictional peers. The native
+rehearsal uses the managed key throughout. It checks the stopped backup, draft
+references, catalog review, pairing and restart. It cannot verify container
+mounts, image metadata, external key adoption or the switch back to managed
+storage.

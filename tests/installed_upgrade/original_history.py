@@ -168,7 +168,7 @@ def verify_fresh_owner_consent(previous_session, reader, list_ref, task):
         appointments_only = forms.approve_interactive_renewal(reader, holder_review, {
             "listing": True, "renew": True, "calendarChoice": choice, DETAILS: True, TASK_READ: False,
         })
-        reader.check_tools(appointments_only.access, mail.LIST | calendar.DETAILS)
+        reader.check_tools(appointments_only.access, mail.LIST | calendar.DETAILS, client_card=False)
         deny_original_task(reader, appointments_only, list_ref, task)
 
         holder_review = reopen_owner_review(reader, HOLDER)
@@ -176,7 +176,7 @@ def verify_fresh_owner_consent(previous_session, reader, list_ref, task):
             "listing": True, "renew": True, "calendarChoice": managed_choice(holder_review),
             DETAILS: True, TASK_READ: True, TASK_WRITE: False,
         })
-        reader.check_tools(approved.access, mail.LIST | calendar.DETAILS | calendar.TASKS)
+        reader.check_tools(approved.access, mail.LIST | calendar.DETAILS | calendar.TASKS, client_card=False)
         require(calendar.native_task_list_ref(reader, approved) == list_ref,
                 "reapproval changed the existing original holder's opaque list reference")
         reopen_original_task(reader, approved, list_ref, task)
