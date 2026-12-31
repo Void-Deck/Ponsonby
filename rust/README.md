@@ -284,6 +284,8 @@ revision. To start a different thread, create a new draft.
 
 The saved draft contains In-Reply-To, References and a keyed source marker.
 It contains no original access reference. This first version requires one
-sender, at most one Reply-To mailbox and simple message identifiers. It
-supports plain text only. Run the offline checks with
+sender, at most one Reply-To mailbox and simple message identifiers.
+Reply-all requires individual addresses in To and Cc. An address group in
+either field prevents reply-all, even if the group is empty.
+This version supports plain text only. Run the offline checks with
 `cargo test --frozen --release --test outbox_replies --test outbox`.

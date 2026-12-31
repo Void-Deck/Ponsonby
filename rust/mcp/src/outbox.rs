@@ -3,6 +3,8 @@
 //! Managed, unsent drafts over a qualified private mailbox and durable claims.
 
 #[cfg(unix)]
+pub mod approval;
+#[cfg(unix)]
 pub(crate) mod enrollment;
 #[cfg(unix)]
 pub(crate) mod ledger;
