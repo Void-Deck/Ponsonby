@@ -8,9 +8,9 @@ use base64::prelude::{BASE64_URL_SAFE_NO_PAD as URL64, Engine as _};
 use ring::hmac;
 use serde::{Deserialize, Serialize};
 
-use super::{ApprovalError, ChangeContext, Credential, EnrollmentLogin, Passkey, random};
+use super::{ApprovalError, CeremonyBinding, Credential, EnrollmentLogin, Passkey, random};
 use crate::{
-    private_storage::{LOCK_WAIT, PrivateDirectory, Unavailable},
+    private_storage::{CheckedFile, LOCK_WAIT, PrivateDirectory, Unavailable},
     request_budget,
 };
 
@@ -142,14 +142,16 @@ impl PasskeyStore {
     pub(super) fn commit(
         &self,
         login: EnrollmentLogin<'_>,
-        context: ChangeContext,
+        binding: CeremonyBinding,
         credential: Option<Credential>,
     ) -> Result<(), ApprovalError> {
         let _lock = storage(self.directory.lock_records_for(LOCK_WAIT))?;
         let (mut state, previous) = self.read()?;
         let holder = self.holder(login.holder_id);
         let generation = state.holders.get(&holder).map(|entry| &entry.generation);
-        if state.id != context.store || generation != context.previous_generation.as_ref() {
+        if state.id != binding.store_id
+            || generation != binding.expected_pairing_generation.as_ref()
+        {
             return Err(ApprovalError::Changed);
         }
         if credential.as_ref().is_some_and(|new| {
@@ -176,7 +178,7 @@ impl PasskeyStore {
         }
         storage(
             self.directory
-                .replace_config(NAME, PENDING, &previous, &updated),
+                .replace_record(NAME, PENDING, &previous, &updated),
         )
     }
 
@@ -187,10 +189,10 @@ impl PasskeyStore {
         URL64.encode(hash.sign().as_ref())
     }
 
-    fn read(&self) -> Result<(State, Vec<u8>), ApprovalError> {
-        let raw =
-            storage(self.directory.read_bounded(NAME, LIMIT))?.ok_or(ApprovalError::Unavailable)?;
-        let (mac, content) = raw
+    fn read(&self) -> Result<(State, CheckedFile), ApprovalError> {
+        let record = storage(self.directory.read_bounded_record(NAME, LIMIT))?;
+        let (mac, content) = record
+            .bytes()
             .split_at_checked(MAC_LENGTH)
             .ok_or(ApprovalError::Unavailable)?;
         hmac::verify(&self.key, content, mac).map_err(|_| ApprovalError::Unavailable)?;
@@ -199,7 +201,7 @@ impl PasskeyStore {
         if state.schema != SCHEMA {
             return Err(ApprovalError::Unavailable);
         }
-        Ok((state, raw))
+        Ok((state, record))
     }
 
     fn encode(&self, state: &State) -> Result<Vec<u8>, ApprovalError> {

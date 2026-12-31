@@ -4,6 +4,7 @@ use serde_json::json;
 use std::{
     fs,
     os::unix::fs::{MetadataExt as _, PermissionsExt as _},
+    path::{Path, PathBuf},
 };
 
 #[test]
@@ -371,5 +372,107 @@ fn store_requires_an_existing_private_directory_and_authenticates_durable_state(
             .and_then(|store| store.pairing(owner_a()).map(|_| ()))
             .is_err(),
         "corrupt state must not become an empty or trusted store"
+    );
+}
+
+#[test]
+fn authenticated_record_with_read_only_mode_is_rejected_during_inspection() {
+    let directory = StoreDirectory::new();
+    let store = directory.initialize();
+    let credential = Credential::new([151, 152, 153, 154]);
+    enroll(&store, owner_a, &credential);
+    let reopened = directory.open();
+    let original = reopened
+        .pairing(owner_a())
+        .expect("inspect authenticated record")
+        .expect("original pairing");
+    assert_eq!(original.public_key(), credential.public_key());
+
+    let record = populated_record(&directory);
+    let original_bytes = make_record_read_only(&record);
+    assert!(
+        store.pairing(owner_a()).is_err(),
+        "an open store must reject the record after its mode changes to 0400"
+    );
+    assert!(
+        PasskeyStore::open(&directory.path, directory.uid, &STORE_SECRET)
+            .and_then(|store| store.pairing(owner_a()).map(|_| ()))
+            .is_err(),
+        "reopening must not expose a pairing from an authenticated 0400 record"
+    );
+    assert_read_only_record_unchanged(&record, &original_bytes);
+}
+
+#[test]
+fn changing_record_mode_during_replacement_rejects_valid_proofs_without_a_write() {
+    let directory = StoreDirectory::new();
+    let store = directory.initialize();
+    let current = Credential::new([155, 156, 157, 158]);
+    let replacement = Credential::new([159, 160, 161, 162]);
+    enroll(&store, owner_a, &current);
+    let original = store
+        .pairing(owner_a())
+        .expect("lookup")
+        .expect("original pairing");
+    let (confirmation, options) = register(
+        begin_creation(&store, owner_a(), EnrollmentAction::Replace),
+        owner_a(),
+        &replacement,
+    );
+    let proof = wire(&json!({
+        "newCredential": replacement.assertion(&options["newCredential"]),
+        "currentCredential": current.assertion(&options["currentCredential"])
+    }));
+
+    let record = populated_record(&directory);
+    let original_bytes = make_record_read_only(&record);
+    assert!(
+        store.confirm(confirmation, owner_a(), &proof).is_err(),
+        "a valid proof must not replace an authenticated 0400 record"
+    );
+    assert_read_only_record_unchanged(&record, &original_bytes);
+
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o600))
+        .expect("restore the valid mode");
+    let reopened = directory.open();
+    let retained = reopened
+        .pairing(owner_a())
+        .expect("inspect restored record")
+        .expect("retained pairing");
+    assert_eq!(retained.public_key(), current.public_key());
+    assert_eq!(retained.generation(), original.generation());
+}
+
+fn populated_record(directory: &StoreDirectory) -> PathBuf {
+    let mut populated = fs::read_dir(&directory.path)
+        .expect("list store records")
+        .filter_map(|entry| {
+            let entry = entry.expect("store entry");
+            let metadata = entry.metadata().expect("store entry metadata");
+            (metadata.is_file() && metadata.len() != 0).then(|| entry.path())
+        });
+    let record = populated.next().expect("authenticated fixture record");
+    assert!(populated.next().is_none(), "ambiguous fixture record");
+    record
+}
+
+fn make_record_read_only(record: &Path) -> Vec<u8> {
+    assert_eq!(
+        fs::metadata(record).expect("record metadata").mode() & 0o7777,
+        0o600
+    );
+    let bytes = fs::read(record).expect("read authenticated record");
+    fs::set_permissions(record, fs::Permissions::from_mode(0o400)).expect("set the record to 0400");
+    bytes
+}
+
+fn assert_read_only_record_unchanged(record: &Path, expected_bytes: &[u8]) {
+    assert_eq!(
+        fs::metadata(record).expect("record metadata").mode() & 0o7777,
+        0o400
+    );
+    assert!(
+        fs::read(record).expect("read authenticated record") == expected_bytes,
+        "rejected operation changed the authenticated record"
     );
 }

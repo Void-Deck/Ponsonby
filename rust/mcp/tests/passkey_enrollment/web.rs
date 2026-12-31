@@ -269,7 +269,6 @@ fn mutation_requires_the_exact_route_and_unambiguous_same_origin_http_metadata()
         "chunked body",
         "wrong length",
         "query",
-        "absolute target",
         "wrong method",
     ] {
         let page = open(&store);
@@ -332,9 +331,6 @@ fn mutation_requires_the_exact_route_and_unambiguous_same_origin_http_metadata()
                 headers.insert(CONTENT_LENGTH, HeaderValue::from_static("1"));
             }
             "query" => *request.uri_mut() = Uri::from_static("/passkeys?ignored"),
-            "absolute target" => {
-                *request.uri_mut() = Uri::from_static("https://approve.example.test:8443/passkeys")
-            }
             "wrong method" => *request.method_mut() = Method::GET,
             _ => unreachable!("fixture mismatch"),
         }
@@ -366,6 +362,53 @@ fn mutation_requires_the_exact_route_and_unambiguous_same_origin_http_metadata()
         "reject oversized valid JSON"
     );
     assert!(store.pairing(owner_a()).expect("lookup").is_none());
+}
+
+#[test]
+fn post_and_delete_require_an_origin_form_target_without_even_an_empty_query() {
+    let directory = StoreDirectory::new();
+    let store = directory.initialize();
+    let credential = Credential::new([145, 146, 147, 148]);
+    enroll(&store, owner_a, &credential);
+    let original = store
+        .pairing(owner_a())
+        .expect("lookup")
+        .expect("original pairing");
+    let empty_query = Uri::from_static("/passkeys?");
+    assert_eq!(empty_query.query(), Some(""));
+    let absolute_target = Uri::from_static("https://approve.example.test:8443/passkeys");
+    let authority_target = Uri::from_static(HOST_WITH_PORT);
+    assert!(authority_target.authority().is_some());
+
+    for target in [empty_query, absolute_target, authority_target] {
+        let (page, _) = start(&store, "remove");
+        let mut cancel = request(page.view(), Method::DELETE, Vec::new());
+        *cancel.uri_mut() = target.clone();
+        assert!(
+            page.advance(&store, owner_a(), &cancel).is_err(),
+            "DELETE accepted {target}"
+        );
+
+        let (page, options) = start(&store, "remove");
+        let proof = credential.assertion(&options["prove"]["currentCredential"]);
+        let mut confirmation = request(
+            page.view(),
+            Method::POST,
+            wire(&json!({ "currentCredential": proof })),
+        );
+        *confirmation.uri_mut() = target.clone();
+        assert!(
+            page.advance(&store, owner_a(), &confirmation).is_err(),
+            "POST accepted {target}"
+        );
+
+        let retained = store
+            .pairing(owner_a())
+            .expect("lookup")
+            .expect("retained pairing");
+        assert_eq!(retained.generation(), original.generation());
+        assert_eq!(retained.public_key(), original.public_key());
+    }
 }
 
 #[test]

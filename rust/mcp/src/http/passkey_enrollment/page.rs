@@ -161,8 +161,13 @@ fn exact_request(request: &Request<Vec<u8>>, origin: &str, proof: &str) -> bool 
         Method::DELETE => size == 0,
         _ => false,
     };
+    let target = request.uri();
+    let has_exact_path = target.scheme().is_none()
+        && target.authority().is_none()
+        && target.path() == PASSKEY_PATH
+        && target.query().is_none();
     has_method
-        && request.uri() == PASSKEY_PATH
+        && has_exact_path
         && size <= PASSKEY_BODY_LIMIT
         && exact(header::HOST, host)
         && exact(header::ORIGIN, origin)

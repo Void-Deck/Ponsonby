@@ -4,7 +4,11 @@
 
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD as URL64, Engine as _};
 use minicbor::Decoder;
-use ring::digest::{SHA256, digest};
+use ring::{
+    agreement::{ECDH_P256, EphemeralPrivateKey, UnparsedPublicKey, agree_ephemeral},
+    digest::{SHA256, digest},
+    rand::SystemRandom,
+};
 use serde::Deserialize;
 
 use super::{ApprovalError, Credential, object};
@@ -41,6 +45,11 @@ pub(super) fn read(
     if response.credential_id != URL64.encode(id) {
         return Err(ApprovalError::Denied);
     }
+    // Ring validates the imported point before agreement. Discard the shared value.
+    let ephemeral = EphemeralPrivateKey::generate(&ECDH_P256, &SystemRandom::new())
+        .map_err(|_| ApprovalError::Unavailable)?;
+    let candidate = UnparsedPublicKey::new(&ECDH_P256, &key);
+    agree_ephemeral(ephemeral, &candidate, |_| ()).map_err(|_| ApprovalError::Denied)?;
     Ok(Credential {
         id: id.to_vec(),
         handle: user_handle.to_vec(),

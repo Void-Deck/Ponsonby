@@ -102,31 +102,34 @@ pub enum EnrollmentStart {
     Prove(Confirmation, Value),
 }
 
-struct ChangeContext {
+struct CeremonyBinding {
     authority: Authority,
-    store: String,
-    previous_generation: Option<String>,
+    store_id: String,
+    expected_pairing_generation: Option<String>,
 }
 
 pub struct Registration {
-    context: ChangeContext,
+    binding: CeremonyBinding,
     challenge: String,
     user_handle: [u8; 32],
     previous: Option<Credential>,
 }
 
 pub struct Confirmation {
-    context: ChangeContext,
+    binding: CeremonyBinding,
     change: Change,
 }
 
 enum Change {
-    Enroll(Proof),
-    Replace { current: Proof, new: Proof },
-    Remove(Proof),
+    Enroll(ExpectedAssertion),
+    Replace {
+        current: ExpectedAssertion,
+        new: ExpectedAssertion,
+    },
+    Remove(ExpectedAssertion),
 }
 
-struct Proof {
+struct ExpectedAssertion {
     credential: Credential,
     challenge: String,
 }
@@ -164,21 +167,21 @@ impl PasskeyStore {
         action: EnrollmentAction,
     ) -> Result<EnrollmentStart, ApprovalError> {
         let rp = login.rp_id()?;
-        let (store, previous_generation, previous) = self.current(login)?;
-        let context = ChangeContext {
+        let (store_id, expected_pairing_generation, previous) = self.current(login)?;
+        let binding = CeremonyBinding {
             authority: Authority::new(login),
-            store,
-            previous_generation,
+            store_id,
+            expected_pairing_generation,
         };
         match (action, previous) {
-            (EnrollmentAction::Enroll, None) => Registration::begin(context, &rp, None),
+            (EnrollmentAction::Enroll, None) => Registration::begin(binding, &rp, None),
             (EnrollmentAction::Replace, Some(current)) => {
-                Registration::begin(context, &rp, Some(current))
+                Registration::begin(binding, &rp, Some(current))
             }
             (EnrollmentAction::Remove, Some(current)) => {
                 let confirmation = Confirmation {
-                    context,
-                    change: Change::Remove(Proof::new(current)?),
+                    binding,
+                    change: Change::Remove(ExpectedAssertion::new(current)?),
                 };
                 let options = confirmation.options(&rp);
                 Ok(EnrollmentStart::Prove(confirmation, options))
@@ -193,16 +196,16 @@ impl PasskeyStore {
         login: EnrollmentLogin<'_>,
         response: &[u8],
     ) -> Result<(), ApprovalError> {
-        confirmation.context.authority.check(login)?;
-        let answers: Proofs = object(response, 16384)?;
-        let credential = confirmation.change.verify(answers)?;
-        self.commit(login, confirmation.context, credential)
+        confirmation.binding.authority.check(login)?;
+        let assertions = object(response, 16384)?;
+        let credential = confirmation.change.verify(assertions)?;
+        self.commit(login, confirmation.binding, credential)
     }
 }
 
 impl Registration {
     fn begin(
-        context: ChangeContext,
+        binding: CeremonyBinding,
         rp: &str,
         previous: Option<Credential>,
     ) -> Result<EnrollmentStart, ApprovalError> {
@@ -228,7 +231,7 @@ impl Registration {
         });
         Ok(EnrollmentStart::Create(
             Self {
-                context,
+                binding,
                 challenge,
                 user_handle,
                 previous,
@@ -242,7 +245,7 @@ impl Registration {
         login: EnrollmentLogin<'_>,
         response: &[u8],
     ) -> Result<(Confirmation, Value), ApprovalError> {
-        let rp = self.context.authority.check(login)?;
+        let rp = self.binding.authority.check(login)?;
         let pending = attestation::read(
             &rp,
             login.origin,
@@ -255,13 +258,13 @@ impl Registration {
                 return Err(ApprovalError::Denied);
             }
             Some(current) => Change::Replace {
-                current: Proof::new(current)?,
-                new: Proof::new(pending)?,
+                current: ExpectedAssertion::new(current)?,
+                new: ExpectedAssertion::new(pending)?,
             },
-            None => Change::Enroll(Proof::new(pending)?),
+            None => Change::Enroll(ExpectedAssertion::new(pending)?),
         };
         let confirmation = Confirmation {
-            context: self.context,
+            binding: self.binding,
             change,
         };
         let options = confirmation.options(&rp);
@@ -283,15 +286,19 @@ impl Confirmation {
 }
 
 impl Change {
-    fn verify(self, proofs: Proofs) -> Result<Option<Credential>, ApprovalError> {
-        match (self, proofs.current_credential, proofs.new_credential) {
-            (Self::Enroll(new), None, Some(proof)) => new.verify(proof).map(Some),
-            (Self::Replace { current, new }, Some(old_proof), Some(new_proof)) => {
-                current.verify(old_proof)?;
-                new.verify(new_proof).map(Some)
+    fn verify(self, assertions: SubmittedAssertions) -> Result<Option<Credential>, ApprovalError> {
+        match (
+            self,
+            assertions.current_credential,
+            assertions.new_credential,
+        ) {
+            (Self::Enroll(new), None, Some(assertion)) => new.verify(assertion).map(Some),
+            (Self::Replace { current, new }, Some(current_assertion), Some(new_assertion)) => {
+                current.verify(current_assertion)?;
+                new.verify(new_assertion).map(Some)
             }
-            (Self::Remove(current), Some(proof), None) => {
-                current.verify(proof)?;
+            (Self::Remove(current), Some(assertion), None) => {
+                current.verify(assertion)?;
                 Ok(None)
             }
             _ => Err(ApprovalError::Denied),
@@ -299,7 +306,7 @@ impl Change {
     }
 }
 
-impl Proof {
+impl ExpectedAssertion {
     fn new(credential: Credential) -> Result<Self, ApprovalError> {
         Ok(Self {
             credential,
@@ -326,7 +333,7 @@ impl Proof {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Proofs {
+struct SubmittedAssertions {
     #[serde(default, deserialize_with = "assertion_object")]
     current_credential: Option<CredentialAssertion>,
     #[serde(default, deserialize_with = "assertion_object")]

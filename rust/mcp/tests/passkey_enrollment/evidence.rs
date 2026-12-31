@@ -242,6 +242,10 @@ fn registration_rejects_invalid_attestation_and_credential_shape() {
         "unsupported algorithm",
         "unsupported curve",
         "coordinate length",
+        "x coordinate outside the field",
+        "y coordinate outside the field",
+        "all-zero point",
+        "nonzero point off the curve",
         "trailing CBOR",
         "duplicate CBOR key",
         "unknown CBOR key",
@@ -261,12 +265,26 @@ fn registration_rejects_invalid_attestation_and_credential_shape() {
         };
         // RP hash, flags, signature counter, AAGUID, credential ID length and credential ID.
         let cose = 32 + 1 + 4 + 16 + 2 + credential.id.len();
+        let x = cose + 10;
+        let y = x + 32 + 3;
         match reason {
             "unsupported algorithm" => auth_data[cose + 4] = 0x27,
             "unsupported curve" => auth_data[cose + 6] = 0x02,
             "coordinate length" => {
                 auth_data[cose + 9] = 31;
-                auth_data.remove(cose + 10);
+                auth_data.remove(x);
+            }
+            "x coordinate outside the field" => auth_data[x..x + 32].fill(0xff),
+            "y coordinate outside the field" => auth_data[y..y + 32].fill(0xff),
+            "all-zero point" => {
+                auth_data[x..x + 32].fill(0);
+                auth_data[y..y + 32].fill(0);
+            }
+            "nonzero point off the curve" => {
+                auth_data[x..x + 32].fill(0);
+                auth_data[y..y + 32].fill(0);
+                auth_data[x + 31] = 1;
+                auth_data[y + 31] = 1;
             }
             "extension data" => auth_data.push(0xa0),
             _ => {}
