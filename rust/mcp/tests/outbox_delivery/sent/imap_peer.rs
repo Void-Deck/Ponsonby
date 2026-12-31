@@ -27,6 +27,8 @@ pub(super) enum Response {
     WrongReceiptValidity,
     Interrupted,
     RefusedBeforeContinuation,
+    UnsolicitedAfterContinuation,
+    PartialAfterContinuation,
     WithdrawnAfterCommand,
     MissingUidPlus,
     MissingSentRole,
@@ -50,7 +52,10 @@ impl Response {
         self.may_receive_literal()
             || matches!(
                 self,
-                Self::RefusedBeforeContinuation | Self::WithdrawnAfterCommand
+                Self::RefusedBeforeContinuation
+                    | Self::UnsolicitedAfterContinuation
+                    | Self::PartialAfterContinuation
+                    | Self::WithdrawnAfterCommand
             )
     }
 
@@ -92,8 +97,25 @@ pub(super) fn start(
 ) -> (SocketAddr, JoinHandle<TcpListener>) {
     let listener = idle_listener();
     let address = listener.local_addr().unwrap();
+    let worker = start_on(
+        listener,
+        expected_message,
+        response,
+        acceptance,
+        append_command_seen,
+    );
+    (address, worker)
+}
+
+pub(super) fn start_on(
+    listener: TcpListener,
+    expected_message: Vec<u8>,
+    response: Response,
+    acceptance: Option<AcceptedOnDisk>,
+    append_command_seen: Option<Arc<AtomicBool>>,
+) -> JoinHandle<TcpListener> {
     let config = Arc::clone(&peer::tls_material().0);
-    let worker = thread::spawn(move || {
+    thread::spawn(move || {
         let socket = accept(&listener);
         if let Some(acceptance) = acceptance {
             acceptance.assert();
@@ -106,8 +128,7 @@ pub(super) fn start(
             append_command_seen.as_deref(),
         );
         listener
-    });
-    (address, worker)
+    })
 }
 
 fn accept(listener: &TcpListener) -> TcpStream {
@@ -327,17 +348,30 @@ fn serve(
                 if let Some(seen) = append_command_seen {
                     seen.store(true, Ordering::SeqCst);
                 }
-                reply(&mut wire, "+ ready to receive the message\r\n");
+                let continuation = match response {
+                    Response::UnsolicitedAfterContinuation => {
+                        "+ ready to receive the message\r\n* 17 EXISTS\r\n"
+                    }
+                    Response::PartialAfterContinuation => {
+                        "+ ready to receive the message\r\n* 17 EX"
+                    }
+                    _ => "+ ready to receive the message\r\n",
+                };
+                // Deliver the continuation and any trailing bytes in one TLS write.
+                reply(&mut wire, continuation);
                 if matches!(
                     response,
-                    Response::WithdrawnAtWrite | Response::WithdrawnAfterCommand
+                    Response::UnsolicitedAfterContinuation
+                        | Response::PartialAfterContinuation
+                        | Response::WithdrawnAtWrite
+                        | Response::WithdrawnAfterCommand
                 ) {
                     decisive_response = true;
                     // Once the server continues APPEND, any byte would begin the literal.
                     match wire.read(&mut [0]) {
                         Ok(0) => (),
                         Err(error) if error.kind() == ErrorKind::UnexpectedEof => (),
-                        _ => panic!("the withdrawn session must close without releasing any byte"),
+                        _ => panic!("the client must close APPEND without releasing any byte"),
                     }
                     break;
                 }

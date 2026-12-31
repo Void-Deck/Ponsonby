@@ -156,14 +156,19 @@ struct FilingGate<'a> {
 impl AppendAuthority for FilingGate<'_> {
     fn enqueue(&self, write: Box<dyn FnOnce() -> Option<()> + '_>) -> Option<()> {
         self.authority.current().then_some(())?;
-        self.authority.enqueue(Box::new(|| {
-            self.phase.set(match self.phase.get() {
-                AppendPhase::Ready => AppendPhase::WaitingForContinuation,
-                AppendPhase::WaitingForContinuation | AppendPhase::MessageReleased => {
-                    AppendPhase::MessageReleased
-                }
-            });
-            write()
-        }))
+        self.authority.enqueue(write)
+    }
+
+    fn begin_output(&self) -> super::AppendOutput {
+        match self.phase.get() {
+            AppendPhase::Ready => {
+                self.phase.set(AppendPhase::WaitingForContinuation);
+                super::AppendOutput::Preamble
+            }
+            AppendPhase::WaitingForContinuation | AppendPhase::MessageReleased => {
+                self.phase.set(AppendPhase::MessageReleased);
+                super::AppendOutput::Mutation
+            }
+        }
     }
 }

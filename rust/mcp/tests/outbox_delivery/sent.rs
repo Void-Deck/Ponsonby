@@ -19,10 +19,11 @@ use ponsonby_mcp::outbox::approval::{
 };
 use ring::digest::{SHA256, digest};
 use serde_json::{Value, json};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio::time::timeout;
 
@@ -31,13 +32,17 @@ const VALIDITY: u32 = 47;
 const PROVIDER_ID: &str = "F-approved";
 const RENEWED_GRANT: &str = "bfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbf";
 
-struct Authority {
+pub(super) struct Authority {
     active: AtomicBool,
     withdraw_at_enqueue: bool,
     append_command_seen: Option<Arc<AtomicBool>>,
 }
 
 impl Authority {
+    pub(super) fn active() -> Self {
+        Self::for_response(Response::Saved)
+    }
+
     fn for_response(response: Response) -> Self {
         Self {
             active: AtomicBool::new(true),
@@ -66,7 +71,7 @@ impl SentAuthority for Authority {
     }
 }
 
-fn sent_scope(snapshot: &Snapshot) -> Scope {
+pub(super) fn sent_scope(snapshot: &Snapshot) -> Scope {
     Scope {
         owner_id: snapshot.scope.owner_id.clone(),
         connection_id: snapshot.scope.connection_id.clone(),
@@ -76,7 +81,7 @@ fn sent_scope(snapshot: &Snapshot) -> Scope {
     }
 }
 
-fn account(address: SocketAddr) -> ImapAccount<'static> {
+pub(super) fn account(address: SocketAddr) -> ImapAccount<'static> {
     ImapAccount {
         address,
         server_name: peer::HOST,
@@ -86,7 +91,7 @@ fn account(address: SocketAddr) -> ImapAccount<'static> {
     }
 }
 
-fn copy<'a>(
+pub(super) fn copy<'a>(
     destination: &'a Scope,
     account: &'a ImapAccount<'a>,
     authority: &'a Authority,
@@ -150,6 +155,19 @@ fn expected_copy(snapshot: &Snapshot) -> Vec<u8> {
     [&snapshot.source[..start], &snapshot.source[end..]].concat()
 }
 
+pub(super) fn expect_saved_copy(
+    listener: TcpListener,
+    snapshot: &Snapshot,
+) -> JoinHandle<TcpListener> {
+    imap_peer::start_on(
+        listener,
+        expected_copy(snapshot),
+        Response::Saved,
+        None,
+        None,
+    )
+}
+
 fn accepted_smtp(snapshot: &Snapshot) -> Vec<peer::Step> {
     let mut smtp = through_data(snapshot, MAIL_FROM_ACCEPTED);
     smtp.extend([
@@ -202,6 +220,16 @@ async fn sent_copy_begins_after_durable_acceptance_and_never_resubmits() {
         (
             "sent-refused-before-literal",
             Response::RefusedBeforeContinuation,
+            SentStatus::NotSaved,
+        ),
+        (
+            "sent-unsolicited-after-continuation",
+            Response::UnsolicitedAfterContinuation,
+            SentStatus::NotSaved,
+        ),
+        (
+            "sent-partial-after-continuation",
+            Response::PartialAfterContinuation,
             SentStatus::NotSaved,
         ),
         (

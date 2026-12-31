@@ -3,7 +3,7 @@
 use super::{
     BCC, CC, HOLDER, MAIL_FROM_ACCEPTED, NOW, PARENT_MESSAGE_ID, SECRET, SENDER, SMTP_BUDGET,
     Snapshot, TO, TemporaryDirectory, WATCHDOG, assert_no_connection, assert_state, endpoint,
-    idle_listener, peer, through_data, without_blind_header,
+    idle_listener, peer, sent, through_data, without_blind_header,
 };
 use ponsonby_mcp::outbox::approval::chat::{CardAccess, ChatReview, Passkey, resource};
 use ponsonby_mcp::outbox::approval::{ApprovalState, SmtpCredential};
@@ -32,8 +32,23 @@ async fn sandboxed_card_requires_a_verified_passkey() {
     let database = TemporaryDirectory::new();
     let mut ledger = database.ledger();
     let message_case = pair["message"].as_str().expect("fixture message variant");
-    let (snapshot, expected_mail) = fixture_mail(message_case);
+    let sent_copy = pair["sentCopy"]
+        .as_bool()
+        .expect("Sent copy fixture choice");
+    let (snapshot, mut expected_mail) = fixture_mail(message_case);
+    let imap_listener = idle_listener();
+    let imap_account = sent::account(imap_listener.local_addr().unwrap());
+    let sent_folder = sent::sent_scope(&snapshot);
+    let sent_authority = sent::Authority::active();
     let saved = snapshot.saved();
+    let saved = if sent_copy {
+        expected_mail["sentFolder"] = json!(sent_folder.folder);
+        saved
+            .with_sent_copy(sent::copy(&sent_folder, &imap_account, &sent_authority))
+            .expect("fictional private Sent grant")
+    } else {
+        saved
+    };
     let access = CardAccess {
         holder_id: HOLDER,
         connection_id: &snapshot.scope.connection_id,
@@ -61,6 +76,7 @@ async fn sandboxed_card_requires_a_verified_passkey() {
     let review_text = requested["_meta"]["ponsonby/review"].as_str().unwrap();
     let fields: Value = serde_json::from_str(review_text).unwrap();
     assert_eq!(fields["device"], device);
+    assert_eq!(fields.get("sentFolder"), expected_mail.get("sentFolder"));
     for field in ["from", "to", "cc", "bcc", "reply"] {
         assert!(
             fields[field] == expected_mail[field],
@@ -101,6 +117,7 @@ async fn sandboxed_card_requires_a_verified_passkey() {
         .is_err()
     );
     assert_no_connection(&listener);
+    assert_no_connection(&imap_listener);
     assert_state(&ledger, review.id(), ApprovalState::Pending);
 
     let resource = resource("ui://ponsonby/send-review-v1.html").expect("production card resource");
@@ -136,7 +153,10 @@ async fn sandboxed_card_requires_a_verified_passkey() {
     } else {
         ("declined", ApprovalState::Declined)
     };
+    assert_no_connection(&imap_listener);
     let outcome = if expected_decision == "send" {
+        let imap = sent_copy
+            .then(|| sent::expect_saved_copy(imap_listener.try_clone().unwrap(), &snapshot));
         let mut smtp = through_data(&snapshot, MAIL_FROM_ACCEPTED);
         smtp.extend([
             peer::Step::Reply(b"250 accepted fictional message\r\n"),
@@ -158,6 +178,10 @@ async fn sandboxed_card_requires_a_verified_passkey() {
         .expect("verified browser decision completed")
         .expect("passkey verified the exact displayed fictional message");
         peer::finish(capture).await;
+        if let Some(imap) = imap {
+            imap.join()
+                .expect("Sent copy peer observed the saved message");
+        }
         outcome
     } else {
         let outcome = timeout(
@@ -176,12 +200,27 @@ async fn sandboxed_card_requires_a_verified_passkey() {
         assert_no_connection(&listener);
         outcome
     };
+    assert_no_connection(&imap_listener);
     let text = outcome["content"][0]["text"]
         .as_str()
         .unwrap()
         .to_ascii_lowercase();
     assert!(text.contains(status));
     assert!(!text.contains("delivered"));
+    if sent_copy && expected_decision == "send" {
+        assert!(
+            text.split(['.', ';', '!', '?']).any(|clause| {
+                let failure = clause
+                    .split_whitespace()
+                    .any(|word| matches!(word, "no" | "not" | "never" | "unknown" | "unconfirmed"));
+                clause.contains("copy")
+                    && (clause.contains("saved") || clause.contains("filed"))
+                    && !failure
+            }),
+            "the card outcome must report the successful copy separately from SMTP acceptance"
+        );
+        assert!(!outcome.to_string().contains(&sent_folder.folder));
+    }
     drop(ledger);
     assert_state(&database.reopen(), review.id(), state);
     publish(

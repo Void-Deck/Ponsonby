@@ -23,6 +23,7 @@ const statusText = document.querySelector('#status');
 const card = document.querySelector('#card');
 const decision = '__FIXTURE_DECISION__';
 const message = '__FIXTURE_MESSAGE__';
+const sentCopy = __FIXTURE_SENT_COPY__;
 const label = decision === 'send' ? 'Send this message' : 'Decline';
 const text = new TextEncoder();
 const urlAlphabet = /\+/g;
@@ -125,6 +126,23 @@ function replyMismatch(reply) {
   if (!exactDetail(detailTerms('References'), reply.references.join('\n'))) return 'ordered references';
   return null;
 }
+function sentCopyMismatch() {
+  const folder = expectedMail.sentFolder;
+  const elements = [...card.contentDocument.querySelectorAll('body *')].filter(visible);
+  if (!elements.some(element => sameText(element, folder)
+      || element.innerText?.includes(`“${folder}”`) || element.innerText?.includes(`"${folder}"`))) {
+    return 'private Sent folder';
+  }
+  const detail = 'dd, p, li, aside, div, section, small';
+  const disclosures = elements
+    .filter(element => element.matches(detail) && !element.querySelector(detail))
+    .flatMap(element => element.innerText.trim().replace(/\s+/g, ' ').split(/[.!?,;]|\bbut\b/i));
+  const retainsBcc = disclosures.some(clause => /\bbcc\b/i.test(clause)
+    && /\b(?:keep\w*|retain\w*|include\w*|stor\w*|sav\w*|preserv\w*|remain\w*|stay\w*)\b/i.test(clause)
+    && /\b(?:sent|private|copy)\b/i.test(clause)
+    && !/\b(?:no|not|never|without)\b/i.test(clause));
+  return retainsBcc ? null : 'explanation of Bcc in the private Sent copy';
+}
 function displayMismatch() {
   if (!exactTag('h1', expectedMail.subject)) return 'subject';
   if (!exactTag('article', expectedMail.body)) return 'message body';
@@ -134,7 +152,9 @@ function displayMismatch() {
     const terms = detailTerms(label).filter(visible);
     if (!exactDetail(terms, values.length ? values.join('\n') : 'None')) return `${label} addresses`;
   }
-  return replyMismatch(expectedMail.reply);
+  const reply = replyMismatch(expectedMail.reply);
+  if (reply !== null) return reply;
+  return sentCopy ? sentCopyMismatch() : null;
 }
 function verifyDisplay() {
   const mismatch = displayMismatch();
@@ -264,7 +284,8 @@ window.resolveFictionalPasskey = async (source, options) => {
     }
     verifyDisplay();
     const publicKey = options?.publicKey;
-    const challenge = await sha256(text.encode(`ponsonby/chat-send/v1\n${decision}\n${reviewRaw}`));
+    const domain = sentCopy ? 'ponsonby/chat-send/v2' : 'ponsonby/chat-send/v1';
+    const challenge = await sha256(text.encode(`${domain}\n${decision}\n${reviewRaw}`));
     const allowed = publicKey?.allowCredentials;
     if (publicKey?.rpId !== rp || publicKey?.userVerification !== 'required'
         || allowed?.length !== 1 || allowed[0].type !== 'public-key'
@@ -344,13 +365,17 @@ async function start() {
   if (keyPair.privateKey.extractable) throw new Error('Private key is extractable.');
   const publicKey = new Uint8Array(await crypto.subtle.exportKey('raw', keyPair.publicKey));
   const device = Array.from(publicKey, byte => byte.toString(16).padStart(2, '0')).join('');
-  await request('/pair', {device, decision, message});
+  await request('/pair', {device, decision, message, sentCopy});
   // Both files must be present before loading the iframe and starting its handshake.
   [expectedMail, cardResult] = await Promise.all([awaitValue('/expected', 300), awaitValue('/review', 300)]);
   reviewRaw = cardResult?._meta?.['ponsonby/review'];
   const review = JSON.parse(reviewRaw);
   if (review.device !== device || review.credentialId !== base64url(credentialId.buffer) || review.rpId !== rp) {
     throw new Error('Rust review and fictional passkey do not match.');
+  }
+  if (sentCopy ? !expectedMail.sentFolder || review.sentFolder !== expectedMail.sentFolder
+      : Object.hasOwn(review, 'sentFolder')) {
+    throw new Error('The private Sent folder in the review does not match the fixture.');
   }
   statusText.textContent = 'Waiting for the sandboxed review card.';
   card.src = '/card';
@@ -410,6 +435,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/":
             page = HOST_PAGE.replace("__FIXTURE_DECISION__", self.server.decision)
             page = page.replace("__FIXTURE_MESSAGE__", self.server.message)
+            page = page.replace("__FIXTURE_SENT_COPY__", json.dumps(self.server.sent_copy))
             self.send_bytes(200, page.encode(), "text/html; charset=utf-8")
             return
         resource = {
@@ -442,10 +468,11 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("request did not originate from the local fixture")
             value = json.loads(self.rfile.read(size), object_pairs_hook=unique_object)
             if self.path == "/pair" and isinstance(value, dict):
-                if (set(value) != {"device", "decision", "message"}
+                if (set(value) != {"device", "decision", "message", "sentCopy"}
                         or not isinstance(value["device"], str)
                         or value["decision"] != self.server.decision
-                        or value["message"] != self.server.message):
+                        or value["message"] != self.server.message
+                        or value["sentCopy"] is not self.server.sent_copy):
                     raise ValueError("pairing shape")
                 if re.fullmatch(r"04[0-9a-f]{128}", value["device"]) is None:
                     raise ValueError("invalid device key")
@@ -496,6 +523,7 @@ def main():
     parser.add_argument("--decision", choices=("send", "decline"), default="send")
     parser.add_argument("--message", choices=("standard", "whitespace", "empty"),
                         help="defaults to standard for send and whitespace-only subject for decline")
+    parser.add_argument("--sent-copy", action="store_true", help="exercise review with a fictional private Sent grant")
     args = parser.parse_args()
     if (args.state.is_symlink() or not args.state.is_dir()
             or args.state.stat().st_mode & 0o077 or any(args.state.iterdir())):
@@ -503,6 +531,7 @@ def main():
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.state = args.state
         server.decision = args.decision
+        server.sent_copy = args.sent_copy
         server.message = args.message or ("standard" if args.decision == "send" else "whitespace")
         server.write_lock = threading.Lock()
         print(f"http://127.0.0.1:{server.server_port}/", flush=True)
