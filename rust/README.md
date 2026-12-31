@@ -266,3 +266,26 @@ record and review the latest revision if you have read access. With save-only
 draft access, ask the mailbox holder to check the draft instead. For a
 conflicting draft creation, check the original request before creating
 another draft.
+
+## Threaded Outbox drafts in Rust
+
+The Outbox library can prepare an unsent reply from a trusted original
+identity and its selected headers. The caller must first resolve the original
+under the current mailbox's message-read permission and check that permission
+again before saving. The assistant must never supply the original headers.
+The MCP tool still accepts standalone drafts only.
+
+A reply starts with the original Reply-To address, falling back to From.
+Explicit reply-all also includes visible To and Cc recipients. Ponsonby removes
+the configured sender and duplicates and never copies Bcc. Review the bare
+addresses before saving. Replace any of To, Cc or Bcc, including clearing all
+three. An edit must present the same source and mode and the last saved
+revision. To start a different thread, create a new draft.
+
+The saved draft contains In-Reply-To, References and a keyed source marker.
+It contains no original access reference. This first version requires one
+sender, at most one Reply-To mailbox and simple message identifiers.
+Reply-all requires individual addresses in To and Cc. An address group in
+either field prevents reply-all, even if the group is empty.
+This version supports plain text only. Run the offline checks with
+`cargo test --frozen --release --test outbox_replies --test outbox`.

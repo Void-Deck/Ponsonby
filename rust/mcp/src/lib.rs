@@ -30,6 +30,7 @@ pub mod inbox_grants;
 pub mod inbox_listing;
 pub mod inbox_reference;
 pub mod list_messages;
+mod mail_headers;
 mod mail_page;
 pub mod mail_read;
 mod mailcow_https;

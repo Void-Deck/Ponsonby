@@ -2,7 +2,7 @@
 
 //! Display bounded, explicitly requested address and subject headers.
 
-mod sender;
+use crate::mail_headers::{decode_words, display_addresses};
 
 use crate::inbox_listing::InboxRow;
 
@@ -48,7 +48,7 @@ pub(super) fn populate(bytes: &[u8], names: &[&str], row: &mut InboxRow) {
         .as_deref()
         .map(trim)
         .filter(|text| text.len() <= MAX_FIELD_BYTES)
-        .and_then(sender::display)
+        .and_then(display_addresses)
         .filter(|text| suitable(text));
     row.subject = subject
         .as_deref()
@@ -57,15 +57,6 @@ pub(super) fn populate(bytes: &[u8], names: &[&str], row: &mut InboxRow) {
         .and_then(|text| decode_words(&text.replace('\t', " ")))
         .filter(|text| suitable(text))
         .map(|text| trim(&text).to_owned());
-}
-
-fn decode_words(text: &str) -> Option<String> {
-    if text.is_empty() {
-        return Some(String::new());
-    }
-    let line = format!("Display: {text}\r\n");
-    let (field, _) = mailparse::parse_header(line.as_bytes()).ok()?;
-    field.get_value_utf8().ok()
 }
 
 pub(super) fn trim(text: &str) -> &str {

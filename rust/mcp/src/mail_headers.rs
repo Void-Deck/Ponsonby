@@ -1,13 +1,45 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+//! Interpret address lists consistently for mailbox display and reply defaults.
+
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use mailparse::MailAddr;
 
-use super::decode_words;
+pub(crate) fn decode_words(text: &str) -> Option<String> {
+    if text.is_empty() {
+        return Some(String::new());
+    }
+    let line = format!("Display: {text}\r\n");
+    let (field, _) = mailparse::parse_header(line.as_bytes()).ok()?;
+    field.get_value_utf8().ok()
+}
+
+pub(crate) fn display_addresses(raw: &str) -> Option<String> {
+    let displays = mailboxes(raw)?
+        .into_iter()
+        .map(|(name, address)| {
+            if name.is_empty() {
+                address
+            } else {
+                format!("{name} <{address}>")
+            }
+        })
+        .collect::<Vec<_>>();
+    Some(displays.join(", "))
+}
+
+pub(crate) fn addresses(raw: &str) -> Option<Vec<String>> {
+    Some(
+        mailboxes(raw)?
+            .into_iter()
+            .map(|(_, address)| address)
+            .collect(),
+    )
+}
 
 /// Decode phrase words separately from addr-specs. The mailparse display
 /// decoder also accepts encoded words inside quoted names and comments.
-pub(super) fn display(raw: &str) -> Option<String> {
+fn mailboxes(raw: &str) -> Option<Vec<(String, String)>> {
     let raw = raw.replace('\t', " ");
     let mut mailboxes = Vec::new();
     let mut start = 0;
@@ -23,7 +55,7 @@ pub(super) fn display(raw: &str) -> Option<String> {
             '>' if angle_open.is_some() && angle_close.is_none() => angle_close = Some(index),
             ',' if angle_open.is_none() || angle_close.is_some() => {
                 let mailbox = raw.get(start..index)?;
-                mailboxes.push(display_mailbox(
+                mailboxes.push(parse_mailbox(
                     mailbox,
                     angle_open
                         .zip(angle_close)
@@ -40,13 +72,13 @@ pub(super) fn display(raw: &str) -> Option<String> {
     if !syntax.complete() || angle_open.is_some() != angle_close.is_some() {
         return None;
     }
-    mailboxes.push(display_mailbox(
+    mailboxes.push(parse_mailbox(
         &raw[start..],
         angle_open
             .zip(angle_close)
             .map(|(left, right)| (left - start, right - start)),
     )?);
-    Some(mailboxes.join(", "))
+    Some(mailboxes)
 }
 
 #[derive(Default)]
@@ -109,7 +141,7 @@ impl Syntax {
     }
 }
 
-fn display_mailbox(mailbox: &str, angles: Option<(usize, usize)>) -> Option<String> {
+fn parse_mailbox(mailbox: &str, angles: Option<(usize, usize)>) -> Option<(String, String)> {
     let (phrase, address) = if let Some((left, right)) = angles {
         if !without_comments(&mailbox[right + 1..]).trim().is_empty() {
             return None;
@@ -145,11 +177,7 @@ fn display_mailbox(mailbox: &str, angles: Option<(usize, usize)>) -> Option<Stri
         return None;
     }
     let name = display_name(phrase.trim_start_matches(' '))?;
-    if name.is_empty() {
-        Some(address)
-    } else {
-        Some(format!("{name} <{address}>"))
-    }
+    Some((name, address))
 }
 
 fn without_comments(text: &str) -> String {
@@ -165,7 +193,7 @@ fn without_comments(text: &str) -> String {
     output
 }
 
-fn dot_atom(value: &str) -> bool {
+pub(crate) fn dot_atom(value: &str) -> bool {
     value.split('.').all(|atom| {
         !atom.is_empty()
             && atom.chars().all(|ch| {
