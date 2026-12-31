@@ -161,6 +161,31 @@ fn missing_reply_to_and_references_fall_back_to_from_and_in_reply_to() {
 }
 
 #[test]
+fn references_take_precedence_over_multiple_valid_in_reply_to_ids() {
+    let lease = Ledger::new();
+    let outbox = core(&lease);
+    let mut mailbox = RecordingMailbox::new();
+    let headers = b"From: author@example.invalid\r\n\
+        Message-ID: <parent@example.invalid>\r\n\
+        In-Reply-To: <unused-first@example.invalid> <unused-second@example.invalid>\r\n\
+        References: <root@example.invalid> <previous@example.invalid>\r\n\r\n";
+
+    let reply = outbox
+        .prepare_reply(ReplyMode::Reply, ORIGINAL, headers)
+        .expect("compose using the References chain");
+    saved(outbox.save_reply(&mut mailbox, "save", &reply, None, None));
+
+    let native = mailbox.drafts.values().next().expect("native draft");
+    let source = std::str::from_utf8(&native.source).expect("fixture uses a UTF-8 MIME source");
+    let (headers, _) = source.split_once("\r\n\r\n").expect("MIME header block");
+    assert_eq!(header_values(headers, "In-Reply-To"), [PARENT]);
+    assert_eq!(
+        header_values(headers, "References"),
+        ["<root@example.invalid> <previous@example.invalid> <parent@example.invalid>"]
+    );
+}
+
+#[test]
 fn a_valid_message_id_can_use_a_long_atom_and_underscores() {
     let lease = Ledger::new();
     let outbox = core(&lease);
@@ -417,6 +442,7 @@ fn malformed_originals_fail_without_falling_back_to_another_identity() {
         ("stray semicolon after Reply-To", b"From: a@example.invalid\r\nMessage-ID: <p@example.invalid>\r\nReply-To: Desk <b@example.invalid>;\r\n\r\n"),
         ("group recipient", b"From: a@example.invalid\r\nMessage-ID: <p@example.invalid>\r\nTo: Team: b@example.invalid;\r\n\r\n"),
         ("malformed References", b"From: a@example.invalid\r\nMessage-ID: <p@example.invalid>\r\nReferences: <good@example.invalid> arbitrary\r\n\r\n"),
+        ("malformed In-Reply-To alongside valid References", b"From: a@example.invalid\r\nMessage-ID: <p@example.invalid>\r\nIn-Reply-To: <q@example.invalid> <missing-at>\r\nReferences: <good@example.invalid>\r\n\r\n"),
         ("multiple In-Reply-To pointers", b"From: a@example.invalid\r\nMessage-ID: <p@example.invalid>\r\nIn-Reply-To: <q@example.invalid> <r@example.invalid>\r\n\r\n"),
         ("bare LF", b"From: a@example.invalid\nCc: injected@example.invalid\r\nMessage-ID: <p@example.invalid>\r\n\r\n"),
         ("missing header terminator", b"From: a@example.invalid\r\nMessage-ID: <p@example.invalid>\r\n"),

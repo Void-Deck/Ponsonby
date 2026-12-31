@@ -105,12 +105,13 @@ impl Outbox<'_> {
         let parent = single_id(lookup("Message-ID")?)?;
         // RFC 5322 §3.6.4 permits a single In-Reply-To as a fallback chain.
         let previous = match lookup("In-Reply-To") {
-            Some(field) => Some(single_id(field)?),
-            None => None,
+            Some(field) => identifiers(raw(field)?)?,
+            None => Vec::new(),
         };
         let mut references = match lookup("References") {
             Some(chain) => identifiers(raw(chain)?)?,
-            None => previous.into_iter().collect(),
+            None if previous.len() <= 1 => previous,
+            None => return None,
         };
         if references.contains(&parent) {
             return None;
