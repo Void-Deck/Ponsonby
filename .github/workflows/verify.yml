@@ -94,6 +94,18 @@ jobs:
         run: python3 -I -B tests/ssh_install/check_public_probe.py
       - name: Exercise the one-time browser flow on loopback
         run: python3 -I -B tests/check_setup_browser.py
+      - name: Get the v0.3.1 enrollment fixture
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+          ref: 422f4976a830da46b93ab2ad46f69ec1f8e904f3
+          path: source-031
+      - name: Get the v0.3.2 enrollment fixture
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+          ref: 45a1e2778c433f69e52a98f86c3f5a275bcc10e1
+          path: source-032
       - name: Build the server from the checked-out source and install it on isolated networks
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -101,7 +113,14 @@ jobs:
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --tag ponsonby:first-install -f rust/packaging/reader.Dockerfile .
           image_id="$(docker image inspect --format '{{.Id}}' ponsonby:first-install)"
-          python3 -I -B tests/check_first_stack.py --docker --image "$image_id"
+          # These releases support the mailbox-owner commands used during upgrades.
+          previous_031=ghcr.io/void-deck/ponsonby-server@sha256:72f85f90674ea37aa8efa9533975fecb4017338d6030fb833aec699a46fe8426
+          previous_032=ghcr.io/void-deck/ponsonby-server@sha256:ea4a9bfc2fedb048c65602b166e765ec293d81bd77be7e00ec52cda6c2d3c287
+          docker pull --platform linux/amd64 "$previous_031"
+          docker pull --platform linux/amd64 "$previous_032"
+          python3 -I -B tests/check_first_stack.py --docker --image "$image_id" \
+            --previous-image "$(docker image inspect --format '{{.Id}}' "$previous_031")" --previous-source "$GITHUB_WORKSPACE/source-031" \
+            --previous-image "$(docker image inspect --format '{{.Id}}' "$previous_032")" --previous-source "$GITHUB_WORKSPACE/source-032"
       - name: Upgrade a running external-key installation and check managed rollback
         run: |
           previous=ghcr.io/void-deck/ponsonby-server@sha256:a4c082a6a765b573ef8f862efe04ff29269e6a68f2cd68a98ce441696d611f2f

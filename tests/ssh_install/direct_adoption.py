@@ -23,7 +23,7 @@ from restore import classified_restore_error, require_no_service_start
 from ssh_session import OUTPUT_LIMIT, RehearsalError, require, run, terminal
 from upgrade import (
     APPROVAL, APPLY_CHOICE, BACKUP_CHOICE, CONFIRM_SERVER_WIDE_SIGN_IN, check_encrypted_backup, confirm_sign_in,
-    durable_roles, enrollment_hashes, new_encrypted_recovery,
+    durable_roles, enrollment_hashes, error_outcome, new_encrypted_recovery,
     project_snapshot, reviewed_automatic_recovery, reviewed_plan, upgrade_command,
 )
 
@@ -536,11 +536,17 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
                                         fixture.failure_image, failed, description, private_values)
         records = apply_upgrade(login, failure_binary, directory, failed_approval, failed, private_values, adopt=True,
                                 expected="error", stage="refuse the failing target after the direct backup")
-        require(records[-1].get("stage") == "targetEnrollment"
-                and records[-1].get("recovery") == "originalVerified"
-                and [item.get("backup") for item in records if item.get("status") == "backedUp"] == [str(failed.backup)]
-                and not any(item.get("status") in {"installed", "verified"} for item in records),
-                "show the stopped backup and failed target check before the direct image switch")
+        require(all(isinstance(item.get("status"), str) for item in records),
+                "report a string status in each failed direct upgrade receipt")
+        outcome = records[-1]
+        backups = [item.get("backup") for item in records if item.get("status") == "backedUp"]
+        expected_backup = backups == [str(failed.backup)]
+        switched = any(item.get("status") in ("installed", "verified") for item in records)
+        require(outcome.get("stage") == "targetEnrollment" and outcome.get("recovery") == "originalVerified"
+                and expected_backup and not switched,
+                "show the stopped backup and failed target check before the direct image switch "
+                f"({error_outcome(records[-1])}, backupReceipts={len(backups)}, "
+                f"expectedBackup={expected_backup}, switched={switched})")
         await_original_services(login, directory, project, before)
         check_encrypted_backup(failed.backup, failed.identity, original_files[COMPOSE], DURABLE, enrollment,
                                compose_inputs=compose_inputs)

@@ -2,9 +2,10 @@
 
 from argparse import ArgumentParser
 from base64 import b64encode
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import FrozenInstanceError, replace
 from http.client import HTTPConnection
+from importlib import import_module
 import io
 import json
 import os
@@ -29,6 +30,7 @@ sys.path.insert(0, str(SOURCE / "installed_upgrade"))
 
 from check_enrollment import NO_INSTALLED_GRANTS, tls_context
 from check_setup_browser import Page, REGISTRATION_FIELDS
+from first_install import stack as first_install_stack
 from first_install.enrollment import CheckFailed, CheckStage, MailcowRegistration, Registration
 from first_install.stack import Host, SetupError, Stack
 from first_install.wizard import open_wizard
@@ -44,8 +46,10 @@ PREVIOUS_RELEASE_IMAGE = (
 LOCAL_IMAGE = "sha256:" + "a" * 64
 PUBLISHED_IMAGE = "ghcr.io/void-deck/ponsonby-server@sha256:" + "b" * 64
 DOCKER_IMAGE = None
+PREVIOUS_RELEASES = ()
 PROJECT_LABEL = "com.docker.compose.project"
 SERVICE_LABEL = "com.docker.compose.service"
+INSTALL_RUN_LABEL = "io.void-deck.ponsonby.first-install"
 TEST_LABEL = "org.void-deck.ponsonby.first-install-test"
 VOLUMES = {
     "config": "62070:62070:700",
@@ -59,6 +63,7 @@ VOLUMES = {
     "mail-link-sockets": "62073:62070:2750",
 }
 TASK_VOLUMES = {"task-state": "62070:62070:700", "task-anchor": "62070:62070:700"}
+MAILBOX_OWNER_VOLUMES = ("config", "key", "reader", "grants", "anchor", "sessions")
 DATA_PATH = "/var/lib/ponsonby"
 INSTALLATION_KEY_PATH = "/run/secrets/ponsonby-installation-key"
 EVENT_VOLUME = "event-socket"
@@ -179,6 +184,33 @@ def docker(*arguments, directory=None, environment=None, timeout=180):
 
 def object_inspect(kind, identifier):
     return json.loads(docker(kind, "inspect", identifier))[0]
+
+
+def release_checkout_matches(source, revision):
+    completed = subprocess.run(("git", "-C", source, "rev-parse", "--show-toplevel", "HEAD"),
+                               capture_output=True, timeout=15, check=False)
+    rows = os.fsdecode(completed.stdout).splitlines()
+    if completed.returncode != 0 or len(rows) != 2:
+        return False
+    root, head = rows
+    return Path(root).resolve() == source.resolve() and head == revision
+
+
+@contextmanager
+def record_docker_runs(*modules):
+    runs = []
+
+    def record(run):
+        def invoke(*arguments, **options):
+            if arguments[:1] == ("run",):
+                runs.append(arguments)
+            return run(*arguments, **options)
+        return invoke
+
+    with ExitStack() as patches:
+        for module in modules:
+            patches.enter_context(patch.object(module, "_docker", side_effect=record(module._docker)))
+        yield runs
 
 
 def compose_startup_failure(stderr):
@@ -684,6 +716,108 @@ fi
         self.assertNotIn(secret, captured.getvalue())
         self.assertEqual(set(self.project_containers()), project_containers)
 
+    def assert_owner_helper_mounts(self, arguments, *, writable=(), calendar=False, image=None):
+        options = arguments[1:arguments.index(image or self.host.image)]
+
+        def option_values(name):
+            return [option.partition("=")[2] or options[index + 1]
+                    for index, option in enumerate(options) if option.partition("=")[0] == name]
+
+        self.assertIn("--read-only", options)
+        self.assertEqual(option_values("--network"), ["none"])
+        self.assertEqual(option_values("--user"), ["62070:62070"])
+        self.assertEqual(option_values("--cap-drop"), ["ALL"])
+        self.assertEqual(option_values("--log-driver"), ["none"])
+        self.assertTrue({"no-new-privileges", "no-new-privileges:true", "no-new-privileges=true"}
+                        .intersection(option_values("--security-opt")))
+        mounts = []
+        for index, option in enumerate(options):
+            flag, _, argument = option.partition("=")
+            self.assertNotIn(flag, {"-v", "--volume", "--volumes-from", "--cap-add", "--privileged"})
+            if flag != "--mount":
+                continue
+            fields = {}
+            for field in (argument or options[index + 1]).split(","):
+                name, separator, value = field.partition("=")
+                fields[name] = value if separator else "true"
+            source = fields.get("src", fields.get("source"))
+            target = fields.get("dst", fields.get("target", fields.get("destination")))
+            mounts.append((fields["type"], source, target, fields.get("readonly") == "true"))
+        roles = MAILBOX_OWNER_VOLUMES + (tuple(TASK_VOLUMES) if calendar else ())
+        expected = []
+        for role in roles:
+            if role == "key" and self.host.installation_key_file is not None:
+                expected.append(("bind", str(self.host.installation_key_file), INSTALLATION_KEY_PATH, True))
+            else:
+                expected.append(("volume", self.volume_names[role], f"{DATA_PATH}/{role}", role not in writable))
+        self.assertCountEqual(mounts, expected)
+
+    @staticmethod
+    def mailbox_owner_helpers(runs, verb):
+        command = re.compile(r"(?<![\w-])" + re.escape(verb) + r"(?![\w-])")
+        return [arguments for arguments in runs if any(command.search(str(value)) for value in arguments)]
+
+    def assert_mailbox_owner_helper(self, runs, verb, *, writable=(), image=None):
+        helpers = self.mailbox_owner_helpers(runs, verb)
+        self.assertEqual(len(helpers), 1, f"expected one {verb} helper")
+        self.assert_owner_helper_mounts(helpers[0], writable=writable, image=image)
+
+    def installed_module(self):
+        with patch.object(sys, "path", [str(SOURCE.parent / "setup" / "bundle"), *sys.path]):
+            return import_module("installed")
+
+    def assert_installed_owner_status(self, installed, project):
+        with record_docker_runs(first_install_stack, installed) as runs:
+            self.assertIs(project.mailbox_owners_active(), True)
+        self.assert_mailbox_owner_helper(runs, "mailbox-owners-status", image=project.host.image)
+
+    def assert_offline_owner_checks(self, installed, project):
+        with record_docker_runs(first_install_stack, installed) as runs:
+            checks = project.owner_checks()
+        self.assertEqual(len(checks), 3)
+        self.assertTrue(runs, "offline owner checks did not run a container")
+        for arguments in runs:
+            self.assert_owner_helper_mounts(arguments, calendar=project.host.calendar_storage,
+                                            image=project.host.image)
+        return checks
+
+    def assert_stopped_owner_activation(self, installed, project):
+        with record_docker_runs(first_install_stack, installed) as runs:
+            project.activate_mailbox_owners()
+        self.assert_mailbox_owner_helper(runs, "activate-mailbox-owners", writable=("sessions",),
+                                         image=project.host.image)
+        self.assertIs(project.mailbox_owners_active(), True)
+
+    def assert_installed_owner_helpers(self, *, calendar=False):
+        installed = self.installed_module()
+        running = self.running_services()
+        run = running["sign-in"]["Config"]["Labels"][INSTALL_RUN_LABEL]
+        project = installed.InstalledProject(replace(self.host, calendar_storage=calendar), run)
+        project.check_image()
+        self.assert_installed_owner_status(installed, project)
+
+        with record_docker_runs(first_install_stack, installed) as runs:
+            with self.assertRaises(SetupError):
+                project.activate_mailbox_owners()
+        self.assertFalse(self.mailbox_owner_helpers(runs, "activate-mailbox-owners"))
+        self.assertEqual({name: service["Id"] for name, service in self.running_services().items()},
+                         {name: service["Id"] for name, service in running.items()})
+
+        self.compose("stop")
+        self.assertEqual(self.running_services(), {})
+        self.assert_offline_owner_checks(installed, project)
+        self.assert_stopped_owner_activation(installed, project)
+
+        if calendar:
+            self.compose("down")
+            sessions = self.volume_names["sessions"]
+            self.assertEqual(object_inspect("volume", sessions)["Labels"][INSTALL_RUN_LABEL], run)
+            docker("volume", "rm", sessions)
+            for operation in (project.mailbox_owners_active, project.activate_mailbox_owners, project.owner_checks):
+                with self.subTest(operation=operation.__name__), self.assertRaises(SetupError):
+                    operation()
+                self.assertNotIn(sessions, self.docker_volume_names(), "the helper recreated missing storage")
+
     def test_fresh_stack_enrolls_and_starts_without_live_mail(self):
         self.assert_rejects_existing_state()
         stack = Stack(self.host)
@@ -711,7 +845,9 @@ fi
         self.assertEqual(set(self.project_containers()), prepared_containers)
 
         registration = Registration.generate(self.host, mailcow)
-        registration.install(stack)
+        with record_docker_runs(first_install_stack) as runs:
+            registration.install(stack)
+        self.assert_mailbox_owner_helper(runs, "activate-mailbox-owners", writable=("sessions",))
         stack.start()
 
         running = self.running_services()
@@ -726,6 +862,7 @@ fi
         self.assertEqual({name: item["Id"] for name, item in after_stop.items()},
                          {name: item["Id"] for name, item in running.items()})
         self.assert_direct_event_overlay(after_stop)
+        self.assert_installed_owner_helpers()
 
     def fixture_ownership_command(self, *command):
         prefix = ("sudo", "-n") if os.geteuid() != 0 else ()
@@ -890,7 +1027,9 @@ printf '%s\\n' external-key-mounted
         self.assertTrue(stack.run_private(script, b"", temporary=True) == b"external-key-mounted\n",
                         "isolated enrollment did not verify the read-only external mount")
         mailcow = MailcowRegistration(client_id=UPSTREAM_ID, client_secret=UPSTREAM_SECRET)
-        Registration.generate(self.host, mailcow).install(stack)
+        with record_docker_runs(first_install_stack) as runs:
+            Registration.generate(self.host, mailcow).install(stack)
+        self.assert_mailbox_owner_helper(runs, "activate-mailbox-owners", writable=("sessions",))
         self.assertEqual(self.installation_key_path(), INSTALLATION_KEY_PATH)
         try:
             stack.start()
@@ -1274,12 +1413,31 @@ exec /opt/ponsonby/ponsonby-stage owner-installed "$installation" verify-install
         code = secrets.token_urlsafe(24)
         captured = io.StringIO()
         failures = []
+        stages = {}
+
+        def observe(owner, method, label):
+            original = getattr(owner, method)
+
+            def call(*args, **kwargs):
+                stages[label] = "entered"
+                result = original(*args, **kwargs)
+                stages[label] = "completed"
+                return result
+
+            return patch.object(owner, method, call)
 
         # The native enrollment test verifies provider TLS. Bypass only that check here so the
         # actual browser, installation and Compose startup can run on isolated Docker networks.
-        with redirect_stdout(captured), redirect_stderr(captured), patch.object(
-            Registration, "check", autospec=True,
-        ) as provider_check, open_wizard(self.host, code, port=0, lifetime=60) as server:
+        with (
+            redirect_stdout(captured), redirect_stderr(captured),
+            patch.object(Registration, "check", autospec=True) as provider_check,
+            observe(Stack, "prepare", "stack preparation"),
+            observe(Registration, "install", "registration installation"),
+            observe(Stack, "run_private", "private helper"),
+            observe(Stack, "activate_mailbox_owners", "mailbox owner activation"),
+            observe(Stack, "start", "stack startup"),
+            open_wizard(self.host, code, port=0, lifetime=60) as server,
+        ):
             self.assertEqual(server.server_address[0], "127.0.0.1")
 
             def serve():
@@ -1302,7 +1460,9 @@ exec /opt/ponsonby/ponsonby-stage owner-installed "$installation" verify-install
                     "history_unlimited": "on", "zone": "America/Los_Angeles",
                 }
                 status, _, _ = post_wizard(server.server_address, "/install", form, cookie=cookie)
-                self.assertLess(status, 400)
+                if status >= 400:
+                    progress = ", ".join(f"{label} {state}" for label, state in stages.items())
+                    self.fail(f"enrollment HTTP {status} ({progress or 'no enrollment operation entered'})")
                 worker.join(timeout=10)
                 self.assertTrue(server.completed, "the advanced wizard did not install and start the stack")
                 provider_check.assert_called_once()
@@ -1312,7 +1472,9 @@ exec /opt/ponsonby/ponsonby-stage owner-installed "$installation" verify-install
                 self.assertEqual(failures, [])
 
     def test_advanced_wizard_installs_task_storage_on_docker(self):
-        self.enroll_advanced_wizard()
+        with record_docker_runs(first_install_stack) as runs:
+            self.enroll_advanced_wizard()
+        self.assert_mailbox_owner_helper(runs, "activate-mailbox-owners", writable=("sessions",))
         self.assert_compose_topology()
         self.assert_volume_permissions({**VOLUMES, **TASK_VOLUMES})
         compose = json.loads(self.compose("--profile", "*", "config", "--format", "json"))
@@ -1356,6 +1518,78 @@ cat /var/lib/ponsonby/config/account-calendars.json
             self.assertIs(policy[name], True, name)
         self.assertEqual(json.loads(self.compose("run", "--rm", "--no-deps", "owner", "doctor-local")),
                          NO_INSTALLED_GRANTS)
+
+        self.assert_installed_owner_helpers(calendar=True)
+
+    def test_advanced_fresh_activation_with_external_key(self):
+        key = self.host.directory.parent / "external-installation.key"
+        self.write_external_key(key, secrets.token_bytes(32), mode=0o600)
+        self.host = replace(self.host, installation_key_file=key)
+        with record_docker_runs(first_install_stack) as runs:
+            self.enroll_advanced_wizard()
+        self.assert_mailbox_owner_helper(runs, "activate-mailbox-owners", writable=("sessions",))
+        roles = {role: permissions for role, permissions in VOLUMES.items() if role != "key"}
+        self.assert_volume_permissions(roles | TASK_VOLUMES)
+        self.assert_external_key_on_reader(key)
+
+    def enroll_release_wizard(self, source):
+        script = """\
+from pathlib import Path
+import sys
+
+directory, project, image = sys.argv[1:]
+sys.path.insert(0, str(Path.cwd() / "tests"))
+import check_first_stack as release
+
+release.DOCKER_IMAGE = image
+fixture = release.DockerStackTests()
+fixture.host = release.host_choices(Path(directory), project, image)
+fixture.enroll_advanced_wizard()
+"""
+        completed = subprocess.run(
+            (sys.executable, "-I", "-B", "-c", script, self.host.directory, self.host.project, self.host.image),
+            cwd=source, capture_output=True, timeout=260, check=False,
+        )
+        self.assertEqual(completed.returncode, 0, "the release wizard could not enroll its fixture")
+
+    def test_upgrade_owner_helpers_on_release_storage(self):
+        if not PREVIOUS_RELEASES:
+            self.skipTest("pass --previous-image and --previous-source for a release")
+        installed = self.installed_module()
+        original = self.host
+        for index, (image, source_checkout) in enumerate(PREVIOUS_RELEASES, start=1):
+            with self.subTest(release_image=image):
+                release = object_inspect("image", image)
+                self.assertTrue((release["Id"], release["Os"], release["Architecture"]) == (image, "linux", "amd64"),
+                                "the previous image must be the requested Linux AMD64 image")
+                labels = release["Config"].get("Labels") or {}
+                revision = labels.get("org.opencontainers.image.revision")
+                self.assertTrue(isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{40}", revision) is not None,
+                                "the previous image must declare a full source revision")
+                self.assertTrue(release_checkout_matches(source_checkout, revision),
+                                "the previous source checkout must match the previous image revision")
+                self.host = replace(original, directory=original.directory.with_name(f"release-{index}"), image=image)
+                try:
+                    self.enroll_release_wizard(source_checkout)
+                    self.assert_volume_permissions(VOLUMES | TASK_VOLUMES)
+                    run = self.running_services()["sign-in"]["Config"]["Labels"][INSTALL_RUN_LABEL]
+                    source_host = replace(self.host, calendar_storage=True)
+                    source = installed.InstalledProject(source_host, run)
+                    target = installed.InstalledProject(replace(source_host, image=original.image), run)
+                    source.check_image()
+                    target.check_image()
+
+                    self.assert_installed_owner_status(installed, source)
+                    self.compose("stop")
+                    self.assertEqual(self.running_services(), {})
+                    source_checks = self.assert_offline_owner_checks(installed, source)
+                    target_checks = self.assert_offline_owner_checks(installed, target)
+                    self.assertTrue(source_checks == target_checks,
+                                    "the candidate must preserve the offline owner check results")
+                    self.assert_stopped_owner_activation(installed, target)
+                finally:
+                    self.remove_project_containers()
+                    self.remove_volumes()
 
     def test_abort_before_activation_stops_only_the_owned_relay(self):
         outsider = docker(
@@ -1423,11 +1657,23 @@ if __name__ == "__main__":
     parser = ArgumentParser(add_help=False)
     parser.add_argument("--docker", action="store_true")
     parser.add_argument("--image")
+    parser.add_argument("--previous-image", action="append", default=[])
+    parser.add_argument("--previous-source", type=Path, action="append", default=[])
     options, unittest_arguments = parser.parse_known_args()
     if options.docker:
         if options.image is None or not re.fullmatch(r"sha256:[0-9a-f]{64}", options.image):
             parser.error("--docker requires --image sha256:<64 lowercase hex> for a local candidate")
+        if any(not re.fullmatch(r"sha256:[0-9a-f]{64}", image) for image in options.previous_image):
+            parser.error("--previous-image requires sha256:<64 lowercase hex> for a local release")
+        if len(set(options.previous_image + [options.image])) != len(options.previous_image) + 1:
+            parser.error("the candidate and previous images must have distinct IDs")
+        if len(options.previous_image) != len(options.previous_source):
+            parser.error("use one --previous-source for each --previous-image")
+        if any(not source.is_absolute() or not (source / "tests" / "check_first_stack.py").is_file()
+               for source in options.previous_source):
+            parser.error("--previous-source requires an absolute release checkout with the first-stack fixture")
         DOCKER_IMAGE = options.image
-    elif options.image is not None:
-        parser.error("--image is only valid with --docker")
+        PREVIOUS_RELEASES = tuple(zip(options.previous_image, options.previous_source, strict=True))
+    elif options.image is not None or options.previous_image or options.previous_source:
+        parser.error("--image, --previous-image and --previous-source are only valid with --docker")
     unittest.main(argv=[sys.argv[0], *unittest_arguments])

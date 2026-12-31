@@ -14,7 +14,7 @@ import time
 
 from discovery import docker_engine_id
 from first_install.stack import (
-    Host, SetupError, Stack, _DIRECTORY_FLAGS, _EVENT_SERVICE, _RUN_LABEL,
+    Host, OwnerOperation, SetupError, Stack, _DIRECTORY_FLAGS, _EVENT_SERVICE, _RUN_LABEL,
     _PUBLIC_PACKAGE, _docker, _json_object, _trusted_parent,
 )
 from plan import unique_settings
@@ -295,7 +295,7 @@ class InstalledProject(Stack):
     def mailbox_owners_active(self):
         """A matching image does not establish which OAuth profile is in use."""
         error = "Could not verify mailbox-owner activation. Check the installation before continuing."
-        status = self._installed_owner("mailbox-owners-status", error=error)
+        status = self._installed_owner(OwnerOperation.MAILBOX_OWNERS_STATUS, error=error)
         if status == {"status": "activation-required"}:
             return False
         if status != {"status": "mailbox-owners-active"}:
@@ -309,14 +309,14 @@ class InstalledProject(Stack):
     def owner_checks(self):
         error = "The offline enrollment or permission check failed."
 
-        def owner(command):
-            return self._installed_owner(command, error=error)
+        def owner(operation: OwnerOperation):
+            return self._installed_owner(operation, error=error)
 
-        if owner("verify-upgrade") != {"status": "verified", "consent": "unchanged"}:
+        if owner(OwnerOperation.VERIFY_UPGRADE) != {"status": "verified", "consent": "unchanged"}:
             raise SetupError(error)
-        grant = owner("inbox-access --status")
-        read = owner("inbox-read-state status")
-        doctor = owner("doctor-local --route-identity")
+        grant = owner(OwnerOperation.INBOX_ACCESS_STATUS)
+        read = owner(OwnerOperation.INBOX_READ_STATE_STATUS)
+        doctor = owner(OwnerOperation.DOCTOR_ROUTE_IDENTITY)
         if (not grant.get("revision") or grant["revision"] != read.get("revision")
                 or doctor["route"][:2] != [f"https://{self.host.mcp}/mcp", f"https://{self.host.issuer}"]):
             raise SetupError(error)

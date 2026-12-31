@@ -119,7 +119,10 @@ sudo sh -ec '
 The argument carries only a path. Setup and Compose mount the file
 read-only for enrollment, the reader and the offline owner commands.
 The generated project stores the mount location. It has no managed key
-volume. Keep the original bytes available before restarting the reader.
+volume. You can enable account calendars during this setup. The installer
+checks that calendar storage is separate from the enrollment directories,
+including the managed key directory if one is present.
+Keep the original bytes available before restarting the reader.
 See [external key recovery](../../rust/packaging/README.md#recover-an-external-key-installation)
 for backup and restart instructions.
 

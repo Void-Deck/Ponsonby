@@ -863,6 +863,13 @@ direct settings. It checks
 service health, storage, the anonymous MCP challenge and both discovery
 documents. This does not sign in to Mailcow or verify delivery to an assistant.
 [Reconnect each mailbox and check its alerts](../deploy/notifications.md#after-an-upgrade-adds-tools).
+
+On a fresh install and during upgrades, mailbox-owner activation gives
+the helper write access only to sessions. A mailbox-owner status check
+uses read-only mounts. Both mount only the enrollment volumes and the
+configured installation key. Offline enrollment inspection also mounts
+the calendar volumes read-only when configured.
+
 After verifying the backup, the installer uses the target image offline
 to activate the session ledger **before** it changes the Compose files.
 If the installer stops at `mailboxOwners` or `compose`, keep the project

@@ -372,6 +372,25 @@ fn open_key<'a>(
     }
 }
 
+/// A verified external-key installation may have no managed volume. If a
+/// managed directory is still mounted, it must remain separate from new stores.
+pub(crate) fn require_separate_from_managed_key(
+    root: &Path,
+    uid: u32,
+    directories: &[&PrivateDirectory],
+) -> Result<(), GrantUnavailable> {
+    let config = PrivateDirectory::open(&root.join("config"), uid)?;
+    let profile = read_config(&config).ok_or(GrantUnavailable)?;
+    let configured = configured_key(root, &profile).ok_or(GrantUnavailable)?;
+    let key = open_key(root, uid, KeySelection::Configured, configured)?;
+    if let Some(managed) = key.managed_directory() {
+        for directory in directories {
+            directory.require_separate(managed)?;
+        }
+    }
+    Ok(())
+}
+
 /// Verify local enrollment consistency only. No contact with the providers.
 pub fn verify_installed(root: &Path, uid: u32) -> Result<(), GrantUnavailable> {
     load(root, uid).map(|_| ())
