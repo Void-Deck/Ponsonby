@@ -1,87 +1,23 @@
 """Check ownership, isolation and network membership for a direct deployment."""
-from http.client import HTTPException, HTTPSConnection
+
 import ipaddress
 import json
 import os
 import re
-import signal
-import ssl
 import stat
 import subprocess
-from urllib.parse import urlsplit
-from urllib.request import parse_http_list
 
-MCP_METADATA_PATH = "/.well-known/oauth-protected-resource"
-MCP_METADATA_LIMIT = 8192
-AUTH_TOKEN = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
-AUTH_TOKEN68 = re.compile(r"[A-Za-z0-9._~+/-]+=*")
-# RFC 9110 quoted-string, including quoted pairs and HTTP field bytes above ASCII.
-AUTH_QUOTED_STRING = r'"(?:[\t\x20-\x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t\x20-\x7e\x80-\xff])*"'
-AUTH_LIST_MEMBER = re.compile(rf'([^",]*(?:{AUTH_QUOTED_STRING}[^",]*)*)(?:,|\Z)')
-AUTH_CHALLENGE = re.compile(rf"({AUTH_TOKEN})(?:[ \t]+([^ \t].*))?")
-AUTH_PARAMETER = re.compile(
-    rf"({AUTH_TOKEN})[ \t]*=[ \t]*({AUTH_QUOTED_STRING}|{AUTH_TOKEN})"
+# Expose the shared checks under their original names in the legacy launcher.
+from json_fields import unique_json_fields as unique_metadata_fields
+from mcp_address_override import MCP_ADDRESS_OVERRIDE
+from public_route import (
+    AUTH_CHALLENGE, AUTH_LIST_MEMBER, AUTH_PARAMETER, AUTH_QUOTED_STRING, AUTH_TOKEN,
+    AUTH_TOKEN68, MCP_METADATA_LIMIT, MCP_METADATA_PATH, has_bearer_metadata_challenge,
 )
 
 
 class ProjectInstallError(OSError):
     pass
-
-
-def unique_metadata_fields(fields):
-    document = dict(fields)
-    if len(document) != len(fields):
-        raise ValueError
-    return document
-
-
-def has_bearer_metadata_challenge(headers, metadata_url):
-    bearer_parameters = None
-    parameters = None
-    for header in headers:
-        offset = 0
-        while offset < len(header):
-            member = AUTH_LIST_MEMBER.match(header, offset)
-            if member is None:
-                return False
-            offset = member.end()
-            value = member[1].strip(" \t")
-            if not value:
-                continue
-
-            # A comma can introduce another parameter or a new challenge.
-            parameter = AUTH_PARAMETER.fullmatch(value)
-            if parameter is None:
-                challenge = AUTH_CHALLENGE.fullmatch(value)
-                if challenge is None:
-                    return False
-                scheme, credentials = challenge.groups()
-                if credentials is not None:
-                    parameter = AUTH_PARAMETER.fullmatch(credentials)
-                    if parameter is None and not AUTH_TOKEN68.fullmatch(credentials):
-                        return False
-                parameters = {} if parameter is not None else None
-                if scheme.lower() == "bearer":
-                    if bearer_parameters is not None or parameters is None:
-                        return False
-                    bearer_parameters = parameters
-
-            if parameter is not None:
-                name, value = parameter.groups()
-                name = name.lower()
-                if parameters is None or name in parameters:
-                    return False
-                parameters[name] = value
-
-    if bearer_parameters is None:
-        return False
-    metadata = bearer_parameters.get("resource_metadata")
-    if metadata is None:
-        return False
-    if metadata.startswith('"'):
-        # Membership and quoting are already validated. Decode only this value.
-        metadata = parse_http_list(metadata)[0][1:-1]
-    return metadata == metadata_url
 
 
 def trusted_output_path(output):

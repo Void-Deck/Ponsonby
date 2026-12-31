@@ -443,7 +443,7 @@ def main(digest, rust_layout, templates):
         checks.update(dict.fromkeys(EXPECTED_ROUTE, "route_not_requested"))
     try:
         operate(args, digest, rust_layout, templates, checks)
-    except (*probes.PROBE_ERRORS, deployment.UpgradeError):
+    except probes.PROBE_ERRORS:
         if args.doctor:
             if not any(deployment.DOCTOR_RESULTS[code][0] == "failed" for key, code in checks.items() if key != "stage"):
                 key, code = FAILURES[checks["stage"]]
