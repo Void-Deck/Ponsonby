@@ -9,6 +9,7 @@ import { withOfflineChrome } from "./devtools.mjs";
 import { withRelatedOriginFixture } from "./webauthn_related_origin_fixture.mjs";
 
 const chatOrigin = "https://chatgpt.com";
+const skybridgeOrigin = "https://skybridge.oaistatic.com";
 let cardOrigin;
 const issuer = "https://issuer.example.test";
 const standaloneUrl = issuer + "/authorize?view=passkey-test";
@@ -16,6 +17,7 @@ const otherHost = "https://fixture.invalid";
 
 const approved = "Test approval verified. No email was sent.";
 const unverifiedHost = /Ponsonby can[’']t verify the enclosing site as ChatGPT\. Use the browser test\./i;
+const rawBrowserError = "Fictional browser error detail";
 function mountHost(cardUrl, allow, opaqueHost, frameWidth) {
     const frame = document.createElement("iframe");
     frame.title = "Offline passkey rehearsal";
@@ -51,6 +53,8 @@ function observeCredentials({ missingApi, policyInspection, controlledTimers } =
     const release = [];
     let websiteEdits = 0;
     let holdResponse = false;
+    let clientContextOverride;
+    let verificationError;
     const clock = Date.now.bind(Date);
     let elapsed = 0;
     window.passkeyFixture = {
@@ -58,6 +62,8 @@ function observeCredentials({ missingApi, policyInspection, controlledTimers } =
         clicks,
         get websiteEdits() { return websiteEdits; },
         hold() { holdResponse = true; },
+        overrideVerificationContext(context, omitted) { clientContextOverride = { context, omitted }; },
+        refuseVerification(name, message) { verificationError = new DOMException(message, name); },
         release() { for (const resume of release.splice(0)) resume(); },
         expire() { elapsed = 301_000; }
     };
@@ -146,11 +152,21 @@ function observeCredentials({ missingApi, policyInspection, controlledTimers } =
                 };
                 operations.push(operation);
                 try {
+                    if (method === "get" && verificationError) throw verificationError;
                     const credential = await native(options);
                     operation.clientData = JSON.parse(new TextDecoder().decode(credential.response.clientDataJSON));
                     operation.credentialId = base64url(credential.rawId);
                     if (method === "get") {
                         operation.flags = new Uint8Array(credential.response.authenticatorData)[32];
+                        if (clientContextOverride) {
+                            const changed = { ...operation.clientData, ...clientContextOverride.context };
+                            for (const field of clientContextOverride.omitted) delete changed[field];
+                            Object.defineProperty(credential.response, "clientDataJSON", {
+                                value: new TextEncoder().encode(JSON.stringify(changed)).buffer
+                            });
+                            operation.returnedClientData = JSON.parse(JSON.stringify(changed));
+                            clientContextOverride = undefined;
+                        }
                     }
                     operation.native = "response";
                     if (method === "get" && holdResponse) {
@@ -171,6 +187,7 @@ function observeCredentials({ missingApi, policyInspection, controlledTimers } =
 
 class OfflineCard {
     #frames = new Map();
+    #pageContexts = new Map();
     #unexpectedRequests = [];
     #hostDocument;
     #parentDocument;
@@ -183,12 +200,17 @@ class OfflineCard {
         devtools.listen("Target.attachedToTarget", info => this.#attachFrame(info));
         devtools.listen("Target.detachedFromTarget", info => this.#frames.delete(info.sessionId));
         devtools.listen("Fetch.requestPaused", (info, session) => this.#fulfill(info, session));
+        devtools.listen("Runtime.executionContextCreated", ({ context }, session) => {
+            if (session === this.hostSession && context.auxData?.isDefault) {
+                this.#pageContexts.set(context.auxData.frameId, context.id);
+            }
+        });
     }
 
     async load({
         host = chatOrigin, allowCreate = true, allowGet = true, opaqueHost = false,
         cardAddress = cardOrigin, missingApi = false, policyInspection, controlledTimers = false, frameWidth,
-        intermediateOrigin
+        intermediateOrigin, topLevelCard = false
     } = {}) {
         const allowedOrigin = opaqueHost ? "*" : cardAddress;
         const allow = [
@@ -198,6 +220,8 @@ class OfflineCard {
         this.cardUrl = cardAddress + "/client-card.html";
         this.bootstrapUrl = cardAddress + "/bootstrap.html";
         this.frameFixture = { missingApi, policyInspection, controlledTimers };
+        const sameOriginFrame = host === cardAddress && !intermediateOrigin && !opaqueHost;
+        const cardInPageSession = topLevelCard || sameOriginFrame;
         const hostBody = (childUrl, childAllow, opaque, width) =>
             "<!doctype html><meta charset=utf-8><title>Offline passkey rehearsal</title>"
                 + "<body style='margin:0'><script>(" + mountHost + ")("
@@ -213,11 +237,12 @@ class OfflineCard {
             body: this.#parentDocument
                 ? hostBody(this.#parentDocument.url, "publickey-credentials-create *; publickey-credentials-get *",
                     false, frameWidth)
-                : hostBody(this.bootstrapUrl, allow, opaqueHost, frameWidth)
+                : hostBody(sameOriginFrame ? this.cardUrl : this.bootstrapUrl, allow, opaqueHost, frameWidth)
         };
         if (this.target) {
             await this.devtools.send("Target.closeTarget", { targetId: this.target });
             this.#frames.clear();
+            this.#pageContexts.clear();
         }
         this.target = (await this.devtools.send("Target.createTarget", { url: "about:blank" })).targetId;
         this.hostSession = (await this.devtools.send(
@@ -228,32 +253,51 @@ class OfflineCard {
         await this.devtools.send("Target.setAutoAttach", {
             autoAttach: true, waitForDebuggerOnStart: true, flatten: true
         }, this.hostSession);
-        if (this.website) {
+        if (this.website || cardInPageSession) {
             await this.devtools.send("Page.enable", {}, this.hostSession);
+            await this.devtools.send("Runtime.enable", {}, this.hostSession);
             await this.devtools.send("Page.addScriptToEvaluateOnNewDocument", {
-                source: "if (window === window.top) (" + observeCredentials + ")()"
+                source: `if (location.href === ${JSON.stringify(standaloneUrl)}) (${observeCredentials})();
+                    if (location.href === ${JSON.stringify(this.cardUrl)})
+                        (${observeCredentials})(${JSON.stringify(this.frameFixture)});`
             }, this.hostSession);
-            this.websiteAuthenticator = await this.#addAuthenticator(this.hostSession);
+        }
+        const pageAuthenticator = this.website || cardInPageSession
+            ? await this.#addAuthenticator(this.hostSession) : undefined;
+        if (this.website) {
+            this.websiteAuthenticator = pageAuthenticator;
             await this.enrollOnWebsite();
         }
-        await this.devtools.send("Page.navigate", { url: this.#hostDocument.url }, this.hostSession);
+        await this.devtools.send("Page.navigate", {
+            url: topLevelCard ? this.cardUrl : this.#hostDocument.url
+        }, this.hostSession);
         this.bridgeSession = this.hostSession;
         if (this.#parentDocument) {
             const bridgeFrame = await this.until("intermediate frame target", () =>
                 [...this.#frames.values()].find(frame => frame.intermediate && frame.ready));
             this.bridgeSession = bridgeFrame.session;
         }
-        this.frame = await this.until("cross-origin iframe target", () =>
-            [...this.#frames.values()].find(frame => !frame.intermediate && frame.ready));
-        await this.until("frame bootstrap document", () =>
-            this.evaluate("location.href === " + JSON.stringify(this.bootstrapUrl)));
-        // Navigating the attached target guarantees that its observer runs before the card.
-        await this.evaluate("location.replace(" + JSON.stringify(this.cardUrl) + ")");
+        if (cardInPageSession) {
+            // A same-process child does not have a separate attached target.
+            const contextId = await this.until("card execution context in the page target", async () => {
+                const { frameTree } = await this.devtools.send("Page.getFrameTree", {}, this.hostSession);
+                const frame = topLevelCard ? frameTree.frame : frameTree.childFrames?.[0]?.frame;
+                return frame?.url === this.cardUrl && this.#pageContexts.get(frame.id);
+            });
+            this.frame = { session: this.hostSession, contextId, authenticator: pageAuthenticator };
+        } else {
+            this.frame = await this.until("cross-origin iframe target", () =>
+                [...this.#frames.values()].find(frame => !frame.intermediate && frame.ready));
+            await this.until("frame bootstrap document", () =>
+                this.evaluate("location.href === " + JSON.stringify(this.bootstrapUrl)));
+            // Navigating the attached target guarantees that its observer runs before the card.
+            await this.evaluate("location.replace(" + JSON.stringify(this.cardUrl) + ")");
+        }
         await this.until("expected frame and bridge handshake", async () => {
             const state = await this.evaluate("location.href === " + JSON.stringify(this.cardUrl)
                 + " && Boolean(window.passkeyFixture) && Boolean(document.querySelector('#result'))");
-            return state && (await this.messages()).some(message =>
-                message?.method === "ui/notifications/initialized");
+            return state && (topLevelCard || (await this.messages()).some(message =>
+                message?.method === "ui/notifications/initialized"));
         });
         await this.settle();
         this.#initialLayout = { width: await this.evaluate("innerWidth"), count: (await this.messages()).length };
@@ -350,15 +394,16 @@ class OfflineCard {
         }
     }
 
-    async evaluate(expression, session = this.frame.session) {
+    async evaluate(expression, session) {
         const { result, exceptionDetails } = await this.devtools.send("Runtime.evaluate", {
-            expression, returnByValue: true, awaitPromise: true
-        }, session);
+            expression, returnByValue: true, awaitPromise: true,
+            contextId: session === undefined ? this.frame.contextId : undefined
+        }, session ?? this.frame.session);
         assert.ok(!exceptionDetails, "fixture browser evaluation failed");
         return result.value;
     }
 
-    async click(id, session = this.frame.session) {
+    async click(id, session) {
         const point = await this.evaluate(`(() => {
             const button = document.getElementById(${JSON.stringify(id)});
             if (!button || button.disabled || !button.getClientRects().length) return null;
@@ -394,7 +439,7 @@ class OfflineCard {
         }
     }
 
-    async #waitForActivation(id, session = this.frame.session) {
+    async #waitForActivation(id, session) {
         await this.until("trusted click on " + id, () =>
             this.evaluate(`window.passkeyFixture.clicks.at(-1)?.id === ${JSON.stringify(id)}
                 && window.passkeyFixture.clicks.at(-1).trusted`, session));
@@ -511,7 +556,7 @@ async function checkControl(card, id, label) {
     assert.equal(await card.evaluate(`document.getElementById(${JSON.stringify(id)}).innerText.trim()`), label);
 }
 
-async function register(card, { keyboard = false } = {}) {
+async function register(card, { keyboard = false, enclosingOrigin = chatOrigin } = {}) {
     if (keyboard) {
         await card.activateByKeyboard("register-test");
     } else {
@@ -527,9 +572,7 @@ async function register(card, { keyboard = false } = {}) {
     assert.equal(creation.method, "create");
     assert.equal(creation.native, "response");
     assert.equal(creation.clientData.type, "webauthn.create");
-    assert.equal(creation.clientData.origin, cardOrigin);
-    assert.equal(creation.clientData.crossOrigin, true);
-    assert.equal(creation.clientData.topOrigin, chatOrigin);
+    checkClientContext(creation.clientData, enclosingOrigin);
     assert.equal(creation.clientData.challenge, creation.challenge);
     assert.ok(creation.algorithms.includes(-7), "ES256 must be offered");
     assert.ok(creation.credentialId);
@@ -538,16 +581,25 @@ async function register(card, { keyboard = false } = {}) {
     return creation;
 }
 
-function checkAssertion(assertion, creation, { includesUV = true } = {}) {
+function checkClientContext(clientData, enclosingOrigin) {
+    assert.equal(clientData.origin, cardOrigin);
+    if (enclosingOrigin === cardOrigin) {
+        assert.equal(clientData.crossOrigin ?? false, false);
+        assert.equal(Object.hasOwn(clientData, "topOrigin"), false);
+    } else {
+        assert.equal(clientData.crossOrigin, true);
+        assert.equal(clientData.topOrigin, enclosingOrigin);
+    }
+}
+
+function checkAssertion(assertion, creation, { includesUV = true, enclosingOrigin = chatOrigin } = {}) {
     assert.equal(assertion.method, "get");
     assert.equal(assertion.native, "response");
     assert.deepEqual(assertion.credentialIds, [creation.credentialId]);
     assert.equal(assertion.credentialId, creation.credentialId);
     assert.equal(assertion.userVerification, "required");
     assert.equal(assertion.clientData.type, "webauthn.get");
-    assert.equal(assertion.clientData.origin, cardOrigin);
-    assert.equal(assertion.clientData.crossOrigin, true);
-    assert.equal(assertion.clientData.topOrigin, chatOrigin);
+    checkClientContext(assertion.clientData, enclosingOrigin);
     assert.equal(assertion.clientData.challenge, assertion.challenge);
     assert.notEqual(assertion.challenge, creation.challenge);
     assert.equal(assertion.flags & 0b001, 0b001, "native assertion must report user presence");
@@ -628,6 +680,82 @@ async function approvalWithBadSignatureControl(card) {
     await card.assertPassiveBridge();
     await capture(card, "passkey-verified");
     console.log("PASS keyboard registration, forged decisions, scripted actions, invalid signature, missing UV, and verified approval");
+}
+
+async function checkVerificationContextRefusal(card, button, change, omitted = []) {
+    const countBefore = (await card.operations()).length;
+    await card.evaluate(`window.passkeyFixture.overrideVerificationContext(
+        ${JSON.stringify(change)}, ${JSON.stringify(omitted)})`);
+    await card.click(button);
+    await card.until("assertion with mismatched frame details returned", async () =>
+        (await card.operations())[countBefore]?.returned);
+    await card.settle();
+    const status = await card.status();
+    assert.match(status, /frame|origin|enclos/i);
+    assert.match(status, /match|differ|unexpected|verif|wrong|invalid/i);
+    const operations = await card.operations();
+    assert.equal(operations.length, countBefore + 1, "the fixture made one request per press");
+    const attempt = operations[countBefore];
+    assert.equal(attempt.native, "response");
+    assert.equal(attempt.clientData.origin, cardOrigin, "the unmodified assertion came from the card");
+    for (const [field, value] of Object.entries(change)) {
+        assert.equal(attempt.returnedClientData[field], value);
+    }
+    for (const field of omitted) assert.equal(Object.hasOwn(attempt.returnedClientData, field), false);
+    assert.notEqual(status, approved);
+    assert.equal(await canUseControl(card, button), false, "a frame mismatch must end the test");
+    await checkFallbackLink(card);
+    await card.assertNoDecisionMessage("Frame mismatch refusal");
+    await card.assertPassiveBridge();
+}
+
+async function checkSameOriginNativeApproval(card) {
+    await card.load({ host: cardOrigin });
+    assert.deepEqual(await card.evaluate(`({
+        framed: window.top !== window,
+        top: window.top.location.origin,
+        ancestors: Array.from(location.ancestorOrigins),
+        enclosing: document.getElementById("parentSite").innerText.trim()
+    })`), { framed: true, top: cardOrigin, ancestors: [cardOrigin], enclosing: "Same as card address" });
+    assert.equal(await canSeeControl(card, "reveal-site"), false);
+    await checkFictionalReview(card);
+    await checkFallbackLink(card);
+    assert.deepEqual(await card.operations(), [], "opening a same-origin frame must stay passive");
+    const creation = await register(card, { enclosingOrigin: cardOrigin });
+    await card.click("approve-test");
+    await card.until("same-origin native approval", async () => await card.status() === approved);
+    const operations = await card.operations();
+    assert.equal(operations.length, 2);
+    checkAssertion(operations[1], creation, { enclosingOrigin: cardOrigin });
+    await card.assertNoDecisionMessage("Verified approval in a same-origin frame");
+    await card.assertPassiveBridge();
+    console.log("PASS same-origin iframe uses genuine same-origin WebAuthn");
+}
+
+async function checkSameOriginFrameMismatches(card) {
+    for (const { change, omitted } of [
+        { change: { topOrigin: cardOrigin } },
+        { change: { origin: otherHost } },
+        { change: {}, omitted: ["origin"] }
+    ]) {
+        await card.load({ host: cardOrigin });
+        await register(card, { enclosingOrigin: cardOrigin });
+        await checkVerificationContextRefusal(card, "approve-test", change, omitted);
+    }
+    console.log("PASS a top-origin claim or wrong or missing card origin ends a same-origin rehearsal");
+}
+
+async function checkTopLevelCardIsPassive(card) {
+    await card.load({ topLevelCard: true });
+    assert.equal(await card.evaluate("window === window.top && location.ancestorOrigins.length === 0"), true);
+    await checkFallbackLink(card);
+    for (const id of ["register-test", "approve-test", "website-details", "verify-website"]) {
+        assert.equal(await canUseControl(card, id), false, id + " is usable in a top-level card");
+    }
+    await card.settle();
+    assert.deepEqual(await card.operations(), [], "top-level card requested credentials");
+    assert.notEqual(await card.status(), approved);
+    console.log("PASS opening the card as a top-level document offers only the browser fallback");
 }
 
 async function endingRejectsPendingAssertion(card) {
@@ -901,11 +1029,11 @@ async function checkLocalEnclosingSiteReveal(card, { policyInspection, frameWidt
     console.log("PASS keyboard reveal and hide stay local with no layout or host message changes");
 }
 
-async function checkNestedEnclosingSiteReveal(card) {
-    await unavailableReviewStaysPassive(card, { host: otherHost, intermediateOrigin: chatOrigin },
+async function checkNestedEnclosingSiteReveal(card, intermediateOrigin = chatOrigin) {
+    await unavailableReviewStaysPassive(card, { host: otherHost, intermediateOrigin },
         "Unexpected outer site with a trusted intermediate frame", unverifiedHost);
     assert.equal(await card.evaluate("location.origin", card.hostSession), otherHost);
-    assert.equal(await card.evaluate("location.origin", card.bridgeSession), chatOrigin);
+    assert.equal(await card.evaluate("location.origin", card.bridgeSession), intermediateOrigin);
     const environment = await card.evaluate(`(() => {
         const policy = document.permissionsPolicy ?? document.featurePolicy;
         return {
@@ -914,7 +1042,7 @@ async function checkNestedEnclosingSiteReveal(card) {
             get: policy?.allowsFeature("publickey-credentials-get")
         };
     })()`);
-    assert.deepEqual(environment, { ancestors: [chatOrigin, otherHost], create: true, get: true },
+    assert.deepEqual(environment, { ancestors: [intermediateOrigin, otherHost], create: true, get: true },
         "Chromium must report the immediate ancestor first and affirm both permissions");
     await checkRevealState(card, otherHost, false);
     await card.click("reveal-site");
@@ -927,7 +1055,25 @@ async function checkNestedEnclosingSiteReveal(card) {
     await checkFallbackLink(card);
     await card.assertNoDecisionMessage("Revealing the outer origin");
     await card.assertPassiveBridge();
-    console.log("PASS the outer site is revealed even with ChatGPT as the immediate ancestor, with both passkey paths blocked");
+    console.log("PASS the wrong outer site disables both passkey paths despite the supported immediate ancestor");
+}
+
+async function checkMixedDesktopAncestors(card) {
+    await unavailableReviewStaysPassive(card, { host: cardOrigin, intermediateOrigin: otherHost },
+        "Same-origin outer site with a foreign intermediate frame");
+    const environment = await card.evaluate(`(() => {
+        const policy = document.permissionsPolicy ?? document.featurePolicy;
+        return {
+            top: window.top.location.origin,
+            ancestors: Array.from(location.ancestorOrigins),
+            create: policy?.allowsFeature("publickey-credentials-create"),
+            get: policy?.allowsFeature("publickey-credentials-get")
+        };
+    })()`);
+    assert.deepEqual(environment, { top: cardOrigin, ancestors: [otherHost, cardOrigin], create: true, get: true },
+        "the fixture has a readable same-origin top and a foreign intermediate despite affirmative policy");
+    assert.doesNotMatch(await card.evaluate('document.getElementById("parentSite").innerText'),
+        /Same as card address/i);
 }
 
 async function checkEnclosingSiteDiagnostics(card) {
@@ -952,6 +1098,8 @@ async function checkEnclosingSiteDiagnostics(card) {
             category: /port|HTTPS|openai\.com/i, omitted: ["www.openai.com", "18443"], hidesPolicy: true },
         { label: "ChatGPT subdomain", host: "https://internal-example.chatgpt.com",
             category: /chatgpt(?:\.com)?/i, omitted: ["internal-example"] },
+        { label: "Skybridge lookalike", host: "https://skybridge.oaistatic.com.fixture.invalid",
+            category: otherHttps, omitted: ["skybridge.oaistatic.com.fixture.invalid"] },
         { label: "Opaque embedding host", host: otherHost, opaqueHost: true,
             category: /opaque|unavailable|hidden|unknown|not (?:available|reported|visible)/i,
             omitted: ["fixture.invalid"] }
@@ -1056,8 +1204,8 @@ async function checkUnknownVerificationPermission(card, nativePolicy) {
     assert.equal(await canUseControl(card, "approve-test"), false);
 }
 
-async function checkRelatedOriginAssertion(card, listed, { hidesPolicy = false } = {}) {
-    await card.load({ allowCreate: hidesPolicy, policyInspection: hidesPolicy ? "unavailable" : undefined });
+async function checkRelatedOriginAssertion(card, listed, { hidesPolicy = false, host = chatOrigin } = {}) {
+    await card.load({ host, allowCreate: hidesPolicy, policyInspection: hidesPolicy ? "unavailable" : undefined });
     await checkFallbackLink(card);
     if (hidesPolicy) {
         await checkUnknownVerificationPermission(card, { create: true, get: true });
@@ -1071,6 +1219,12 @@ async function checkRelatedOriginAssertion(card, listed, { hidesPolicy = false }
         })()`);
         assert.deepEqual(policy, { create: false, get: true });
         assert.equal(await canUseControl(card, "register-test"), false, "registration lacks delegation");
+    }
+    if (host === skybridgeOrigin) {
+        const instructions = await card.evaluate("document.body.innerText");
+        assert.match(instructions, /copy[\s\S]{0,140}before[\s\S]{0,55}approv|before[\s\S]{0,55}approv[\s\S]{0,140}copy/i,
+            "website transfer instructions tell the holder to copy details before website approval");
+        assert.match(instructions, /\bpaste\b/i);
     }
     assert.deepEqual(await card.operations(), [], "loading the card starts no ceremony");
     const originRows = await card.evaluate(`(() => {
@@ -1088,7 +1242,7 @@ async function checkRelatedOriginAssertion(card, listed, { hidesPolicy = false }
     })()`);
     assert.deepEqual(originRows, [
         ["Card address", cardOrigin],
-        ["Enclosing site", chatOrigin]
+        ["Enclosing site", host === cardOrigin ? "Same as card address" : host]
     ], "the visible origin rows show the exact card and enclosing origins");
     assert.equal(await card.evaluate(`(() => {
         const verify = document.querySelector("#verify-website");
@@ -1122,7 +1276,7 @@ async function checkRelatedOriginAssertion(card, listed, { hidesPolicy = false }
         return;
     }
 
-    checkAssertion(first, card.websiteCreation);
+    checkAssertion(first, card.websiteCreation, { enclosingOrigin: host });
     await card.overrideAssertion();
     await card.click("verify-website");
     await card.until("verified website approval in the card", async () => await card.status() === approved);
@@ -1130,12 +1284,12 @@ async function checkRelatedOriginAssertion(card, listed, { hidesPolicy = false }
     assert.equal(operations.length, 2);
     const verified = operations[1];
     assert.equal(verified.rp, new URL(issuer).hostname);
-    checkAssertion(verified, card.websiteCreation);
+    checkAssertion(verified, card.websiteCreation, { enclosingOrigin: host });
     assert.notEqual(verified.challenge, first.challenge, "a retry uses a fresh challenge");
     if (hidesPolicy) await card.assertNoDecisionMessage("Verified fictional approval under unknown permission");
     await card.assertPassiveBridge();
     console.log(hidesPolicy
-        ? "PASS unknown permission permits trusted fictional verification with the exact website credential and rejects a bad signature"
+        ? `PASS ${host} under unknown inspection verifies the exact website credential and rejects a bad signature`
         : "PASS verification with the exact website-created credential, delegated get, blocked create and rejected bad signature");
 }
 
@@ -1190,8 +1344,8 @@ async function idleWebsiteDetailsExpire(card, valid) {
         : "malformed website details are discarded within five minutes") + " without a verification request");
 }
 
-async function checkWebsiteWithNoDelegation(card) {
-    await card.load({ allowCreate: false, allowGet: false });
+async function checkWebsiteWithNoDelegation(card, host = chatOrigin) {
+    await card.load({ host, allowCreate: false, allowGet: false });
     await checkFallbackLink(card);
     assert.match(await card.evaluate("document.querySelector('#result')?.innerText ?? ''"), /blocks passkey verification/i);
     assert.equal(await canUseControl(card, "verify-website"), false);
@@ -1199,7 +1353,52 @@ async function checkWebsiteWithNoDelegation(card) {
     await card.settle();
     assert.deepEqual(await card.operations(), [], "the website enrollment did not bypass denied delegation");
     await card.assertPassiveBridge();
-    console.log("PASS website credential cannot start an assertion without get delegation");
+    console.log(`PASS ${host} website credential cannot start an assertion without get delegation`);
+}
+
+async function checkSkybridgeFrameMismatches(card) {
+    for (const { change, omitted } of [
+        { change: { topOrigin: chatOrigin } },
+        { change: {}, omitted: ["topOrigin"] },
+        { change: { crossOrigin: false } },
+        { change: { origin: issuer } },
+        { change: {}, omitted: ["origin"] }
+    ]) {
+        await card.load({ host: skybridgeOrigin, policyInspection: "unavailable" });
+        await pasteWebsiteDetails(card, card.ticket);
+        await checkVerificationContextRefusal(card, "verify-website", change, omitted);
+    }
+    console.log("PASS Skybridge ends rehearsals with a wrong or missing top or card origin or a false cross-origin claim");
+}
+
+async function checkImmediateVerificationErrors(card) {
+    const responses = new Set();
+    for (const name of ["NotAllowedError", "AbortError", "SecurityError"]) {
+        await card.load({ host: skybridgeOrigin, policyInspection: "unavailable" });
+        await pasteWebsiteDetails(card, card.ticket);
+        await card.evaluate(`window.passkeyFixture.refuseVerification(${JSON.stringify(name)},
+            ${JSON.stringify(rawBrowserError)})`);
+        const statusBefore = await card.status();
+        await card.click("verify-website");
+        await card.until("immediate " + name, async () => (await card.operations())[0]?.returned);
+        await card.settle();
+        const refusal = await card.status();
+        assert.ok(refusal && refusal !== statusBefore, "the refusal must be visible");
+        const [attempt, ...unexpected] = await card.operations();
+        assert.deepEqual(unexpected, [], "a browser refusal must not retry verification automatically");
+        assert.equal(attempt.native, name);
+        assert.equal(attempt.returned, true);
+        assert.equal(attempt.clientData, undefined);
+        assert.notEqual(refusal, approved);
+        assert.ok(!refusal.includes(rawBrowserError) && !refusal.includes(name), "a raw error was rendered");
+        assert.doesNotMatch(refusal, /you cancel|request cancel(?:l)?ed or blocked/i);
+        await checkFallbackLink(card);
+        await card.assertNoDecisionMessage("Immediate browser refusal");
+        await card.assertPassiveBridge();
+        responses.add(refusal);
+    }
+    assert.equal(responses.size, 3, "browser refusal, interruption and security error need distinct guidance");
+    console.log("PASS immediate refusal, interruption and security errors have distinct local guidance and a fallback");
 }
 
 async function checkNativeRefusalWithUnknownPermission(card) {
@@ -1303,7 +1502,7 @@ function checkWellKnownRequests(fixture, expected) {
 
 async function main(cardPath, websitePath, headersPath, mcpUrl, optOutCardPath) {
     assert.ok(cardPath && websitePath && headersPath && mcpUrl && optOutCardPath,
-        "usage: node passkey_rehearsal.mjs V5_CARD_HTML RESPONSE_HTML HEADERS_JSON MCP_URL OPT_OUT_CARD_HTML");
+        "usage: node passkey_rehearsal.mjs V6_CARD_HTML RESPONSE_HTML HEADERS_JSON MCP_URL OPT_OUT_CARD_HTML");
     const mcp = new URL(mcpUrl);
     assert.ok(mcp.protocol === "https:" && !mcp.username && !mcp.password);
     const digest = createHash("sha256").update(mcpUrl).digest("hex").slice(0, 32);
@@ -1320,6 +1519,9 @@ async function main(cardPath, websitePath, headersPath, mcpUrl, optOutCardPath) 
         const card = new OfflineCard(devtools, html);
         await approvalWithBadSignatureControl(card);
         assert.equal(await canSeeControl(card, "reveal-site"), false, "trusted ChatGPT offered reveal");
+        await checkSameOriginNativeApproval(card);
+        await checkSameOriginFrameMismatches(card);
+        await checkTopLevelCardIsPassive(card);
         await endingRejectsPendingAssertion(card);
         await changedReviewCannotApprove(card);
         await expiredReviewCannotApprove(card);
@@ -1330,6 +1532,8 @@ async function main(cardPath, websitePath, headersPath, mcpUrl, optOutCardPath) 
         await checkEnclosingSiteDiagnostics(card);
         await checkLocalEnclosingSiteReveal(card, { frameWidth: 280 });
         await checkNestedEnclosingSiteReveal(card);
+        await checkNestedEnclosingSiteReveal(card, skybridgeOrigin);
+        await checkMixedDesktopAncestors(card);
         await unavailableReviewStaysPassive(card, { cardAddress: otherHost },
             "Wrong card address", /card address/i);
         await unavailableReviewStaysPassive(card, { policyInspection: "unavailable", missingApi: true },
@@ -1355,6 +1559,7 @@ async function main(cardPath, websitePath, headersPath, mcpUrl, optOutCardPath) 
         await withOfflineChrome(async devtools => {
             const card = new OfflineCard(devtools, html, website);
             await checkWebsiteWithNoDelegation(card);
+            await checkWebsiteWithNoDelegation(card, skybridgeOrigin);
             await expiredOrInvalidWebsiteDetails(card, true);
             await expiredOrInvalidWebsiteDetails(card, false);
             await idleWebsiteDetailsExpire(card, true);
@@ -1366,8 +1571,12 @@ async function main(cardPath, websitePath, headersPath, mcpUrl, optOutCardPath) 
             await checkInterruptedWebsitePreparation(card, "expired");
             checkWellKnownRequests(fixture, false);
             await checkNativeRefusalWithUnknownPermission(card);
+            await checkImmediateVerificationErrors(card);
             await checkRelatedOriginAssertion(card, true);
             await checkRelatedOriginAssertion(card, true, { hidesPolicy: true });
+            await checkRelatedOriginAssertion(card, true, { host: skybridgeOrigin, hidesPolicy: true });
+            await checkRelatedOriginAssertion(card, true, { host: cardOrigin });
+            await checkSkybridgeFrameMismatches(card);
             checkWellKnownRequests(fixture, true);
         }, fixture);
     });

@@ -305,9 +305,15 @@ that permits verification with one that refuses it. The second card
 capture checks the installation with website passkeys turned off.
 A loopback HTTPS fixture serves the related-origin
 list so Chrome can accept the exact card or reject an omitted address.
-They also cover scripted clicks, forged decisions, bad signatures and late
-results. Remove the temporary directory afterwards. A real device in a
-deployed chat still needs a separate check.
+The offline checks exercise the web, Skybridge and same-origin frames,
+scripted clicks, forged decisions, bad signatures and late results.
+Remove the temporary directory afterwards.
+
+For a device check, refresh the app's tools and open a new card in each
+client. Record which frame arrangement it reports, whether a prompt
+appears and whether the fictional approval verifies in the card. Keep
+website-only results separate. Use only the example message. Never
+include test details, private URLs or credentials in the report.
 
 ## Review one message for submission
 
