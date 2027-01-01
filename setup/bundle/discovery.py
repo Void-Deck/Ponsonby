@@ -31,7 +31,7 @@ def defaults():
     return dict(directory=str(Path.home() / "ponsonby"), project="ponsonby",
                 mcp="", issuer="", proxyNetwork="", mailNetwork="", eventNetwork="",
                 entrypoint="websecure", resolver="", imaps="", https="", location="",
-                ssh="", relayChecked=False, eventsChecked=False)
+                ssh="", relayChecked=False, eventsChecked=False, chatPasskeys=False)
 
 
 def bridges():

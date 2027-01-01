@@ -280,41 +280,31 @@ challenge and verification logic with a top-level origin check. Run the
 [two-mailbox upgrade](../tests/installed_upgrade/README.md#check-tool-review-across-an-upgrade)
 to check the combined catalog review and the separate request permission.
 
-From the repository root, run
-`python3 -I -B tests/client_card_host.py > /path/to/temporary/index.html`
-with a new private directory. Serve only that directory on loopback and
-open the page in a browser. Check the nine simulated policy cases and
-the bridge results. Stop the server after testing. This rehearsal cannot
-establish the policy in a deployed client or verify a real passkey.
-
-For the [fictional approval](../deploy/first_install/permissions.md#try-a-fictional-approval),
-run `node tests/passkey_rehearsal.mjs` from the repository root with
-Node.js 24 and Chrome. Set `CHROME` to the browser executable if necessary.
-The test serves both frame documents offline in a temporary browser
-profile. A virtual authenticator creates a credential and signs the
-approval. The test also checks that scripted clicks, forged decisions,
-a bad signature and a late result cannot approve. No mailbox, personal
-browser profile or hardware passkey is needed. A real device in the
-deployed chat still needs a separate check.
-
-To test both surfaces in the same offline browser, capture the fictional
-issuer response and the card returned by an authenticated MCP request.
-From the repository root, run
+To exercise the [fictional approval](../deploy/first_install/permissions.md#try-a-fictional-approval),
+use Node.js 24, Chrome and OpenSSL. Set `CHROME` to the browser executable
+if needed. From the repository root, capture the response headers, issuer
+page and authenticated card with the synthetic installation.
 
 ```sh
 capture=$(mktemp -d)
 (cd rust && PONSONBY_PASSKEY_CAPTURE="$capture" cargo test --frozen --release \
-  -p ponsonby-mcp --test http_session passkey_test::capture_browser_passkey_response \
-  -- --ignored --exact)
+  -p ponsonby-mcp --all-features --test http_session \
+  passkey_test::capture_browser_passkey_response -- --ignored --exact)
+python3 -I -B tests/client_card_host.py "$capture/card.html" > "$capture/index.html"
 node tests/browser_passkey_test.mjs "$capture/response.html" "$capture/headers.json"
-node tests/passkey_rehearsal.mjs "$capture/card.html"
+node tests/passkey_rehearsal.mjs "$capture/card.html" "$capture/response.html" \
+  "$capture/headers.json" https://reader.example.test/mcp
 ```
 
-The test uses the captured page and response headers with a virtual
-authenticator. It also checks that an insecure page, an IP address or a
-missing passkey API cannot start the test. The second command tests the
-verified v2 card bytes returned by `resources/read` in place of the local
-template. Remove the three fixture files and temporary directory afterwards.
+Open `index.html` as a local file to review the simulated browser policies
+and display bridge. The two Node commands use temporary Chrome profiles and
+a virtual authenticator. The tests exercise the standalone and in-chat
+ceremonies, including verification with a website key when registration
+in chat is blocked. A loopback HTTPS fixture serves the related-origin
+list so Chrome can accept the exact card or reject an omitted address.
+They also cover scripted clicks, forged decisions, bad signatures and late
+results. Remove the temporary directory afterwards. A real device in a
+deployed chat still needs a separate check.
 
 ## Review one message for submission
 

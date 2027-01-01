@@ -68,6 +68,8 @@ func (p setupPrompt) review(plan Plan, ingress IngressObservation, credentialsFi
 		p.row("Tasks and appointments", "Off")
 	}
 	p.row("Calendar and task time zone", plan.Enrollment.Limits.Zone)
+	p.heading("ChatGPT passkey tests")
+	p.reviewChatPasskeys(plan.ChatPasskeys)
 	for _, warning := range plan.Warnings {
 		p.line("• " + warning)
 	}

@@ -355,7 +355,7 @@ def _enrollment_identity(config):
         ids = tuple(data[name] for name in ("ownerId", "connectionId", "mailboxId"))
         if (data["schema"] == 2 and expected.items() <= data.items() and expected_oauth.items() <= oauth.items()
                 and all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) for value in ids)):
-            return ids
+            return ids, (oauth.get("resource"), oauth.get("issuer"))
     except (KeyError, AttributeError, TypeError, ValueError, RecursionError):
         pass
     raise SetupError("Restore needs the original local enrollment and installation key.")
@@ -546,6 +546,8 @@ def _restore(command, options, checks):
         entries = _inventory(roots, resuming=pending is not None)
         checks.stage = "enrollment"
         enrollment = _enrollment(roots, entries)
+        _, route = enrollment
+        project.check_chat_passkey_route(*route)
         checks.stage = "ciphertext"
         source, backup_digest = resources.enter_context(_ciphertext(backup, owner))
         scope = _fingerprint([_identity(os.fstat(fd)), [storage.engine_id, storage.volume_creation_times],
@@ -558,10 +560,14 @@ def _restore(command, options, checks):
             checks.stage = "archivedSettings"
             target = installed_project(directory, compose)
             if isinstance(project, DirectProject):
-                if not isinstance(target, DirectProject) or project.settings_digest() != target.settings_digest():
+                if (not isinstance(target, DirectProject)
+                        or project.restore_settings_digest() != target.restore_settings_digest()):
                     raise SetupError(_LAYOUT)
-            elif isinstance(target, DirectProject) or project.candidate(target.host.image)._compose_bytes != compose[BASE]:
+            elif isinstance(target, DirectProject):
                 raise SetupError(_LAYOUT)
+            elif project.candidate(target.host.image, target.host.chat_passkeys)._compose_bytes != compose[BASE]:
+                raise SetupError(_LAYOUT)
+            target.check_chat_passkey_route(*route)
             checks.stage = "archivedImage"
             target.check_image()
             checks.stage = "members"
@@ -584,7 +590,8 @@ def _restore(command, options, checks):
             if entry.digest != archived[name]:
                 counts[name.split("/", 1)[0]] += 1
         plan = dict(directory=str(directory), project=project.host.project, backupDigest=backup_digest,
-                    currentImage=project.host.image, image=target.host.image, changes=counts, warnings=_WARNINGS)
+                    currentImage=project.host.image, image=target.host.image, changes=counts,
+                    warnings=target.recovery_warnings(_WARNINGS))
         approval = _fingerprint([plan, scope, storage.image_id, target._image_id, before, after,
                                  compose_identity, {name: entry.digest for name, entry in entries.items()}])
         if plan_only:

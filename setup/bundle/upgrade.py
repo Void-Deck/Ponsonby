@@ -64,22 +64,27 @@ def review(installed, target, observed, encrypted=None):
                 backupParent=str(host.directory.parent), services=sorted(observed["containers"]),
                 currentImage=host.image, image=target.host.image, downtime=True,
                 warnings=[_SERVER_WIDE_WARNING, _RECONNECT_WARNING])
+    chat_passkeys = target.host.chat_passkey_review()
     if isinstance(installed, DirectProject):
         plan["direct"] = installed.preview()
     if encrypted is not None:
         plan.update(backupParent=str(encrypted.path.parent), encryptedBackup=encrypted.review())
-    if host.image == target.host.image:
-        if not installed.mailbox_owners_active():
-            raise SetupError("This image still needs mailbox-owner activation. "
-                             "Follow the offline recovery guide before starting the new service.")
+    same_image = host.image == target.host.image
+    if same_image and not installed.mailbox_owners_active():
+        raise SetupError("This image still needs mailbox-owner activation. "
+                         "Follow the offline recovery guide before starting the new service.")
+    if same_image and host.chat_passkeys == target.host.chat_passkeys:
         plan.update(status="current", downtime=False, warnings=[])
     else:
         plan["requiresServerWideSignInConfirmation"] = True
         facts = [plan, observed]
+        if host.chat_passkeys or target.host.chat_passkeys:
+            facts.append(chat_passkeys)
         if encrypted is not None:
             facts.append(encrypted.parent_identity)
         reviewed = json.dumps(facts, sort_keys=True, separators=(",", ":"))
         plan["approval"] = sha256(reviewed.encode()).hexdigest()
+    plan["chatPasskeys"] = chat_passkeys
     return plan
 
 
@@ -299,6 +304,10 @@ def run_upgrade(command, options, image, route):
     adopt = options.pop("--adopt", None)
     if adopt is not None and (plan_only or adopt != "yes"):
         raise SetupError("Confirm adoption only when applying the reviewed direct upgrade.")
+    chat_passkeys = options.pop("--chat-passkeys", None)
+    if chat_passkeys not in (None, "on", "off"):
+        raise SetupError("Choose on or off for --chat-passkeys.")
+    enabled = chat_passkeys == "on" if chat_passkeys is not None else None
     with_encryption = options.keys() == required | _BACKUP_OPTIONS
     if options.keys() != required and not with_encryption:
         raise SetupError("Check the required upgrade options with --help.")
@@ -319,7 +328,7 @@ def run_upgrade(command, options, image, route):
         prerequisites()
         installed = installed_project(directory, files)
         observed = installed.observe()
-        target = installed.candidate(image)
+        target = installed.candidate(image, enabled)
         with preflight("encryptedBackup"):
             encrypted = review_encrypted_backup(options, directory, fd) if with_encryption else None
         plan = review(installed, target, observed, encrypted)

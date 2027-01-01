@@ -74,6 +74,7 @@ fn configured_reader(
         issuer: id.issuer,
         subject: id.subject,
         resource: id.resource,
+        chat_passkey_origin: std::env::var("PONSONBY_CHAT_PASSKEY_ORIGIN").ok(),
         client_id: id.client_id,
         public_key_pem: str::from_utf8(&files.public_key).ok()?.to_owned(),
         signing_key_pem: Some(SigningKey::parse(str::from_utf8(&files.private_key).ok()?)?),
@@ -198,6 +199,15 @@ pub struct InstalledRoute<'a> {
     pub resource: &'a str,
     pub issuer: &'a str,
     pub stable_callback: bool,
+}
+
+impl InstalledRoute<'_> {
+    /// Draft a related-origin file for the operator to review. Only publishing
+    /// it at the sign-in edge authorizes a browser to use the website RP.
+    pub fn chat_passkey_origins(&self) -> serde_json::Value {
+        let origin = crate::discovery::client_capabilities::widget_origin(self.resource);
+        serde_json::json!({ "origins": [origin] })
+    }
 }
 
 fn open_grants(settings: &Settings) -> Option<GrantStore> {

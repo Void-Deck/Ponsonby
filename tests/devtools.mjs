@@ -82,7 +82,16 @@ class DevTools {
     }
 }
 
-function startChrome(profile) {
+function startChrome(profile, relatedOrigin) {
+    const bypass = ["<-loopback>"];
+    const mappings = [];
+    const tls = [];
+    if (relatedOrigin) {
+        bypass.push(relatedOrigin.hostname);
+        mappings.push(`MAP ${relatedOrigin.hostname} 127.0.0.1:${relatedOrigin.port}`);
+        tls.push("--ignore-certificate-errors-spki-list=" + relatedOrigin.pin);
+    }
+    mappings.push("MAP * ~NOTFOUND", "EXCLUDE 127.0.0.1");
     return spawn(chromePath, [
         "--headless=new",
         "--remote-debugging-pipe",
@@ -94,17 +103,18 @@ function startChrome(profile) {
         "--disable-component-update",
         "--disable-sync",
         "--site-per-process",
-        // DevTools fulfills the two fixture documents. The proxy denies nonintercepted traffic.
+        // DevTools serves the documents. Only the optional issuer can reach the loopback TLS fixture.
         "--proxy-server=http://127.0.0.1:9",
-        "--proxy-bypass-list=<-loopback>",
-        "--host-resolver-rules=MAP * ~NOTFOUND",
+        "--proxy-bypass-list=" + bypass.join(";"),
+        "--host-resolver-rules=" + mappings.join(", "),
+        ...tls,
         "about:blank"
     ], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
 }
 
-export async function withOfflineChrome(run) {
+export async function withOfflineChrome(run, relatedOrigin) {
     const profile = await mkdtemp(join(tmpdir(), "ponsonby-passkey-"));
-    const chrome = startChrome(profile);
+    const chrome = startChrome(profile, relatedOrigin);
     const finished = once(chrome, "close").catch(() => []);
     const devtools = new DevTools(chrome);
     try {

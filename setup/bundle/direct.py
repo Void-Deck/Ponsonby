@@ -17,7 +17,8 @@ from direct_files import (
 from first_install.stack import (
     Host, SetupError, _DIRECTORY_FLAGS, _DOCKER_NAME, _EVENT_RECIPE, _EVENT_SERVICE, _IMAGE_ID,
     _MAILBOX_ONLY_DIGEST, _PROJECT_LABEL, _PUBLIC_PACKAGE, _RECIPE, _RUN_LABEL, _VOLUME_LABEL,
-    _docker, _is_dns_name, _json_object,
+    _docker, _is_dns_name, _json_object, configure_chat_passkeys,
+    configured_chat_passkey_origin,
 )
 from installed import InstalledProject, wizard_project
 
@@ -89,6 +90,12 @@ def _set_pin(files, model, image):
         service["image"] = image
     output[BASE] = _encoded(model)
     return output
+
+
+def _settings_digest(files, model):
+    normalized = _set_pin(files, deepcopy(model), "PIN")
+    normalized.pop(PREVIOUS, None)
+    return file_digest(normalized)
 
 
 def _template(project, settings, tasks, image, events):
@@ -185,6 +192,10 @@ def _direct_project(directory, files, model):
         raise SetupError(_DRIFT)
     adoption_fingerprint = model.pop(_ADOPTION, None)
     recipe = _template(project, settings, tasks, image, events if inline else {})
+    origin = configured_chat_passkey_origin(model)
+    # The file can establish the exact variant now. The MCP identity must
+    # confirm the origin before a running project is accepted.
+    configure_chat_passkeys(recipe, origin)
     _validate_extensions(model, recipe, address)
     if "ipv4_address" in services["mcp"]["networks"]["mcp-clients"]:
         recipe["services"]["mcp"]["networks"]["mcp-clients"]["ipv4_address"] = address
@@ -193,7 +204,7 @@ def _direct_project(directory, files, model):
                 mailcow="", proxy_network=ingress, mail_network=mail, event_network=event,
                 imaps=settings["PONSONBY_MAILCOW_IMAPS_HOST"], https=settings["PONSONBY_MAILCOW_HTTPS_HOST"],
                 entrypoint=settings["PONSONBY_TRAEFIK_ENTRYPOINT"], resolver=settings["PONSONBY_TRAEFIK_CERT_RESOLVER"],
-                calendar_storage=tasks)
+                calendar_storage=tasks, chat_passkeys=origin is not None)
     return DirectProject(host, files, model, address, events, adoption_fingerprint)
 
 
@@ -267,33 +278,41 @@ class DirectProject(InstalledProject):
         domain = resource[8:-4]
         if not _is_dns_name(domain) or domain == self.host.issuer or self.host.mcp not in ("", domain):
             raise SetupError(_ROUTE)
+        self.check_chat_passkey_route(resource, metadata["authorization_servers"][0])
         self.host = replace(self.host, mcp=domain)
 
-    def settings_digest(self):
-        # Exclude the one thing the next upgrade is allowed to replace.
-        normalized = _set_pin(self.files, deepcopy(self.model), "PIN")
-        normalized.pop(PREVIOUS, None)
-        return file_digest(normalized)
+    def restore_settings_digest(self):
+        # Restore may roll back an approved opt-in along with the image.
+        # Each exact route and the recorded sandbox origin are checked separately.
+        model = deepcopy(self.model)
+        configure_chat_passkeys(model, None)
+        return _settings_digest(self.files, model)
 
     def observe(self):
         self._inspect_bridge(self.networks["mcp-clients"], _ADDRESS)
         observed = super().observe()
         self._identity(observed["containers"]["mcp"])
-        facts = [self.settings_digest(), str(self.host.directory), self.host.mcp,
-                 observed["engine"], observed["networks"], observed["volumes"]]
-        self.observed_fingerprint = sha256(_encoded(facts)).hexdigest()
-        if self.adoption_fingerprint is not None and self.adoption_fingerprint != self.observed_fingerprint:
+        self._adoption_facts = [str(self.host.directory), self.host.mcp,
+                                observed["engine"], observed["networks"], observed["volumes"]]
+        fingerprint = self._settings_fingerprint(self.model)
+        if self.adoption_fingerprint is not None and self.adoption_fingerprint != fingerprint:
             raise SetupError(_DRIFT)
         return {**observed, "files": file_digest(self.files)}
+
+    def _settings_fingerprint(self, model):
+        return sha256(_encoded([_settings_digest(self.files, model), *self._adoption_facts])).hexdigest()
 
     def preview(self):
         return dict(adoptionRequired=self.adoption_fingerprint is None, address=self.address, files=self.paths,
                     networks=self.networks, volumes=self.volumes, mcp=f"https://{self.host.mcp}/mcp",
                     issuer=f"https://{self.host.issuer}")
 
-    def candidate(self, image):
+    def candidate(self, image, chat_passkeys=None):
+        enabled = self.host.chat_passkeys if chat_passkeys is None else chat_passkeys
+        origin = self.host.chat_passkey_origin if enabled else None
         model = deepcopy(self.model)
-        model[_ADOPTION] = self.observed_fingerprint
+        configure_chat_passkeys(model, origin)
+        model[_ADOPTION] = self._settings_fingerprint(model)
         files = _set_pin(self.files, model, image)
         target = installed_project(self.host.directory, files)
         target.host = replace(target.host, mcp=self.host.mcp)

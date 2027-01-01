@@ -1,12 +1,9 @@
 """Generate an offline browser check for the public MCP Apps client card."""
 
-import hashlib
+import argparse
 import json
 import sys
 from pathlib import Path
-
-DISCOVERY = Path("rust/mcp/src/discovery")
-V2_CARD_SHA256 = "3da3f01bf7b47bf9689b14d7208528861689af20ca624fa03411917f450018bb"
 
 BROWSER_JOURNEY = r"""<!doctype html>
 <html lang="en">
@@ -21,7 +18,7 @@ output[data-result="fail"] { color: #9d1728; }
 iframe { display: block; width: 100%; height: 34rem; border: 1px solid #777; }
 </style>
 <h1>Client card browser checks</h1>
-<p>Offline checks use synthetic browser policy and observe the card’s visible answers and host messages.</p>
+<p>Offline checks use synthetic browser policy and retain the browser’s actual enclosing origin. Open this page from a local file or a local HTTP server.</p>
 <p><output id="summary">Waiting for browser checks</output></p>
 <section>
 <h2>Native browser preview</h2>
@@ -33,64 +30,66 @@ iframe { display: block; width: 100%; height: 34rem; border: 1px solid #777; }
 const card = __MCP_UI_RESOURCE__;
 const verifyFeature = "publickey-credentials-get";
 const registerFeature = "publickey-credentials-create";
-const hypotheticalOrigin = "https://fixture.invalid";
-const positiveCopy = "The frame permits a verification request";
+const hypotheticalOrigin =
+    "https://mcp-endpoint-30393706bcee2d33c92320f6edcb845b.web-sandbox.oaiusercontent.com";
+const walkthrough = "https://issuer.example.test/authorize?view=passkey-test";
+const localParentReason = window.location.protocol === "file:"
+    ? "The browser hides the enclosing site."
+    : "The enclosing site isn’t ChatGPT.";
 
 const rowLabels = ["Secure context", "Passkey API", "Passkey verification", "Passkey registration"];
 const cases = [
     {
         name: "Modern policy takes precedence",
         environment: {modern: [true, false], legacy: [false, true]},
-        expected: ["Yes", "Yes", "Allowed", "Blocked"],
-        permitsVerification: true
+        expected: ["Yes", "Yes", "Allowed", "Blocked"]
     },
     {
         name: "Modern denial cannot fall through to legacy allowance",
         environment: {modern: [false, false], legacy: [true, true]},
-        expected: ["Yes", "Yes", "Blocked", "Blocked"],
-        permitsVerification: false
+        expected: ["Yes", "Yes", "Blocked", "Blocked"]
     },
     {
         name: "Legacy policy admits registration only",
         environment: {legacy: [false, true]},
-        expected: ["Yes", "Yes", "Blocked", "Allowed"],
-        permitsVerification: false
+        expected: ["Yes", "Yes", "Blocked", "Allowed"]
     },
     {
         name: "Unknown verification feature",
         environment: {modern: [false, true], known: [registerFeature]},
-        expected: ["Yes", "Yes", "Unknown", "Allowed"],
-        permitsVerification: false
+        expected: ["Yes", "Yes", "Unknown", "Allowed"]
     },
     {
         name: "Policy without feature enumeration",
         environment: {modern: [true, false], unlisted: true},
-        expected: ["Yes", "Yes", "Allowed", "Unknown"],
-        permitsVerification: true
+        expected: ["Yes", "Yes", "Allowed", "Unknown"]
     },
     {
         name: "No policy interface",
         environment: {},
-        expected: ["Yes", "Yes", "Unknown", "Unknown"],
-        permitsVerification: false
+        expected: ["Yes", "Yes", "Unknown", "Unknown"]
     },
     {
         name: "Insecure context with affirmative policy",
         environment: {secure: false, modern: [true, true]},
-        expected: ["No", "Yes", "Allowed", "Allowed"],
-        permitsVerification: false
+        expected: ["No", "Yes", "Allowed", "Allowed"]
     },
     {
         name: "Missing passkey API with affirmative policy",
         environment: {api: false, modern: [true, true]},
-        expected: ["Yes", "No", "Allowed", "Allowed"],
-        permitsVerification: false
+        expected: ["Yes", "No", "Allowed", "Allowed"]
     },
     {
         name: "Opaque window origin with affirmative policy",
+        reason: "This card has no visible web address.",
         environment: {origin: "null", modern: [true, true]},
+        expected: ["Yes", "Yes", "Allowed", "Allowed"]
+    },
+    {
+        name: "Local enclosing site with both permissions",
+        environment: {modern: [true, true]},
         expected: ["Yes", "Yes", "Allowed", "Allowed"],
-        permitsVerification: false
+        reason: localParentReason
     }
 ];
 
@@ -274,24 +273,39 @@ function checkFrame(testCase) {
                 return visibleText.match(row)?.[1] ?? "Missing";
             });
             const expectedRows = observed.every((value, index) => value === testCase.expected[index]);
-            const positiveReport = visibleText.includes(positiveCopy);
+            const report = frameDocument?.querySelector("#result")?.innerText.trim() ?? "";
+            const positiveReport = report.includes("The frame permits a verification request");
+            const passkeyActions = [...(body?.querySelectorAll("button") ?? [])]
+                .filter(button => button.getClientRects().length > 0)
+                .map(button => button.innerText.trim());
+            const canCreate = passkeyActions.includes("Create test passkey");
+            const offersApproval = passkeyActions.includes("Approve test email");
+            const buttonsMatch = !canCreate && !offersApproval;
+            const reasonMatches = testCase.reason === undefined || report.includes(testCase.reason);
+            const standalone = frameDocument?.querySelector("a#standalone");
+            const linkRelations = standalone?.rel.split(/\s+/).sort().join(" ");
+            const walkthroughAvailable = standalone?.href === walkthrough && standalone.target === "_blank"
+                && linkRelations === "noopener noreferrer" && standalone.getClientRects().length > 0;
             const browserSupportClaim = /(?:^|[.!?]\s+)(?:your|this) (?:device|browser|chat) (?:can use|supports?) passkeys(?:[.!]|$)/i;
             const verificationClaim = /(?:^|[.!?]\s+)passkey verification (?:works|succeeded|is supported)(?:[.!]|$)/i;
             const claimsSupport = browserSupportClaim.test(visibleText) || verificationClaim.test(visibleText);
-            const reportIsAccurate = positiveReport === testCase.permitsVerification && !claimsSupport;
+            const reportIsAccurate = !positiveReport && reasonMatches && !claimsSupport;
             const forbiddenCalls = frame.contentWindow?.fixtureForbiddenCalls;
             const hasNoSideEffects = forbiddenCalls?.length === 0 && check.unexpectedMessages === 0;
-            const environmentLoaded = frame.contentWindow?.origin
-                === (testCase.environment.origin ?? hypotheticalOrigin);
+            const frameWindow = frame.contentWindow;
+            const environmentLoaded = frameWindow?.origin === (testCase.environment.origin ?? hypotheticalOrigin)
+                && frameWindow?.isSecureContext === (testCase.environment.secure ?? true)
+                && (typeof frameWindow?.PublicKeyCredential === "function") === (testCase.environment.api ?? true);
             const handshakeCompleted = check.requested && check.initialized;
             const passed = heading && expectedRows && reportIsAccurate && hasNoSideEffects
-                && environmentLoaded && handshakeCompleted;
+                && environmentLoaded && handshakeCompleted && walkthroughAvailable && buttonsMatch;
             status.textContent = testCase.name + (passed ? " — PASS" : " — FAIL");
             status.dataset.result = passed ? "pass" : "fail";
             diagnostics.textContent = `Rows in display order: ${observed.join(", ")}. `
                 + `Expected: ${testCase.expected.join(", ")}. `
                 + `Heading: ${heading}. Accurate report: ${reportIsAccurate}. `
-                + `Environment: ${environmentLoaded}. Bridge: ${handshakeCompleted}. `
+                + `Visible passkey buttons: ${buttonsMatch}. Environment: ${environmentLoaded}. `
+                + `Bridge: ${handshakeCompleted}. Walkthrough: ${walkthroughAvailable}. `
                 + `Forbidden calls: ${forbiddenCalls?.join(", ") || "none"}. `
                 + `Unexpected messages: ${check.unexpectedMessages}.`;
             updateSummary();
@@ -332,20 +346,11 @@ document.getElementById("preview").addEventListener("click", event => {
 """
 
 
-def read_v2_card():
-    template = (DISCOVERY / "client_capabilities.html").read_bytes()
-    ceremony = (DISCOVERY / "client_capabilities/ceremony.js").read_bytes()
-    if template.count(b"{{ceremony}}") != 1 or ceremony.count(b"{{context}}") != 1:
-        raise ValueError("The v2 card requires one ceremony slot and one context slot")
-    context = b"client.crossOrigin === true && client.topOrigin === chat"
-    card = template.replace(b"{{ceremony}}", ceremony.replace(b"{{context}}", context))
-    if hashlib.sha256(card).hexdigest() != V2_CARD_SHA256:
-        raise ValueError("The assembled v2 card does not match its published bytes")
-    return card.decode("utf-8")
-
-
 def main():
-    card = json.dumps(read_v2_card()).replace("<", "\\u003c")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("card", type=Path, help="card.html captured using capture_browser_passkey_response")
+    fixture = parser.parse_args().card.read_text(encoding="utf-8")
+    card = json.dumps(fixture).replace("<", "\\u003c")
     sys.stdout.write(BROWSER_JOURNEY.replace("__MCP_UI_RESOURCE__", card))
 
 

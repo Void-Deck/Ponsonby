@@ -97,7 +97,8 @@ def review_archive(source, recovery_key, directory, installer_image):
                     config = data.read(_BLOCK + 1)
                     if len(config) != member.size:
                         raise SetupError(_LAYOUT)
-                    _enrollment_identity(config)
+                    _, route = _enrollment_identity(config)
+                    project.check_chat_passkey_route(*route)
                     digest = sha256(config).hexdigest()
                 else:
                     digest = _digest_contents(data, member.size)

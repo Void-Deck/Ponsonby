@@ -16,11 +16,12 @@ use crate::client::{
 };
 use crate::dav::{self, DavPeer};
 use crate::enrollment::Seed;
+use crate::passkey_test::{CARD_URI, assert_installation_card};
 
 use super::{ALICE, BOB, LISTING, PasswordEntry, Session, approve, assert_tools, review, revoke};
 
-const CARD_URI: &str = "ui://ponsonby/client-capabilities-v2.html";
-const RETIRED_CARD_URI: &str = "ui://ponsonby/client-capabilities-v1.html";
+const RETIRED_V1_URI: &str = "ui://ponsonby/client-capabilities-v1.html";
+const RETIRED_V2_URI: &str = "ui://ponsonby/client-capabilities-v2.html";
 const CARD_TYPE: &str = "text/html;profile=mcp-app";
 const CARD_HEADING: &str = "Can this chat use passkeys?";
 const ROWS: [&str; 4] = [
@@ -208,7 +209,8 @@ async fn installed_capabilities_reject_malformed_calls_and_forged_send_requests(
                 ("resources/templates/list", json!([])),
                 ("resources/read", json!({"uri": format!("{CARD_URI}?preview=true")})),
                 ("resources/read", json!({"uri": format!("{CARD_URI}#preview")})),
-                ("resources/read", json!({"uri": RETIRED_CARD_URI})),
+                ("resources/read", json!({"uri": RETIRED_V1_URI})),
+                ("resources/read", json!({"uri": RETIRED_V2_URI})),
                 ("resources/read", json!({"uri": "ui://ponsonby/send-review-v1.html"})),
                 ("resources/read", json!({"uri": false})),
                 ("resources/read", json!({"uri": CARD_URI, "cursor": "fictional-page"})),
@@ -229,7 +231,7 @@ async fn installed_capabilities_reject_malformed_calls_and_forged_send_requests(
                 ("2025-11-25", r#"{"jsonrpc":"2.0","method":"resources/list"}"#),
                 ("2025-11-25", r#"{"jsonrpc":"2.0","id":7,"id":7,"method":"resources/list"}"#),
                 ("2025-11-25", r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"check_client_capabilities","arguments":{},"arguments":{}}}"#),
-                ("2025-11-25", r#"{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"ui://ponsonby/client-capabilities-v2.html","uri":"ui://ponsonby/client-capabilities-v2.html"}}"#),
+                ("2025-11-25", r#"{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"ui://ponsonby/client-capabilities-v3.html","uri":"ui://ponsonby/client-capabilities-v3.html"}}"#),
             ] {
                 let reply = receive_raw(port, bearer, protocol, request).await;
                 assert_rejection(&reply, request);
@@ -361,6 +363,7 @@ fn assert_card(page: &Value) {
     }
 
     let raw = content["text"].as_str().expect("static card HTML");
+    assert_installation_card(raw);
     let card = Html::parse_document(raw);
     let heading = Selector::parse("h1, h2, h3, [role=heading]").expect("heading selector");
     let head = card
@@ -412,7 +415,11 @@ fn assert_static_instruction(result: &Value) {
     assert!(instruction.contains("No passkey was requested."));
     let words = instruction.to_ascii_lowercase();
     assert!(words.contains("headline"));
-    assert!(words.contains("four") || words.contains('4'));
+    assert!(instruction.contains("/authorize?view=passkey-test"));
+    assert!(
+        !instruction.contains(ISSUER),
+        "tool instructions must stay installation-independent"
+    );
     assert!(words.contains("rows"));
     assert!(
         !words.contains("passkeys work") && !words.contains("the frame permits"),
@@ -433,7 +440,6 @@ fn assert_private_values_absent(reply: &Response, holder: &Session) {
         UPSTREAM_SECRET,
         RESOURCE,
         REDIRECT,
-        ISSUER,
         holder.subject.as_str(),
         holder.bearer.strip_prefix("Bearer ").expect("access token"),
         holder.refresh.as_str(),
@@ -455,7 +461,7 @@ async fn assert_duplicate_metadata_rejected(port: u16, bearer: &str) {
         ("resources/templates/list", ""),
         (
             "resources/read",
-            r#""uri":"ui://ponsonby/client-capabilities-v2.html","#,
+            r#""uri":"ui://ponsonby/client-capabilities-v3.html","#,
         ),
     ];
     // Build from raw JSON so the client cannot collapse repeated keys before sending.

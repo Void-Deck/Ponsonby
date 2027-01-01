@@ -226,6 +226,17 @@ class BrowserPasskeyTest {
         assert.equal(creation.rp ?? new URL(origin).hostname, new URL(origin).hostname);
         assertClientData(creation, "webauthn.create");
         assert.equal(await this.approved(), false, "registration is not approval");
+        const websiteDetails = await this.evaluate(`(() => {
+            const field = document.querySelector("#test-details");
+            return {
+                available: field instanceof HTMLTextAreaElement && field.readOnly
+                    && field.getClientRects().length > 0,
+                value: field?.value ?? ""
+            };
+        })()`);
+        assert.ok(websiteDetails.available, "the active website offers a readonly ticket for manual transfer");
+        assert.ok(/^[\x20-\x7e]{1,2048}$/.test(websiteDetails.value),
+            "the website ticket is bounded printable ASCII");
         return creation;
     }
 
@@ -259,6 +270,8 @@ function assertAssertion(operation, creation) {
 async function verifyApproval(page) {
     await page.open();
     assert.equal(await page.available(approve), false);
+    assert.equal(await page.evaluate("Boolean(document.querySelector('#test-details')?.value)"), false,
+        "loading cannot issue a verification ticket");
     assert.deepEqual(await page.operations(), [], "loading starts no ceremony");
     await page.evaluate(`(${page.button(create)}).click();
         (${page.button(approve)})?.click();`);

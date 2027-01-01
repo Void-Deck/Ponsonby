@@ -70,6 +70,7 @@ func guided(host Inventory, plain bool) error {
 	config := host.Config
 	config.RelayChecked = false
 	config.EventsChecked = false
+	config.ChatPasskeys = false
 
 	if prompt.plain {
 		prompt.heading("Ponsonby setup")
@@ -179,6 +180,9 @@ func guided(host Inventory, plain bool) error {
 			})
 		}
 		options = append(options, setupChoice{label: "Cancel setup", value: "cancel"})
+		if err == nil {
+			options = append(options, setupChoice{label: "Edit ChatGPT passkey tests", value: "chat-passkeys"})
+		}
 		switch action, err := prompt.choose("Next step", "", "", options); {
 		case err != nil:
 			return err
@@ -186,6 +190,13 @@ func guided(host Inventory, plain bool) error {
 			return errSetupCanceled
 		case action == "check":
 			continue
+		case action == "chat-passkeys":
+			prompt.step = 0
+			enabled, err := prompt.editChatPasskeys(plan.ChatPasskeys)
+			if err != nil {
+				return err
+			}
+			config.ChatPasskeys = enabled
 		case action == "continue":
 			// Recheck before requesting secrets, then let apply recheck once
 			// more after the operator has entered them.
@@ -220,10 +231,15 @@ func (p setupPrompt) publicNames(config *Config, warnings []string, ingressGuida
 			p.summary += "\n" + safeTerminalText(warning)
 		}
 	}
-	return p.fields(
+	mcp, issuer := config.MCP, config.Issuer
+	err := p.fields(
 		setupInput{"Ponsonby name", "Enter the domain your assistant will use, such as mcp.example.org.", &config.MCP, false},
 		setupInput{"Sign-in name", "Enter a different domain for sign-in, such as login.example.org.", &config.Issuer, false},
 	)
+	if config.MCP != mcp || config.Issuer != issuer {
+		config.ChatPasskeys = false
+	}
+	return err
 }
 
 func (p setupPrompt) advanced(config *Config) error {

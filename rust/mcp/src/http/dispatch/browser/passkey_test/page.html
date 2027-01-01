@@ -22,10 +22,18 @@
 <p id="key" hidden>Check that your device shows <bdi id="site"></bdi> and <strong id="name"></strong>. Your password manager may save and sync this test passkey.</p>
 <p id="status" role="status" tabindex="-1">Open this page directly in a browser with JavaScript and passkeys enabled.</p>
 <div class="actions">
-<button type="button" id="create" hidden>Create test passkey</button>
-<button type="button" id="approve" hidden>Approve test email</button>
-<button type="button" id="end" hidden>End test</button>
+<button type="button" id="register-test" hidden>Create test passkey</button>
+<button type="button" id="approve-test" hidden>Approve test email</button>
+<button type="button" id="end-test" hidden>End test</button>
 </div>
+<section id="transfer" hidden aria-labelledby="transfer-title">
+<h2 id="transfer-title">Try this key in chat</h2>
+<p>Before approving here, copy these public test details into the Ponsonby card’s <strong>Website test details</strong> box. Never paste them in a chat message. They expire five minutes after you start.</p>
+<label for="test-details">Website test details</label>
+<textarea id="test-details" rows="2" readonly spellcheck="false" autocomplete="off"></textarea>
+<button type="button" id="copy-details">Copy test details</button>
+<span id="copy-status" role="status"></span>
+</section>
 <p class="note">After the test, remove only the matching Ponsonby test passkey from your password manager. Closing this page won’t remove it.</p>
 </main>
 <script type="module">{{script}}</script>

@@ -200,7 +200,7 @@ impl Endpoint {
         let reply = match (site, uri.path(), &parts.method) {
             (
                 Site::Issuer,
-                "/authorize" | "/callback" | "/.well-known/oauth-authorization-server",
+                "/authorize" | "/callback" | "/.well-known/oauth-authorization-server" | "/.well-known/webauthn",
                 _,
             ) => {
                 let registration = self.config.browser.as_ref().ok_or(Failure::NotFound)?;
@@ -440,8 +440,15 @@ impl Endpoint {
         }
         let checking_client = tool_call && tool == Some(client_capabilities::TOOL);
         if checking_client || method.is_some_and(|name| name.starts_with("resources/")) {
-            let bytes =
-                client_capabilities::response(&route, &body.0, version).ok_or(Failure::Invalid)?;
+            let bytes = client_capabilities::response(
+                &route,
+                &body.0,
+                version,
+                &self.config.issuer,
+                &self.config.resource,
+                self.config.approved_widget().is_some(),
+            )
+            .ok_or(Failure::Invalid)?;
             return session
                 .with_current_access(|| deliver(bytes, checking_client))
                 .ok_or(Failure::Unauthorized);

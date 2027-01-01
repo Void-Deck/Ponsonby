@@ -73,6 +73,7 @@ def new_host(config, image, enrollment=None):
         imaps=config["imaps"], https=config["https"], entrypoint=config["entrypoint"],
         resolver=config["resolver"], mailcow=enrollment.mailcow if enrollment else "",
         calendar_storage=enrollment.dav.history_unlimited if enrollment else False,
+        chat_passkeys=config["chatPasskeys"],
     )
 
 
@@ -94,7 +95,11 @@ def build_plan(config, image, enrollment=None):
     engine_id = docker_engine_id()
     # Authorization comes from the operator. The digest binds that review to
     # the configuration and observations, including the server settings.
-    evidence = [engine_id, networks, image, config]
+    reviewed_config = {name: value for name, value in config.items() if name != "chatPasskeys"}
+    chat_passkeys = host.chat_passkey_review()
+    evidence = [engine_id, networks, image, reviewed_config]
+    if host.chat_passkeys:
+        evidence.append(chat_passkeys)
     enrollment_review = enrollment.review(host.issuer) if enrollment else None
     if enrollment_review is not None:
         evidence.append(enrollment_review)
@@ -110,7 +115,7 @@ def build_plan(config, image, enrollment=None):
         services.append("event-delivery")
     storage = "Save compose.yaml in the new folder. Keep settings, keys and mailbox access in private Docker volumes."
     plan = dict(status="ready", config=config, approval=approval, image=image,
-                services=services, storage=storage, warnings=warnings)
+                services=services, storage=storage, warnings=warnings, chatPasskeys=chat_passkeys)
     if enrollment_review is not None:
         plan["enrollment"] = enrollment_review
         if host.calendar_storage:

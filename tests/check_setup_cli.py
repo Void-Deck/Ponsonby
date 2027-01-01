@@ -209,6 +209,12 @@ if arguments[:2] == ["-I", "-B"] and len(arguments) >= 4 and arguments[3].starts
     command = arguments[3:]
     with (root / "upgrade.calls").open("a", encoding="utf-8") as log:
         print(json.dumps(command), file=log)
+    if "--chat-passkeys" in command:
+        index = command.index("--chat-passkeys")
+        choice = command[index:index + 2]
+        if choice not in (["--chat-passkeys", "on"], ["--chat-passkeys", "off"]):
+            sys.exit("Upgrade passkey choice outside the fixture contract")
+        del command[index:index + 2]
     expected = ["upgrade-plan", "--directory", str(root / "backups" / "fixture")]
     if command == expected:
         print((root / "upgrade.json").read_text(encoding="utf-8"))
@@ -264,6 +270,14 @@ def docker_observations():
         "networks": networks,
         "containers": containers,
     }
+
+
+CHAT_PASSKEY_ORIGIN = (
+    "https://mcp-endpoint-4e606abf1d478108321552be57c4c8e5.web-sandbox.oaiusercontent.com"
+)
+CHANGED_CHAT_PASSKEY_ORIGIN = (
+    "https://mcp-endpoint-cc05ad4075a52cc6434d967e9ea2f97a.web-sandbox.oaiusercontent.com"
+)
 
 
 DIRECT_PROJECT = "direct-fixture"
@@ -1168,6 +1182,29 @@ class SetupCLI(unittest.TestCase):
             "--confirm-server-wide-sign-in", "yes",
         ])
 
+    def test_upgrade_cli_forwards_the_optional_chat_passkey_choice_to_plan_and_apply(self):
+        for choice in (None, "on", "off"):
+            with self.subTest(choice=choice):
+                self.simulated_upgrade()
+                option = () if choice is None else ("--chat-passkeys", choice)
+                directory = ("--directory", str(self.installation))
+                reviewed = self.machine_response(self.command("upgrade", "plan", *directory, *option))
+                applied = self.machine_response(self.command(
+                    "upgrade", "apply", *directory, "--approve", reviewed["approval"],
+                    "--confirm-server-wide-sign-in", *option,
+                ))
+                self.assertEqual(applied["status"], "verified")
+                plan_call, apply_call = [
+                    json.loads(line)
+                    for line in (self.root / "upgrade.calls").read_text(encoding="utf-8").splitlines()
+                ]
+                for call in (plan_call, apply_call):
+                    if choice is None:
+                        self.assertNotIn("--chat-passkeys", call)
+                    else:
+                        self.assertEqual(call.count("--chat-passkeys"), 1)
+                        self.assertEqual(call[call.index("--chat-passkeys") + 1], choice)
+
     def test_guided_upgrade_defaults_to_declining_server_wide_sign_in(self):
         self.simulated_upgrade()
         with self.start_interactive("upgrade", "--directory", str(self.installation), "--plain") as (terminal, process):
@@ -1189,6 +1226,9 @@ class SetupCLI(unittest.TestCase):
             ("plan", "--directory", "relative-installation"),
             ("plan", "--directory", str(self.installation)),
             ("apply", "--directory", str(self.installation), "--approve", "invalid-approval"),
+            ("plan", "--directory", str(self.installation), "--chat-passkeys"),
+            ("plan", "--directory", str(self.installation), "--chat-passkeys", "true"),
+            ("apply", "--directory", str(self.installation), "--chat-passkeys", "https://other.example.invalid"),
         ):
             with self.subTest(arguments=arguments):
                 result = self.command("upgrade", *arguments)
@@ -1516,6 +1556,7 @@ class SetupCLI(unittest.TestCase):
                 for number, option in enumerate(options, start=1):
                     row = rf"(?m)^[ \t]*{number}[.)]\s+{re.escape(option)}(?=\s|$)"
                     self.assertRegex(screen, row)
+                self.assertRegex(screen, r"(?m)^\s*\d+[.)]\s+ChatGPT passkey tests\s*$")
                 choose_setup_option(terminal, screen, action)
                 screen = plain_setup_prompt(terminal, "System status", option="Cancel")
                 self.assertRegex(screen, r"(?i)refus|unable|could not|cannot|failed|support|changed|invalid|attention")
@@ -1837,6 +1878,48 @@ class SetupCLI(unittest.TestCase):
         self.assertEqual(self.plan(remote)["config"]["eventNetwork"], "events-client")
         self.assert_public_dns_checks(self.dns_lookups(), hosts=(config["mcp"], config["issuer"]))
 
+    def test_chat_passkey_plan_defaults_off_and_binds_opt_in_to_the_exact_mcp_resource(self):
+        default = self.plan()
+        off = self.plan(dict(self.config, chatPasskeys=False))
+        on = self.plan(dict(self.config, chatPasskeys=True))
+        moved = self.plan(dict(self.config, mcp="changed.example.invalid", chatPasskeys=True))
+        disabled = {
+            "origin": CHAT_PASSKEY_ORIGIN, "issuer": "https://login.example.invalid", "enabled": False,
+        }
+        self.assertEqual(default["chatPasskeys"], disabled)
+        self.assertEqual(off["chatPasskeys"], disabled)
+        self.assertEqual(on["chatPasskeys"], dict(disabled, enabled=True))
+        self.assertEqual(moved["chatPasskeys"], dict(disabled, enabled=True, origin=CHANGED_CHAT_PASSKEY_ORIGIN))
+        for plan, enabled in ((default, False), (off, False), (on, True), (moved, True)):
+            self.assertIs(plan["chatPasskeys"]["enabled"], enabled)
+        changed_fields = {"approval", "chatPasskeys", "config"}
+        self.assertEqual(
+            {key: value for key, value in on.items() if key not in changed_fields},
+            {key: value for key, value in off.items() if key not in changed_fields},
+        )
+        self.assertEqual(
+            {key: value for key, value in on["config"].items() if key != "chatPasskeys"},
+            {key: value for key, value in off["config"].items() if key != "chatPasskeys"},
+        )
+        self.assertNotEqual(on["approval"], off["approval"])
+        self.assertNotEqual(on["approval"], moved["approval"])
+
+    def test_chat_passkey_approval_cannot_be_reused_for_a_different_choice_or_origin(self):
+        original = self.config
+        disabled = self.plan()["approval"]
+        enabled = self.plan(dict(original, chatPasskeys=True))["approval"]
+        for approval, changes in (
+            (disabled, {"chatPasskeys": True}),
+            (enabled, {"chatPasskeys": False}),
+            (enabled, {"chatPasskeys": True, "mcp": "changed.example.invalid"}),
+        ):
+            with self.subTest(changes=changes):
+                self.config = dict(original, **changes)
+                result = self.command(*self.apply_args(approval))
+                self.machine_response(result, error=True)
+                self.assertFalse(self.installation.exists())
+                self.assertFalse(self.code.exists())
+
     def write_private_json(self, path, payload, *, mode=0o600):
         path.write_text(json.dumps(payload), encoding="utf-8")
         path.chmod(mode)
@@ -1897,6 +1980,9 @@ class SetupCLI(unittest.TestCase):
         self.assertRegex(defaults["approval"], r"^[a-f0-9]{64}$")
         for field in ("config", "image", "services", "storage", "warnings"):
             self.assertIn(field, defaults, "Terminal plan lost an existing review field")
+        self.assertEqual(defaults["chatPasskeys"], {
+            "origin": CHAT_PASSKEY_ORIGIN, "issuer": "https://login.example.invalid", "enabled": False,
+        })
         enrollment = defaults["enrollment"]
         self.assertEqual(enrollment["mailcow"], MAILCOW_NAME)
         self.assertEqual(enrollment["mailcowCallback"], f"https://{self.config['issuer']}/callback")
@@ -2060,6 +2146,12 @@ class SetupCLI(unittest.TestCase):
         cases = {
             "unknown field": {"unknown": "PRIVATE-FIXTURE-VALUE"},
             "wrong type": {"relayChecked": "PRIVATE-FIXTURE-VALUE"},
+            "string passkey switch": {"chatPasskeys": "PRIVATE-FIXTURE-VALUE"},
+            "numeric passkey switch": {"chatPasskeys": 1},
+            "null passkey switch": {"chatPasskeys": None},
+            "forged passkey origin": {
+                "chatPasskeys": True, "chatPasskeyOrigin": "https://PRIVATE-FIXTURE-VALUE.example.invalid",
+            },
             "relay not confirmed": {"relayChecked": False},
             "untrusted SSH destination": {"ssh": "-oProxyCommand=PRIVATE-FIXTURE-VALUE"},
             "same public names": {"mcp": self.config["issuer"]},
@@ -2400,6 +2492,12 @@ class SetupCLI(unittest.TestCase):
         self.assert_no_browser_setup(prompts)
         self.assertNotIn("Allowed permissions", prompts)
 
+    def assert_chat_passkey_origin_visible(self, screen):
+        # A narrow review may wrap inside an HTTPS address.
+        wrapped_origin = r"(?:[ \t]*\r?\n[ \t]*)?".join(re.escape(character) for character in CHAT_PASSKEY_ORIGIN)
+        url_character = r"[\w./:@+-]"
+        self.assertRegex(screen, rf"(?<!{url_character}){wrapped_origin}(?!{url_character})")
+
     def read_terminal_enrollment_review(self, terminal, *, zone="UTC"):
         review = plain_setup_prompt(terminal, "Review setup", option=TERMINAL_PLAN_APPROVAL)
         for value in (
@@ -2408,6 +2506,8 @@ class SetupCLI(unittest.TestCase):
             self.config["proxyNetwork"], self.config["mailNetwork"], zone,
         ):
             self.assertIn(value, review)
+        self.assert_chat_passkey_origin_visible(review)
+        self.assertRegex(review, r"(?m)^\s*\d+[.)]\s+Edit ChatGPT passkey tests\s*$")
         for label in ("services", "storage", "calendar"):
             self.assertRegex(review, re.compile(rf"\b{label}\b", re.I))
         if zone == "UTC":
@@ -2421,6 +2521,25 @@ class SetupCLI(unittest.TestCase):
         self.assertNotIn("Mailcow OAuth client secret", review)
         self.assert_no_browser_setup(review)
         return review
+
+    def test_guided_setup_reviews_the_exact_optional_chat_passkey_origin_before_apply(self):
+        with self.start_interactive("--plain") as (terminal, process):
+            self.enter_plain_setup_settings(terminal)
+            self.enter_plain_enrollment_choices(terminal)
+            review = self.read_terminal_enrollment_review(terminal)
+            choose_setup_option(terminal, review, "Edit ChatGPT passkey tests")
+            choice = plain_setup_prompt(
+                terminal, "ChatGPT passkey tests", option="Allow passkey tests from this address",
+            )
+            self.assert_chat_passkey_origin_visible(choice)
+            self.assertRegex(choice, r"(?m)^\s*1[.)]\s+Leave passkey tests off\s*$")
+            choose_setup_option(terminal, choice, "Allow passkey tests from this address")
+            enabled_review = self.read_terminal_enrollment_review(terminal)
+            self.assertNotEqual(review, enabled_review, "Opt-in did not change the approval preview")
+            self.assert_setup_not_started()
+            os.write(terminal, b"\x03")
+            process.wait(timeout=5)
+            self.assert_setup_not_started()
 
     def test_guided_dns_retry_retains_settings(self):
         blocked = ["93.184.215.14", "fd12::8"]
@@ -3038,7 +3157,9 @@ class UpgradeSafetyTests(unittest.TestCase):
         with patch.object(sys, "path", module_paths + sys.path):
             self.installed = import_module("installed")
             self.upgrade = import_module("upgrade")
-            self.setup_error = import_module("first_install.stack").SetupError
+            stack = import_module("first_install.stack")
+            self.host = stack.Host
+            self.setup_error = stack.SetupError
 
     def shutdown_inspector(self, container_ids, rows):
         inspected = []
@@ -3183,7 +3304,12 @@ class UpgradeSafetyTests(unittest.TestCase):
             original = b"name: wizard-stack\nservices: {}\n"
             compose.write_bytes(original)
             compose.chmod(0o600)
-            host = SimpleNamespace(directory=directory, project="wizard-stack", image=DIRECT_IMAGE)
+            host = self.host(
+                directory=directory, project="wizard-stack", image=DIRECT_IMAGE,
+                mcp="mcp.example.invalid", issuer="login.example.invalid", mailcow="mail.example.invalid",
+                proxy_network="ingress-client", mail_network="mail-client",
+                imaps="dovecot-mailcow", https="nginx-mailcow", resolver="", entrypoint="websecure",
+            )
             observed = {"containers": {"mcp": "c" * 64}}
             target = SimpleNamespace(host=host)
             for active in (True, False):

@@ -32,6 +32,7 @@ enum Check {
     Upgrade,
     Doctor,
     Route,
+    ChatPasskeyOrigins,
 }
 
 #[derive(Serialize)]
@@ -46,6 +47,7 @@ struct Diagnosis<'a> {
 impl Check {
     fn parse(args: &[&str]) -> Option<Self> {
         match args {
+            ["chat-passkey-origins"] => Some(Self::ChatPasskeyOrigins),
             ["verify"] => Some(Self::Verify),
             ["verify-upgrade"] => Some(Self::Upgrade),
             ["doctor-local"] => Some(Self::Doctor),
@@ -61,6 +63,7 @@ impl Check {
     ) -> serde_json::Result<Vec<u8>> {
         let body = snapshot.permissions.can_open_body();
         match self {
+            Self::ChatPasskeyOrigins => serde_json::to_vec(&route.chat_passkey_origins()),
             Self::Status(command) => command.encode(snapshot),
             Self::Verify => serde_json::to_vec(&serde_json::json!({
                 "status": "verified", "plainTextBody": body

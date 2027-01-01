@@ -22,9 +22,11 @@ from public_probe import (
 from restore import classified_restore_error, require_no_service_start
 from ssh_session import OUTPUT_LIMIT, RehearsalError, require, run, terminal
 from upgrade import (
-    APPROVAL, APPLY_CHOICE, BACKUP_CHOICE, CONFIRM_SERVER_WIDE_SIGN_IN, check_encrypted_backup, confirm_sign_in,
+    APPROVAL, APPLY_CHOICE, BACKUP_CHOICE, CHAT_PASSKEY_ORIGIN, CONFIRM_SERVER_WIDE_SIGN_IN,
+    check_chat_passkey_plan, check_encrypted_backup, confirm_sign_in,
     durable_roles, enrollment_hashes, error_outcome, new_encrypted_recovery,
-    project_snapshot, reviewed_automatic_recovery, reviewed_plan, upgrade_command,
+    project_snapshot, review_same_image_chat_passkey_opt_in, reviewed_automatic_recovery, reviewed_plan,
+    upgrade_command,
 )
 
 TEMPLATES = Path(__file__).resolve().parents[2] / "rust" / "packaging"
@@ -333,6 +335,60 @@ def apply_upgrade(login, binary, directory, approval, recovery, private_values, 
                            private_identities=(recovery.identity,), private_values=private_values)
 
 
+def change_direct_chat_passkeys(login, binary, directory, project, image, recovery, original, enrollment,
+                                private_values):
+    options = recovery.options()
+    identity = (recovery.identity,)
+    approval, confirm = review_same_image_chat_passkey_opt_in(
+        login, binary, directory, project, image, *options, private_identities=identity,
+        private_values=private_values,
+    )
+    before = project_snapshot(login, directory, project)
+    records = upgrade_command(
+        login, binary, directory, "apply", "--approve", approval, "--chat-passkeys", "on", *options, *confirm,
+        expected="verified", stage="enable direct passkey tests without changing the running image", timeout=150,
+        private_identities=identity, private_values=private_values,
+    )
+    require([row.get("backup") for row in records if row["status"] == "backedUp"] == [str(recovery.backup)]
+            and records[-1].get("image") == image,
+            "back up the reviewed direct project and retain the tested image")
+    check_encrypted_backup(recovery.backup, recovery.identity, before.files[COMPOSE][-1], DURABLE, enrollment,
+                           compose_inputs={name: before.files[name][-1] for name in (OVERRIDE, EVENTS, ENV)})
+
+    actual = effective_direct(login, directory, project)
+    services = actual["services"]
+    origin_var = "PONSONBY_CHAT_PASSKEY_ORIGIN"
+    require(services["ponsonby"].get("environment", {}).pop(origin_var, None) == CHAT_PASSKEY_ORIGIN,
+            "expose the exact derived widget origin on the direct reader")
+    if not services["ponsonby"]["environment"] and "environment" not in original["services"]["ponsonby"]:
+        del services["ponsonby"]["environment"]
+    labels = services["sign-in"]["labels"]
+    route_key = f"traefik.http.routers.{project}-sign-in.rule"
+    route = labels[route_key]
+    original_route = original["services"]["sign-in"]["labels"][route_key]
+    webauthn = r"\(\s*(?:Method\(`GET`\)\s*&&\s*Path\(`/\.well-known/webauthn`\)|"
+    webauthn += r"Path\(`/\.well-known/webauthn`\)\s*&&\s*Method\(`GET`\))\s*\)"
+    require(route.count("/.well-known/webauthn") == 1
+            and (re.sub(r"\s*\|\|\s*" + webauthn, "", route, count=1) == original_route
+                 or re.sub(webauthn + r"\s*\|\|\s*", "", route, count=1) == original_route),
+            "route only the exact WebAuthn GET in addition to the original direct sign-in paths")
+    labels[route_key] = original_route
+    require(actual == original, "preserve the remaining direct Compose settings")
+
+    current, = upgrade_command(
+        login, binary, directory, "plan", expected="current",
+        stage="preserve opt-in when a later direct upgrade omits the setting", private_values=private_values,
+    )
+    check_chat_passkey_plan(current, enabled=True)
+    off, = upgrade_command(
+        login, binary, directory, "plan", "--chat-passkeys", "off", expected="ready",
+        stage="review turning off direct passkey tests", private_values=private_values,
+    )
+    check_chat_passkey_plan(off, enabled=False)
+    require(APPROVAL.fullmatch(off.get("approval", "")) and off["approval"] != approval,
+            "require a fresh approval to disable direct passkey tests")
+
+
 def await_original_services(login, directory, project, before):
     deadline = monotonic() + 40
     while True:
@@ -595,6 +651,10 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
         require(archive_hash(failed) == failed_hash and archive_hash(backup) == adoption_hash
                 and all(upgraded_files[name] == original_files[name] for name in (OVERRIDE, EVENTS, ENV, PREVIOUS)),
                 "preserve the earlier recovery copies and restore the event pin on an ordinary upgrade")
+
+        chat_backup = new_encrypted_recovery(login, root, "direct-chat-passkeys")
+        change_direct_chat_passkeys(login, binary, directory, project, fixture.image, chat_backup, original,
+                                    enrollment, private_values)
 
         run(direct_compose(login, directory, project, "down"),
             "stop direct services before restoring the original adoption archive", timeout=90)

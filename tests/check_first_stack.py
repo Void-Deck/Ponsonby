@@ -363,6 +363,22 @@ class DockerStackTests(unittest.TestCase):
                 self.assertFalse(service.get("ports"))
                 self.assertFalse(any(mount["type"] == "bind" for mount in service.get("volumes", [])))
         self.assertEqual(services["ponsonby"]["network_mode"], "none")
+        expected_origin = (
+            "https://mcp-endpoint-098dba724f752c0f4518dcba8e40f244.web-sandbox.oaiusercontent.com"
+        )
+        origin_by_service = {
+            name: service["environment"]["PONSONBY_CHAT_PASSKEY_ORIGIN"]
+            for name, service in services.items()
+            if "PONSONBY_CHAT_PASSKEY_ORIGIN" in service.get("environment", {})
+        }
+        self.assertEqual(origin_by_service, {"ponsonby": expected_origin} if self.host.chat_passkeys else {})
+        webauthn_path = "/.well-known/webauthn"
+        webauthn_services = [
+            name for name, service in services.items()
+            for key, rule in service.get("labels", {}).items()
+            if key.startswith("traefik.http.routers.") and key.endswith(".rule") and webauthn_path in rule
+        ]
+        self.assertEqual(webauthn_services, ["sign-in"] if self.host.chat_passkeys else [])
         if self.host.event_network:
             self.assert_event_compose(compose, self.host.event_network)
         else:
@@ -396,6 +412,15 @@ class DockerStackTests(unittest.TestCase):
                 if key.startswith("traefik.http.routers.") and key.endswith(".rule")
             }
             self.assertTrue(router_rules, f"{service_name} needs a named TLS router")
+            expect_webauthn = self.host.chat_passkeys and service_name == "sign-in"
+            if expect_webauthn:
+                paths.add(webauthn_path)
+            webauthn_rules = [rule for rule in router_rules.values() if webauthn_path in rule]
+            self.assertEqual(len(webauthn_rules), int(expect_webauthn))
+            for rule in webauthn_rules:
+                method = r"Method\(`GET`\)"
+                path = r"Path\(`/\.well-known/webauthn`\)"
+                self.assertRegex(rule, rf"\(\s*(?:{method}\s*&&\s*{path}|{path}\s*&&\s*{method})\s*\)")
             routed_paths = set()
             for router, rule in router_rules.items():
                 self.assertEqual(re.findall(r"\bHost\(`([^`]+)`\)", rule), [hostname])
@@ -817,6 +842,13 @@ fi
                 with self.subTest(operation=operation.__name__), self.assertRaises(SetupError):
                     operation()
                 self.assertNotIn(sessions, self.docker_volume_names(), "the helper recreated missing storage")
+
+    def test_opted_in_stack_exposes_the_exact_chat_passkey_origin_and_sign_in_get(self):
+        self.host = replace(self.host, chat_passkeys=True)
+        stack = Stack(self.host)
+        stack.prepare()
+        self.assert_compose_topology()
+        stack.stop_link()
 
     def test_fresh_stack_enrolls_and_starts_without_live_mail(self):
         self.assert_rejects_existing_state()

@@ -158,7 +158,7 @@ def _recover(command, options, installer_image, checks):
         engine = target_engine(project)
         checks.stage = "approval"
         plan = {"directory": str(directory), "project": project.host.project, "image": image,
-                "backupDigest": digest, "warnings": _WARNINGS}
+                "backupDigest": digest, "warnings": project.recovery_warnings(_WARNINGS)}
         folder = os.fstat(fd)
         approval = _fingerprint([plan, owner, folder.st_gid, _identity(folder), engine.review(), key.recipient,
                                  sha256(compose).hexdigest()])

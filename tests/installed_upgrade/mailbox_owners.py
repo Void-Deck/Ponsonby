@@ -2,8 +2,11 @@
 """Exercise offline mailbox owner activation through installed OAuth and MCP."""
 
 import json
+import os
 import re
+import stat
 from dataclasses import replace
+from hashlib import sha256
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -17,7 +20,10 @@ from mailbox_owner_peers import (
     ManyPrivateOwnerFolderPeers, PrivateOwnerFolderPeers,
 )
 from mailbox_peers import ALICE, BOB
-from protocol import ConsentFlow, HOLDER, ISSUER, REDIRECT, TOOLS, basic, cookie, form_query, redirect, request, require
+from protocol import (
+    ConsentFlow, HOLDER, ISSUER, REDIRECT, RESOURCE, TOOLS, basic, cookie, form_query, redirect, request, require,
+)
+from rehearsal_diagnostics import Operation, rehearsal_operation
 
 BODY = {"body": "on"}
 PREVIEW = {"inboxPreview": "on"}
@@ -33,6 +39,8 @@ CREATE_DRAFTS = {**DRAFT_BOTH, DRAFT_DESTINATION: "create"}
 ACTIVATED = {"status": "mailbox-owners-active"}
 CONNECTIONS = "/authorize?view=connections"
 CONTROLS_COOKIE = "__Host-ponsonby-controls="
+CHAT_PASSKEY_ORIGIN_ENV = "PONSONBY_CHAT_PASSKEY_ORIGIN"
+WEBAUTHN = "/.well-known/webauthn"
 
 
 def activate(runtime, stage, peers):
@@ -42,6 +50,98 @@ def activate(runtime, stage, peers):
             "mailbox-owner activation receipt differs")
     require(peers.checked_events(start) == [] and peers.imap_connections == connections,
             "offline activation contacted a mailbox provider")
+
+
+def chat_passkey_origin(resource):
+    resource_hash = sha256(resource.encode("utf-8")).hexdigest()[:32]
+    return f"https://mcp-endpoint-{resource_hash}.web-sandbox.oaiusercontent.com"
+
+
+def exercise_chat_passkey_origins(runtime, stage):
+    from check_migration import snapshot
+
+    installation = runtime.install
+
+    def installed_state():
+        entries = snapshot(installation.data)
+        identities = {}
+        for relative in (".", *entries):
+            path = installation.data / relative
+            metadata = path.lstat()
+            identities[path] = (metadata.st_dev, metadata.st_ino)
+        return entries, identities
+
+    def preview(*arguments):
+        with rehearsal_operation(Operation.OWNER_COMMAND):
+            before = installed_state()
+            result = runtime.command(stage, "owner-installed", installation.stage_root,
+                                     "chat-passkey-origins", *arguments)
+            require(installed_state() == before, "ChatGPT passkey origins preview changed installed state")
+            return result
+
+    def require_refusal(result, case):
+        require(result.returncode > 0 and result.stdout == b""
+                and result.stderr == b"Installed owner command refused.\n",
+                f"ChatGPT passkey origins preview did not safely refuse {case}")
+
+    result = preview()
+    require(result.returncode == 0 and result.stderr == b"",
+            "ChatGPT passkey origins preview failed on a valid installation")
+    require(result.stdout == result.stdout.rstrip() + b"\n",
+            "ChatGPT passkey origins preview did not use installed-owner JSON framing")
+    expected_origin = chat_passkey_origin(RESOURCE)
+    require(json.loads(result.stdout, object_pairs_hook=list) == [("origins", [expected_origin])],
+            "ChatGPT passkey origins preview did not return only the origin for the full MCP resource URL")
+
+    unexpected_origin = "https://override.example.test"
+    require_refusal(preview(unexpected_origin), "an extra origin argument")
+    require_refusal(preview("--origin", unexpected_origin), "an origin override flag")
+
+    config = installation.config_file
+    config_mode = stat.S_IMODE(config.stat().st_mode)
+    backup = installation.work / "valid-passkey-preview-config"
+    config.rename(backup)
+    try:
+        config.write_text('{"clientSecret":"fictional-unreadable-configuration",\n', encoding="ascii")
+        config.chmod(config_mode)
+        require_refusal(preview(), "malformed installation configuration")
+    finally:
+        backup.replace(config)
+    print("PASS installed ChatGPT passkey origins preview is read-only and rejects invalid input", flush=True)
+
+
+def exercise_installed_webauthn(runtime, stage, reader):
+    expected_origin = chat_passkey_origin(RESOURCE)
+    wrong_origin = chat_passkey_origin("https://other-mcp.example.test/mcp")
+    headers = {"Host": urlsplit(ISSUER).netloc}
+    start = len(reader.peers.events)
+    connections = reader.peers.imap_connections
+    for case, configured_origin, should_serve in (
+        ("a different resource origin", wrong_origin, False),
+        ("the exact installation origin", expected_origin, True),
+        ("the origin unset after restart", None, False),
+    ):
+        environment = dict(os.environ)
+        environment.pop(CHAT_PASSKEY_ORIGIN_ENV, None)
+        if configured_origin is not None:
+            environment[CHAT_PASSKEY_ORIGIN_ENV] = configured_origin
+        with runtime.listening(stage, environment=environment):
+            status, response_headers, body = request(reader.issuer, "GET", WEBAUTHN, headers=headers)
+            if should_serve:
+                require(status == 200 and response_headers.get_content_type() == "application/json",
+                        "the installed issuer did not serve the enabled WebAuthn JSON file")
+                cache_controls = response_headers.get("Cache-Control", "").split(",")
+                require("no-store" in {value.strip().lower() for value in cache_controls},
+                        "the installed issuer omitted WebAuthn no-store caching")
+                require(json.loads(body, object_pairs_hook=list) == [("origins", [expected_origin])],
+                        "the installed WebAuthn file did not contain only the exact origin")
+            else:
+                require(status != 200 and expected_origin.encode("ascii") not in body
+                        and wrong_origin.encode("ascii") not in body,
+                        f"the installed issuer exposed the WebAuthn file with {case}")
+        require(reader.peers.checked_events(start) == [] and reader.peers.imap_connections == connections,
+                "the installed WebAuthn route contacted a mailbox provider")
+    print("PASS the installed issuer serves WebAuthn only with the exact startup opt-in", flush=True)
 
 
 def prepare_owner(reader, account, *, password=None):
@@ -317,10 +417,12 @@ def exercise_invalid_drafts(reader):
 
 def exercise_fresh(stage, work, install_runtime):
     runtime, reader = install_runtime(work, stage, peer_type=MailboxOwnerPeers, configure_inbox=False)
+    exercise_chat_passkey_origins(runtime, stage)
     peers = reader.peers
     # The provider already contains this folder before installation activation.
     peers.created.add(BOB.address)
     with peers.serve(runtime.relay):
+        exercise_installed_webauthn(runtime, stage, reader)
         activate(runtime, stage, peers)
         with runtime.listening(stage):
             declined = prepare_owner(reader, ALICE, password=ALICE.password)

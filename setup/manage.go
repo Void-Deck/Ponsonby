@@ -22,6 +22,7 @@ func manageInstallation(directory string, plain bool) error {
 		{"Server settings", "settings"},
 		{"Done", "done"},
 		{"Cancel", "cancel"},
+		{"ChatGPT passkey tests", "chat-passkeys"},
 	}
 
 	var result []string
@@ -42,7 +43,9 @@ func manageInstallation(directory string, plain bool) error {
 		case "backup":
 			return prompt.createBackup(directory)
 		case "upgrade":
-			return guidedUpgrade(directory, prompt)
+			return guidedUpgrade(directory, prompt, "")
+		case "chat-passkeys":
+			return guidedChatPasskeys(directory, prompt)
 		case "recovery":
 			return guidedRecovery(directory, prompt)
 		case "install":

@@ -147,48 +147,54 @@ list](https://developers.openai.com/plugins/deploy/connect-chatgpt#refresh-metad
 Set up your notification subscriptions and pairing again.
 
 Ask the assistant to run `check_client_capabilities`. You can do this
-without granting draft access. The card checks the browser settings inside
-this chat. Opening it never prompts for a passkey. Read the headline and
-four rows on the card. The assistant can’t see your result.
+without granting draft access. Opening the card checks browser settings
+without prompting for a passkey. The assistant can’t see your result.
 
-- **Secure context** and **Passkey API** should both say **Yes**.
-- **Passkey verification** tells you whether the chat allows a request to
-  use a passkey. **Passkey registration** covers creating one separately.
-- **Allowed** is a reason to test further. It cannot confirm that a real
-  passkey will work. **Blocked** means this chat prevents that operation.
-  **Unknown** or a missing card leaves support unconfirmed.
+The headline explains the first problem. Check the rows for other limits.
+
+- **Blocked** means the chat prevents that operation. **Unknown** means
+  the browser could not confirm permission. **Allowed** lets you try.
+- Verification needs a secure connection, a matching card address, a
+  visible ChatGPT site around the card, a way to check the signature and
+  a browser that can confirm your button press.
+- **Create test passkey** also needs registration support and permission.
+  **Verify website passkey** can work without registration in chat if your
+  [operator enables it](../../setup/README.md#chatgpt-passkey-tests).
+  Some browsers restrict passkeys to the site that created them.
 
 ### Try a fictional approval
 
-If you see **Try approving a fictional email**, you can test your device.
-You don’t need a new connection or permission to read or save drafts.
-If you still see the older card, refresh the app’s tool list and ask for
-a new check. Some hosts can show the four rows but cannot run the test.
+If you see the old four-row card, refresh the app’s tool list and ask for a
+new check. If the buttons are missing, choose **Open the browser test in a
+new tab**. If you see no card, open **Your connections** on your sign-in site
+and choose **Try a fictional passkey approval in a new tab**. The same test
+is at `/authorize?view=passkey-test` on that site. It needs no sign-in.
 
-**If the card or test buttons are missing**, open **Your connections**
-on your usual Ponsonby sign-in site and select **Try a fictional passkey
-approval in a new tab**. You can also open `/authorize?view=passkey-test`
-directly on that site. The page needs no sign-in. Use a regular browser
-tab with passkey support. Leave your browser’s privacy settings in place.
-This checks your browser and device on the sign-in site. A missing chat
-card still leaves in-chat support unknown.
+1. Review **Saturday at the marina**. All addresses and text are fictional.
+   The test can’t open a mailbox, approve a real message or send mail.
+2. Choose **Create test passkey** on the card or website. Verify the site
+   and test name on your device. This creates a real test credential that
+   your password manager may sync.
+3. Within five minutes, choose **Approve test email** where you started,
+   or follow the steps below to use the website key in chat. Look for
+   **Test approval verified. No email was sent.**
+4. After either test, remove only the matching **Ponsonby test** entry from
+   your password manager. Do this even if you canceled after saving the key.
+   Closing the test cannot remove a saved passkey.
 
-1. Review **Saturday at the marina**. The addresses and message are
-   fictional. No mail will be opened or sent.
-2. Choose **Create test passkey** only if you want to save a real test
-   credential. Check the site shown on screen and in the device prompt.
-   The passkey belongs to the site where you start the test, either the
-   chat app’s sandbox or Ponsonby’s sign-in site. It may sync across devices.
-3. Within five minutes, choose **Approve test email** and verify again.
-   Look for **Test approval verified. No email was sent.** You can cancel
-   the prompt or choose **End test** instead.
-4. In your password manager, remove only the **Ponsonby test** entry
-   matching the displayed name and site. Do this even after an
-   interrupted test if a passkey was saved. Closing the test cannot delete it.
+#### Use the website test key in chat
 
-You can share the outcome in words. Keep credential details private.
-A successful test does not link a passkey to your mailbox or let anyone
-send email.
+When **Verify website passkey** appears, open the browser test from the
+card and create a fresh test passkey there. Before approving on the website,
+choose **Copy test details** or copy the contents of **Website test details**.
+Paste directly into the matching box in the card. Keep these details out
+of chat messages. They contain public verification data for this test.
+Your private key stays in your password manager.
+
+Review the example in the card, choose **Verify website passkey** and
+verify on your device. If the browser refuses, finish on the sign-in site
+instead. A successful website test only confirms support in that browser
+tab. Leave the browser’s privacy settings in place.
 
 ### Review future send requests
 

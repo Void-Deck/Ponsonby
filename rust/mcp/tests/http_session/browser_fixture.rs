@@ -58,7 +58,11 @@ impl BrowserFixture {
     }
 
     pub(super) async fn launch_with_clock(clock: fn() -> Option<i64>) -> Self {
-        Self::launch_with_enrollment(Enrollment::SingleMailbox, clock).await
+        Self::launch_with_enrollment(Enrollment::SingleMailbox, clock, None).await
+    }
+
+    pub(super) async fn launch_with_chat_passkey_origin(origin: &str) -> Self {
+        Self::launch_with_enrollment(Enrollment::SingleMailbox, clock, Some(origin)).await
     }
 
     pub(super) async fn launch_shared() -> Self {
@@ -66,10 +70,14 @@ impl BrowserFixture {
     }
 
     pub(super) async fn launch_shared_with_clock(clock: fn() -> Option<i64>) -> Self {
-        Self::launch_with_enrollment(Enrollment::SharedServer, clock).await
+        Self::launch_with_enrollment(Enrollment::SharedServer, clock, None).await
     }
 
-    async fn launch_with_enrollment(enrollment: Enrollment, clock: fn() -> Option<i64>) -> Self {
+    async fn launch_with_enrollment(
+        enrollment: Enrollment,
+        clock: fn() -> Option<i64>,
+        chat_passkey_origin: Option<&str>,
+    ) -> Self {
         let (mailbox, password) = match enrollment {
             Enrollment::SingleMailbox => (MAILBOX, IMAP_PASSWORD),
             Enrollment::SharedServer => (SERVER_HOLDER, ""),
@@ -158,7 +166,7 @@ impl BrowserFixture {
             .expect("write fixture signer");
         let public = openssl(&scratch, &["pkey", "-in", "signer.pem", "-pubout"]);
         fs::remove_file(key).expect("remove the ephemeral signer file");
-        let configuration = serde_json::to_vec(&json!({
+        let mut configuration = json!({
             "uid": uid,
             "binding": GRANT_BINDING,
             "sessionBinding": SESSION_BINDING,
@@ -194,8 +202,12 @@ impl BrowserFixture {
                 "clientSecret": UPSTREAM_SECRET,
                 "redirectUri": REDIRECT,
             },
-        }))
-        .expect("encode the public launcher configuration");
+        });
+        if let Some(origin) = chat_passkey_origin {
+            configuration["chatPasskeyOrigin"] = json!(origin);
+        }
+        let configuration =
+            serde_json::to_vec(&configuration).expect("encode the public launcher configuration");
         let (mcp, issuer, listener) = start(&configuration, clock).await;
         Self {
             mcp,
