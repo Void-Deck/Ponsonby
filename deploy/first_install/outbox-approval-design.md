@@ -126,7 +126,7 @@ route disabled until they pass.
 #### Fictional approval in the compatibility card
 
 The [optional device test](permissions.md#try-a-fictional-approval)
-uses `client-capabilities-v6.html`. Refresh cached tool metadata to load
+uses `client-capabilities-v7.html`. Refresh cached tool metadata to load
 it. The catalog names, grants and session marker stay the same. Opening
 the card inspects policy without invoking WebAuthn. It displays each
 precondition and always links to the issuer’s standalone test.
@@ -164,9 +164,9 @@ document visibility. The address stays out of messages and storage.
 Revealing or hiding it leaves the card height unchanged.
 The card reserves space for the steps to avoid signaling decisions by resizing.
 
-The chat-only path requires affirmative verification and registration
-permissions. The relying party is the full sandbox hostname.
-One action creates a discoverable test key.
+The chat-only path uses the full sandbox hostname as the relying party.
+One action creates a discoverable test key. The card suggests a local
+authenticator without requiring one. A phone or security key can still work.
 A second requests a user-verified assertion for the unmodified example.
 
 The standalone test at `GET /authorize?view=passkey-test` requires
@@ -195,13 +195,14 @@ the details. The browser may fetch the issuer’s related-origin list.
 This path needs no registration in chat.
 
 If the browser exposes neither policy inspection API, the card shows
-**Unknown**. Only the fictional website test can then offer a verification
-attempt. The browser still enforces its policy when the user presses
-**Verify website passkey**. If a policy API exists, its verification
-check must return an affirmative result. A denial, failed query or
-inconclusive answer disables the attempt. The card checks again before
-requesting a credential and before accepting a result. This exception
-never applies to a mailbox enrollment or a send decision.
+**Unknown**. The holder can try creating and verifying a test passkey
+in the card. The website-key option still requires operator opt-in.
+The browser enforces its own policy on each request. If an inspection
+API exists, the card requires an affirmative result for verification
+and, for chat-created keys, registration too. A denial, failed query or
+inconclusive answer disables the affected path. The card checks again
+before requesting a credential and before accepting a result. This
+exception never applies to mailbox enrollment or a send decision.
 
 Each assertion checks its relying party, exact signed origin, frame context,
 user verification, challenge and ES256 signature. A fresh nonce, test
@@ -211,8 +212,13 @@ browser refusal (`NotAllowedError`), interruption (`AbortError`) and
 site refusal (`SecurityError`) without displaying exception details or
 assuming the person canceled. Pasting details alone never starts
 verification. Unsubmitted details clear by their deadline, including
-when the user leaves the card idle. An ended or expired five-minute test
-cannot accept a late result. The user can remove the test key separately.
+when the user leaves the card idle. The card distinguishes waiting for the
+device from checking a returned credential. Each press starts a 60-second
+limit within the original five-minute test and any earlier website expiry.
+The card aborts pending work and checks both elapsed and wall time before
+accepting results, even if a background tab delayed the timer. An ended or
+expired test cannot accept a late result. The user can remove the test key
+separately.
 
 No credential, assertion or decision returns to Ponsonby or the assistant.
 This exercise creates no pending send request, saved draft or SMTP

@@ -44,7 +44,7 @@ function limitPasteLifetime(field, signal, onExpiry) {
   return clear;
 }
 
-async function readTestDetails(text) {
+function readTestDetails(text) {
   requireMatch(text.length <= 2048);
   const fields = text.split(".");
   const [version, site, expires, credential, handle, spki, flags] = fields;
@@ -56,7 +56,11 @@ async function readTestDetails(text) {
   const id = decode(credential, 1, 1023);
   const user = decode(handle, 32, 32);
   const publicKey = decode(spki, 91, 91);
+  return {until, id, handle:user, publicKey, backupEligible:Number(flags)};
+}
+
+async function importTestKey({id, handle, publicKey, backupEligible}) {
   const key = await crypto.subtle.importKey("spki", publicKey,
     {name:"ECDSA", namedCurve:"P-256"}, false, ["verify"]);
-  return {until, id, handle:user, key, backupEligible:Number(flags)};
+  return {id, handle, key, backupEligible};
 }

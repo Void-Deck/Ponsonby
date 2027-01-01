@@ -46,30 +46,35 @@ function mountHost(cardUrl, allow, opaqueHost, frameWidth) {
     frame.src = cardUrl;
 }
 
-// Observe the native operations. Hold a real browser response only in the cancellation test.
+// Keep the browser's enforcement and credential generation even when delivery is held.
 function observeCredentials({ missingApi, policyInspection, controlledTimers } = {}) {
     const operations = [];
     const clicks = [];
     const release = [];
     let websiteEdits = 0;
-    let holdResponse = false;
+    let heldMethod;
     let clientContextOverride;
     let verificationError;
-    const clock = Date.now.bind(Date);
+    const wallClock = Date.now.bind(Date);
+    const startWallTime = wallClock();
     let elapsed = 0;
     window.passkeyFixture = {
         operations,
         clicks,
         get websiteEdits() { return websiteEdits; },
-        hold() { holdResponse = true; },
+        hold(method = "get") { heldMethod = method; },
         overrideVerificationContext(context, omitted) { clientContextOverride = { context, omitted }; },
         refuseVerification(name, message) { verificationError = new DOMException(message, name); },
         release() { for (const resume of release.splice(0)) resume(); },
-        expire() { elapsed = 301_000; }
+        expire() { elapsed = 301_000; },
+        advanceClock(milliseconds) { elapsed += milliseconds; }
     };
-    Date.now = () => clock() + elapsed;
+    Date.now = () => (controlledTimers ? startWallTime : wallClock()) + elapsed;
     const monotonicClock = performance.now.bind(performance);
-    Object.defineProperty(performance, "now", { value: () => monotonicClock() + elapsed });
+    const startMonotonicTime = monotonicClock();
+    Object.defineProperty(performance, "now", {
+        value: () => (controlledTimers ? startMonotonicTime : monotonicClock()) + elapsed
+    });
     if (controlledTimers) {
         const timers = new Map();
         let nextTimerId = 0;
@@ -115,17 +120,28 @@ function observeCredentials({ missingApi, policyInspection, controlledTimers } =
     const registration = "publickey-credentials-create";
     window.passkeyFixture.setPolicyInspection = mode => {
         // Mask the JS inspection APIs without changing the browser's enforcement.
+        const allowed = { allowsFeature: feature => feature === registration || feature === verification };
+        const directives = [verification, registration];
         const policy = {
             "unavailable": undefined,
+            "affirmative-without-list": allowed,
             "denied-without-list": { allowsFeature: feature => feature === registration },
             "failed-read": {
-                features: () => [verification, registration],
+                features: () => directives,
                 allowsFeature() { throw new Error("Fixture cannot inspect permission"); }
             },
-            "contradictory-read": { features: () => [registration], allowsFeature: () => true }
+            "contradictory-read": { features: () => [registration], allowsFeature: () => true },
+            "malformed-read": { allowsFeature: () => "allowed" },
+            "indeterminate-read": {},
+            "string-list": { ...allowed, features: () => directives.join(" ") },
+            "mixed-list": { ...allowed, features: () => [...directives, 7] },
+            "noncallable-list": { ...allowed, features: directives },
+            "null-modern": null,
+            "null-modern-with-legacy": null
         }[mode];
         Object.defineProperty(document, "permissionsPolicy", { configurable: true, value: policy });
-        Object.defineProperty(document, "featurePolicy", { configurable: true, value: undefined });
+        const legacy = mode === "null-modern-with-legacy" ? allowed : undefined;
+        Object.defineProperty(document, "featurePolicy", { configurable: true, value: legacy });
     };
     if (policyInspection) {
         const nativePolicy = document.permissionsPolicy ?? document.featurePolicy;
@@ -135,9 +151,13 @@ function observeCredentials({ missingApi, policyInspection, controlledTimers } =
         };
         window.passkeyFixture.setPolicyInspection(policyInspection);
     }
-    if (missingApi) Object.defineProperty(window, "PublicKeyCredential", { value: undefined });
+    if (missingApi === true) Object.defineProperty(window, "PublicKeyCredential", { value: undefined });
     if (!navigator.credentials) return;
     for (const method of ["create", "get"]) {
+        if (missingApi === method) {
+            Object.defineProperty(navigator.credentials, method, { value: undefined });
+            continue;
+        }
         const native = navigator.credentials[method].bind(navigator.credentials);
         Object.defineProperty(navigator.credentials, method, {
             async value(options) {
@@ -148,8 +168,12 @@ function observeCredentials({ missingApi, policyInspection, controlledTimers } =
                     challenge: publicKey && base64url(publicKey.challenge),
                     credentialIds: publicKey?.allowCredentials?.map(item => base64url(item.id)),
                     algorithms: publicKey?.pubKeyCredParams?.map(item => item.alg),
+                    hints: publicKey?.hints,
+                    authenticatorAttachment: publicKey?.authenticatorSelection?.authenticatorAttachment,
                     userVerification: publicKey?.userVerification ?? publicKey?.authenticatorSelection?.userVerification
                 };
+                const signal = options?.signal;
+                signal?.addEventListener("abort", () => { operation.aborted = true; }, { once: true });
                 operations.push(operation);
                 try {
                     if (method === "get" && verificationError) throw verificationError;
@@ -169,8 +193,8 @@ function observeCredentials({ missingApi, policyInspection, controlledTimers } =
                         }
                     }
                     operation.native = "response";
-                    if (method === "get" && holdResponse) {
-                        holdResponse = false;
+                    if (method === heldMethod) {
+                        heldMethod = undefined;
                         await new Promise(resolve => release.push(resolve));
                     }
                     return credential;
@@ -189,6 +213,7 @@ class OfflineCard {
     #frames = new Map();
     #pageContexts = new Map();
     #unexpectedRequests = [];
+    #loggedRawError = false;
     #hostDocument;
     #parentDocument;
     #initialLayout;
@@ -200,6 +225,13 @@ class OfflineCard {
         devtools.listen("Target.attachedToTarget", info => this.#attachFrame(info));
         devtools.listen("Target.detachedFromTarget", info => this.#frames.delete(info.sessionId));
         devtools.listen("Fetch.requestPaused", (info, session) => this.#fulfill(info, session));
+        devtools.listen("Runtime.consoleAPICalled", ({ args }) => {
+            this.#loggedRawError ||= args.some(argument => {
+                const properties = argument.preview?.properties?.map(item => item.value) ?? [];
+                return [argument.value, argument.description, ...properties].some(value =>
+                    typeof value === "string" && value.includes(rawBrowserError));
+            });
+        });
         devtools.listen("Runtime.executionContextCreated", ({ context }, session) => {
             if (session === this.hostSession && context.auxData?.isDefault) {
                 this.#pageContexts.set(context.auxData.frameId, context.id);
@@ -210,7 +242,7 @@ class OfflineCard {
     async load({
         host = chatOrigin, allowCreate = true, allowGet = true, opaqueHost = false,
         cardAddress = cardOrigin, missingApi = false, policyInspection, controlledTimers = false, frameWidth,
-        intermediateOrigin, topLevelCard = false
+        intermediateOrigin, topLevelCard = false, websiteKeyAge = 0, previousWebsiteKeyAge
     } = {}) {
         const allowedOrigin = opaqueHost ? "*" : cardAddress;
         const allow = [
@@ -266,7 +298,14 @@ class OfflineCard {
             ? await this.#addAuthenticator(this.hostSession) : undefined;
         if (this.website) {
             this.websiteAuthenticator = pageAuthenticator;
-            await this.enrollOnWebsite();
+            if (previousWebsiteKeyAge !== undefined) {
+                await this.enrollOnWebsite(previousWebsiteKeyAge);
+                this.previousWebsiteTicket = this.ticket;
+                await this.devtools.send("Page.navigate", { url: "about:blank" }, this.hostSession);
+                await this.until("standalone enrollment closed", () =>
+                    this.evaluate('location.href === "about:blank"', this.hostSession));
+            }
+            await this.enrollOnWebsite(websiteKeyAge);
         }
         await this.devtools.send("Page.navigate", {
             url: topLevelCard ? this.cardUrl : this.#hostDocument.url
@@ -303,12 +342,15 @@ class OfflineCard {
         this.#initialLayout = { width: await this.evaluate("innerWidth"), count: (await this.messages()).length };
     }
 
-    async enrollOnWebsite() {
+    async enrollOnWebsite(websiteKeyAge) {
         await this.devtools.send("Page.navigate", { url: standaloneUrl }, this.hostSession);
         await this.until("website Create test passkey control", () =>
             this.evaluate("Boolean(document.querySelector('#register-test')?.getClientRects().length)",
                 this.hostSession));
         assert.deepEqual(await this.evaluate("window.passkeyFixture.operations", this.hostSession), []);
+        if (websiteKeyAge) {
+            await this.evaluate(`window.passkeyFixture.advanceClock(-${websiteKeyAge})`, this.hostSession);
+        }
         await this.click("register-test", this.hostSession);
         this.ticket = await this.until("website verification ticket", () =>
             this.evaluate("document.querySelector('#test-details')?.value", this.hostSession));
@@ -525,6 +567,7 @@ class OfflineCard {
             }
         }
         assert.deepEqual(this.#unexpectedRequests, [], "unexpected browser resource requests");
+        assert.equal(this.#loggedRawError, false, "browser log contained a raw error");
     }
 }
 
@@ -649,7 +692,7 @@ async function approvalWithBadSignatureControl(card) {
     });
     const rejected = (await card.operations())[1];
     checkAssertion(rejected, creation);
-    assert.notEqual(await card.status(), approved);
+    assert.match(await card.status(), /signature|invalid|could(?: not|n[’']t) verify|could(?: not|n[’']t) check/i);
     await card.assertNoDecisionMessage("Invalid-signature refusal");
     await card.evaluate('document.getElementById("approve-test").click()');
     await card.settle();
@@ -709,8 +752,8 @@ async function checkVerificationContextRefusal(card, button, change, omitted = [
     await card.assertPassiveBridge();
 }
 
-async function checkSameOriginNativeApproval(card) {
-    await card.load({ host: cardOrigin });
+async function checkSameOriginNativeApproval(card, policyInspection) {
+    await card.load({ host: cardOrigin, policyInspection });
     assert.deepEqual(await card.evaluate(`({
         framed: window.top !== window,
         top: window.top.location.origin,
@@ -729,7 +772,139 @@ async function checkSameOriginNativeApproval(card) {
     checkAssertion(operations[1], creation, { enclosingOrigin: cardOrigin });
     await card.assertNoDecisionMessage("Verified approval in a same-origin frame");
     await card.assertPassiveBridge();
-    console.log("PASS same-origin iframe uses genuine same-origin WebAuthn");
+    console.log(policyInspection
+        ? "PASS boolean-only policy inspection allows genuine same-origin WebAuthn"
+        : "PASS same-origin iframe uses genuine same-origin WebAuthn");
+}
+
+async function pendingResponse(card, index) {
+    const operation = await card.until("native response held outside the card", async () => {
+        const response = (await card.operations())[index];
+        return response?.native === "response" && response;
+    });
+    assert.equal(operation.returned, undefined, "the fixture must hold delivery to the card");
+    return operation;
+}
+
+async function visibleStatusSize(card) {
+    return card.evaluate(`(() => {
+        const status = document.querySelector("#rehearsal-status");
+        const { width, height } = status.getBoundingClientRect();
+        return { width, height, visible: status.checkVisibility({ visibilityProperty: true }) };
+    })()`);
+}
+
+async function checkPendingControls(card) {
+    assert.match(await card.evaluate("document.body.innerText"), /(?:one|1) minute|60 seconds/i);
+    await checkControl(card, "end-test", "End test");
+    assert.equal(await canUseControl(card, "end-test"), true, "a pending operation can be ended");
+    await checkFallbackLink(card);
+}
+
+async function checkPendingProgress(card, phase, previousSize) {
+    const status = await card.status();
+    assert.match(status, /wait|pending|respond|prompt|follow|open|complet/i);
+    assert.match(status, phase);
+    await checkPendingControls(card);
+    assert.deepEqual(await visibleStatusSize(card), previousSize, "progress changed the status size");
+    await card.assertNoDecisionMessage("Pending credential");
+    return status;
+}
+
+async function checkNativeApprovalWithoutInspection(card, host, { optOut = false, checkProgress = false } = {}) {
+    await card.load({ host, policyInspection: "unavailable", frameWidth: checkProgress ? 390 : undefined });
+    await checkUnknownVerificationPermission(card, { create: true, get: true });
+    await checkFictionalReview(card);
+    await checkFallbackLink(card);
+    assert.equal(await canUseControl(card, "register-test"), true);
+    if (optOut) {
+        for (const id of ["verify-website", "website-details"]) assert.equal(await canUseControl(card, id), false);
+    }
+    await card.evaluate(`document.getElementById("register-test").click();
+        document.getElementById("approve-test")?.click()`);
+    await card.settle();
+    assert.deepEqual(await card.operations(), [], "loading and scripted clicks must stay passive");
+
+    const idleSize = checkProgress ? await visibleStatusSize(card) : undefined;
+    if (checkProgress) {
+        assert.ok(idleSize.visible && idleSize.height > 0, "the idle card reserves a visible status area");
+        await card.evaluate('window.passkeyFixture.hold("create")');
+        await card.click("register-test");
+        await pendingResponse(card, 0);
+        await checkPendingProgress(card, /creat|regist|new|save|passkey/i, idleSize);
+        assert.equal(await canUseControl(card, "approve-test"), false, "pending creation cannot approve");
+        await card.evaluate("window.passkeyFixture.release()");
+    } else {
+        await card.click("register-test");
+    }
+    await card.until("native registration enables approval", () => canUseControl(card, "approve-test"));
+    const [creation] = await card.operations();
+    assert.equal(creation.native, "response");
+    assert.equal(creation.rp, new URL(cardOrigin).hostname);
+    assert.equal(creation.clientData.challenge, creation.challenge);
+    assert.deepEqual(creation.hints, ["client-device"]);
+    assert.equal(creation.authenticatorAttachment, undefined, "a device hint cannot force attachment");
+    checkClientContext(creation.clientData, host);
+
+    if (checkProgress) {
+        assert.deepEqual(await visibleStatusSize(card), idleSize);
+        // Delay actual signature verification to observe checking separately from the device prompt.
+        await card.evaluate(`(() => {
+            const fixture = window.passkeyFixture;
+            const verify = crypto.subtle.verify.bind(crypto.subtle);
+            crypto.subtle.verify = async (...args) => {
+                await new Promise(resolve => { fixture.resumeSignatureCheck = resolve; });
+                return verify(...args);
+            };
+            fixture.hold();
+        })()`);
+    }
+    await card.click("approve-test");
+    if (checkProgress) {
+        await pendingResponse(card, 1);
+        const waiting = await checkPendingProgress(card, /approv|verify|verif|assertion|confirm|response/i, idleSize);
+        await card.evaluate("window.passkeyFixture.release()");
+        await card.until("returned signature being checked", () =>
+            card.evaluate("typeof window.passkeyFixture.resumeSignatureCheck === 'function'"));
+        const checking = await card.status();
+        assert.match(checking, /check|validat|verif/i);
+        assert.notEqual(checking, waiting, "status stayed on the device prompt after the response arrived");
+        assert.notEqual(checking, approved, "approval preceded local verification");
+        assert.deepEqual(await visibleStatusSize(card), idleSize);
+        await checkPendingControls(card);
+        await card.assertNoDecisionMessage("Local verification");
+        await card.evaluate("window.passkeyFixture.resumeSignatureCheck()");
+    }
+    await card.until("native approval without policy inspection", async () => await card.status() === approved);
+    const operations = await card.operations();
+    assert.equal(operations.length, 2, "each trusted press performs one operation");
+    checkAssertion(operations[1], creation, { enclosingOrigin: host });
+    assert.equal(operations[1].hints, undefined, "the creation hint must not carry into verification");
+    if (checkProgress) assert.deepEqual(await visibleStatusSize(card), idleSize);
+    await checkFallbackLink(card);
+    await card.assertNoDecisionMessage("Local approval");
+    await card.assertPassiveBridge();
+    console.log(`PASS ${host} supports native test approval without either policy inspection API`);
+}
+
+async function checkNativeCreationDeniedWithoutInspection(card) {
+    await card.load({ host: skybridgeOrigin, allowCreate: false, policyInspection: "unavailable" });
+    await checkUnknownVerificationPermission(card, { create: false, get: true });
+    assert.equal(await canUseControl(card, "register-test"), true);
+    await card.click("register-test");
+    await card.until("native registration refused by the browser", async () => (await card.operations())[0]?.returned);
+    await card.settle();
+    const operations = await card.operations();
+    assert.equal(operations.length, 1, "real browser refusal must not retry");
+    assert.equal(operations[0].method, "create");
+    assert.match(operations[0].native, /^(?:NotAllowedError|SecurityError)$/);
+    assert.match(await card.status(), /browser|security|site|restrict|refus/i);
+    assert.doesNotMatch(await card.status(), /NotAllowedError|SecurityError/);
+    assert.equal(await canUseControl(card, "approve-test"), false);
+    await checkFallbackLink(card);
+    await card.assertNoDecisionMessage("Real registration refusal");
+    await card.assertPassiveBridge();
+    console.log("PASS hidden inspection leaves cross-origin browser enforcement intact");
 }
 
 async function checkSameOriginFrameMismatches(card) {
@@ -771,16 +946,74 @@ async function endingRejectsPendingAssertion(card) {
     await card.assertNoDecisionMessage("Pending approval");
 
     await card.click("end-test");
-    await card.until("ended status", async () => (await card.status()).startsWith("Test ended."));
+    const ended = await card.until("ended status", async () => {
+        const status = await card.status();
+        return /test (?:has )?ended|ended the test/i.test(status) && status;
+    });
+    assert.equal((await card.operations())[1].aborted, true, "End test must abort the pending operation");
     await card.assertNoDecisionMessage("End test");
     await card.evaluate("window.passkeyFixture.release()");
     await card.until("stale assertion returned", () =>
         card.evaluate("window.passkeyFixture.operations[1]?.returned"));
     await card.settle();
-    assert.match(await card.status(), /^Test ended\./);
+    assert.equal(await card.status(), ended, "late result overwrote the ended status");
+    assert.equal((await card.operations()).length, 2, "late completion must not retry");
+    await checkFallbackLink(card);
     await card.assertNoDecisionMessage("Late assertion");
     await card.assertPassiveBridge();
     console.log("PASS End test deactivates a pending approval, including a valid late assertion");
+}
+
+async function checkOperationDeadline(card, button) {
+    const usesWebsiteKey = button === "verify-website";
+    await card.load({ controlledTimers: true, websiteKeyAge: usesWebsiteKey ? 260_000 : 0 });
+    if (button === "approve-test") await register(card);
+    if (usesWebsiteKey) {
+        // The aged ticket will expire before either deadline based on time in the card.
+        await pasteWebsiteDetails(card, card.ticket);
+    }
+    const index = (await card.operations()).length;
+    const creating = button === "register-test";
+    const method = creating ? "create" : "get";
+    await card.evaluate(`window.passkeyFixture.hold(${JSON.stringify(method)})`);
+    await card.click(button);
+    await pendingResponse(card, index);
+    const pending = await card.status();
+    const beforeDeadline = usesWebsiteKey ? 30_000 : 59_999;
+    await card.evaluate(`window.passkeyFixture.advanceTimers(${beforeDeadline})`);
+    assert.equal((await card.operations())[index].aborted, undefined, "the operation ended before its deadline");
+    assert.equal(await canUseControl(card, "end-test"), true);
+    assert.notEqual(await card.status(), approved);
+
+    if (button === "approve-test") {
+        // Release with wall and monotonic clocks at the deadline while the timeout callback is still queued.
+        await card.evaluate("window.passkeyFixture.advanceClock(1); window.passkeyFixture.release()");
+    } else {
+        const untilDeadline = creating ? 1 : 11_000;
+        await card.evaluate(`window.passkeyFixture.advanceTimers(${untilDeadline})`);
+    }
+    const terminal = await card.until("visible timeout or expiry", async () => {
+        const status = await card.status();
+        return status !== pending && /tim(?:e|ed)[ -]?out|time limit|expir|took too long|ran out of time/i.test(status) && status;
+    });
+    const stage = creating ? /creat|regist|sav/i : /verif|approv|assertion/i;
+    assert.match(terminal, stage, "the timeout identifies the interrupted stage");
+    assert.match(terminal, /new (?:compatibility )?card|fresh (?:compatibility )?card/i,
+        "the timeout tells the holder to open a new card");
+    assert.equal((await card.operations())[index].aborted, true, "expiry must abort the operation");
+    for (const id of ["register-test", "approve-test", "verify-website"]) {
+        assert.equal(await canUseControl(card, id), false, id + " remains available after expiry");
+    }
+    await checkFallbackLink(card);
+    await card.evaluate("window.passkeyFixture.release()");
+    await card.until("stale native result delivered", async () => (await card.operations())[index]?.returned);
+    await card.evaluate("window.passkeyFixture.advanceTimers(61_000)");
+    await card.settle();
+    assert.equal(await card.status(), terminal, "stale completion overwrote terminal status");
+    assert.equal((await card.operations()).length, index + 1, "expiry or stale completion retried the operation");
+    await card.assertNoDecisionMessage("Operation deadline");
+    await card.assertPassiveBridge();
+    console.log("PASS deadline aborts " + button + " and rejects the late native response");
 }
 
 async function changedReviewCannotApprove(card) {
@@ -818,7 +1051,7 @@ async function expiredReviewCannotApprove(card) {
     await register(card);
     await card.evaluate("window.passkeyFixture.expire()");
     await card.click("approve-test");
-    await card.until("expired status", async () => (await card.status()).startsWith("Test expired."));
+    await card.until("expired status", async () => /expir|time limit/i.test(await card.status()));
     assert.equal((await card.operations()).length, 1, "expired review requested a new credential operation");
     await card.assertNoDecisionMessage("Expired-review refusal");
     await card.assertPassiveBridge();
@@ -1128,7 +1361,7 @@ async function canUseControl(card, id) {
     })()`);
 }
 
-async function pasteWebsiteDetails(card, ticket, { mayDiscard = false } = {}) {
+async function pasteWebsiteDetails(card, ticket, { mayDiscard = false, replace = false } = {}) {
     let fieldState;
     try {
         await card.until("visible editable website details", async () => {
@@ -1173,8 +1406,12 @@ async function pasteWebsiteDetails(card, ticket, { mayDiscard = false } = {}) {
     await card.click("website-details");
     assert.equal(await card.evaluate("document.activeElement?.id"), "website-details",
         "trusted click focused the website details textarea");
-    assert.ok(await card.evaluate("document.querySelector('#website-details').value === ''"),
-        "the website details textarea starts empty");
+    if (replace) {
+        await card.evaluate("document.querySelector('#website-details').select()");
+    } else {
+        assert.ok(await card.evaluate("document.querySelector('#website-details').value === ''"),
+            "the website details textarea starts empty");
+    }
     const priorEdits = await card.evaluate("window.passkeyFixture.websiteEdits");
     await card.devtools.send("Input.insertText", { text: ticket }, card.hostSession);
     assert.equal(await card.evaluate("window.passkeyFixture.websiteEdits"), priorEdits + 1,
@@ -1197,10 +1434,11 @@ async function checkUnknownVerificationPermission(card, nativePolicy) {
         explanation: document.querySelector("#result")?.innerText ?? ""
     })`);
     assert.match(report.text, /Passkey verification\s*[:–—-]?\s*Unknown\b/i);
+    assert.match(report.text, /Passkey (?:creation|registration)\s*[:–—-]?\s*Unknown\b/i);
     assert.doesNotMatch(report.explanation, /frame permits a verification request/i);
     assert.match(report.explanation, /(?:can(?:not|[’']t)|does(?: not|n[’']t)|unable|unknown|unavailable)/i);
     assert.match(report.explanation, /passkey|verif|permission/i);
-    assert.equal(await canUseControl(card, "register-test"), false, "registration needs policy proof");
+    assert.match(report.text, /(?:browser|device)[^.!?]{0,100}(?:may|might|can)[^.!?]{0,50}(?:refus|declin|block|den(?:y|ied))/i);
     assert.equal(await canUseControl(card, "approve-test"), false);
 }
 
@@ -1373,7 +1611,11 @@ async function checkSkybridgeFrameMismatches(card) {
 
 async function checkImmediateVerificationErrors(card) {
     const responses = new Set();
-    for (const name of ["NotAllowedError", "AbortError", "SecurityError"]) {
+    for (const [name, meaning] of [
+        ["NotAllowedError", /refus|declin|not allow|didn[’']t allow|did not complete|didn[’']t complete/i],
+        ["AbortError", /interrupt|stop|abort/i],
+        ["SecurityError", /security|site|origin|address|restrict/i]
+    ]) {
         await card.load({ host: skybridgeOrigin, policyInspection: "unavailable" });
         await pasteWebsiteDetails(card, card.ticket);
         await card.evaluate(`window.passkeyFixture.refuseVerification(${JSON.stringify(name)},
@@ -1390,7 +1632,10 @@ async function checkImmediateVerificationErrors(card) {
         assert.equal(attempt.returned, true);
         assert.equal(attempt.clientData, undefined);
         assert.notEqual(refusal, approved);
+        assert.match(refusal, meaning);
         assert.ok(!refusal.includes(rawBrowserError) && !refusal.includes(name), "a raw error was rendered");
+        assert.equal(await card.evaluate("document.body.innerText.includes(" + JSON.stringify(rawBrowserError) + ")"),
+            false, "raw error detail leaked elsewhere on the card");
         assert.doesNotMatch(refusal, /you cancel|request cancel(?:l)?ed or blocked/i);
         await checkFallbackLink(card);
         await card.assertNoDecisionMessage("Immediate browser refusal");
@@ -1449,7 +1694,7 @@ async function checkReinspectionBeforeVerification(card) {
 }
 
 async function checkInterruptedWebsitePreparation(card, interruption) {
-    await card.load({ policyInspection: "unavailable" });
+    await card.load({ policyInspection: "unavailable", controlledTimers: interruption === "operation deadline" });
     await checkUnknownVerificationPermission(card, { create: true, get: true });
     await pasteWebsiteDetails(card, card.ticket);
 
@@ -1475,6 +1720,9 @@ async function checkInterruptedWebsitePreparation(card, interruption) {
         assert.equal(await card.evaluate("document.permissionsPolicy === undefined"), true);
         await card.evaluate('window.passkeyFixture.setPolicyInspection("denied-without-list")');
         assert.equal(await card.evaluate('document.permissionsPolicy.allowsFeature("publickey-credentials-get")'), false);
+    } else if (interruption === "operation deadline") {
+        // Challenge preparation counts against the minute even before any credential request.
+        await card.evaluate("window.passkeyFixture.advanceClock(60_000)");
     } else {
         await card.evaluate("window.passkeyFixture.expire()");
     }
@@ -1482,9 +1730,103 @@ async function checkInterruptedWebsitePreparation(card, interruption) {
     await card.assertNoDecisionMessage("Interrupted website verification");
     assert.deepEqual(await card.operations(), [], "interrupted preparation requested credentials");
     assert.notEqual(await card.status(), approved);
+    if (interruption === "operation deadline") {
+        assert.match(await card.status(), /tim(?:e|ed)[ -]?out|time limit|expir|took too long|ran out of time/i);
+    }
     await checkFallbackLink(card);
     await card.assertPassiveBridge();
     console.log(`PASS verification ${interruption} during challenge preparation makes no credential request`);
+}
+
+async function checkWebsiteExpiryDuringKeyImport(card) {
+    await card.load({ controlledTimers: true, websiteKeyAge: 260_000 });
+    await pasteWebsiteDetails(card, card.ticket);
+    // Hold delivery of the real imported key while the card can still run its deadline callback.
+    await card.evaluate(`(() => {
+        const fixture = window.passkeyFixture;
+        const importKey = crypto.subtle.importKey.bind(crypto.subtle);
+        crypto.subtle.importKey = async (...args) => {
+            const key = await importKey(...args);
+            await new Promise(resolve => { fixture.releaseWebsiteKeyImport = resolve; });
+            fixture.websiteKeyImportReturned = true;
+            return key;
+        };
+    })()`);
+    await card.click("verify-website");
+    await card.until("real website public key import held", () =>
+        card.evaluate("typeof window.passkeyFixture.releaseWebsiteKeyImport === 'function'"));
+    await checkPendingControls(card);
+    assert.deepEqual(await card.operations(), [], "verification requested a credential before key import");
+    await card.evaluate("window.passkeyFixture.advanceTimers(30_000)");
+    assert.equal(await canUseControl(card, "end-test"), true, "the operation ended before website expiry");
+
+    // The aged key reaches its five-minute deadline before the card or operation does.
+    await card.evaluate("window.passkeyFixture.advanceTimers(11_000)");
+    const expired = await card.until("visible website expiry while key import is still held", async () => {
+        const status = await card.status();
+        return /expir|time limit|tim(?:e|ed)[ -]?out|took too long/i.test(status) && status;
+    });
+    assert.equal(await card.evaluate("window.passkeyFixture.websiteKeyImportReturned === true"), false);
+    assert.equal(await canUseControl(card, "verify-website"), false);
+    assert.equal(await canUseControl(card, "end-test"), false);
+    await checkFallbackLink(card);
+
+    await card.evaluate("window.passkeyFixture.releaseWebsiteKeyImport()");
+    await card.until("late key import returned", () =>
+        card.evaluate("window.passkeyFixture.websiteKeyImportReturned === true"));
+    await card.settle();
+    assert.deepEqual(await card.operations(), [], "late key import requested WebAuthn");
+    assert.equal(await card.status(), expired, "late key import changed the expiry status");
+    assert.equal(await canUseControl(card, "verify-website"), false);
+    await card.assertNoDecisionMessage("Website expiry during key import");
+    await card.assertPassiveBridge();
+    console.log("PASS website key expires during import and late completion stays passive");
+}
+
+async function checkReplacingRejectedWebsiteKey(card) {
+    await card.load({ controlledTimers: true, previousWebsiteKeyAge: 260_000 });
+    assert.ok(card.previousWebsiteTicket !== card.ticket, "the website created separate tickets");
+    await pasteWebsiteDetails(card, card.previousWebsiteTicket);
+    // Keep the ticket well-formed and let Web Crypto reject unusable key bytes on the first import.
+    await card.evaluate(`(() => {
+        const fixture = window.passkeyFixture;
+        const importKey = crypto.subtle.importKey.bind(crypto.subtle);
+        crypto.subtle.importKey = async () => {
+            crypto.subtle.importKey = importKey;
+            try {
+                return await importKey("spki", new Uint8Array(), { name: "ECDSA", namedCurve: "P-256" },
+                    false, ["verify"]);
+            } catch (error) {
+                fixture.rejectedWebsiteKeyImport = error.name;
+                throw error;
+            }
+        };
+    })()`);
+    const beforePress = await card.status();
+    await card.click("verify-website");
+    await card.until("invalid public key produced a local retry state", async () => {
+        const status = await card.status();
+        return status !== beforePress
+            && /invalid|could(?: not|n[’']t)|try (?:again|a new)|fresh details/i.test(status)
+            && canUseControl(card, "website-details");
+    });
+    assert.equal(await card.evaluate("window.passkeyFixture.rejectedWebsiteKeyImport"), "DataError");
+    assert.deepEqual(await card.operations(), [], "invalid public key started a WebAuthn request");
+    await checkFallbackLink(card);
+
+    // Let the rejected ticket's expiry pass while the original card and replacement remain fresh.
+    await card.evaluate("window.passkeyFixture.advanceTimers(41_000)");
+    await pasteWebsiteDetails(card, card.ticket, { replace: true });
+    await card.click("verify-website");
+    await card.until("replacement website key verified", async () => await card.status() === approved);
+    const operations = await card.operations();
+    assert.equal(operations.length, 1, "only the replacement should reach WebAuthn");
+    checkAssertion(operations[0], card.websiteCreation);
+    assert.equal(operations[0].rp, new URL(issuer).hostname);
+    await checkFallbackLink(card);
+    await card.assertNoDecisionMessage("Replacement website key");
+    await card.assertPassiveBridge();
+    console.log("PASS rejecting an aged website key does not expire a fresh replacement");
 }
 
 function checkWellKnownRequests(fixture, expected) {
@@ -1502,7 +1844,7 @@ function checkWellKnownRequests(fixture, expected) {
 
 async function main(cardPath, websitePath, headersPath, mcpUrl, optOutCardPath) {
     assert.ok(cardPath && websitePath && headersPath && mcpUrl && optOutCardPath,
-        "usage: node passkey_rehearsal.mjs V6_CARD_HTML RESPONSE_HTML HEADERS_JSON MCP_URL OPT_OUT_CARD_HTML");
+        "usage: node passkey_rehearsal.mjs V7_CARD_HTML RESPONSE_HTML HEADERS_JSON MCP_URL OPT_OUT_CARD_HTML");
     const mcp = new URL(mcpUrl);
     assert.ok(mcp.protocol === "https:" && !mcp.username && !mcp.password);
     const digest = createHash("sha256").update(mcpUrl).digest("hex").slice(0, 32);
@@ -1520,9 +1862,14 @@ async function main(cardPath, websitePath, headersPath, mcpUrl, optOutCardPath) 
         await approvalWithBadSignatureControl(card);
         assert.equal(await canSeeControl(card, "reveal-site"), false, "trusted ChatGPT offered reveal");
         await checkSameOriginNativeApproval(card);
+        await checkNativeApprovalWithoutInspection(card, chatOrigin, { checkProgress: true });
+        await checkNativeApprovalWithoutInspection(card, skybridgeOrigin);
+        await checkNativeCreationDeniedWithoutInspection(card);
         await checkSameOriginFrameMismatches(card);
         await checkTopLevelCardIsPassive(card);
         await endingRejectsPendingAssertion(card);
+        await checkOperationDeadline(card, "register-test");
+        await checkOperationDeadline(card, "approve-test");
         await changedReviewCannotApprove(card);
         await expiredReviewCannotApprove(card);
         await unavailableReviewStaysPassive(card, { allowCreate: false, allowGet: false },
@@ -1538,6 +1885,8 @@ async function main(cardPath, websitePath, headersPath, mcpUrl, optOutCardPath) 
             "Wrong card address", /card address/i);
         await unavailableReviewStaysPassive(card, { policyInspection: "unavailable", missingApi: true },
             "Unknown policy with no passkey API", /passkey|webauthn/i);
+        await unavailableReviewStaysPassive(card, { policyInspection: "unavailable", missingApi: "get" },
+            "Unknown policy with no verification method");
         await unavailableReviewStaysPassive(card, { policyInspection: "unavailable", host: otherHost },
             "Unknown policy with the wrong embedding host", unverifiedHost);
         await unavailableReviewStaysPassive(card, { policyInspection: "unavailable", cardAddress: otherHost },
@@ -1548,11 +1897,24 @@ async function main(cardPath, websitePath, headersPath, mcpUrl, optOutCardPath) 
             "A throwing permission inspection");
         await unavailableReviewStaysPassive(card, { policyInspection: "contradictory-read" },
             "Contradiction between feature enumeration and permission");
+        await unavailableReviewStaysPassive(card, { policyInspection: "malformed-read" },
+            "A nonboolean permission inspection");
+        await unavailableReviewStaysPassive(card, { policyInspection: "indeterminate-read" },
+            "A present policy API without inspection");
+        for (const [policyInspection, label] of [
+            ["string-list", "Both directives returned as a string"],
+            ["mixed-list", "Both directives in an array containing a nonstring"],
+            ["noncallable-list", "A present noncallable feature enumerator"],
+            ["null-modern", "Null modern policy with no legacy API"],
+            ["null-modern-with-legacy", "Null modern policy with affirmative legacy inspection"]
+        ]) {
+            await unavailableReviewStaysPassive(card, { policyInspection }, label);
+        }
+        await checkSameOriginNativeApproval(card, "affirmative-without-list");
     });
     await withOfflineChrome(async devtools => {
         const card = new OfflineCard(devtools, optOutHtml);
-        await unavailableReviewStaysPassive(card, { policyInspection: "unavailable" },
-            "Unknown policy without operator opt-in");
+        await checkNativeApprovalWithoutInspection(card, cardOrigin, { optOut: true });
         await checkLocalEnclosingSiteReveal(card, { policyInspection: "unavailable" });
     });
     await withRelatedOriginFixture(issuer, [cardOrigin], async fixture => {
@@ -1569,7 +1931,11 @@ async function main(cardPath, websitePath, headersPath, mcpUrl, optOutCardPath) 
             await checkReinspectionBeforeVerification(card);
             await checkInterruptedWebsitePreparation(card, "denied");
             await checkInterruptedWebsitePreparation(card, "expired");
+            await checkInterruptedWebsitePreparation(card, "operation deadline");
+            await checkWebsiteExpiryDuringKeyImport(card);
             checkWellKnownRequests(fixture, false);
+            await checkOperationDeadline(card, "verify-website");
+            await checkReplacingRejectedWebsiteKey(card);
             await checkNativeRefusalWithUnknownPermission(card);
             await checkImmediateVerificationErrors(card);
             await checkRelatedOriginAssertion(card, true);

@@ -300,8 +300,10 @@ Open `index.html` as a local file to review the simulated browser policies
 and display bridge. The two Node commands use temporary Chrome profiles and
 a virtual authenticator. The tests exercise the standalone and in-chat
 ceremonies, including verification with a website key when registration
-in chat is blocked. With policy inspection unavailable, compare a browser
-that permits verification with one that refuses it. The second card
+in chat is blocked. When both policy inspection APIs are absent, exercise
+creation and verification under both permitted and denied frame policies.
+Check progress, explicit cancellation and late results after the card's
+one-minute operation deadline or the earlier test expiry. The second card
 capture checks the installation with website passkeys turned off.
 A loopback HTTPS fixture serves the related-origin
 list so Chrome can accept the exact card or reject an omitted address.

@@ -25,6 +25,7 @@ const RETIRED_V2_URI: &str = "ui://ponsonby/client-capabilities-v2.html";
 const RETIRED_V3_URI: &str = "ui://ponsonby/client-capabilities-v3.html";
 const RETIRED_V4_URI: &str = "ui://ponsonby/client-capabilities-v4.html";
 const RETIRED_V5_URI: &str = "ui://ponsonby/client-capabilities-v5.html";
+const RETIRED_V6_URI: &str = "ui://ponsonby/client-capabilities-v6.html";
 const CARD_TYPE: &str = "text/html;profile=mcp-app";
 const CARD_HEADING: &str = "Can this chat use passkeys?";
 const ROWS: [&str; 4] = [
@@ -155,6 +156,7 @@ async fn list_only_session_discovers_and_reads_the_static_capabilities_card() {
                 RETIRED_V3_URI,
                 RETIRED_V4_URI,
                 RETIRED_V5_URI,
+                RETIRED_V6_URI,
             ] {
                 let retired = receive(
                     rpc(
@@ -255,7 +257,7 @@ async fn installed_capabilities_reject_malformed_calls_and_forged_send_requests(
                 ("2025-11-25", r#"{"jsonrpc":"2.0","method":"resources/list"}"#),
                 ("2025-11-25", r#"{"jsonrpc":"2.0","id":7,"id":7,"method":"resources/list"}"#),
                 ("2025-11-25", r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"check_client_capabilities","arguments":{},"arguments":{}}}"#),
-                ("2025-11-25", r#"{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"ui://ponsonby/client-capabilities-v6.html","uri":"ui://ponsonby/client-capabilities-v6.html"}}"#),
+                ("2025-11-25", r#"{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"ui://ponsonby/client-capabilities-v7.html","uri":"ui://ponsonby/client-capabilities-v7.html"}}"#),
             ] {
                 let reply = receive_raw(port, bearer, protocol, request).await;
                 assert_rejection(&reply, request);
@@ -486,7 +488,7 @@ async fn assert_duplicate_metadata_rejected(port: u16, bearer: &str) {
         ("resources/templates/list", ""),
         (
             "resources/read",
-            r#""uri":"ui://ponsonby/client-capabilities-v6.html","#,
+            r#""uri":"ui://ponsonby/client-capabilities-v7.html","#,
         ),
     ];
     // Build from raw JSON so the client cannot collapse repeated keys before sending.

@@ -64,16 +64,17 @@ async function checkCeremony(credential, challenge, rpId, creating) {
   return data;
 }
 
-async function register(rpId, name, signal) {
+async function register(rpId, name, signal, {hints, onResponse} = {}) {
   const challenge = random();
   const handle = random();
   const credential = await navigator.credentials.create({signal, publicKey:{
     rp:{id:rpId, name:"Ponsonby test"},
     user:{id:handle, name, displayName:name},
-    challenge, pubKeyCredParams:[{type:"public-key", alg:-7}],
+    challenge, hints, pubKeyCredParams:[{type:"public-key", alg:-7}],
     authenticatorSelection:{residentKey:"required", requireResidentKey:true, userVerification:"required"},
     attestation:"none", timeout:60000
   }});
+  onResponse?.();
   const data = await checkCeremony(credential, challenge, rpId, true);
   const response = credential.response;
   requireMatch(response.getPublicKeyAlgorithm() === -7);
@@ -83,7 +84,7 @@ async function register(rpId, name, signal) {
   return {id:new Uint8Array(credential.rawId), handle, key, publicKey, backupEligible:data[32] & 8};
 }
 
-async function verify(rpId, passkey, message, signal, canRequest) {
+async function verify(rpId, passkey, message, signal, canRequest, onResponse) {
   // A distinct purpose prevents this proof from ever representing a send.
   const review = JSON.stringify({nonce:base64url(random()), message});
   const challenge = await hash(utf8.encode("ponsonby/fictional-email/v1\napprove\n" + review));
@@ -93,6 +94,7 @@ async function verify(rpId, passkey, message, signal, canRequest) {
     challenge, rpId, userVerification:"required", timeout:60000,
     allowCredentials:[{type:"public-key", id:passkey.id}]
   }});
+  onResponse?.();
   const data = await checkCeremony(credential, challenge, rpId, false);
   const response = credential.response;
   requireMatch(equal(new Uint8Array(credential.rawId), passkey.id) &&

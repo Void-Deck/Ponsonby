@@ -6,13 +6,24 @@ const widget = "{{widget}}";
 
 function policyFor(name) {
   try {
-    const policy = document.permissionsPolicy ?? document.featurePolicy;
-    if (policy == null) return "No API";
-    if (typeof policy.allowsFeature !== "function") return "Unknown";
-    if (typeof policy.features === "function" && !policy.features().includes(name)) return "Unknown";
+    const modern = document.permissionsPolicy;
+    const policy = modern === undefined ? document.featurePolicy : modern;
+    if (policy === undefined) return "No API";
+    if (!policy || typeof policy !== "object" || typeof policy.allowsFeature !== "function")
+      return "Unknown";
+    const enumerates = "features" in policy;
+    if (enumerates) {
+      if (typeof policy.features !== "function") return "Unknown";
+      const features = policy.features();
+      if (!Array.isArray(features)) return "Unknown";
+      for (const feature of features) {
+        if (typeof feature !== "string" || !feature.length) return "Unknown";
+      }
+      if (!features.includes(name)) return "Unknown";
+    }
     const allowed = policy.allowsFeature(name);
     // An unknown directive can also produce false.
-    if (allowed === false && typeof policy.features === "function") return "Blocked";
+    if (allowed === false && enumerates) return "Blocked";
     if (allowed === true) return "Allowed";
   } catch {}
   return "Unknown";
@@ -165,12 +176,18 @@ function inspect(outerSite = enclosingSite()) {
     [!activation, "This browser can’t confirm a button press."]
   ].find(([failed]) => failed);
   if (blocked) return {rows, reason:blocked[1], verify:false, register:false};
-  if (get === "No API") {
-    // Only the fictional website test may ask the browser to decide on click.
-    const reason = chatEnabled
-      ? "Permission is unknown. You can try a website test passkey below. Your browser may block the request."
-      : "Permission is unknown and website passkeys are off in chat. Use the browser test.";
-    return {rows, reason, verify:chatEnabled, register:false};
+  // Only an absent inspection interface leaves the decision to the browser.
+  // A failed query, partial answer or explicit refusal never qualifies.
+  if (get === "No API" && create === "No API") {
+    const reason = createApi
+      ? "Permission is unknown. This chat can’t check in advance. You can try creating a test passkey below. Your browser may block the request."
+      : chatEnabled
+        ? "Permission is unknown. You can try a website test passkey below. Your browser may block the request."
+        : "Permission is unknown. Use the browser test to create a passkey.";
+    return {rows, reason, verify:chatEnabled, register:createApi};
+  }
+  if (get === "No API" || create === "No API") {
+    return {rows, reason:"Passkey settings changed during the check. Open a new card.", verify:false, register:false};
   }
   const register = createApi && create === "Allowed";
   if (!chatEnabled && !register) {
