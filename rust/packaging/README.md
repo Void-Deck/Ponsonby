@@ -46,8 +46,16 @@ binaries, trust roots and license files. It runs with a read-only filesystem,
 no external network and no mailbox data. An unenrolled server must refuse to
 start. The proxy must listen and stop cleanly on a termination signal.
 
-The [image workflow](../../.github/workflows/image.yml) runs the build on
-GitHub-hosted Linux. Building and testing need no registry login or live mailbox.
+The [source workflow](../../.github/workflows/verify.yml) builds the installed
+candidate once on GitHub-hosted Linux. Building and testing need no registry
+login or live mailbox. The installation, runtime and packaging jobs load that
+same image and verify its Docker image ID and source revision before use.
+
+Jobs use artifacts from their own workflow run. They expire after one day.
+If a partial rerun needs an expired artifact, rerun the full workflow. The
+[publisher](../../.github/workflows/publish-image.yml) always builds from
+a fresh checkout. The [release workflow](../../.github/workflows/image.yml)
+passes only a version name.
 
 ## Check the direct Compose layout
 
@@ -79,10 +87,10 @@ Expect one passing test with that name. An absent or unusable
 `PONSONBY_COMPOSE` fails the selected test. The regular workspace test
 command skips it so the workspace can run without Compose.
 
-The [image workflow](../../.github/workflows/image.yml) also checks the
-rendered direct service roles against the exact installed image it built
-and smoke-tested. For a local check, [build the image](#build-and-check-the-image)
-from a clean checkout and run this block from the repository root.
+The [packaging job](../../.github/workflows/verify.yml) also checks the
+rendered direct service roles against the smoke-tested image. For a local
+check, [build the image](#build-and-check-the-image) from a clean checkout
+and run this block from the repository root.
 
 ```bash
 (
@@ -119,10 +127,10 @@ until the operator upgrades them.
 
 ### Compare the installed runtimes
 
-The [Linux qualification job](../../.github/workflows/verify.yml) stages
-the Debian 13 installed image without registry credentials. For the
-comparison build, it replaces only the runtime base with the Debian 12
-pin from v0.3.2. Both builds use the current Rust toolchain, application
+The [Linux qualification job](../../.github/workflows/verify.yml) compares
+the shared Debian 13 candidate with a separate control image. The control
+replaces only the runtime base with the Debian 12 pin from v0.3.2.
+Both builds use the current Rust toolchain, application
 source, dependency locks and packaging steps. The staged manifest digest
 identifies the local export. Neither build publishes an image.
 
@@ -607,7 +615,8 @@ Mailcow server or restore production Docker volumes.
 The publishing job compares the remote manifest by tag and digest with its
 tested export, then pulls by digest without credentials into an empty
 directory and compares the downloaded manifest with the original.
-No image moves between jobs. Never overwrite a mismatched tag.
+The publisher builds and uploads its own image on one runner. It never
+uses an image from source verification. Never overwrite a mismatched tag.
 
 ## Diagnose a failed publication
 

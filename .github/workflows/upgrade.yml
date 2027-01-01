@@ -8,6 +8,11 @@ on:
       - tests/installed_upgrade/**
   workflow_dispatch:
 
+# A manual retry of an old revision must not cancel checks on a newer one.
+concurrency:
+  group: mailbox-upgrade-${{ github.event_name }}-${{ github.run_attempt == '1' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
+
 permissions:
   contents: read
 

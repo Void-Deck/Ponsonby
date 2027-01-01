@@ -1,102 +1,14 @@
 name: Docker image
 # A release hands the version name, never a build artifact, to the main workflow.
-run-name: ${{ github.event_name == 'release' && github.ref_name || format('Check Docker image for {0}', github.ref_name) }}
+run-name: ${{ github.ref_name }}
 
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - rust/**
-      - LICENSE
-      - LICENSES/MIT.txt
-      - Scripts/build-image
-      - Scripts/download-test-compose
-      - Scripts/check-build-python
-      - Scripts/check-build-tools
-      - tests/check_build_tools.py
-      - Scripts/check-image-upgrade
-      - Scripts/publish-image
-      - Scripts/publication.py
-      - Scripts/publish-setup
-      - Scripts/package-setup
-      - Scripts/build-setup
-      - setup/**
-      - tests/check_publish_setup.py
-      - tests/check_image.sh
-      - tests/check_direct_image.py
-      - tests/check_publish_image.py
-      - tests/installed_upgrade/**
-      - .github/workflows/image.yml
-      - .github/workflows/publish-image.yml
-  push:
-    branches: [main]
-    paths:
-      - rust/**
-      - LICENSE
-      - LICENSES/MIT.txt
-      - Scripts/build-image
-      - Scripts/download-test-compose
-      - Scripts/check-build-python
-      - Scripts/check-build-tools
-      - tests/check_build_tools.py
-      - Scripts/check-image-upgrade
-      - Scripts/publish-image
-      - Scripts/publication.py
-      - Scripts/publish-setup
-      - Scripts/package-setup
-      - Scripts/build-setup
-      - setup/**
-      - tests/check_publish_setup.py
-      - tests/check_image.sh
-      - tests/check_direct_image.py
-      - tests/check_publish_image.py
-      - tests/installed_upgrade/**
-      - .github/workflows/image.yml
-      - .github/workflows/publish-image.yml
   release:
     types: [published]
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
-  build:
-    name: Build and test Linux AMD64
-    if: github.event_name != 'release'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-        with:
-          persist-credentials: false
-      - name: Test publication decisions offline
-        run: |
-          bash Scripts/check-build-python
-          python3 -I -B tests/check_build_tools.py
-          python3 -I -B tests/check_publish_image.py
-          python3 -I -B tests/check_publish_setup.py
-      - name: Check upgrade diagnostic privacy and failure handling offline
-        run: |
-          python3 -I -B tests/installed_upgrade/check_rehearsal_diagnostics.py
-          python3 -I -B tests/installed_upgrade/check_upgrade_packaging.py
-      - name: Build, test and stage the image without registry credentials
-        run: |
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          bash Scripts/build-image --stage "$RUNNER_TEMP/ponsonby"
-      - name: Check direct service roles against the installed image
-        shell: bash
-        run: |
-          scratch="$(mktemp -d)"
-          trap 'rm -rf -- "$scratch"' EXIT
-          bash Scripts/download-test-compose "$scratch/compose"
-          PONSONBY_COMPOSE="$scratch/compose/docker-compose" \
-            python3 -I -B tests/check_direct_image.py "$(cat "$RUNNER_TEMP/ponsonby/image-id")"
-      - name: Rehearse the mailbox upgrade with the packaged executable
-        run: bash Scripts/check-image-upgrade "$(cat "$RUNNER_TEMP/ponsonby/image-id")"
-      - name: Remove the staged files
-        if: always()
-        run: rm -rf -- "$RUNNER_TEMP/ponsonby"
-
   release:
     name: Identify the published version
     if: github.event_name == 'release' && github.event.action == 'published'

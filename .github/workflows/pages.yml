@@ -24,9 +24,10 @@ on:
 permissions:
   contents: read
 
+# A manual retry of an old revision must not cancel checks on a newer one.
 concurrency:
-  group: pages-${{ github.ref }}
-  cancel-in-progress: false
+  group: pages-${{ github.event_name == 'pull_request' && github.run_attempt != '1' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
 
 jobs:
   build:

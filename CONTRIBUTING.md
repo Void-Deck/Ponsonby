@@ -43,6 +43,21 @@ checks alone cannot authorize publication or deployment.
 Keep existing notices intact. Contributions to the Rust workspace are
 under the project’s AGPL-3.0-only license.
 
+## Reading CI results
+
+A newer revision of a pull request supersedes its earlier source checks.
+The site and published-upgrade workflows also cancel older PR runs when
+triggered for the same PR. Manual retries of older PR revisions run
+separately. Pushes to main keep their own verification.
+
+[Source verification](.github/workflows/verify.yml) runs mailbox consent,
+calendar delivery and recovery, change origins, and reminders on separate
+runners. Each group checks the same native executable against its build
+checksum. Keep journeys that need the same loopback ports sequential
+within one runner. The tool review rehearsal builds its modified catalogue
+separately. The [packaging checks](rust/packaging/README.md#build-and-check-the-image)
+exercise the executable from the container.
+
 ## Adding an MCP tool
 
 Append one line per new tool in the form `tool_name | What this tool can do and which permission it uses.` to

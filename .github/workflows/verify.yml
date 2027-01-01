@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main]
 
+# A manual retry of an old revision must not cancel checks on a newer one.
+concurrency:
+  group: source-${{ github.event_name }}-${{ github.run_attempt == '1' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
+
 permissions:
   contents: read
 
@@ -15,7 +20,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+      - &checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           persist-credentials: false
       - &setup-go
@@ -83,14 +89,109 @@ jobs:
       - name: Verify encrypted backups without an installation
         run: python3 -I -B tests/check_upgrade_backup.py "$RUNNER_TEMP/setup/ponsonby-setup"
 
-  install:
-    name: First installation
+  image:
+    name: Build and test Linux AMD64
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 20
+    outputs:
+      artifact: ${{ steps.export.outputs.artifact }}
+      image: ${{ steps.export.outputs.image }}
+      check_package: ${{ steps.scope.outputs.check_package }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           persist-credentials: false
+          fetch-depth: 2
+      - name: Select packaging checks from the verified base
+        id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          # Run the full checks if the comparison is unavailable or ambiguous.
+          check_package=true
+          if test "$(git rev-parse --verify HEAD^1)" = "$BASE" &&
+             git diff --quiet --no-renames "$BASE" HEAD -- \
+               rust LICENSE LICENSES/MIT.txt Scripts setup tests/installed_upgrade \
+               tests/check_build_tools.py tests/check_image.sh tests/check_direct_image.py \
+               tests/check_publish_image.py tests/check_publish_setup.py .github/workflows; then
+            check_package=false
+          fi
+          echo "check_package=$check_package" >> "$GITHUB_OUTPUT"
+      - name: Build, test and stage the image without registry credentials
+        id: export
+        run: |
+          bash Scripts/check-build-python
+          bash Scripts/build-image --stage "$RUNNER_TEMP/candidate"
+          skopeo manifest-digest "$RUNNER_TEMP/candidate/image/manifest.json"
+          sha256sum rust/Cargo.lock
+          image="$(cat "$RUNNER_TEMP/candidate/image-id")"
+          docker image save --output "$RUNNER_TEMP/installed.tar" "$image"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "artifact=installed-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.export.outputs.artifact }}
+          path: ${{ runner.temp }}/installed.tar
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 1
+
+  package:
+    name: Check packaging and rehearse mailbox upgrades
+    needs: image
+    if: needs.image.outputs.check_package != 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - *checkout
+      - &download-image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.image.outputs.artifact }}
+          path: ${{ runner.temp }}/installed
+          digest-mismatch: error
+      - &load-image
+        name: Check the installed image ID and source revision
+        env:
+          IMAGE_ID: ${{ needs.image.outputs.image }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          [[ "$IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker image load --input "$RUNNER_TEMP/installed/installed.tar"
+          test "$(docker image inspect --format '{{.Id}}' "$IMAGE_ID")" = "$IMAGE_ID"
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE_ID")" = "$GITHUB_SHA"
+          echo "CANDIDATE_IMAGE=$IMAGE_ID" >> "$GITHUB_ENV"
+      - name: Test publication decisions offline
+        run: |
+          bash Scripts/check-build-python
+          python3 -I -B tests/check_build_tools.py
+          python3 -I -B tests/check_publish_image.py
+          python3 -I -B tests/check_publish_setup.py
+      - name: Check upgrade diagnostic privacy and failure handling offline
+        run: |
+          python3 -I -B tests/installed_upgrade/check_rehearsal_diagnostics.py
+          python3 -I -B tests/installed_upgrade/check_upgrade_packaging.py
+      - name: Check direct service roles against the installed image
+        shell: bash
+        run: |
+          scratch="$(mktemp -d)"
+          trap 'rm -rf -- "$scratch"' EXIT
+          bash Scripts/download-test-compose "$scratch/compose"
+          PONSONBY_COMPOSE="$scratch/compose/docker-compose" \
+            python3 -I -B tests/check_direct_image.py "$CANDIDATE_IMAGE"
+      - name: Rehearse the mailbox upgrade with the packaged executable
+        run: bash Scripts/check-image-upgrade "$CANDIDATE_IMAGE"
+
+  stack:
+    name: Install and upgrade isolated Compose stacks
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - *checkout
+      - *download-image
+      - *load-image
       - name: Check delayed confirmations and browser timeouts
         run: python3 -I -B tests/ssh_install/check_confirmation.py
       - name: Check how the SSH rehearsal reports HTTPS failures
@@ -113,19 +214,14 @@ jobs:
           persist-credentials: false
           ref: 45a1e2778c433f69e52a98f86c3f5a275bcc10e1
           path: source-032
-      - name: Build the server from the checked-out source and install it on isolated networks
+      - name: Install the tested image on isolated networks
         run: |
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          docker build --platform linux/amd64 --target installed \
-            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            --tag ponsonby:first-install -f rust/packaging/reader.Dockerfile .
-          image_id="$(docker image inspect --format '{{.Id}}' ponsonby:first-install)"
           # These releases support the mailbox-owner commands used during upgrades.
           previous_031=ghcr.io/void-deck/ponsonby-server@sha256:72f85f90674ea37aa8efa9533975fecb4017338d6030fb833aec699a46fe8426
           previous_032=ghcr.io/void-deck/ponsonby-server@sha256:ea4a9bfc2fedb048c65602b166e765ec293d81bd77be7e00ec52cda6c2d3c287
           docker pull --platform linux/amd64 "$previous_031"
           docker pull --platform linux/amd64 "$previous_032"
-          python3 -I -B tests/check_first_stack.py --docker --image "$image_id" \
+          python3 -I -B tests/check_first_stack.py --docker --image "$CANDIDATE_IMAGE" \
             --previous-image "$(docker image inspect --format '{{.Id}}' "$previous_031")" --previous-source "$GITHUB_WORKSPACE/source-031" \
             --previous-image "$(docker image inspect --format '{{.Id}}' "$previous_032")" --previous-source "$GITHUB_WORKSPACE/source-032"
       - name: Upgrade a running external-key installation and check managed rollback
@@ -134,15 +230,23 @@ jobs:
           external=ghcr.io/void-deck/ponsonby-server@sha256:8b41a1d591f0181f2f1dd88d3bab42366431773f9d73302a4162ac29ebf513a8
           docker pull --platform linux/amd64 "$previous"
           docker pull --platform linux/amd64 "$external"
-          candidate="$(docker image inspect --format '{{.Id}}' ponsonby:first-install)"
           python3 -I -B tests/installed_upgrade/installation_key_upgrade.py \
-            --candidate "$candidate" --candidate-revision "$GITHUB_SHA"
+            --candidate "$CANDIDATE_IMAGE" --candidate-revision "$GITHUB_SHA"
       - name: Upgrade an existing rc.1 enrollment and check offline rollback
         run: |
           previous=ghcr.io/void-deck/ponsonby-server@sha256:86c0bdd2af11a3755fb1672fb881948e34bb328a21124f23250e92e41b1cd949
           docker pull --platform linux/amd64 "$previous"
-          candidate="$(docker image inspect --format '{{.Id}}' ponsonby:first-install)"
-          python3 -I -B tests/check_migration.py --docker --previous "$previous" --candidate "$candidate"
+          python3 -I -B tests/check_migration.py --docker --previous "$previous" --candidate "$CANDIDATE_IMAGE"
+
+  install:
+    name: First installation
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - *checkout
+      - *download-image
+      - *load-image
       - *setup-go
       - &ssh-tools
         name: Prepare the disposable SSH and browser clients
@@ -165,39 +269,32 @@ jobs:
         run: |
           docker pull --platform linux/amd64 "$TRAEFIK"
           docker pull --platform linux/amd64 "$PEER_IMAGE"
-          candidate="$(docker image inspect --format '{{.Id}}' ponsonby:first-install)"
           python3 -I -B tests/ssh_install/rehearse.py \
-            --image "$candidate" --traefik "$TRAEFIK" --peer-image "$PEER_IMAGE" \
+            --image "$CANDIDATE_IMAGE" --traefik "$TRAEFIK" --peer-image "$PEER_IMAGE" \
             --recover-after-host-loss
 
   qualify-runtime:
     name: Compare installed runtimes and upgrade v0.3.2
     if: github.event_name == 'pull_request'
+    needs: image
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       RELEASE_SOURCE: 45a1e2778c433f69e52a98f86c3f5a275bcc10e1
       RELEASE_IMAGE: ghcr.io/void-deck/ponsonby-server@sha256:ea4a9bfc2fedb048c65602b166e765ec293d81bd77be7e00ec52cda6c2d3c287
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
-        with:
-          persist-credentials: false
+      - *checkout
+      - *download-image
+      - *load-image
       - name: Get the released installer and Bookworm recipe
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           persist-credentials: false
           ref: ${{ env.RELEASE_SOURCE }}
           path: release-source
-      - name: Stage the installed candidate without publishing
-        run: |
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git -C release-source rev-parse HEAD)" = "$RELEASE_SOURCE"
-          bash Scripts/check-build-python
-          bash Scripts/build-image --stage "$RUNNER_TEMP/candidate"
-          skopeo manifest-digest "$RUNNER_TEMP/candidate/image/manifest.json"
-          sha256sum rust/Cargo.lock
       - name: Compare both runtimes with the same application and dependency locks
         run: |
+          test "$(git -C release-source rev-parse HEAD)" = "$RELEASE_SOURCE"
           control="$RUNNER_TEMP/bookworm"
           mkdir "$control"
           git archive "$GITHUB_SHA" -- LICENSE LICENSES/MIT.txt rust/Cargo.toml rust/Cargo.lock \
@@ -221,7 +318,7 @@ jobs:
           PY
           docker buildx build --platform linux/amd64 --target installed --load \
             --file "$control/$recipe" --iidfile "$RUNNER_TEMP/control-id" "$control"
-          bash tests/compare_runtimes.sh "$(cat "$RUNNER_TEMP/control-id")" "$(cat "$RUNNER_TEMP/candidate/image-id")"
+          bash tests/compare_runtimes.sh "$(cat "$RUNNER_TEMP/control-id")" "$CANDIDATE_IMAGE"
       - *setup-go
       - *ssh-tools
       - *age-tools
@@ -235,7 +332,7 @@ jobs:
           docker pull --platform linux/amd64 "$TRAEFIK"
           docker pull --platform linux/amd64 "$PEER_IMAGE"
           python3 -I -B tests/ssh_install/rehearse.py \
-            --image "$(cat "$RUNNER_TEMP/candidate/image-id")" --previous-image "$previous" \
+            --image "$CANDIDATE_IMAGE" --previous-image "$previous" \
             --previous-source "$GITHUB_WORKSPACE/release-source" --traefik "$TRAEFIK" --peer-image "$PEER_IMAGE"
 
   verify:
@@ -245,10 +342,11 @@ jobs:
     defaults:
       run:
         working-directory: rust
+    outputs:
+      artifact: ${{ steps.binary.outputs.artifact }}
+      sha256: ${{ steps.binary.outputs.sha256 }}
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
-        with:
-          persist-credentials: false
+      - *checkout
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install --no-self-update
       - name: Check formatting
@@ -261,37 +359,6 @@ jobs:
         run: cargo build --frozen --release --workspace --all-targets --all-features
       - name: Exercise the installed enrollment with the Rust owner commands
         run: python3 -I -B ../tests/check_enrollment.py "$PWD/target/release/ponsonby-stage"
-      - name: Exercise per-mailbox consent and separation with disposable providers
-        run: |
-          stage="$PWD/target/release/ponsonby-stage"
-          python3 -B ../tests/check_advanced_enrollment.py "$stage"
-          previous=ghcr.io/void-deck/ponsonby-server@sha256:9d4217aa0527396a2753504859aed7eaea51af7c2372c5847dffcc5c65ae6eeb
-          scratch="$(mktemp -d)"
-          container="$(docker create --platform linux/amd64 --network none "$previous")"
-          trap 'docker rm "$container" >/dev/null; rm -f "$scratch/previous"; rmdir "$scratch"' EXIT
-          docker cp "$container:/opt/ponsonby/ponsonby-stage" "$scratch/previous"
-          python3 -I -B ../tests/installed_upgrade/mailbox_consent.py --candidate "$stage" --previous "$scratch/previous"
-          python3 -I -B ../tests/installed_upgrade/account_calendar.py --candidate "$stage"
-          python3 -I -B ../tests/installed_upgrade/remember_choices.py --candidate "$stage" --scratch-root /tmp
-          python3 -I -B ../tests/installed_upgrade/renewable_access.py --candidate "$stage" --scratch-root /tmp
-          python3 -I -B ../tests/installed_upgrade/reconnect_forms.py --candidate "$stage" --scratch-root /tmp
-          python3 -I -B ../tests/installed_upgrade/unified_consent.py --candidate "$stage" --scratch-root /tmp
-          python3 -I -B ../tests/installed_upgrade/oauth_diagnostics.py --candidate "$stage" --scratch-root /tmp
-          python3 -I -B ../tests/installed_upgrade/event_trial.py --candidate "$stage" --scratch-root /tmp
-          python3 -I -B ../tests/installed_upgrade/event_service.py --candidate "$stage" --scratch-root /tmp
-          python3 -I -B ../tests/installed_upgrade/live_holder_changes.py --candidate "$stage" --scratch-root /tmp
-          python3 -I -B ../tests/installed_upgrade/live_change_crash.py --candidate "$stage" --scratch-root /tmp
-          python3 -I -B ../tests/installed_upgrade/live_change_pending_storage.py --candidate "$stage" --scratch-root /tmp
-          python3 -I -B ../tests/installed_upgrade/live_changes.py --candidate "$stage" --scratch-root /tmp
-          python3 -I -B ../tests/installed_upgrade/live_change_subscription_overlap.py --candidate "$stage" --scratch-root /tmp
-          python3 -I -B ../tests/installed_upgrade/live_change_origins.py --candidate "$stage" --scratch-root /tmp
-          python3 -I -B ../tests/installed_upgrade/live_events.py --candidate "$stage" --scratch-root /tmp
-          python3 -I -B ../tests/installed_upgrade/retired_notifications.py --candidate "$stage" --scratch-root /tmp
-          python3 -I -B ../tests/installed_upgrade/retired_reminders.py --candidate "$stage" --scratch-root /tmp
-          python3 -I -B ../tests/installed_upgrade/live_reminders.py --candidate "$stage" --scratch-root /tmp
-          python3 -I -B ../tests/installed_upgrade/calendar_reminder_overlap.py --candidate "$stage" --scratch-root /tmp
-          python3 -I -B ../tests/installed_upgrade/task_progress.py --candidate "$stage" --scratch-root /tmp
-          python3 -I -B ../tests/installed_upgrade/unavailable_records.py --candidate "$stage" --scratch-root /tmp
       - name: Test the workspace
         run: cargo test --frozen --release --workspace --all-targets --all-features
       - name: Check the direct Compose contract
@@ -312,7 +379,132 @@ jobs:
           fi
       - name: Test documentation
         run: cargo test --frozen --release --workspace --doc --all-features
+      - name: Identify the native executable for installed checks
+        id: binary
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          echo "sha256=$(sha256sum target/release/ponsonby-stage | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "artifact=native-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.binary.outputs.artifact }}
+          path: rust/target/release/ponsonby-stage
+          if-no-files-found: error
+          retention-days: 1
+
+  # The installed journeys share fixed loopback ports. Each group gets its own runner.
+  consent:
+    name: Mailbox enrollment, consent and renewal
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - &download-stage
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.verify.outputs.artifact }}
+          path: ${{ runner.temp }}/native
+          digest-mismatch: error
+      - &verify-stage
+        name: Verify the native executable before running it
+        env:
+          EXPECTED_SHA256: ${{ needs.verify.outputs.sha256 }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          stage="$RUNNER_TEMP/native/ponsonby-stage"
+          [[ "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          test "$(sha256sum "$stage" | cut -d' ' -f1)" = "$EXPECTED_SHA256"
+          chmod 700 "$stage"
+          echo "STAGE=$stage" >> "$GITHUB_ENV"
+      - name: Check enrollment, mailbox separation and consent
+        working-directory: rust
+        run: |
+          python3 -B ../tests/check_advanced_enrollment.py "$STAGE"
+          previous=ghcr.io/void-deck/ponsonby-server@sha256:9d4217aa0527396a2753504859aed7eaea51af7c2372c5847dffcc5c65ae6eeb
+          scratch="$(mktemp -d)"
+          container="$(docker create --platform linux/amd64 --network none "$previous")"
+          trap 'docker rm "$container" >/dev/null; rm -f "$scratch/previous"; rmdir "$scratch"' EXIT
+          docker cp "$container:/opt/ponsonby/ponsonby-stage" "$scratch/previous"
+          python3 -I -B ../tests/installed_upgrade/mailbox_consent.py --candidate "$STAGE" --previous "$scratch/previous"
+          python3 -I -B ../tests/installed_upgrade/account_calendar.py --candidate "$STAGE"
+          python3 -I -B ../tests/installed_upgrade/remember_choices.py --candidate "$STAGE" --scratch-root /tmp
+          python3 -I -B ../tests/installed_upgrade/renewable_access.py --candidate "$STAGE" --scratch-root /tmp
+          python3 -I -B ../tests/installed_upgrade/reconnect_forms.py --candidate "$STAGE" --scratch-root /tmp
+          python3 -I -B ../tests/installed_upgrade/unified_consent.py --candidate "$STAGE" --scratch-root /tmp
+          python3 -I -B ../tests/installed_upgrade/oauth_diagnostics.py --candidate "$STAGE" --scratch-root /tmp
+
+  calendar:
+    name: Calendar subscriptions, shutdown and recovery
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *download-stage
+      - *verify-stage
+      - name: Exercise calendar subscriptions, shutdown and recovery
+        working-directory: rust
+        run: |
+          python3 -I -B ../tests/installed_upgrade/live_holder_changes.py --candidate "$STAGE" --scratch-root /tmp
+          python3 -I -B ../tests/installed_upgrade/live_change_crash.py --candidate "$STAGE" --scratch-root /tmp
+          python3 -I -B ../tests/installed_upgrade/live_change_pending_storage.py --candidate "$STAGE" --scratch-root /tmp
+          python3 -I -B ../tests/installed_upgrade/live_changes.py --candidate "$STAGE" --scratch-root /tmp
+          python3 -I -B ../tests/installed_upgrade/live_change_subscription_overlap.py --candidate "$STAGE" --scratch-root /tmp
+
+  origins:
+    name: Calendar change origins
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *download-stage
+      - *verify-stage
+      - name: Exercise calendar change origins
+        working-directory: rust
+        run: |
+          python3 -I -B ../tests/installed_upgrade/live_change_origins.py --candidate "$STAGE" --scratch-root /tmp
+
+  notifications:
+    name: Event delivery, reminders and task progress
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *download-stage
+      - *verify-stage
+      - name: Exercise event delivery, reminders and task progress
+        working-directory: rust
+        run: |
+          python3 -I -B ../tests/installed_upgrade/event_trial.py --candidate "$STAGE" --scratch-root /tmp
+          python3 -I -B ../tests/installed_upgrade/event_service.py --candidate "$STAGE" --scratch-root /tmp
+          python3 -I -B ../tests/installed_upgrade/live_events.py --candidate "$STAGE" --scratch-root /tmp
+          python3 -I -B ../tests/installed_upgrade/retired_notifications.py --candidate "$STAGE" --scratch-root /tmp
+          python3 -I -B ../tests/installed_upgrade/retired_reminders.py --candidate "$STAGE" --scratch-root /tmp
+          python3 -I -B ../tests/installed_upgrade/live_reminders.py --candidate "$STAGE" --scratch-root /tmp
+          python3 -I -B ../tests/installed_upgrade/calendar_reminder_overlap.py --candidate "$STAGE" --scratch-root /tmp
+          python3 -I -B ../tests/installed_upgrade/task_progress.py --candidate "$STAGE" --scratch-root /tmp
+          python3 -I -B ../tests/installed_upgrade/unavailable_records.py --candidate "$STAGE" --scratch-root /tmp
+
+  tool-review:
+    name: Review of a newly added tool
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *download-stage
+      - *verify-stage
+      - name: Install the pinned Rust toolchain
+        working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - name: Fetch locked dependencies
+        working-directory: rust
+        run: cargo fetch --locked
       - name: Rehearse review of a newly added tool for two mailboxes
+        working-directory: rust
         run: |
           scratch="$(mktemp -d)"
           trap 'rm -rf -- "$scratch"' EXIT
@@ -320,8 +512,8 @@ jobs:
           printf '\nsearch_messages | Search messages in approved folders using only the fields you allow.\n' >> "$scratch/mcp/src/session_ledger/tool_additions.txt"
           cargo build --manifest-path "$scratch/Cargo.toml" --target-dir "$scratch/target" --frozen --release --bin ponsonby-stage
           python3 -I -B ../tests/installed_upgrade/tool_review_upgrade.py \
-            --previous "$PWD/target/release/ponsonby-stage" \
+            --previous "$STAGE" \
             --candidate "$scratch/target/release/ponsonby-stage" --scratch-root /tmp
           python3 -I -B ../tests/installed_upgrade/tool_review_notifications.py \
-            --previous "$PWD/target/release/ponsonby-stage" \
+            --previous "$STAGE" \
             --candidate "$scratch/target/release/ponsonby-stage" --scratch-root /tmp
