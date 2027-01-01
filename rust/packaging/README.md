@@ -11,6 +11,12 @@ outbound network and a private socket. Keep the configured service on
 the same image as the reader when upgrading. The legacy private launcher
 does not manage this additional service.
 
+[`Scripts/package-direct-installer`](../../Scripts/package-direct-installer)
+still builds the legacy launcher. Both installers use the same
+[public HTTPS checks](../../deploy/public_route.py) and
+[address override parser](../../deploy/mcp_address_override.py). The legacy
+launcher bundles its own Docker project checks and recovery code.
+
 ## Build and check the image
 
 Use a clean checkout on Linux x86-64 with Python 3.11+, Git, Bash, Docker Engine with

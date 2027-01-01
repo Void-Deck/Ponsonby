@@ -215,9 +215,9 @@ class WorkerChecks(unittest.TestCase):
 class DoctorPasskeyChecks(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        root = Path(__file__).resolve().parents[2]
-        common = runpy.run_path(str(root / "deploy" / "install-project.py"), init_globals={"sys": sys})
-        route = runpy.run_path(str(root / "deploy" / "doctor-route.py"), init_globals=common)
+        deploy = Path(__file__).resolve().parents[2] / "deploy"
+        with patch.object(sys, "path", [str(deploy), *sys.path]):
+            route = runpy.run_path(str(deploy / "public_route.py"))
         cls.check_route = staticmethod(route["doctor_check_route"])
 
     def check_passkeys(self, origins, response, *, match):

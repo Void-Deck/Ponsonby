@@ -1397,7 +1397,8 @@ From the repository root, set `PIN` to the complete package address including
 GOOS=linux GOARCH=amd64 python3 -I -B Scripts/build-setup --image "$PIN" --output ./ponsonby-setup
 ```
 
-On Linux AMD64, run `python3 -I -B tests/check_setup_cli.py ./ponsonby-setup`
+On Linux AMD64, run `python3 -I -B tests/check_setup_bundle.py ./ponsonby-setup`
+to check the embedded files. Run `python3 -I -B tests/check_setup_cli.py ./ponsonby-setup`
 for simulated Docker checks. With age and age-keygen v1.4.0 on your path,
 run `go -C setup test -mod=readonly ./...` to check package approval, guided backup preparation and
 `python3 -I -B tests/check_upgrade_backup.py ./ponsonby-setup` to test

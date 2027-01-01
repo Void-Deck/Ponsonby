@@ -57,7 +57,7 @@ def main():
             "deploy/first_install/handoff.py", "deploy/first_install/wizard.py",
             "deploy/first_install/enrollment.py", "deploy/first_install/limits.py",
             "deploy/first_install/pages.py", "deploy/first_install/stack.py", "deploy/first_install/terminal.py",
-            "deploy/install-project.py", "deploy/doctor-route.py", "deploy/upgrade-install.py",
+            "deploy/public_route.py", "deploy/mcp_address_override.py", "deploy/json_fields.py",
             "rust/packaging/compose.direct-calendar.yaml", "rust/packaging/direct_layout.py",
             "rust/packaging/compose.direct.yaml", "rust/packaging/compose.direct-events.yaml",
             "rust/mcp/src/http/dispatch/browser/page.css",

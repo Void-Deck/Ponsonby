@@ -1056,3 +1056,58 @@ fn invalid_approved_folder_evidence_prevents_search() {
         access.assert_unread();
     }
 }
+
+#[test]
+fn calendar_search_preserves_signed_millisecond_bounds_with_offsets() {
+    let start_ms = -375;
+    let end_ms = 426;
+    let title = "Epoch review";
+
+    for (start, end) in [
+        ("1969-12-31T23:59:59.625Z", "1970-01-01T00:00:00.426Z"),
+        (
+            "1970-01-01T05:29:59.625+05:30",
+            "1969-12-31T17:00:00.426-07:00",
+        ),
+    ] {
+        let access = Access::new(FULL);
+        *access.calendar.borrow_mut() = Some(vec![
+            appointment("ends-at-start", -500, start_ms, title, None),
+            appointment("starts-at-start", start_ms, 100, title, None),
+            appointment("starts-at-end", end_ms, 600, title, None),
+        ]);
+
+        let response = page(
+            &access,
+            json!({
+                "query": title,
+                "source": "calendar",
+                "start": start,
+                "end": end,
+            }),
+        );
+
+        let calendar_calls = access.calendar_calls.borrow();
+        assert!(
+            !calendar_calls.is_empty(),
+            "calendar search for {start} to {end}"
+        );
+        for &bounds in calendar_calls.iter() {
+            assert_eq!(
+                bounds,
+                (start_ms, end_ms),
+                "provider bounds for {start} to {end}"
+            );
+        }
+
+        let events = response["calendar"]["events"]
+            .as_array()
+            .expect("calendar events array");
+        let references: Vec<&Value> = events.iter().map(|event| &event["reference"]).collect();
+        assert_eq!(
+            references,
+            [&json!("starts-at-start")],
+            "calendar matches for {start} to {end}"
+        );
+    }
+}

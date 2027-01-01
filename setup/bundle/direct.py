@@ -21,6 +21,7 @@ from first_install.stack import (
     configured_chat_passkey_origin,
 )
 from installed import InstalledProject, wizard_project
+from mcp_address_override import parse_mcp_address_override
 
 _LAYOUT = "The direct Compose settings differ from the published recipe. Use the manual upgrade guide."
 _ADDRESS = "Keep one fixed private IPv4 address for MCP. An override can only set that same address."
@@ -42,10 +43,7 @@ def _address(model, files):
     try:
         override = None
         if OVERRIDE in files:
-            source = _RECIPE.parents[2] / "deploy"
-            rules = runpy.run_path(str(source / "install-project.py"))
-            parse = runpy.run_path(str(source / "upgrade-install.py"), init_globals=rules)
-            override = parse["parse_mcp_address_override"](files[OVERRIDE])
+            override = parse_mcp_address_override(files[OVERRIDE])
         endpoint = model["services"]["mcp"]["networks"]["mcp-clients"]
         address = endpoint.get("ipv4_address", override)
         if (not isinstance(address, str) or (override and override != address)
