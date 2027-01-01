@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Keep a missing inspection API distinct from an inconclusive or failed query.
 const chatEnabled = "{{chatEnabled}}" === "true";
-const chatHosts = new Set(["https://chatgpt.com", "https://skybridge.oaistatic.com"]);
+const chatOrigins = new Set(["https://chatgpt.com", "https://skybridge.oaistatic.com"]);
 const widget = "{{widget}}";
 
 function policyFor(name) {
@@ -74,7 +74,7 @@ function allFramesMatchCard() {
 function enclosingSite() {
   if (window.parent === window) return {label:"Outside a chat", problem:"Open this card inside ChatGPT."};
   const top = outerOrigin();
-  if (chatHosts.has(top)) return {label:top, origin:top};
+  if (chatOrigins.has(top)) return {label:top, origin:top};
   if (top === widget && allFramesMatchCard()) return {label:"Same as card address", origin:widget};
   if (top) return {
     label:"Unexpected · " + describeMismatch(top),
@@ -87,7 +87,7 @@ function enclosingSite() {
 function undisclosedOrigin() {
   if (window.parent === window) return "";
   const origin = outerOrigin();
-  if (!origin || chatHosts.has(origin) || origin === widget || publicSites.has(origin)) return "";
+  if (!origin || chatOrigins.has(origin) || origin === widget || publicSites.has(origin)) return "";
   try {
     const site = new URL(origin);
     if ((site.protocol === "https:" || site.protocol === "http:") && site.origin === origin)
@@ -126,7 +126,7 @@ function offerSiteDisclosure() {
 
 const initialSite = enclosingSite();
 
-function inspect(parentSite = enclosingSite()) {
+function inspect(outerSite = enclosingSite()) {
   let getApi = false;
   let createApi = false;
   try {
@@ -148,7 +148,7 @@ function inspect(parentSite = enclosingSite()) {
     get:get === "No API" ? "Unknown" : get,
     create:create === "No API" ? "Unknown" : create,
     address:address === "Matches" ? widget : address,
-    parentSite:parentSite.label,
+    parentSite:outerSite.label,
     websiteAccess:chatEnabled ? "Enabled" : "Off"
   };
   // Keep every individual result visible even when several checks fail.
@@ -159,8 +159,8 @@ function inspect(parentSite = enclosingSite()) {
     [get !== "Allowed" && get !== "No API", "Ponsonby couldn’t confirm passkey verification permission. Use the browser test."],
     [address === "Hidden", "This card has no visible web address."],
     [address === "Mismatch", "The card address doesn’t match this installation."],
-    [!parentSite.origin, parentSite.problem],
-    [parentSite.origin !== initialSite.origin, "The enclosing site changed. Open a new card."],
+    [!outerSite.origin, outerSite.problem],
+    [outerSite.origin !== initialSite.origin, "The enclosing site changed. Open a new card."],
     [!cryptoApi, "This browser can’t check the passkey signature."],
     [!activation, "This browser can’t confirm a button press."]
   ].find(([failed]) => failed);

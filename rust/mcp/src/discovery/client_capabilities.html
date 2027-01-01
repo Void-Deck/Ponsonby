@@ -107,9 +107,11 @@ You can remove <strong id="key-name"></strong> there after the test. It won’t 
 </div>
 <div id="website-test">
 <h3>Use a passkey from Ponsonby</h3>
-<p>Use the link below <strong>Verify website passkey</strong> to open the browser test.
-Create a test passkey for <bdi id="website-site"></bdi>.
-Choose <strong>Copy test details</strong> and return here before approving on the website.</p>
+<ol>
+<li>Choose <strong>Open the browser test in a new tab</strong> below.</li>
+<li>Create a test passkey for <bdi id="website-site"></bdi>. Choose <strong>Copy test details</strong> before approving anything.</li>
+<li>Return here, paste the details below and choose <strong>Verify website passkey</strong>.</li>
+</ol>
 <label for="website-details">Website test details</label>
 <p class="note" id="paste-help">Paste the test details here within five minutes. Keep them out of chat messages.</p>
 <textarea id="website-details" rows="2" maxlength="2048" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-describedby="paste-help"></textarea>
@@ -163,16 +165,13 @@ const random = () => crypto.getRandomValues(new Uint8Array(32));
 {{website}}
 {{ceremony}}
 
-class FrameMismatch extends Error {}
-
-function checkChatFrame(client) {
+function matchesChatFrame(client) {
   // A response for one supported host must never work in a different host.
   const expected = initialSite.origin;
-  if (!expected || enclosingSite().origin !== expected) throw new FrameMismatch();
-  const matches = expected === widget
-    ? sameOriginResponse(client)
+  if (!expected || enclosingSite().origin !== expected) return false;
+  return expected === widget
+    ? hasSameOriginFrameFields(client)
     : client.crossOrigin === true && client.topOrigin === expected;
-  if (!matches) throw new FrameMismatch();
 }
 
 function offerTest() {

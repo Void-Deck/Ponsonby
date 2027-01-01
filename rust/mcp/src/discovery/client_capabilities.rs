@@ -42,11 +42,11 @@ pub(crate) enum TestSite {
 
 impl TestSite {
     pub(crate) fn ceremony(self) -> String {
-        let check = match self {
-            Self::Chat => "checkChatFrame(client);",
-            Self::Issuer => "requireMatch(sameOriginResponse(client));",
+        let matches_frame = match self {
+            Self::Chat => "matchesChatFrame(client)",
+            Self::Issuer => "hasSameOriginFrameFields(client)",
         };
-        include_str!("client_capabilities/ceremony.js").replace("{{checkFrame}}", check)
+        include_str!("client_capabilities/ceremony.js").replace("{{matchesFrame}}", matches_frame)
     }
 }
 

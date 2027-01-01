@@ -33,7 +33,9 @@ function signatureBytes(buffer) {
   return signature;
 }
 
-function sameOriginResponse(client) {
+class FrameMismatch extends Error {}
+
+function hasSameOriginFrameFields(client) {
   return (client.crossOrigin === false || client.crossOrigin === undefined) &&
     client.topOrigin === undefined;
 }
@@ -43,9 +45,9 @@ async function checkCeremony(credential, challenge, rpId, creating) {
     credential.rawId.byteLength <= 1023);
   const response = credential.response;
   const client = JSON.parse(new TextDecoder("utf-8", {fatal:true}).decode(response.clientDataJSON));
+  if (client.origin !== window.origin || !{{matchesFrame}}) throw new FrameMismatch();
   requireMatch(client.type === (creating ? "webauthn.create" : "webauthn.get") &&
-    client.challenge === base64url(challenge) && client.origin === window.origin);
-  {{checkFrame}}
+    client.challenge === base64url(challenge));
 
   const data = new Uint8Array(creating ? response.getAuthenticatorData() : response.authenticatorData);
   requireMatch(data.length >= 37 && equal(data.subarray(0, 32), await hash(utf8.encode(rpId))));

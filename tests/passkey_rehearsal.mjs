@@ -16,7 +16,7 @@ const standaloneUrl = issuer + "/authorize?view=passkey-test";
 const otherHost = "https://fixture.invalid";
 
 const approved = "Test approval verified. No email was sent.";
-const unverifiedHost = /enclosing (?:site|origin)/i;
+const unverifiedHost = /Ponsonby can[’']t verify the enclosing site as ChatGPT\. Use the browser test\./i;
 const rawBrowserError = "Fictional browser error detail";
 function mountHost(cardUrl, allow, opaqueHost, frameWidth) {
     const frame = document.createElement("iframe");
@@ -697,6 +697,7 @@ async function checkVerificationContextRefusal(card, button, change, omitted = [
     assert.equal(operations.length, countBefore + 1, "the fixture made one request per press");
     const attempt = operations[countBefore];
     assert.equal(attempt.native, "response");
+    assert.equal(attempt.clientData.origin, cardOrigin, "the unmodified assertion came from the card");
     for (const [field, value] of Object.entries(change)) {
         assert.equal(attempt.returnedClientData[field], value);
     }
@@ -731,11 +732,17 @@ async function checkSameOriginNativeApproval(card) {
     console.log("PASS same-origin iframe uses genuine same-origin WebAuthn");
 }
 
-async function checkSameOriginFrameMismatch(card) {
-    await card.load({ host: cardOrigin });
-    await register(card, { enclosingOrigin: cardOrigin });
-    await checkVerificationContextRefusal(card, "approve-test", { topOrigin: cardOrigin });
-    console.log("PASS a top-origin claim ends a same-origin rehearsal");
+async function checkSameOriginFrameMismatches(card) {
+    for (const { change, omitted } of [
+        { change: { topOrigin: cardOrigin } },
+        { change: { origin: otherHost } },
+        { change: {}, omitted: ["origin"] }
+    ]) {
+        await card.load({ host: cardOrigin });
+        await register(card, { enclosingOrigin: cardOrigin });
+        await checkVerificationContextRefusal(card, "approve-test", change, omitted);
+    }
+    console.log("PASS a top-origin claim or wrong or missing card origin ends a same-origin rehearsal");
 }
 
 async function checkTopLevelCardIsPassive(card) {
@@ -1235,7 +1242,7 @@ async function checkRelatedOriginAssertion(card, listed, { hidesPolicy = false, 
     })()`);
     assert.deepEqual(originRows, [
         ["Card address", cardOrigin],
-        ["Enclosing site", host]
+        ["Enclosing site", host === cardOrigin ? "Same as card address" : host]
     ], "the visible origin rows show the exact card and enclosing origins");
     assert.equal(await card.evaluate(`(() => {
         const verify = document.querySelector("#verify-website");
@@ -1353,13 +1360,15 @@ async function checkSkybridgeFrameMismatches(card) {
     for (const { change, omitted } of [
         { change: { topOrigin: chatOrigin } },
         { change: {}, omitted: ["topOrigin"] },
-        { change: { crossOrigin: false } }
+        { change: { crossOrigin: false } },
+        { change: { origin: issuer } },
+        { change: {}, omitted: ["origin"] }
     ]) {
         await card.load({ host: skybridgeOrigin, policyInspection: "unavailable" });
         await pasteWebsiteDetails(card, card.ticket);
         await checkVerificationContextRefusal(card, "verify-website", change, omitted);
     }
-    console.log("PASS Skybridge rejects a different supported top, a missing top, and a false cross-origin claim");
+    console.log("PASS Skybridge ends rehearsals with a wrong or missing top or card origin or a false cross-origin claim");
 }
 
 async function checkImmediateVerificationErrors(card) {
@@ -1511,7 +1520,7 @@ async function main(cardPath, websitePath, headersPath, mcpUrl, optOutCardPath) 
         await approvalWithBadSignatureControl(card);
         assert.equal(await canSeeControl(card, "reveal-site"), false, "trusted ChatGPT offered reveal");
         await checkSameOriginNativeApproval(card);
-        await checkSameOriginFrameMismatch(card);
+        await checkSameOriginFrameMismatches(card);
         await checkTopLevelCardIsPassive(card);
         await endingRejectsPendingAssertion(card);
         await changedReviewCannotApprove(card);
@@ -1566,6 +1575,7 @@ async function main(cardPath, websitePath, headersPath, mcpUrl, optOutCardPath) 
             await checkRelatedOriginAssertion(card, true);
             await checkRelatedOriginAssertion(card, true, { hidesPolicy: true });
             await checkRelatedOriginAssertion(card, true, { host: skybridgeOrigin, hidesPolicy: true });
+            await checkRelatedOriginAssertion(card, true, { host: cardOrigin });
             await checkSkybridgeFrameMismatches(card);
             checkWellKnownRequests(fixture, true);
         }, fixture);
