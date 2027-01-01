@@ -57,6 +57,7 @@ struct Settings {
     issuer: String,
     subject: String,
     resource: String,
+    chat_passkey_origin: Option<String>,
     client_id: String,
     public_key_pem: String,
     #[serde(default, deserialize_with = "SigningKey::deserialize")]
@@ -147,6 +148,14 @@ fn trust_anchor<'de, D: serde::Deserializer<'de>>(input: D) -> Result<RootCertSt
 }
 
 impl Settings {
+    // A changed endpoint must never move the operator's trust to another card.
+    fn approved_widget(&self) -> Option<&str> {
+        let origin = self.chat_passkey_origin.as_deref()?;
+        (self.browser.is_some()
+            && origin == crate::discovery::client_capabilities::widget_origin(&self.resource))
+        .then_some(origin)
+    }
+
     // The browser issuer can offer renewal. An interactive-only request
     // remains interactive-only even when discovery advertises both scopes.
     fn requested_scope(&self) -> &'static str {

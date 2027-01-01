@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Check the installed MCP capabilities card at its HTTP and resource boundaries."""
 
+from hashlib import sha256
+from html.parser import HTMLParser
 import json
 
-from protocol import ISSUER, MAILCOW, request, require
+from protocol import ISSUER, MAILCOW, RESOURCE, request, require
 
 TOOL = "check_client_capabilities"
-URI = "ui://ponsonby/client-capabilities-v2.html"
-RETIRED_URI = "ui://ponsonby/client-capabilities-v1.html"
+URI = "ui://ponsonby/client-capabilities-v3.html"
+RETIRED_URIS = ("ui://ponsonby/client-capabilities-v1.html", "ui://ponsonby/client-capabilities-v2.html")
+TEST_PAGE = "/authorize?view=passkey-test"
 MIME = "text/html;profile=mcp-app"
 SEND_TOOLS = ("request_send_draft", "decide_send_draft")
 INITIALIZE = {
@@ -59,11 +62,41 @@ def require_no_disclosure(value, private):
             "capabilities response disclosed installation or mailbox data")
 
 
+class CardControls(HTMLParser):
+    def __init__(self, markup):
+        super().__init__()
+        self.controls = []
+        self.feed(markup)
+        self.close()
+
+    def handle_starttag(self, tag, attributes):
+        attributes = dict(attributes)
+        if attributes.get("id") in {"standalone", "website-details", "verify-website"}:
+            self.controls.append((tag, attributes))
+
+
+def require_website_controls(markup):
+    controls = CardControls(markup).controls
+    require(len(controls) == 3, "card did not expose the standalone link and private paste controls")
+    by_id = {attributes["id"]: (tag, attributes) for tag, attributes in controls}
+    require(set(by_id) == {"standalone", "website-details", "verify-website"},
+            "card did not uniquely identify each website test control")
+    tag, link = by_id["standalone"]
+    require(tag == "a" and link.get("href") == ISSUER + TEST_PAGE and link.get("target") == "_blank"
+            and set(link.get("rel", "").split()) == {"noopener", "noreferrer"},
+            "card did not link safely to the configured issuer test page")
+    require(by_id["website-details"][0] in {"input", "textarea"} and by_id["verify-website"][0] == "button",
+            "website verification did not require a separate local paste and action")
+    endpoint = sha256(RESOURCE.encode("utf-8")).hexdigest()[:32]
+    require(f"https://mcp-endpoint-{endpoint}.web-sandbox.oaiusercontent.com" in markup,
+            "card did not identify the sandbox for the installed MCP resource")
+
+
 def check_card(reader, session, *, private=(), malformed=False):
     start = len(reader.peers.events)
     connections = reader.peers.imap_connections
     token = session.access
-    private = (token, session.refresh, ISSUER, MAILCOW, *private)
+    private = (token, session.refresh, MAILCOW, RESOURCE, *private)
 
     initial = reader.rpc(token, "initialize", INITIALIZE)
     capabilities = initial.get("capabilities", {})
@@ -101,6 +134,7 @@ def check_card(reader, session, *, private=(), malformed=False):
     markup = card.get("text", "")
     require(isinstance(markup, str) and "Can this chat use passkeys?" in markup,
             "the advertised resource did not contain the capabilities card")
+    require_website_controls(markup)
 
     without_arguments = reader.rpc(token, "tools/call", {"name": TOOL})
     with_arguments = reader.rpc(token, "tools/call", {"name": TOOL, "arguments": {}})
@@ -113,9 +147,10 @@ def check_card(reader, session, *, private=(), malformed=False):
     require("Only the user can see the result." in instruction and "No passkey was requested." in instruction,
             "the check did not describe its private, passive result")
     words = instruction.casefold()
-    require("card" in words and "headline" in words and ("four" in words or "4" in words) and
-            "rows" in words, "the check did not ask the user for the card headline and four rows")
-    require_no_disclosure([metadata, listing, contents, without_arguments], private)
+    require("card" in words and "headline" in words and "rows" in words and TEST_PAGE in instruction,
+            "the check did not give the card and relative walkthrough instructions")
+    require_no_disclosure([metadata, listing, without_arguments], (*private, ISSUER))
+    require_no_disclosure(contents, private)
     if malformed:
         require_malformed_requests_refused(reader, session)
         require_approved_session(reader, None, status=401)
@@ -139,8 +174,11 @@ def require_malformed_requests_refused(reader, session):
                  '{"name":"check_client_capabilities","arguments":{},"arguments":{}}}')
     require_refusal(reader, session.access, duplicate, "duplicate MCP arguments")
 
+    for uri in RETIRED_URIS:
+        require_refusal(reader, session.access, raw_call("resources/read", {"uri": uri}),
+                        "retired capabilities URI")
+
     for method, params, case in (
-        ("resources/read", {"uri": RETIRED_URI}, "retired capabilities URI"),
         ("resources/read", {"uri": URI + "#extra"}, "different card URI"),
         ("resources/read", {"uri": "https://example.test/card"}, "external resource URI"),
         ("resources/list", {"cursor": "fictional"}, "resources cursor"),

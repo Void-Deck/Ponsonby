@@ -70,9 +70,10 @@ async function register(rpId, name, signal) {
   const data = await checkCeremony(credential, challenge, rpId, true);
   const response = credential.response;
   requireMatch(response.getPublicKeyAlgorithm() === -7);
-  const key = await crypto.subtle.importKey("spki", response.getPublicKey(),
+  const publicKey = new Uint8Array(response.getPublicKey());
+  const key = await crypto.subtle.importKey("spki", publicKey,
     {name:"ECDSA", namedCurve:"P-256"}, false, ["verify"]);
-  return {id:new Uint8Array(credential.rawId), handle, key, backupEligible:data[32] & 8};
+  return {id:new Uint8Array(credential.rawId), handle, key, publicKey, backupEligible:data[32] & 8};
 }
 
 async function verify(rpId, passkey, message, signal) {

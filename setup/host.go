@@ -31,6 +31,7 @@ type Config struct {
 	SSH           string `json:"ssh"`
 	RelayChecked  bool   `json:"relayChecked"`
 	EventsChecked bool   `json:"eventsChecked"`
+	ChatPasskeys  bool   `json:"chatPasskeys,omitempty"`
 }
 
 type Inventory struct {
@@ -57,6 +58,7 @@ type Plan struct {
 	Approval, Image, Storage string
 	Services                 []string
 	Enrollment               EnrollmentReview
+	ChatPasskeys             chatPasskeysReview `json:"chatPasskeys"`
 }
 
 type EnrollmentReview struct {

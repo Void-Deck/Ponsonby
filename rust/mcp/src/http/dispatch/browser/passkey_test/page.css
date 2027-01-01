@@ -12,7 +12,11 @@ dt { min-width: 3rem; color: #40554b }
 .actions { display: flex; flex-wrap: wrap; gap: .7rem }
 button { font: inherit; font-weight: 650; border: 1px solid #146144; color: white; background: #146144; padding: .65rem 1rem; border-radius: .55rem; cursor: pointer }
 button:hover { text-decoration: underline }
-#end { color: #146144; background: white }
+#end-test { color: #146144; background: white }
 button:disabled { background: #52665d; cursor: wait }
 :focus-visible { outline: 3px solid #176346; outline-offset: 3px }
 .note { margin-bottom: 0; color: #40554b; font-size: .925rem }
+#transfer { border-top: 1px solid #c3d8cc; margin-top: 1.25rem }
+label { font-weight: 650 }
+textarea { display: block; width: 100%; padding: .55rem; margin: .35rem 0 .7rem; font: 1rem/1.4 monospace; color: inherit; background: #fff; border: 1px solid #688478; border-radius: .45rem; resize: vertical }
+#copy-status { display: block; color: #124932; margin-top: .5rem }

@@ -4,6 +4,7 @@
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -52,6 +53,10 @@ _DOCKER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _ID = re.compile(r"[a-f0-9]{64}")
 _HOST_SETTINGS_ERROR = "Invalid first-install host settings."
+_CHAT_PASSKEY_ENV = "PONSONBY_CHAT_PASSKEY_ORIGIN"
+_CHAT_PASSKEY_SUFFIX = ".web-sandbox.oaiusercontent.com"
+_CHAT_PASSKEY_ROUTE = " || (Method(`GET`) && Path(`/.well-known/webauthn`)))"
+_CHAT_PASSKEY_ORIGIN = re.compile(r"https://mcp-endpoint-[a-f0-9]{32}" + re.escape(_CHAT_PASSKEY_SUFFIX))
 _EXTERNAL_KEY_ERROR = ("Could not use the external installation key. Check its private file, path, "
                        "ownership and permissions.")
 
@@ -83,6 +88,41 @@ def _is_dns_name(value: object) -> bool:
     return all(_DNS_LABEL.fullmatch(label) for label in labels) and not labels[-1].isdigit()
 
 
+def chat_passkey_origin(resource: str) -> str:
+    digest = sha256(resource.encode("ascii")).hexdigest()[:32]
+    return f"https://mcp-endpoint-{digest}{_CHAT_PASSKEY_SUFFIX}"
+
+
+def configured_chat_passkey_origin(model: dict) -> str | None:
+    environment = model["services"]["ponsonby"].get("environment", {})
+    if _CHAT_PASSKEY_ENV not in environment:
+        return None
+    origin = environment[_CHAT_PASSKEY_ENV]
+    if not isinstance(origin, str) or not _CHAT_PASSKEY_ORIGIN.fullmatch(origin):
+        raise ValueError
+    return origin
+
+
+def configure_chat_passkeys(model: dict, origin: str | None) -> None:
+    """Update the reader and sign-in route in a trusted Compose model."""
+    previous = configured_chat_passkey_origin(model)
+    if previous == origin:
+        return
+    services = model["services"]
+    reader = services["ponsonby"]
+    labels = services["sign-in"]["labels"]
+    rule = f"traefik.http.routers.{model['name']}-sign-in.rule"
+    if origin is None:
+        del reader["environment"][_CHAT_PASSKEY_ENV]
+        if not reader["environment"]:
+            del reader["environment"]
+        labels[rule] = labels[rule].removesuffix(_CHAT_PASSKEY_ROUTE) + ")"
+        return
+    reader.setdefault("environment", {})[_CHAT_PASSKEY_ENV] = origin
+    if previous is None:
+        labels[rule] = labels[rule].removesuffix(")") + _CHAT_PASSKEY_ROUTE
+
+
 @dataclass(frozen=True)
 class Host:
     directory: Path
@@ -100,6 +140,18 @@ class Host:
     calendar_storage: bool = False
     event_network: str = ""
     installation_key_file: Path | None = field(default=None, repr=False)
+    chat_passkeys: bool = False
+
+    @property
+    def chat_passkey_origin(self) -> str:
+        return chat_passkey_origin(f"https://{self.mcp}/mcp")
+
+    def chat_passkey_review(self) -> dict[str, str | bool]:
+        return {
+            "origin": self.chat_passkey_origin,
+            "enabled": self.chat_passkeys,
+            "issuer": f"https://{self.issuer}",
+        }
 
     def validate(self, *, system_only: bool = False) -> None:
         if not isinstance(self.image, str) or not _IMAGE_ID.fullmatch(self.image.removeprefix(_PUBLIC_PACKAGE)):
@@ -337,6 +389,8 @@ class Stack:
                 " || ((Method(`GET`) || Method(`POST`)) && Path(`/authorize`))"
                 " || (Method(`POST`) && (Path(`/token`) || Path(`/revoke`)))",
             )
+            if host.chat_passkeys:
+                configure_chat_passkeys(model, host.chat_passkey_origin)
         except (KeyError, TypeError, AttributeError):
             raise SetupError(error) from None
         # JSON is valid Compose YAML and preserves interpolation results as literal strings.

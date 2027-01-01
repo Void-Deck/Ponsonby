@@ -4,7 +4,9 @@ import io
 import json
 import os
 from pathlib import Path
+import runpy
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -30,6 +32,9 @@ READER = "https://mcp.example.org"
 LOGIN = "https://login.example.org"
 RESOURCE_METADATA = "/.well-known/oauth-protected-resource/mcp"
 ISSUER_METADATA = "/.well-known/oauth-authorization-server"
+PASSKEY_METADATA = "/.well-known/webauthn"
+PASSKEY_REQUEST = ("login.example.org", "GET", PASSKEY_METADATA)
+CHAT_ORIGIN = "https://mcp-endpoint-8d48b730d904d452b90e924b35cdfc29.web-sandbox.oaiusercontent.com"
 ROUTE_REQUESTS = [
     ("mcp.example.org", "POST", "/mcp"),
     ("mcp.example.org", "GET", RESOURCE_METADATA),
@@ -205,6 +210,82 @@ class WorkerChecks(unittest.TestCase):
             with self.subTest(check=check, cause=cause, status=status):
                 command = worker_command("inconsistent", check, cause, str(status))
                 self.assertRegex(self.worker_reply(command, 1), rb"\Aprobe [a-z0-9-]+ unknown 0\n\Z")
+
+
+class DoctorPasskeyChecks(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        deploy = Path(__file__).resolve().parents[2] / "deploy"
+        with patch.object(sys, "path", [str(deploy), *sys.path]):
+            route = runpy.run_path(str(deploy / "public_route.py"))
+        cls.check_route = staticmethod(route["doctor_check_route"])
+
+    def check_passkeys(self, origins, response, *, match):
+        requests = []
+        observed = {}
+        destination = ((socket.AF_INET, ("192.0.2.1", 443)),)
+        expected = {
+            ROUTE_REQUESTS[0]: (401, [f'Bearer resource_metadata="{READER}{RESOURCE_METADATA}"'], b""),
+            ROUTE_REQUESTS[1]: (200, [], json.dumps({
+                "resource": READER + "/mcp", "authorization_servers": [LOGIN],
+            }).encode()),
+            ROUTE_REQUESTS[2]: (200, [], json.dumps({
+                "issuer": LOGIN, "authorization_endpoint": LOGIN + "/authorize", "token_endpoint": LOGIN + "/token",
+                "code_challenge_methods_supported": ["S256"],
+            }).encode()),
+        }
+        if origins is not None:
+            expected[PASSKEY_REQUEST] = response
+
+        def request(address, targets, method, path):
+            self.assertEqual(targets, destination)
+            key = (address.hostname, method, path)
+            requests.append(key)
+            reply = expected[key]
+            if isinstance(reply, BaseException):
+                raise reply
+            return reply
+
+        with patch.dict(self.check_route.__globals__, {
+            "doctor_resolve_public": Mock(return_value=destination), "doctor_public_request": request,
+        }):
+            options = {} if origins is None else {"passkey_origins": origins}
+            self.check_route(observed.__setitem__, (READER + "/mcp", LOGIN, False), **options)
+
+        self.assertCountEqual(requests, list(expected))
+        if match:
+            self.assertEqual(observed.get("chat_passkeys"), "chat_passkeys_match")
+        else:
+            self.assertNotEqual(observed.get("chat_passkeys"), "chat_passkeys_match")
+            if origins is None:
+                self.assertNotIn("chat_passkeys", observed)
+        self.assertNotIn(PRIVATE_TEXT, repr(observed))
+
+    def test_ordinary_route_check_keeps_its_existing_requests(self):
+        self.check_passkeys(None, None, match=False)
+
+    def test_opt_in_requires_exactly_one_expected_origin(self):
+        good = json.dumps({"origins": [CHAT_ORIGIN]}).encode()
+        self.check_passkeys([CHAT_ORIGIN], (200, [], good), match=True)
+        cases = {
+            "absent origins": (200, [], b"{}"),
+            "duplicate key": (200, [], b'{"origins":[], ' + good[1:]),
+            "wrong origin": (200, [], json.dumps({"origins": ["https://widget.example.org"]}).encode()),
+            "extra origin": (200, [], json.dumps({"origins": [CHAT_ORIGIN, "https://widget.example.org"]}).encode()),
+            "invalid JSON": (200, [], PRIVATE_TEXT.encode()),
+            "absent association": (404, [], b""),
+            "redirect with otherwise valid document": (302, [], good),
+            "network failure": TimeoutError(PRIVATE_TEXT),
+        }
+        for case, response in cases.items():
+            with self.subTest(case=case):
+                self.check_passkeys([CHAT_ORIGIN], response, match=False)
+
+    def test_opt_out_requires_404_from_the_public_sign_in(self):
+        self.check_passkeys([], (404, [], b"not found"), match=True)
+        for response in ((200, [], b'{"origins":[]}'), (302, [], b""), TimeoutError(PRIVATE_TEXT)):
+            with self.subTest(response_type=type(response), status=response[0] if isinstance(response, tuple) else None):
+                self.check_passkeys([], response, match=False)
 
 
 class SSHReplyChecks(unittest.TestCase):

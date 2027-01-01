@@ -23,7 +23,7 @@ article{border-left:.24rem solid #23815e;background:#f2f8f4;padding:.85rem 1rem;
 article p{margin:0}
 article span{display:inline-block;min-width:3rem;color:#43584e}
 h3{margin:1rem 0 .4rem;font-size:1.06rem}
-.instructions,.next{display:grid}
+.instructions,.next:not([hidden]){display:grid}
 .instructions p,.next button{grid-area:1 / 1}
 .instructions p{color:#124932;font-weight:580}
 .instructions [aria-hidden],.actions button[hidden]{display:block;visibility:hidden}
@@ -32,6 +32,18 @@ button{font:inherit;font-weight:650;cursor:pointer;color:white;background:#14614
 #end-test{background:white;color:#146144}
 button:disabled{cursor:wait;background:#51685e}
 :focus-visible{outline:3px solid #176346;outline-offset:3px}
+footer,#website-test{margin-top:1rem;border-top:1px solid #dbe4df;padding-top:1rem}
+#website-test h3{margin:0}
+a{color:#12593d;font-weight:650;text-underline-offset:.2em}
+a:hover{text-decoration-thickness:.14em}
+label{display:block;font-weight:650;margin-top:.75rem}
+#paste-help{margin-top:.2rem}
+textarea{display:block;resize:none;margin:.5rem 0 .75rem;padding:.55rem;width:100%;border-radius:.45rem;border:1px solid #587367;color:inherit;font:1rem/1.4 monospace}
+button{overflow-wrap:anywhere;max-width:100%}
+#result[data-blocked]{background:#fff4dc;color:#61420a}
+#website-test[hidden]{visibility:hidden;display:block}
+#website-test[hidden][data-off]{display:none}
+#address,#parentSite{font-size:.87rem;max-width:100%}
 </style>
 </head>
 <body>
@@ -44,9 +56,15 @@ button:disabled{cursor:wait;background:#51685e}
 <div><dt>Passkey API</dt><dd id="api">Unknown</dd></div>
 <div><dt>Passkey verification</dt><dd id="get">Unknown</dd></div>
 <div><dt>Passkey registration</dt><dd id="create">Unknown</dd></div>
+<div><dt>Card address</dt><dd id="address">Unknown</dd></div>
+<div><dt>Enclosing site</dt><dd id="parentSite">Unknown</dd></div>
+<div><dt>Signature checks</dt><dd id="cryptoApi">Unknown</dd></div>
+<div><dt>Button press detection</dt><dd id="activation">Unknown</dd></div>
+<div><dt>Website passkeys in chat</dt><dd id="websiteAccess">Unknown</dd></div>
+<div><dt>Registration API</dt><dd id="createApi">Unknown</dd></div>
 </dl>
-<p class="note">Opening this card checks browser settings only. Your mailbox stays closed.</p>
-<p id="unavailable" class="note" hidden>This test needs a supported ChatGPT frame with both passkey permissions.</p>
+<p class="note">Opening the card checks browser settings only. Your mailbox stays closed.</p>
+
 <section id="rehearsal" aria-labelledby="test-title" hidden>
 <h2 id="test-title">Try approving a fictional email</h2>
 <p>Nothing will be sent. Only you can see the result.</p>
@@ -56,7 +74,7 @@ button:disabled{cursor:wait;background:#51685e}
 <h3>Saturday at the marina</h3>
 <p>Meet me by the blue sailboat at ten.</p>
 </article>
-<p class="note">Your password manager may save and sync a real passkey for <bdi id="site"></bdi>.
+<p class="note" id="local-key">Your password manager may save and sync a real passkey for <bdi id="site"></bdi>.
 You can remove <strong id="key-name"></strong> there after the test. It won’t be linked to your mailbox.</p>
 <div class="instructions">
 <p id="rehearsal-status" role="status" tabindex="-1"></p>
@@ -68,53 +86,23 @@ You can remove <strong id="key-name"></strong> there after the test. It won’t 
 </div>
 <button type="button" id="end-test" hidden>End test</button>
 </div>
+<div id="website-test">
+<h3>Use a passkey from Ponsonby</h3>
+<p>Open the browser test below and create a test passkey for <bdi id="website-site"></bdi>.</p>
+<label for="website-details">Website test details</label>
+<p class="note" id="paste-help">Paste the test details here within five minutes. Keep them out of chat messages.</p>
+<textarea id="website-details" rows="2" maxlength="2048" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-describedby="paste-help"></textarea>
+<button id="verify-website" type="button">Verify website passkey</button>
+</div>
 </section>
+<footer>
+<a id="standalone" href="{{issuer}}/authorize?view=passkey-test" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Open the browser test in a new tab ↗</a>
+<p class="note">If the link won’t open, go to <strong>Your connections</strong> on your Ponsonby sign-in site and choose <strong>Try a fictional passkey approval</strong>.</p>
+</footer>
 </main>
 <script>
 "use strict";
-function report(id, value) {
-  document.getElementById(id).textContent = value;
-}
-function policyFor(name) {
-  try {
-    const policy = document.permissionsPolicy ?? document.featurePolicy;
-    if (typeof policy?.allowsFeature !== "function") return "Unknown";
-    if (typeof policy.features === "function") {
-      if (!policy.features().includes(name)) return "Unknown";
-    } else if (!policy.allowsFeature(name)) {
-      // Unknown directives can also produce false.
-      return "Unknown";
-    }
-    const allowed = policy.allowsFeature(name);
-    return allowed === true ? "Allowed" : allowed === false ? "Blocked" : "Unknown";
-  } catch {
-    return "Unknown";
-  }
-}
-function inspect() {
-  const secure = window.isSecureContext === true;
-  let available = false;
-  try {
-    available = typeof window.PublicKeyCredential === "function" &&
-                typeof navigator.credentials?.get === "function";
-  } catch {}
-  const get = policyFor("publickey-credentials-get");
-  const create = policyFor("publickey-credentials-create");
-  report("secure", secure ? "Yes" : "No");
-  report("api", available ? "Yes" : "No");
-  report("get", get);
-  report("create", create);
-  if (!secure || !available || typeof window.origin !== "string" || window.origin === "null" || !window.origin) {
-    report("result", "This card lacks a usable passkey environment. You can still use Ponsonby without a passkey.");
-  } else if (get === "Blocked") {
-    report("result", "This chat blocks passkey verification inside the card.");
-  } else if (get === "Allowed") {
-    report("result", "The frame permits a verification request. A real passkey and site identity still need a separate test.");
-  } else {
-    report("result", "The browser doesn’t tell this card whether passkey verification is allowed.");
-  }
-}
-inspect();
+{{diagnostics}}
 // Only initialize the display bridge and report its size. No tool calls.
 if (window.parent !== window) {
   let initialized = false;
@@ -138,7 +126,7 @@ if (window.parent !== window) {
     if (typeof ResizeObserver === "function") new ResizeObserver(resize).observe(main);
   });
   post({id:1,method:"ui/initialize",params:{
-    appInfo:{name:"Ponsonby compatibility check",version:"2.0.0"},
+    appInfo:{name:"Ponsonby compatibility check",version:"3.0.0"},
     appCapabilities:{},protocolVersion:"2026-01-26"
   }});
 }
@@ -147,44 +135,38 @@ if (window.parent !== window) {
 // This credential belongs to this one demonstration. Neither the key nor
 // an approval is accepted by a tool. Never take inputs from the host.
 const byId = id => document.getElementById(id);
-const chat = "https://chatgpt.com";
-const widget = /^https:\/\/mcp-endpoint-[0-9a-f]{32}\.web-sandbox\.oaiusercontent\.com$/;
 const utf8 = new TextEncoder();
 const hash = async bytes => new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
 const random = () => crypto.getRandomValues(new Uint8Array(32));
 
-function supported() {
-  let parents;
-  try {
-    parents = location.ancestorOrigins;
-  } catch {
-    return false;
-  }
-  return window.parent !== window && widget.test(window.origin) &&
-    parents?.length > 0 && parents[parents.length - 1] === chat &&
-    window.isSecureContext && window.crypto?.subtle && typeof window.PublicKeyCredential === "function" &&
-    typeof navigator.credentials?.create === "function" &&
-    typeof navigator.credentials?.get === "function" &&
-    policyFor("publickey-credentials-create") === "Allowed" &&
-    policyFor("publickey-credentials-get") === "Allowed";
-}
-
+{{website}}
 {{ceremony}}
 function offerTest() {
   const rpId = new URL(window.origin).hostname;
   const name = "Ponsonby test " + base64url(random()).slice(0, 8);
   byId("site").textContent = rpId;
   byId("key-name").textContent = name;
-  report("result", "The frame permits a verification request. The test below is optional.");
+  byId("website-site").textContent = issuer.hostname;
+  byId("local-key").hidden = !initial.register;
   byId("rehearsal").hidden = false;
   const create = byId("register-test");
   const approve = byId("approve-test");
   const end = byId("end-test");
+  const website = byId("verify-website");
+  const details = byId("website-details");
+  byId("website-test").hidden = !initial.verify;
+  if (!initial.verify) byId("website-test").setAttribute("data-off", "");
+  details.value = "";
+  if (!initial.register) byId("register-test").parentElement.hidden = true;
   const status = byId("rehearsal-status");
   // Size the card for every step before reporting its height. Changing
   // the visible instruction or buttons must not tell the host the outcome.
   const feedback = {
-    start:"Create a test passkey, then verify it within five minutes.",
+    start:initial.register ? "Create a test passkey, then verify it within five minutes." :
+      "Use a passkey from the browser test below.",
+    invalid:"These details are invalid or expired. Copy fresh test details from this sign-in site.",
+    denied:"The browser refused this site. Check the operator’s exact card address and browser support for related origins.",
+    checking:"Verify with the test passkey you created on Ponsonby’s sign-in site.",
     expired:"Test expired. Open a new card to try again.",
     changed:"Test ended. The card changed. Open a new card to try again.",
     creating:"Follow your device’s instructions to create the test passkey.",
@@ -212,13 +194,19 @@ function offerTest() {
   let deadline;
   const expire = () => finish(feedback.expired);
   let passkey;
+  let websiteKey;
+  let mode;
   let busy = false;
+  const clearDetails = limitPasteLifetime(details, lifetime.signal, () => {
+    status.textContent = feedback.invalid;
+  });
 
   function finish(text) {
     if (lifetime.signal.aborted) return;
     clearTimeout(timer);
     lifetime.abort();
-    passkey = undefined;
+    passkey = websiteKey = undefined;
+    byId("website-test").hidden = true;
     create.hidden = approve.hidden = end.hidden = true;
     status.textContent = text;
     status.focus();
@@ -227,25 +215,59 @@ function offerTest() {
   function current() {
     if (lifetime.signal.aborted) return false;
     if (Date.now() >= deadline.wall || performance.now() >= deadline.monotonic) expire();
-    else if (!supported() || !preview.isConnected || preview.innerText !== message)
+    else if (!inspect()[mode] || !preview.isConnected || preview.innerText !== message)
       finish(feedback.changed);
     return !lifetime.signal.aborted;
   }
 
   async function step(event) {
     const button = event.currentTarget;
-    if (!event.isTrusted || !navigator.userActivation?.isActive || busy ||
+    if (!event.isTrusted || !navigator.userActivation?.isActive || busy || lifetime.signal.aborted ||
         button.hidden || (button === approve) !== Boolean(passkey)) return;
+    const action = button === website ? "verify" : "register";
+    if (!initial[action] || (mode && mode !== action)) return;
+    mode = action;
     if (!deadline) {
-      const duration = 5 * 60 * 1000;
-      deadline = {wall:Date.now() + duration, monotonic:performance.now() + duration};
-      timer = setTimeout(expire, duration);
+      deadline = {wall:Date.now() + testDuration, monotonic:performance.now() + testDuration};
+      timer = setTimeout(expire, testDuration);
     }
     if (!current()) return;
     busy = button.disabled = true;
     end.hidden = false;
+    if (button === website) create.hidden = true;
+    else {
+      clearDetails();
+      byId("website-test").hidden = true;
+    }
     try {
-      if (button === create) {
+      if (button === website) {
+        const text = details.value;
+        clearDetails();
+        try {
+          if (!websiteKey) {
+            const candidate = await readTestDetails(text);
+            if (!current()) return;
+            websiteKey = candidate;
+            details.readOnly = true;
+            details.placeholder = "Test key ready. End the test to clear it.";
+          }
+        } catch {
+          if (current()) {
+            status.textContent = feedback.invalid;
+            details.focus();
+          }
+          return;
+        }
+        deadline.wall = Math.min(deadline.wall, websiteKey.until);
+        const remaining = deadline.wall - Date.now();
+        deadline.monotonic = Math.min(deadline.monotonic, performance.now() + remaining);
+        clearTimeout(timer);
+        timer = setTimeout(expire, Math.max(0, remaining));
+        if (!current()) return;
+        status.textContent = feedback.checking;
+        await verify(issuer.hostname, websiteKey, message, lifetime.signal);
+        if (current()) finish(feedback.verified);
+      } else if (button === create) {
         status.textContent = feedback.creating;
         const key = await register(rpId, name, lifetime.signal);
         if (!current()) return;
@@ -263,6 +285,8 @@ function offerTest() {
       if (!current()) return;
       if (error?.name === "NotAllowedError" || error?.name === "AbortError") {
         status.textContent = feedback.canceled;
+      } else if (button === website && error?.name === "SecurityError") {
+        status.textContent = feedback.denied;
       } else if (button === create) {
         finish(feedback.failed);
       } else {
@@ -272,6 +296,7 @@ function offerTest() {
       busy = button.disabled = false;
     }
   }
+  website.addEventListener("click", step);
   create.addEventListener("click", step);
   approve.addEventListener("click", step);
   end.addEventListener("click", event => {
@@ -280,8 +305,12 @@ function offerTest() {
   window.addEventListener("pagehide", () => finish(feedback.closed), {once:true});
 }
 
-if (supported()) offerTest();
-else byId("unavailable").hidden = false;
+if (initial.verify || initial.register) offerTest();
+else {
+  const result = byId("result");
+  result.setAttribute("data-blocked", "");
+  result.after(document.querySelector("footer"));
+}
 </script>
 </body>
 </html>

@@ -15,7 +15,8 @@ import time
 from discovery import docker_engine_id
 from first_install.stack import (
     Host, OwnerOperation, SetupError, Stack, _DIRECTORY_FLAGS, _EVENT_SERVICE, _RUN_LABEL,
-    _PUBLIC_PACKAGE, _docker, _json_object, _trusted_parent,
+    _CHAT_PASSKEY_ENV, _PUBLIC_PACKAGE, _docker, _json_object, _trusted_parent,
+    _is_dns_name, chat_passkey_origin, configure_chat_passkeys, configured_chat_passkey_origin,
 )
 from plan import unique_settings
 
@@ -100,7 +101,8 @@ def wizard_project(directory, raw):
                     event_network=networks["event-egress"]["name"] if _EVENT_SERVICE in services else "",
                     imaps=mail["PONSONBY_MAILCOW_IMAPS_HOST"], https=mail["PONSONBY_MAILCOW_HTTPS_HOST"],
                     entrypoint=sign_in[router + ".entrypoints"], resolver=sign_in.get(router + ".tls.certresolver", ""),
-                    calendar_storage="task-state" in model["volumes"])
+                    calendar_storage="task-state" in model["volumes"],
+                    chat_passkeys=configured_chat_passkey_origin(model) is not None)
         host.validate(system_only=True)
         run = sign_in[_RUN_LABEL]
         if not re.fullmatch("[a-f0-9]{32}", run):
@@ -152,6 +154,28 @@ class InstalledProject(Stack):
         super().__init__(host)
         self._run = run
         self._entrypoint = None
+
+    def check_chat_passkey_route(self, resource, issuer):
+        if not self.host.chat_passkeys:
+            return
+        error = "The ChatGPT passkey testing address does not match the installed assistant and sign-in names."
+        if not isinstance(resource, str) or not re.fullmatch(r"https://[a-z0-9.-]+/mcp", resource):
+            raise SetupError(error)
+        domain = resource[8:-4]
+        if (not _is_dns_name(domain) or domain == self.host.issuer or self.host.mcp not in ("", domain)
+                or issuer != f"https://{self.host.issuer}"):
+            raise SetupError(error)
+        origin = self._service_model()["ponsonby"]["environment"][_CHAT_PASSKEY_ENV]
+        if origin != chat_passkey_origin(resource):
+            raise SetupError(error)
+
+    def recovery_warnings(self, warnings):
+        if not self.host.chat_passkeys:
+            return warnings
+        origin = self._service_model()["ponsonby"]["environment"][_CHAT_PASSKEY_ENV]
+        return [*warnings, f"This backup enables ChatGPT passkey tests. Starting it will let {origin} "
+                f"request passkeys for every mailbox on https://{self.host.issuer}. "
+                "Only continue if you still trust this address."]
 
     def check_image(self):
         image = self._inspect_image()
@@ -232,7 +256,12 @@ class InstalledProject(Stack):
         if (not service["labels"].items() <= labels.items()
                 or labels.get("com.docker.compose.project.config_files") != self._config_paths()):
             raise ServiceMismatch(name, "labels")
-        if not expected_env.issubset(item["env"] or ()):
+        actual_env = item["env"] or ()
+        if not expected_env.issubset(actual_env):
+            raise ServiceMismatch(name, "runtime")
+        # Image defaults and duplicate assignments must not activate this explicit opt-in.
+        chat_passkey_env = [entry for entry in actual_env if entry.partition("=")[0] == _CHAT_PASSKEY_ENV]
+        if chat_passkey_env != [entry for entry in expected_env if entry.startswith(_CHAT_PASSKEY_ENV + "=")]:
             raise ServiceMismatch(name, "runtime")
         # Docker update can change these settings without changing either the
         # container ID or Compose labels. The wizard sets no resource limits.
@@ -324,11 +353,14 @@ class InstalledProject(Stack):
 
 
 class WizardProject(InstalledProject):
-    def candidate(self, image):
-        target = WizardProject(replace(self.host, image=image), self._run)
+    def candidate(self, image, chat_passkeys=None):
+        enabled = self.host.chat_passkeys if chat_passkeys is None else chat_passkeys
+        target = WizardProject(replace(self.host, image=image, chat_passkeys=enabled), self._run)
         target.host.validate(system_only=True)
         model = json.loads(self._compose_bytes)
         for service in model["services"].values():
             service["image"] = image
+        origin = target.host.chat_passkey_origin if enabled else None
+        configure_chat_passkeys(model, origin)
         target._compose_bytes = (json.dumps(model, indent=2) + "\n").encode()
         return target

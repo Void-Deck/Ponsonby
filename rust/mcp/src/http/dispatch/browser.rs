@@ -203,13 +203,32 @@ impl Endpoint {
                     "/.well-known/oauth-authorization-server" if uri.query().is_none() => {
                         json_bytes(client.metadata().to_string().into_bytes())
                     }
+                    "/.well-known/webauthn" if uri.query().is_none() => {
+                        let widget = self.config.approved_widget().ok_or(NotFound)?;
+                        if Some(one(headers, header::HOST)?)
+                            != self.config.issuer.strip_prefix("https://")
+                        {
+                            return Err(Invalid);
+                        }
+                        let mut reply =
+                            json_bytes(serde_json::json!({"origins":[widget]}).to_string());
+                        reply.headers_mut().insert(
+                            header::CACHE_CONTROL,
+                            header::HeaderValue::from_static("no-store"),
+                        );
+                        reply.headers_mut().insert(
+                            header::X_CONTENT_TYPE_OPTIONS,
+                            header::HeaderValue::from_static("nosniff"),
+                        );
+                        reply
+                    }
                     "/authorize" if target == "/authorize?view=passkey-test" => {
                         if Some(one(headers, header::HOST)?)
                             != self.config.issuer.strip_prefix("https://")
                         {
                             return Err(Invalid);
                         }
-                        passkey_test::page()?
+                        passkey_test::page(self.config.approved_widget().is_some())?
                     }
                     "/authorize" if target == "/authorize?view=connections" => {
                         let _writer = self.issuer_writer.lock().map_err(|_| Unavailable)?;

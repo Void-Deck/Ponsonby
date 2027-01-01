@@ -32,9 +32,10 @@ const usage = `Ponsonby setup · Install, upgrade or recover on a Docker host
   ponsonby-setup plan --config FILE --limits-file ABS
   ponsonby-setup apply --config FILE --limits-file ABS --registration-file ABS
                        --approve HASH --credentials-file NEW_ABS
-  ponsonby-setup upgrade [--directory ABS] [--plain]
-  ponsonby-setup upgrade plan --directory ABS
-  ponsonby-setup upgrade apply --directory ABS --approve HASH --confirm-server-wide-sign-in [--adopt]
+  ponsonby-setup upgrade [--directory ABS] [--plain] [--chat-passkeys on|off]
+  ponsonby-setup upgrade plan --directory ABS [--chat-passkeys on|off]
+  ponsonby-setup upgrade apply --directory ABS --approve HASH --confirm-server-wide-sign-in
+                              [--adopt] [--chat-passkeys on|off]
   ponsonby-setup upgrade verify-backup --backup-file ABS --recovery-identity ABS
   ponsonby-setup restore plan --directory ABS --backup-file ABS --recovery-identity ABS
   ponsonby-setup restore apply --directory ABS --backup-file ABS --recovery-identity ABS --approve HASH
@@ -58,6 +59,13 @@ setup prepare a recovery key and archive location with age and age-keygen.
 Upgrade plans make no changes to Docker. Review the plan and confirm
 server-wide sign-in before applying the upgrade. Every active Mailcow
 mailbox can sign in and approve its own connection.
+New installations leave ChatGPT passkey tests off unless chatPasskeys is
+true in the configuration or you turn it on in the setup review. Review
+chatPasskeys.origin and chatPasskeys.issuer before approval. The choice
+applies to every mailbox on that sign-in domain. Device verification is
+still required and the test cannot send mail or grant permission to send.
+To change this setting, use --chat-passkeys on or --chat-passkeys off in
+both upgrade plan and apply. Omit it to keep the installed setting.
 For a compatible direct Compose installation, review the direct settings.
 Add --adopt to apply only when the plan requests one-time approval.
 For an encrypted backup, add --backup-file ABS and --recovery-identity ABS

@@ -30,6 +30,8 @@ ERROR_STAGES = (
 RECOVERY_OUTCOMES = ("originalVerified", "checkOriginal", "stopped", "isolated", "isolateNow")
 RECOVERY_CHECKS = ("configuration", "stopped", "restart", "installation", "discovery")
 CONFIRM_SERVER_WIDE_SIGN_IN = "--confirm-server-wide-sign-in"
+CHAT_PASSKEY_ORIGIN = "https://mcp-endpoint-8d48b730d904d452b90e924b35cdfc29.web-sandbox.oaiusercontent.com"
+CHAT_PASSKEY_ISSUER = "https://login.example.org"
 ADMISSION_CHECKS = (
     "recipe", "configuration", "runtime", "restart", "limits", "mounts", "identity", "labels",
     "health", "entrypoint", "command", "user", "security",
@@ -325,6 +327,43 @@ def reviewed_plan(login, binary, directory, project, current_image, target_image
             f"{stage} (missing server-wide sign-in confirmation requirement)")
     check_sign_in_warning(" ".join(plan.get("warnings", [])))
     return plan
+
+
+def check_chat_passkey_plan(plan, *, enabled):
+    require(plan.get("chatPasskeys") == {
+        "origin": CHAT_PASSKEY_ORIGIN, "issuer": CHAT_PASSKEY_ISSUER, "enabled": enabled,
+    } and type(plan["chatPasskeys"]["enabled"]) is bool,
+            "review the exact derived widget and sign-in addresses with the selected passkey state")
+
+
+def review_same_image_chat_passkey_opt_in(login, binary, directory, project, image, *options,
+                                         private_identities=(), private_values=()):
+    before = project_snapshot(login, directory, project)
+    current, = upgrade_command(
+        login, binary, directory, "plan", *options, expected="current",
+        stage="preserve the existing disabled passkey state when no option is supplied",
+        private_identities=private_identities, private_values=private_values,
+    )
+    check_chat_passkey_plan(current, enabled=False)
+    change, = upgrade_command(
+        login, binary, directory, "plan", *options, "--chat-passkeys", "on", expected="ready",
+        stage="review an opt-in with no image change",
+        private_identities=private_identities, private_values=private_values,
+    )
+    check_chat_passkey_plan(change, enabled=True)
+    approval = change.get("approval", "")
+    require(APPROVAL.fullmatch(approval) and change.get("currentImage") == change.get("image") == image
+            and change.get("downtime") is True,
+            "require normal approval and downtime review for a passkey-only change")
+    confirm = (CONFIRM_SERVER_WIDE_SIGN_IN,) if change.get("requiresServerWideSignInConfirmation") else ()
+    refused = upgrade_command(
+        login, binary, directory, "apply", *options, *confirm, "--approve", approval, "--chat-passkeys", "off",
+        expected="error", stage="refuse to repurpose the opt-in approval for a different passkey state",
+        private_identities=private_identities, private_values=private_values,
+    )
+    require(len(refused) == 1 and project_snapshot(login, directory, project) == before,
+            "reject a mismatched approval before writing or stopping any service")
+    return approval, confirm
 
 
 def review_upgrade(login, binary, directory, project, current_image, target_image, services, *, stage):
@@ -1166,4 +1205,6 @@ def exercise_upgrade(login, fixture, binary, directory, project, services, *, ch
     require("requiresServerWideSignInConfirmation" not in current_plan,
             "omit the sign-in confirmation requirement for a current installation")
     require(project_snapshot(login, directory, project) == after, "read the current plan without downtime or changes")
+    if check_refusals:
+        review_same_image_chat_passkey_opt_in(login, binary, directory, project, fixture.upgrade_image)
     return recovery

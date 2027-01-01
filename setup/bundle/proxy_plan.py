@@ -243,6 +243,8 @@ def plan_proxy(args, image, check_public_names):
     if kind not in ("caddy", "nginx") or not _DOCKER_NAME.fullmatch(container):
         raise SetupError("Choose caddy or nginx and enter its exact Docker container name.")
     config = settings(read_settings(args["--config"]))
+    if config["chatPasskeys"]:
+        raise SetupError("ChatGPT passkey testing requires the supported Traefik route.")
     host = new_host(config, image)
     stack, _ = preflight_new_host(host, system_only=True)
     bindings = _review_proxy(stack, kind, container)

@@ -22,14 +22,13 @@ use super::browser::{
 use super::browser_fixture::{
     BrowserFixture, CLIENT, ISSUER, MAILBOX, MAILCOW, REDIRECT, RESOURCE,
 };
-use super::client::{CLIENT_CAPABILITIES, Response, receive, rpc};
+use super::client::{CLIENT_CAPABILITIES, Response, receive, rpc, send};
 
 const TARGET: &str = "/authorize?view=passkey-test";
-const V2_CARD_URI: &str = "ui://ponsonby/client-capabilities-v2.html";
-const V2_CARD_SHA256: [u8; 32] = [
-    0x3d, 0xa3, 0xf0, 0x1b, 0xf7, 0xb4, 0x7b, 0xf9, 0x68, 0x9b, 0x14, 0xd7, 0x20, 0x85, 0x28, 0x86,
-    0x16, 0x89, 0xaf, 0x20, 0xca, 0x62, 0x4f, 0xa0, 0x34, 0x11, 0x91, 0x7f, 0x45, 0x00, 0x18, 0xbb,
-];
+const RELATED_ORIGINS: &str = "/.well-known/webauthn";
+pub(super) const CARD_URI: &str = "ui://ponsonby/client-capabilities-v3.html";
+const WIDGET_ORIGIN: &str =
+    "https://mcp-endpoint-30393706bcee2d33c92320f6edcb845b.web-sandbox.oaiusercontent.com";
 
 #[tokio::test(flavor = "current_thread")]
 async fn issuer_serves_the_same_passive_passkey_test_with_or_without_cookies() {
@@ -131,6 +130,90 @@ async fn passkey_test_refuses_other_routes_and_requests_that_carry_data() {
             fixture.mailcow.assert_no_connection();
         })
         .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn browser_related_origins_are_disabled_without_the_exact_operator_opt_in() {
+    LocalSet::new()
+        .run_until(async {
+            let wrong_widget =
+                "https://mcp-endpoint-00000000000000000000000000000000.web-sandbox.oaiusercontent.com";
+            let default = BrowserFixture::launch().await;
+            let wrong = BrowserFixture::launch_with_chat_passkey_origin(wrong_widget).await;
+            for fixture in [&default, &wrong] {
+                let reply = request(fixture.issuer, "GET", issuer_host(), RELATED_ORIGINS, "", "").await;
+                assert_related_origins_refused(&reply);
+                fixture.assert_no_imap();
+                fixture.mailcow.assert_no_connection();
+            }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn related_origins_publish_only_the_exact_widget_on_the_issuer() {
+    LocalSet::new()
+        .run_until(async {
+            let fixture = BrowserFixture::launch_with_chat_passkey_origin(WIDGET_ORIGIN).await;
+            assert_related_origins_enabled(&fixture).await;
+            let host = issuer_host();
+            for (method, authority, target, framing, body) in [
+                ("GET", "wrong.example.test", RELATED_ORIGINS, "", ""),
+                ("GET", host, "/.well-known/webauthn?fictional=input", "", ""),
+                ("POST", host, RELATED_ORIGINS, "Content-Length: 0\r\n", ""),
+                (
+                    "GET",
+                    host,
+                    RELATED_ORIGINS,
+                    "Content-Length: 15\r\n",
+                    "fictional-input",
+                ),
+            ] {
+                let reply = request(fixture.issuer, method, authority, target, framing, body).await;
+                assert_related_origins_refused(&reply);
+            }
+
+            let resource = url::Url::parse(RESOURCE).expect("valid fixture resource");
+            let resource_host = resource.host_str().expect("fixture resource authority");
+            for host in [host, resource_host] {
+                let reply = request(fixture.mcp, "GET", host, RELATED_ORIGINS, "", "").await;
+                assert_related_origins_refused(&reply);
+            }
+            fixture.assert_no_imap();
+            fixture.mailcow.assert_no_connection();
+        })
+        .await;
+}
+
+async fn assert_related_origins_enabled(fixture: &BrowserFixture) {
+    let reply = request(
+        fixture.issuer,
+        "GET",
+        issuer_host(),
+        RELATED_ORIGINS,
+        "",
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, 200);
+    assert_no_browser_transaction(&reply);
+    assert_eq!(reply.header("cache-control"), Some("no-store"));
+    assert!(
+        reply
+            .header("content-type")
+            .is_some_and(|value| { value.split(';').next() == Some("application/json") })
+    );
+    assert_eq!(reply.json(), json!({"origins": [WIDGET_ORIGIN]}));
+}
+
+#[track_caller]
+fn assert_related_origins_refused(reply: &Response) {
+    assert!(
+        (400..500).contains(&reply.status),
+        "related origins must be refused, received {}",
+        reply.status
+    );
+    assert_no_browser_transaction(reply);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -242,7 +325,23 @@ async fn authenticated_capabilities_offer_the_same_relative_browser_route_withou
                     "instruction exposed a fixture value"
                 );
             }
-            read_v2_card(fixture.mcp, &bearer).await;
+            let card = read_card(fixture.mcp, &bearer).await;
+            assert_eq!(
+                card,
+                read_card_with_forwarding_headers(fixture.mcp, &bearer).await
+            );
+            for private in [
+                MAILBOX,
+                MAILCOW,
+                RESOURCE,
+                access,
+                "fictional-proxy.example.test",
+            ] {
+                assert!(
+                    !card.contains(private),
+                    "card exposed a private fixture value"
+                );
+            }
             fixture.assert_no_imap();
             fixture.mailcow.assert_no_connection();
         })
@@ -259,13 +358,13 @@ async fn fixture_bearer(fixture: &BrowserFixture) -> String {
     format!("Bearer {access}")
 }
 
-async fn read_v2_card(port: u16, bearer: &str) -> String {
+async fn read_card(port: u16, bearer: &str) -> String {
     let resource = receive(
         rpc(
             port,
             Some(bearer),
             "resources/read",
-            Some(json!({"uri": V2_CARD_URI})),
+            Some(json!({"uri": CARD_URI})),
         )
         .await,
     )
@@ -273,15 +372,84 @@ async fn read_v2_card(port: u16, bearer: &str) -> String {
     .rpc_result();
     let contents = resource["contents"].as_array().expect("resource contents");
     assert_eq!(contents.len(), 1);
-    assert_eq!(contents[0]["uri"], V2_CARD_URI);
+    assert_eq!(contents[0]["uri"], CARD_URI);
     assert_eq!(contents[0]["mimeType"], "text/html;profile=mcp-app");
-    let html = contents[0]["text"].as_str().expect("v2 card HTML");
-    assert_eq!(
-        digest(&SHA256, html.as_bytes()).as_ref(),
-        &V2_CARD_SHA256,
-        "authenticated resource serves the original v2 card bytes"
-    );
+    let html = contents[0]["text"].as_str().expect("v3 card HTML");
+    assert_installation_card(html);
     html.to_owned()
+}
+
+async fn read_card_with_forwarding_headers(port: u16, bearer: &str) -> String {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "resources/read",
+        "params": {
+            "uri": CARD_URI,
+            "_meta": {"example.invalid/issuer": "https://fictional-proxy.example.test"}
+        },
+    });
+    let headers = [
+        ("Content-Type", "application/json"),
+        ("Accept", "application/json, text/event-stream"),
+        ("MCP-Protocol-Version", "2025-11-25"),
+        ("Authorization", bearer),
+        ("Forwarded", "host=fictional-proxy.example.test;proto=http"),
+        ("X-Forwarded-Host", "fictional-proxy.example.test"),
+        ("X-Forwarded-Proto", "http"),
+    ];
+    let response = receive(send(port, "POST", "/mcp", &headers, body.to_string().as_bytes()).await)
+        .await
+        .rpc_result();
+    response["contents"][0]["text"]
+        .as_str()
+        .expect("v3 card HTML with forwarding headers")
+        .to_owned()
+}
+
+pub(super) fn assert_installation_card(html: &str) {
+    let document = Html::parse_document(html);
+    let links = Selector::parse("a[href]").expect("card link selector");
+    let mut links = document.select(&links);
+    let standalone = links.next().expect("standalone walkthrough link");
+    assert!(
+        links.next().is_none(),
+        "standalone walkthrough is the only linked navigation"
+    );
+    let standalone = standalone.value();
+    let entry = format!("{ISSUER}{TARGET}");
+    assert_eq!(standalone.attr("id"), Some("standalone"));
+    assert_eq!(standalone.attr("href"), Some(entry.as_str()));
+    assert_eq!(standalone.attr("target"), Some("_blank"));
+    assert!(standalone.attr("ping").is_none());
+    let mut relations: Vec<_> = standalone
+        .attr("rel")
+        .expect("link relationship")
+        .split_ascii_whitespace()
+        .collect();
+    relations.sort_unstable();
+    assert_eq!(relations, ["noopener", "noreferrer"]);
+    assert!(
+        html.contains(WIDGET_ORIGIN),
+        "card includes the configured widget origin"
+    );
+
+    for selector in [
+        "textarea#website-details, input#website-details",
+        "button#verify-website",
+    ] {
+        let selector = Selector::parse(selector).expect("private paste control selector");
+        assert_eq!(
+            document.select(&selector).count(),
+            1,
+            "missing or duplicate paste control"
+        );
+    }
+    let network = Selector::parse(
+        "form, iframe, object, embed, script[src], link[href], img[src], meta[http-equiv=refresh]",
+    )
+    .expect("external load, submission or redirect selector");
+    assert!(document.select(&network).next().is_none());
 }
 
 fn issuer_host() -> &'static str {
@@ -390,10 +558,13 @@ fn assert_page_contract(reply: &Response) {
         }
     }
     let passive = Selector::parse(
-        "form, iframe, object, embed, input, textarea, a[href], meta[http-equiv=refresh]",
+        "form, iframe, object, embed, input, textarea:not(#test-details[readonly]), a[href], meta[http-equiv=refresh]",
     )
     .expect("external input, navigation and submission selector");
     assert!(document.select(&passive).next().is_none());
+
+    let details = Selector::parse("#test-details").expect("website details selector");
+    assert_eq!(document.select(&details).count(), 1);
 
     let body = Selector::parse("body").expect("document body selector");
     let body = document.select(&body).next().expect("passkey test body");
@@ -439,7 +610,8 @@ async fn capture_browser_passkey_response() {
             let directory = std::path::PathBuf::from(
                 std::env::var_os("PONSONBY_PASSKEY_CAPTURE").expect("capture directory"),
             );
-            let fixture = BrowserFixture::launch().await;
+            let fixture = BrowserFixture::launch_with_chat_passkey_origin(WIDGET_ORIGIN).await;
+            assert_related_origins_enabled(&fixture).await;
             let page = request(fixture.issuer, "GET", issuer_host(), TARGET, "", "").await;
             assert_eq!(page.status, 200);
             assert_no_browser_transaction(&page);
@@ -463,7 +635,7 @@ async fn capture_browser_passkey_response() {
                 })
                 .collect();
             let bearer = fixture_bearer(&fixture).await;
-            let card = read_v2_card(fixture.mcp, &bearer).await;
+            let card = read_card(fixture.mcp, &bearer).await;
             fixture.mailcow.assert_no_connection();
             fixture.assert_no_imap();
             let files = [

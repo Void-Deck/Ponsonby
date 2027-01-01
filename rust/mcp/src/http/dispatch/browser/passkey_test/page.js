@@ -30,10 +30,13 @@ function start() {
   byId("key").hidden = false;
   const preview = byId("message");
   const message = preview.innerText;
-  const create = byId("create");
-  const approve = byId("approve");
-  const end = byId("end");
+  const create = byId("register-test");
+  const approve = byId("approve-test");
+  const end = byId("end-test");
   const status = byId("status");
+  const transfer = byId("transfer");
+  const details = byId("test-details");
+  const copied = byId("copy-status");
   const lifetime = new AbortController();
   let deadline;
   let timer;
@@ -45,6 +48,8 @@ function start() {
     lifetime.abort();
     clearTimeout(timer);
     passkey = undefined;
+    details.value = copied.textContent = "";
+    transfer.hidden = true;
     create.hidden = approve.hidden = end.hidden = true;
     status.textContent = text;
     status.focus();
@@ -80,6 +85,11 @@ function start() {
         const key = await register(site, name, lifetime.signal);
         if (!current()) return;
         passkey = key;
+        if ("{{chatEnabled}}" === "true") {
+          details.value = ["ponsonby-test-v1", base64url(utf8.encode(window.origin)), deadline.wall,
+            base64url(key.id), base64url(key.handle), base64url(key.publicKey), key.backupEligible].join(".");
+          transfer.hidden = false;
+        }
         create.hidden = true;
         approve.hidden = false;
         status.textContent = "Test passkey ready. Review the fictional email, then verify it with your passkey.";
@@ -103,6 +113,18 @@ function start() {
     }
   }
 
+  byId("copy-details").addEventListener("click", async event => {
+    if (!event.isTrusted || transfer.hidden || pending || !passkey || !current()) return;
+    try {
+      await navigator.clipboard.writeText(details.value);
+      if (current()) copied.textContent = "Copied. Paste only into the test box in the card.";
+    } catch {
+      if (!current()) return;
+      details.focus();
+      details.select();
+      copied.textContent = "Copy the selected text using your device’s Copy command.";
+    }
+  });
   create.addEventListener("click", step);
   approve.addEventListener("click", step);
   end.addEventListener("click", event => {

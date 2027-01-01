@@ -13,12 +13,12 @@ fn hash(source: &str) -> String {
     BASE64_STANDARD.encode(digest(&SHA256, source.as_bytes()))
 }
 
-pub(super) fn page() -> Result<Reply, super::Failure> {
+pub(super) fn page(chat_enabled: bool) -> Result<Reply, super::Failure> {
     let style = include_str!("passkey_test/page.css");
     let script = format!(
         "{}{}",
         TestSite::Issuer.ceremony(),
-        include_str!("passkey_test/page.js")
+        include_str!("passkey_test/page.js").replace("{{chatEnabled}}", &chat_enabled.to_string())
     );
     let policy = format!(
         "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; style-src 'sha256-{}'; script-src 'sha256-{}'",

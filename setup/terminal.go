@@ -86,8 +86,16 @@ func (input terminalEnrollment) plan(config Config) (Plan, error) {
 	if err != nil {
 		return plan, errors.New("Could not prepare the installation settings.")
 	}
-	err = runHost([]string{"terminal-plan"}, data, &plan)
-	return plan, err
+	if err := runHost([]string{"terminal-plan"}, data, &plan); err != nil {
+		return Plan{}, err
+	}
+	// The installer applies the returned configuration, so check that it
+	// still describes the exact sites and passkey choice the operator entered.
+	if plan.Config.MCP != config.MCP || plan.Config.Issuer != config.Issuer ||
+		plan.Config.ChatPasskeys != config.ChatPasskeys || plan.ChatPasskeys != config.chatPasskeysReview() {
+		return Plan{}, errors.New("Setup could not verify the planned ChatGPT card address and passkey setting.")
+	}
+	return plan, nil
 }
 
 func (p setupPrompt) installEnrollment(input terminalEnrollment, plan Plan) error {

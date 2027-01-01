@@ -172,6 +172,45 @@ Add `--plain` for numbered prompts. Choose **Done** to exit after a check.
 | Start a new installation | `inspect`, `plan`, then `apply` | Prepare a separate installation and follow the setup instructions. |
 | Create an encrypted backup | `backup plan`, then `backup apply` | [Back up the existing installation without upgrading](#back-up-without-upgrading). |
 | Server settings | `./ponsonby-setup settings show` | [Inspect the running installation](#view-server-settings) without making changes. |
+| ChatGPT passkey tests | `upgrade plan` and `upgrade apply` with `--chat-passkeys on` or `off` | [Review the exact card address](#chatgpt-passkey-tests) and change the setting. |
+
+### ChatGPT passkey tests
+
+This optional setting lets someone create a test passkey on your Ponsonby
+sign-in site and use it in the [chat compatibility card](../deploy/first_install/permissions.md#use-the-website-test-key-in-chat).
+It starts **off**. The standalone browser test works either way.
+
+Setup calculates the exact ChatGPT card address from your full public MCP
+URL. For an existing direct installation it checks the running MCP address.
+You never have to type the card address. Compare the sign-in site and the
+calculated address with the card before enabling it. If they differ,
+leave it off and check the URL used to connect the app.
+
+**This trusts that address for the entire sign-in site.** A supporting
+browser may accept passkey requests from code running at that address for
+any mailbox on the site. Enable it only if you trust that address. The
+fictional test needs device verification and can’t send mail. Some chat
+clients still block verification.
+
+- During guided setup choose **Edit ChatGPT passkey tests** on **Review
+  setup**. Changing either public name clears the choice. For a scripted
+  install, set `chatPasskeys` to `true` in the configuration before planning.
+- For an installed project choose **Manage Ponsonby → ChatGPT passkey
+  tests**. Review the address, image and backup before applying. Changing
+  the setting uses the upgrade procedure, with downtime even on the same
+  image. Use the installer for the image you intend to run.
+- With an agent, follow [Upgrade with an agent](#upgrade-with-an-agent).
+  Add `--chat-passkeys on` to both plan and apply. Review `chatPasskeys.issuer`,
+  `chatPasskeys.origin` and `chatPasskeys.enabled` with the operator before
+  applying. Use `off` in both steps to withdraw trust. Omitting the flag
+  preserves the installed choice. An offline restore brings back the
+  archived choice. Check the recovery warnings before proceeding.
+
+The supported Traefik setup adds only `GET /.well-known/webauthn` on the
+sign-in site for this option. Setup checks the public HTTPS response for exactly the
+approved address before reporting success. When you turn the setting off,
+the upgrade checks for HTTP 404 at that address on the sign-in site.
+Leave it off when planning Caddy or Nginx routes.
 
 ### Read local status and run diagnostics
 
