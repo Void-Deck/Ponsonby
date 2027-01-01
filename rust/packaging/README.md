@@ -24,8 +24,10 @@ custom entrypoints, scheduled jobs and upgrade scripts for either one.
 
 - Replace `ponsonby-stage serve` with the installed reader in the
   [Compose layout](compose.direct.yaml). Its `serve-installed` command
-  requires an enrolled installation, a CA bundle, both listener sockets
-  and a Mailcow link directory. A settings file alone is insufficient.
+  requires an enrolled installation and a CA bundle. The reader creates
+  the MCP and sign-in sockets at the supplied paths. The Mailcow link
+  directory must already contain the relay's `imaps.sock` and `https.sock`.
+  A settings file alone is insufficient.
 - `ponsonby-stage verify-installed` has no standalone replacement.
   Use the [installer upgrade checks](../../README.md#upgrade-an-existing-installation)
   for upgrades. If a script needs a separate enrollment check, keep the

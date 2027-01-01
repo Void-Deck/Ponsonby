@@ -5,10 +5,12 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 
@@ -23,17 +25,62 @@ FIXTURE_FILES = {
 }
 
 
+# The remote engine owns the temporary filesystem, so no host files are mounted.
+CONTAINER_CHECK = r"""
+set -eu
+cd /private-state
+mkdir home tmp mail installed
+printf '{}\n' >settings.json
+printf 'synthetic mail state\n' >mail/sentinel
+printf 'synthetic installed state\n' >installed/sentinel
+
+snapshot_metadata() {
+    entries=$(find . -exec stat -c '%N %f %u %g %i %s %y %z' -- {} +) || return 1
+    printf '%s\n' "$entries" | sort
+}
+
+before_metadata=$(snapshot_metadata)
+before_contents=$(sha256sum settings.json mail/sentinel installed/sentinel)
+status=0
+/opt/ponsonby/ponsonby-stage "$@" || status=$?
+after_metadata=$(snapshot_metadata) || exit 90
+[ "$before_metadata" = "$after_metadata" ] || exit 90
+after_contents=$(sha256sum settings.json mail/sentinel installed/sentinel) || exit 90
+[ "$before_contents" = "$after_contents" ] || exit 90
+exit "$status"
+"""
+
+
+_interrupted_by: signal.Signals | None = None
+
+
+def record_interruption(signum: int, _frame: object) -> None:
+    global _interrupted_by
+    if _interrupted_by is None:
+        _interrupted_by = signal.Signals(signum)
+
+
+def wait_for_invocation(invocation: subprocess.Popen) -> int:
+    deadline = time.monotonic() + COMMAND_TIMEOUT
+    # Recording signals keeps process startup and cleanup from being interrupted.
+    while _interrupted_by is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(invocation.args, COMMAND_TIMEOUT)
+        try:
+            status = invocation.wait(timeout=min(remaining, 0.1))
+        except subprocess.TimeoutExpired:
+            continue
+        if _interrupted_by is None:
+            return status
+    raise RuntimeError(f"Interrupted by {_interrupted_by.name}.")
+
+
 def write_fixture(fixture: Path) -> None:
-    # The image's UID can write here, so permission failures cannot hide mutations.
-    fixture.chmod(0o777)
     for name in ("home", "tmp", "mail", "installed"):
-        directory = fixture / name
-        directory.mkdir()
-        directory.chmod(0o777)
+        (fixture / name).mkdir()
     for name, content in FIXTURE_FILES.items():
-        path = fixture / name
-        path.write_bytes(content)
-        path.chmod(0o666)
+        (fixture / name).write_bytes(content)
 
 
 def fixture_snapshot(fixture: Path) -> dict:
@@ -79,11 +126,11 @@ def remove_container(name: str) -> None:
 
 
 def run_invocation(
-    selection: argparse.Namespace, fixture: Path, arguments: list[str],
+    selection: argparse.Namespace, fixture: Path | None, arguments: list[str],
 ) -> tuple[int, bytes, bytes]:
     container_name = None
     environment = None
-    if selection.binary is not None:
+    if fixture is not None:
         command = [str(selection.binary), *arguments]
         environment = {
             "HOME": str(fixture / "home"),
@@ -99,9 +146,11 @@ def run_invocation(
             "--read-only", "--security-opt=no-new-privileges", "--cap-drop=ALL",
             "--env", f"HOME={CONTAINER_FIXTURE / 'home'}",
             "--env", f"TMPDIR={CONTAINER_FIXTURE / 'tmp'}",
-            "--mount", f"type=bind,source={fixture},target={CONTAINER_FIXTURE}",
-            "--workdir", str(CONTAINER_FIXTURE),
-            "--", selection.image, *arguments,
+            "--env", "LC_ALL=C",
+            "--user", "62070:62070",
+            "--tmpfs", f"{CONTAINER_FIXTURE}:rw,noexec,nosuid,nodev,size=2m,uid=62070,gid=62070,mode=0700",
+            "--entrypoint", "/bin/sh",
+            "--", selection.image, "-c", CONTAINER_CHECK, "check-retired-commands", *arguments,
         ]
 
     # Files avoid pipe waits if a regressed command leaves descendants behind.
@@ -111,7 +160,7 @@ def run_invocation(
             stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
         ) as invocation:
             try:
-                status = invocation.wait(timeout=COMMAND_TIMEOUT)
+                status = wait_for_invocation(invocation)
             except BaseException:
                 try:
                     os.killpg(invocation.pid, signal.SIGKILL)
@@ -126,17 +175,48 @@ def run_invocation(
 
 
 def check_invocation(
-    selection: argparse.Namespace, arguments: list[str], fixture: Path,
+    selection: argparse.Namespace, arguments: list[str], fixture: Path | None,
 ) -> None:
-    before = fixture_snapshot(fixture)
+    if fixture is not None:
+        before = fixture_snapshot(fixture)
     status, stdout, stderr = run_invocation(selection, fixture, arguments)
-    assert_fixture_unchanged(fixture, before)
+    if fixture is not None:
+        assert_fixture_unchanged(fixture, before)
+    elif status == 90:
+        raise RuntimeError("Container fixture state changed or could not be checked.")
     if status != 1:
         raise RuntimeError(f"Expected exit status 1, observed {status}.")
     if stdout:
         raise RuntimeError("Expected empty standard output.")
     if stderr != INVALID_ARGUMENTS:
         raise RuntimeError("Standard error did not match the unknown-command diagnostic.")
+
+
+def check_commands(selection: argparse.Namespace, fixture: Path | None) -> int:
+    private = fixture if fixture is not None else CONTAINER_FIXTURE
+    serve = [
+        "serve", str(private / "settings.json"), str(private / "mcp.sock"),
+        str(private / "sign-in.sock"),
+    ]
+    cases = (
+        ("serve", serve),
+        ("serve with mail link", [*serve, "--mail-link", str(private / "mail")]),
+        ("verify-installed", ["verify-installed", str(private / "installed")]),
+    )
+    for label, arguments in cases:
+        try:
+            check_invocation(selection, arguments, fixture)
+        except subprocess.TimeoutExpired:
+            print(f"{label} exceeded the command timeout.", file=sys.stderr)
+            return 1
+        except RuntimeError as error:
+            print(f"{label} failed. {error}", file=sys.stderr)
+            return 1
+        except OSError:
+            print(f"{label} could not run or inspect its fixture.", file=sys.stderr)
+            return 1
+    print("Retired ponsonby-stage commands return the unknown-command diagnostic.")
+    return 0
 
 
 def main() -> int:
@@ -147,35 +227,20 @@ def main() -> int:
     selection = parser.parse_args()
     if selection.binary is not None:
         selection.binary = selection.binary.absolute()
+    elif re.fullmatch(r"sha256:[0-9a-f]{64}", selection.image) is None:
+        parser.error("--image requires a full lowercase sha256 image ID")
 
+    for interrupt_signal in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(interrupt_signal, record_interruption)
+
+
+    if selection.image is not None:
+        return check_commands(selection, None)
     with tempfile.TemporaryDirectory(prefix="stage-retired-") as scratch:
         fixture = Path(scratch).resolve() / "state"
         fixture.mkdir()
         write_fixture(fixture)
-        private = CONTAINER_FIXTURE if selection.image is not None else fixture
-        serve = [
-            "serve", str(private / "settings.json"), str(private / "mcp.sock"),
-            str(private / "sign-in.sock"),
-        ]
-        cases = (
-            ("serve", serve),
-            ("serve with mail link", [*serve, "--mail-link", str(private / "mail")]),
-            ("verify-installed", ["verify-installed", str(private / "installed")]),
-        )
-        for label, arguments in cases:
-            try:
-                check_invocation(selection, arguments, fixture)
-            except subprocess.TimeoutExpired:
-                print(f"{label} exceeded the command timeout.", file=sys.stderr)
-                return 1
-            except RuntimeError as error:
-                print(f"{label} failed. {error}", file=sys.stderr)
-                return 1
-            except OSError:
-                print(f"{label} could not run or inspect its fixture.", file=sys.stderr)
-                return 1
-    print("Retired ponsonby-stage commands return the unknown-command diagnostic.")
-    return 0
+        return check_commands(selection, fixture)
 
 
 if __name__ == "__main__":
