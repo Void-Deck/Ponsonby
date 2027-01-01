@@ -3,6 +3,7 @@
 // and the entire test, including time spent away in a password manager.
 function rehearsalDeadlines(signal, expireTest, expireStep) {
   let test;
+  let website;
   let step;
   let timer;
   signal.addEventListener("abort", () => clearTimeout(timer), {once:true});
@@ -15,11 +16,15 @@ function rehearsalDeadlines(signal, expireTest, expireStep) {
     return Math.min(limit.wall - Date.now(), limit.monotonic - performance.now());
   }
 
+  function testRemaining() {
+    return website ? Math.min(remaining(test), remaining(website)) : remaining(test);
+  }
+
   // A browser can suspend timers, then deliver a result before a queued
   // timeout. Check the clocks at every handoff, including the final one.
   function current() {
     if (signal.aborted) return false;
-    if (remaining(test) <= 0) expireTest();
+    if (testRemaining() <= 0) expireTest();
     else if (step && remaining(step) <= 0) expireStep();
     return !signal.aborted;
   }
@@ -27,7 +32,7 @@ function rehearsalDeadlines(signal, expireTest, expireStep) {
   function schedule() {
     clearTimeout(timer);
     if (!current()) return;
-    const delay = step ? Math.min(remaining(step), remaining(test)) : remaining(test);
+    const delay = step ? Math.min(remaining(step), testRemaining()) : testRemaining();
     timer = setTimeout(schedule, Math.ceil(delay));
   }
 
@@ -38,8 +43,12 @@ function rehearsalDeadlines(signal, expireTest, expireStep) {
   }
 
   function limitToWebsite(until) {
-    test.wall = Math.min(test.wall, until);
-    test.monotonic = Math.min(test.monotonic, performance.now() + (until - Date.now()));
+    website = {wall:until, monotonic:performance.now() + (until - Date.now())};
+    schedule();
+  }
+
+  function discardRejectedKey() {
+    website = undefined;
     schedule();
   }
 
@@ -48,5 +57,5 @@ function rehearsalDeadlines(signal, expireTest, expireStep) {
     schedule();
   }
 
-  return {beginStep, limitToWebsite, current, endStep};
+  return {beginStep, limitToWebsite, discardRejectedKey, current, endStep};
 }

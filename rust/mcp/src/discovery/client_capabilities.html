@@ -344,6 +344,7 @@ function offerTest() {
           }
         } catch {
           if (current()) {
+            if (!websiteKey) deadlines.discardRejectedKey();
             details.readOnly = false;
             status.textContent = feedback.invalid;
             details.focus();

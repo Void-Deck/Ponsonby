@@ -242,7 +242,7 @@ class OfflineCard {
     async load({
         host = chatOrigin, allowCreate = true, allowGet = true, opaqueHost = false,
         cardAddress = cardOrigin, missingApi = false, policyInspection, controlledTimers = false, frameWidth,
-        intermediateOrigin, topLevelCard = false, websiteKeyAge = 0
+        intermediateOrigin, topLevelCard = false, websiteKeyAge = 0, previousWebsiteKeyAge
     } = {}) {
         const allowedOrigin = opaqueHost ? "*" : cardAddress;
         const allow = [
@@ -298,6 +298,13 @@ class OfflineCard {
             ? await this.#addAuthenticator(this.hostSession) : undefined;
         if (this.website) {
             this.websiteAuthenticator = pageAuthenticator;
+            if (previousWebsiteKeyAge !== undefined) {
+                await this.enrollOnWebsite(previousWebsiteKeyAge);
+                this.previousWebsiteTicket = this.ticket;
+                await this.devtools.send("Page.navigate", { url: "about:blank" }, this.hostSession);
+                await this.until("standalone enrollment closed", () =>
+                    this.evaluate('location.href === "about:blank"', this.hostSession));
+            }
             await this.enrollOnWebsite(websiteKeyAge);
         }
         await this.devtools.send("Page.navigate", {
@@ -1354,7 +1361,7 @@ async function canUseControl(card, id) {
     })()`);
 }
 
-async function pasteWebsiteDetails(card, ticket, { mayDiscard = false } = {}) {
+async function pasteWebsiteDetails(card, ticket, { mayDiscard = false, replace = false } = {}) {
     let fieldState;
     try {
         await card.until("visible editable website details", async () => {
@@ -1399,8 +1406,12 @@ async function pasteWebsiteDetails(card, ticket, { mayDiscard = false } = {}) {
     await card.click("website-details");
     assert.equal(await card.evaluate("document.activeElement?.id"), "website-details",
         "trusted click focused the website details textarea");
-    assert.ok(await card.evaluate("document.querySelector('#website-details').value === ''"),
-        "the website details textarea starts empty");
+    if (replace) {
+        await card.evaluate("document.querySelector('#website-details').select()");
+    } else {
+        assert.ok(await card.evaluate("document.querySelector('#website-details').value === ''"),
+            "the website details textarea starts empty");
+    }
     const priorEdits = await card.evaluate("window.passkeyFixture.websiteEdits");
     await card.devtools.send("Input.insertText", { text: ticket }, card.hostSession);
     assert.equal(await card.evaluate("window.passkeyFixture.websiteEdits"), priorEdits + 1,
@@ -1772,6 +1783,52 @@ async function checkWebsiteExpiryDuringKeyImport(card) {
     console.log("PASS website key expires during import and late completion stays passive");
 }
 
+async function checkReplacingRejectedWebsiteKey(card) {
+    await card.load({ controlledTimers: true, previousWebsiteKeyAge: 260_000 });
+    assert.ok(card.previousWebsiteTicket !== card.ticket, "the website created separate tickets");
+    await pasteWebsiteDetails(card, card.previousWebsiteTicket);
+    // Keep the ticket well-formed and let Web Crypto reject unusable key bytes on the first import.
+    await card.evaluate(`(() => {
+        const fixture = window.passkeyFixture;
+        const importKey = crypto.subtle.importKey.bind(crypto.subtle);
+        crypto.subtle.importKey = async () => {
+            crypto.subtle.importKey = importKey;
+            try {
+                return await importKey("spki", new Uint8Array(), { name: "ECDSA", namedCurve: "P-256" },
+                    false, ["verify"]);
+            } catch (error) {
+                fixture.rejectedWebsiteKeyImport = error.name;
+                throw error;
+            }
+        };
+    })()`);
+    const beforePress = await card.status();
+    await card.click("verify-website");
+    await card.until("invalid public key produced a local retry state", async () => {
+        const status = await card.status();
+        return status !== beforePress
+            && /invalid|could(?: not|n[’']t)|try (?:again|a new)|fresh details/i.test(status)
+            && canUseControl(card, "website-details");
+    });
+    assert.equal(await card.evaluate("window.passkeyFixture.rejectedWebsiteKeyImport"), "DataError");
+    assert.deepEqual(await card.operations(), [], "invalid public key started a WebAuthn request");
+    await checkFallbackLink(card);
+
+    // Let the rejected ticket's expiry pass while the original card and replacement remain fresh.
+    await card.evaluate("window.passkeyFixture.advanceTimers(41_000)");
+    await pasteWebsiteDetails(card, card.ticket, { replace: true });
+    await card.click("verify-website");
+    await card.until("replacement website key verified", async () => await card.status() === approved);
+    const operations = await card.operations();
+    assert.equal(operations.length, 1, "only the replacement should reach WebAuthn");
+    checkAssertion(operations[0], card.websiteCreation);
+    assert.equal(operations[0].rp, new URL(issuer).hostname);
+    await checkFallbackLink(card);
+    await card.assertNoDecisionMessage("Replacement website key");
+    await card.assertPassiveBridge();
+    console.log("PASS rejecting an aged website key does not expire a fresh replacement");
+}
+
 function checkWellKnownRequests(fixture, expected) {
     if (expected) {
         assert.ok(fixture.requests.length > 0, "Chromium fetched the relying party’s related-origin list");
@@ -1878,6 +1935,7 @@ async function main(cardPath, websitePath, headersPath, mcpUrl, optOutCardPath) 
             await checkWebsiteExpiryDuringKeyImport(card);
             checkWellKnownRequests(fixture, false);
             await checkOperationDeadline(card, "verify-website");
+            await checkReplacingRejectedWebsiteKey(card);
             await checkNativeRefusalWithUnknownPermission(card);
             await checkImmediateVerificationErrors(card);
             await checkRelatedOriginAssertion(card, true);
