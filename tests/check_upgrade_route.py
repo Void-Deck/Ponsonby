@@ -186,6 +186,8 @@ class UpgradeRouteTests(unittest.TestCase):
         cases = {
             "wrong_resource": json_response({**RESOURCE_DOCUMENT, "resource": ISSUER}),
             "malformed": (200, [], b'{"fictional":' + UNTRUSTED_DETAIL.encode()),
+            "nan": (200, [], resource_json[:-1] + b', "fictional": NaN}'),
+            "infinity": (200, [], resource_json[:-1] + b', "fictional": Infinity}'),
             "duplicate": (200, [], duplicate_resource),
             "oversized": (200, [], resource_json + (b" " * (1024 * 1024))),
         }
@@ -235,7 +237,7 @@ class UpgradeRouteTests(unittest.TestCase):
         for failure, outcome in (
             (ConnectionRefusedError, "connection"),
             (ssl.SSLCertVerificationError, "certificate"),
-            (ssl.SSLError, "tls-handshake"),
+            (ssl.SSLError, "connection"),
             (public_route.DoctorRouteDeadline, "timeout"),
             (TimeoutError, "timeout"),
             (RuntimeError, "unknown"),
@@ -245,6 +247,39 @@ class UpgradeRouteTests(unittest.TestCase):
                 self.responses[ISSUER_METADATA] = failure(UNTRUSTED_DETAIL)
                 self.assert_route_failure("issuer-metadata", outcome, check_passkeys=True)
                 self.assertEqual(self.requests, list(CORE_REQUESTS))
+
+    def test_ssl_io_failure_on_secure_channel_is_a_connection_failure(self):
+        for operation in ("request", "getresponse"):
+            with self.subTest(operation=operation):
+                self.requests.clear()
+                connection, response = self.use_http_response(RESOURCE_METADATA, "application/json")
+                connection.sock = Mock(spec=ssl.SSLSocket)
+                getattr(connection, operation).side_effect = ssl.SSLError(UNTRUSTED_DETAIL)
+
+                self.assert_route_failure("resource-metadata", "connection", check_passkeys=True)
+
+                self.assertEqual(self.requests, [MCP_CHALLENGE, RESOURCE_METADATA])
+                connection.request.assert_called_once()
+                if operation == "getresponse":
+                    connection.getresponse.assert_called_once()
+                else:
+                    connection.getresponse.assert_not_called()
+                response.read.assert_not_called()
+
+    def test_ssl_handshake_failure_is_distinct_from_connection_failure(self):
+        self.http_request = RESOURCE_METADATA
+        raw_socket = Mock(spec=socket.socket)
+        context = Mock(spec=ssl.SSLContext)
+        context.wrap_socket.side_effect = ssl.SSLError(UNTRUSTED_DETAIL)
+        with (
+            patch.object(socket, "socket", return_value=raw_socket),
+            patch.object(ssl, "SSLContext", return_value=context),
+        ):
+            self.assert_route_failure("resource-metadata", "tls-handshake", check_passkeys=True)
+
+        self.assertEqual(self.requests, [MCP_CHALLENGE, RESOURCE_METADATA])
+        raw_socket.connect.assert_called_once_with(TARGETS_BY_HOST[MCP_HOST][0][1])
+        context.wrap_socket.assert_called_once_with(raw_socket, server_hostname=MCP_HOST)
 
     def test_body_read_timeout_retains_observed_http_status(self):
         connection, response = self.use_http_response(RESOURCE_METADATA, "application/json")

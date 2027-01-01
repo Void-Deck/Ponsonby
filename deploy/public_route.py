@@ -91,6 +91,10 @@ class DoctorRouteDeadline(HTTPException):
     pass
 
 
+class _TLSHandshakeFailure(HTTPException):
+    """Only the TLS negotiation failed. Later SSL errors describe connection I/O."""
+
+
 class RouteDiagnostic(NamedTuple):
     """Public facts from the first failed check. Never retain the request or response."""
 
@@ -104,7 +108,7 @@ def _request_outcome(error):
         return "timeout"
     if isinstance(error, ssl.SSLCertVerificationError):
         return "certificate"
-    if isinstance(error, ssl.SSLError):
+    if isinstance(error, _TLSHandshakeFailure):
         return "tls-handshake"
     if isinstance(error, DoctorRouteTargetError):
         return "invalid-target"
@@ -203,7 +207,12 @@ class DoctorPublicConnection(HTTPSConnection):
             try:
                 connection.settimeout(self.timeout)
                 connection.connect(destination)
-                self.sock = self._context.wrap_socket(connection, server_hostname=self.host)
+                try:
+                    self.sock = self._context.wrap_socket(connection, server_hostname=self.host)
+                except ssl.SSLCertVerificationError:
+                    raise
+                except ssl.SSLError:
+                    raise _TLSHandshakeFailure from None
                 return
             except ssl.SSLError:
                 raise
@@ -254,10 +263,17 @@ def doctor_public_request(address, targets, method, path):
         signal.signal(signal.SIGALRM, previous_handler)
 
 
+def _reject_nonfinite_number(_value):
+    raise ValueError
+
+
 def doctor_metadata_document(status, content):
     if status == 200 and len(content) <= MCP_METADATA_LIMIT:
         try:
-            document = json.loads(content.decode("utf-8"), object_pairs_hook=unique_json_fields)
+            document = json.loads(
+                content.decode("utf-8"), object_pairs_hook=unique_json_fields,
+                parse_constant=_reject_nonfinite_number,
+            )
         except (ValueError, RecursionError):
             return {}
         if isinstance(document, dict):
