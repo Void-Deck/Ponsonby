@@ -313,20 +313,29 @@ not yet qualified for sending.
 
 ## Guarded SMTP submission
 
-The component connects only to a configured IPv4 loopback port. It verifies
-the upstream certificate chain and enrolled Mailcow DNS name before SMTP.
-The installed reader has no external network. Its mail relay currently
-forwards IMAP and HTTPS. Before activation, add a fixed private submission
-forward to the operator's Mailcow server and verify its health. Mailcow
-documents [implicit TLS on port 465](https://docs.mailcow.email/client/client-manual/).
-Use the enrolled Mailcow hostname for certificate verification. On a
-private Docker network, the default destination is
-[the Postfix service on port 465](https://github.com/mailcow/mailcow-dockerized/blob/master/docker-compose.yml#L340-L373)
-when that service is reachable on the network.
-The Dovecot destination for IMAP can be a different machine. Do not infer a
-private SMTP address from it or accept a destination from the assistant.
-Keep the [installation network restriction](README.md) against implicit
-relay access. Require SMTP authentication even on the private network.
+The installed reader has no external network. The Mailcow link component
+can forward implicit TLS on a dedicated private `submission.sock` for an
+explicitly configured reader UID. The installed launch configuration still
+starts only the IMAPS and HTTPS forwards. In an isolated rehearsal, configure
+the relay with the fictional SMTP sink's host and port and wait for the
+socket to bind before constructing the reader endpoint. The standalone API
+also accepts a configured IPv4 loopback port.
+
+The reader verifies the configured relay UID and the exact private directory
+and socket before starting TLS. A replacement socket requires a new endpoint
+constructed by trusted reader code. The reader verifies the upstream
+certificate chain and enrolled Mailcow DNS name before SMTP. The relay
+forwards only to the destination set at startup. It never reads credentials,
+terminates TLS or accepts an upstream address from the reader or assistant.
+
+Mailcow documents [implicit TLS on port 465](https://docs.mailcow.email/client/client-manual/).
+On a private Docker network the intended upstream is
+[Postfix on port 465](https://github.com/mailcow/mailcow-dockerized/blob/master/docker-compose.yml#L340-L373)
+when the service is reachable there. The Dovecot service for IMAP can be on
+a different machine. Configure the submission destination independently.
+Before activation, qualify the route and preserve the [installation network
+restriction](README.md) against implicit relay access. Require SMTP
+authentication even on the private network.
 
 Mailcow supports [protocol-specific app passwords](https://github.com/mailcow/mailcow-dockerized/blob/master/data/web/api/openapi.yaml#L4199-L4247).
 One app password can cover IMAP and SMTP. Offer to use the mailbox's saved

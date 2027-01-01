@@ -19,6 +19,8 @@ use tokio::{
 
 use crate::private_storage::Identity;
 
+const SUBMISSION_SOCKET: &str = "submission.sock";
+
 enum Entry {
     Vacant,
     Abandoned(Identity),
@@ -27,6 +29,13 @@ enum Entry {
 fn socket_id(entry: &Metadata, uid: u32) -> Option<Identity> {
     (entry.file_type().is_socket() && entry.uid() == uid && entry.nlink() == 1)
         .then(|| Identity::from(entry))
+}
+
+fn mail_link_directory(info: &Metadata, uid: u32) -> bool {
+    let mode = info.mode() & 0o7777;
+    let private = mode == 0o700;
+    let installed = mode == 0o2750 && info.gid() == 62070 && uid == 62073;
+    uid != 0 && info.is_dir() && info.uid() == uid && (private || installed)
 }
 
 pub(super) struct Mount {
@@ -61,6 +70,17 @@ impl Mount {
             identity,
             path: path.to_owned(),
             uid,
+        })
+    }
+
+    fn sibling(&self, name: &str) -> Option<Self> {
+        let path = self.path.with_file_name(name);
+        (path.as_os_str().len() <= 100).then_some(())?;
+        Some(Self {
+            directory: self.directory.try_clone().ok()?,
+            identity: self.identity,
+            path,
+            uid: self.uid,
         })
     }
 
@@ -158,27 +178,36 @@ impl Socket {
         Some((resource.bind(resource_entry)?, issuer.bind(issuer_entry)?))
     }
 
-    /// Both upstreams live in the same directory and share its exclusive lock.
-    pub(super) async fn mail_link(directory: &Path, uid: u32) -> Option<(Self, Self)> {
+    /// Inspect every configured socket under the same exclusive directory lock
+    /// before removing any stale entry or binding any listener.
+    pub(super) async fn mail_link(
+        directory: &Path,
+        uid: u32,
+        submission: bool,
+    ) -> Option<MailLinkSockets> {
         if uid == 0 || directory.canonicalize().ok()?.as_os_str() != directory.as_os_str() {
             return None;
         }
         let imaps = Mount::lock(&directory.join("imaps.sock"), "imaps.sock", uid)?;
-        let info = imaps.directory.metadata().ok()?;
-        match info.mode() & 0o7777 {
-            0o700 => (),
-            0o2750 if info.gid() == 62070 && uid == 62073 => (),
-            _ => return None,
-        }
-        let https = Mount {
-            directory: imaps.directory.try_clone().ok()?,
-            identity: Identity::from(&info),
-            path: directory.join("https.sock"),
-            uid,
-        };
+        mail_link_directory(&imaps.directory.metadata().ok()?, uid).then_some(())?;
+        let https = imaps.sibling("https.sock")?;
         let imaps_entry = imaps.inspect().await?;
         let https_entry = https.inspect().await?;
-        Some((imaps.bind(imaps_entry)?, https.bind(https_entry)?))
+        let submission = if submission {
+            let mount = imaps.sibling(SUBMISSION_SOCKET)?;
+            let entry = mount.inspect().await?;
+            Some((mount, entry))
+        } else {
+            None
+        };
+        Some(MailLinkSockets {
+            imaps: imaps.bind(imaps_entry)?,
+            https: https.bind(https_entry)?,
+            submission: match submission {
+                Some((mount, entry)) => Some(mount.bind(entry)?),
+                None => None,
+            },
+        })
     }
 
     pub(super) fn lease(&self) -> Arc<Mount> {
@@ -195,5 +224,75 @@ impl Drop for Socket {
         if self.mount.matches(&self.identity) {
             let _ = fs::remove_file(&self.mount.path);
         }
+    }
+}
+
+pub(super) struct MailLinkSockets {
+    pub(super) imaps: Socket,
+    pub(super) https: Socket,
+    pub(super) submission: Option<Socket>,
+}
+
+/// One observed socket entry. Including change time guards against inode reuse
+/// between operations after replacement or removal.
+#[derive(PartialEq, Eq)]
+struct SocketIdentity {
+    node: Identity,
+    changed_at: (i64, i64),
+}
+
+impl SocketIdentity {
+    fn read(path: &Path, uid: u32) -> Option<Self> {
+        let info = fs::symlink_metadata(path).ok()?;
+        (info.mode() & 0o7777 == 0o660).then_some(())?;
+        Some(Self {
+            node: socket_id(&info, uid)?,
+            changed_at: (info.ctime(), info.ctime_nsec()),
+        })
+    }
+}
+
+/// The exact local submission route admitted by trusted reader configuration.
+pub(crate) struct SubmissionSocket {
+    path: PathBuf,
+    directory_id: Identity,
+    socket_id: SocketIdentity,
+    relay_uid: u32,
+}
+
+impl SubmissionSocket {
+    pub(crate) fn new(directory: &Path, relay_uid: u32) -> Option<Self> {
+        let directory_id = Self::directory_id(directory, relay_uid)?;
+        let path = directory.join(SUBMISSION_SOCKET);
+        (path.as_os_str().len() <= 100).then_some(())?;
+        let socket_id = SocketIdentity::read(&path, relay_uid)?;
+        Some(Self {
+            path,
+            directory_id,
+            socket_id,
+            relay_uid,
+        })
+    }
+
+    fn directory_id(directory: &Path, relay_uid: u32) -> Option<Identity> {
+        if directory.canonicalize().ok()?.as_os_str() != directory.as_os_str() {
+            return None;
+        }
+        let info = fs::symlink_metadata(directory).ok()?;
+        mail_link_directory(&info, relay_uid).then(|| Identity::from(&info))
+    }
+
+    fn verify(&self) -> Option<()> {
+        let directory_id = Self::directory_id(self.path.parent()?, self.relay_uid)?;
+        let socket_id = SocketIdentity::read(&self.path, self.relay_uid)?;
+        (directory_id == self.directory_id && socket_id == self.socket_id).then_some(())
+    }
+
+    pub(crate) async fn connect(&self) -> Option<UnixStream> {
+        self.verify()?;
+        let stream = UnixStream::connect(&self.path).await.ok()?;
+        (stream.peer_cred().ok()?.uid() == self.relay_uid).then_some(())?;
+        self.verify()?;
+        Some(stream)
     }
 }

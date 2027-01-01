@@ -11,6 +11,8 @@ mod chat_journey;
 mod entry;
 #[path = "imap/tls.rs"]
 mod imap_tls;
+#[path = "outbox_delivery/mailcow_link.rs"]
+mod mailcow_link;
 #[path = "outbox_delivery/peer.rs"]
 mod peer;
 #[path = "outbox_delivery/review.rs"]
