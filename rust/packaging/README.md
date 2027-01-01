@@ -615,7 +615,8 @@ Mailcow server or restore production Docker volumes.
 The publishing job compares the remote manifest by tag and digest with its
 tested export, then pulls by digest without credentials into an empty
 directory and compares the downloaded manifest with the original.
-No image moves between jobs. Never overwrite a mismatched tag.
+The publisher builds and uploads its own image on one runner. It never
+uses an image from source verification. Never overwrite a mismatched tag.
 
 ## Diagnose a failed publication
 

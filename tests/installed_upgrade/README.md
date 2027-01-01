@@ -691,11 +691,21 @@ python3 -I -B tests/installed_upgrade/test_local_privacy.py
 
 On a disposable Linux AMD64 host, use a non-root account with access to
 the local rootful Docker daemon. Disable user namespace remapping in this
-isolated test environment. From a clean checkout, run the build and
-external-key upgrade steps in
-[First installation](../../.github/workflows/verify.yml). For a local run,
-set `GITHUB_SHA` to the full output of `git rev-parse HEAD`. Both previous
-images must be available by the exact public digest in the workflow.
+isolated test environment. From the root of a clean checkout,
+[build the image](../../rust/packaging/README.md#build-and-check-the-image)
+and get its local ID in Bash.
+
+```bash
+set -e
+bash Scripts/build-image
+GITHUB_SHA="$(git rev-parse HEAD)"
+CANDIDATE_IMAGE="$(docker image inspect --format '{{.Id}}' "ponsonby:git-$GITHUB_SHA")"
+```
+
+In the same shell, run the **Upgrade a running external-key installation
+and check managed rollback** step from the
+[isolated Compose stacks job](../../.github/workflows/verify.yml).
+It pulls both previous images by their exact public digests.
 
 The test creates two fictional connections on v0.2.1. It reopens drafts
 and checks inbox delivery as the installed reader moves to a pinned

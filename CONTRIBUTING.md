@@ -47,7 +47,8 @@ under the project’s AGPL-3.0-only license.
 
 A newer revision of a pull request supersedes its earlier source checks.
 The site and published-upgrade workflows also cancel older PR runs when
-triggered for the same PR. Pushes to main keep their own verification.
+triggered for the same PR. Manual retries of older PR revisions run
+separately. Pushes to main keep their own verification.
 
 [Source verification](.github/workflows/verify.yml) runs mailbox consent,
 calendar delivery and recovery, change origins, and reminders on separate
