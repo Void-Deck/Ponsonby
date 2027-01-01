@@ -43,16 +43,18 @@ function mountHost(cardUrl, allow, opaqueHost) {
 }
 
 // Observe the native operations. Hold a real browser response only in the cancellation test.
-function observeCredentials({ missingApi, unknownPolicy } = {}) {
+function observeCredentials({ missingApi, unknownPolicy, controlledTimers } = {}) {
     const operations = [];
     const clicks = [];
     const release = [];
+    let websiteEdits = 0;
     let holdResponse = false;
     const clock = Date.now.bind(Date);
     let elapsed = 0;
     window.passkeyFixture = {
         operations,
         clicks,
+        get websiteEdits() { return websiteEdits; },
         hold() { holdResponse = true; },
         release() { for (const resume of release.splice(0)) resume(); },
         expire() { elapsed = 301_000; }
@@ -60,6 +62,40 @@ function observeCredentials({ missingApi, unknownPolicy } = {}) {
     Date.now = () => clock() + elapsed;
     const monotonicClock = performance.now.bind(performance);
     Object.defineProperty(performance, "now", { value: () => monotonicClock() + elapsed });
+    if (controlledTimers) {
+        const timers = new Map();
+        let nextTimerId = 0;
+        const schedule = (handler, delay, args, repeats) => {
+            if (typeof handler !== "function") throw new TypeError("Expected a timer callback");
+            const period = Math.max(Number(delay) || 0, 1);
+            const id = ++nextTimerId;
+            timers.set(id, { deadline: performance.now() + period, period, handler, args, repeats });
+            return id;
+        };
+        window.setTimeout = (handler, delay, ...args) => schedule(handler, delay, args, false);
+        window.setInterval = (handler, delay, ...args) => schedule(handler, delay, args, true);
+        window.clearTimeout = window.clearInterval = id => { timers.delete(id); };
+        window.passkeyFixture.advanceTimers = async milliseconds => {
+            const target = performance.now() + milliseconds;
+            for (let step = 0; step < 10_000; step += 1) {
+                const next = [...timers].sort((a, b) => a[1].deadline - b[1].deadline)[0];
+                if (!next || next[1].deadline > target) {
+                    elapsed += Math.max(0, target - performance.now());
+                    return;
+                }
+                const [id, timer] = next;
+                elapsed += Math.max(0, timer.deadline - performance.now());
+                if (timer.repeats) timer.deadline += timer.period;
+                else timers.delete(id);
+                timer.handler.apply(window, timer.args);
+                await Promise.resolve();
+            }
+            throw new Error("Fixture exceeded its timer callback budget");
+        };
+    }
+    document.addEventListener("input", event => {
+        if (event.isTrusted && event.target.id === "website-details") websiteEdits += 1;
+    }, { capture: true });
     document.addEventListener("click", event => {
         clicks.push({ id: event.target.closest("button, textarea")?.id, trusted: event.isTrusted });
     }, { capture: true });
@@ -132,7 +168,7 @@ class OfflineCard {
 
     async load({
         host = chatOrigin, allowCreate = true, allowGet = true, opaqueHost = false,
-        cardAddress = cardOrigin, missingApi = false, unknownPolicy = false
+        cardAddress = cardOrigin, missingApi = false, unknownPolicy = false, controlledTimers = false
     } = {}) {
         const allowedOrigin = opaqueHost ? "*" : cardAddress;
         const allow = [
@@ -141,7 +177,7 @@ class OfflineCard {
         ].join("; ");
         this.cardUrl = cardAddress + "/client-card.html";
         this.bootstrapUrl = cardAddress + "/bootstrap.html";
-        this.frameFixture = { missingApi, unknownPolicy };
+        this.frameFixture = { missingApi, unknownPolicy, controlledTimers };
         this.#hostDocument = {
             url: host + "/passkey-fixture.html",
             opaque: opaqueHost,
@@ -678,7 +714,7 @@ async function canUseControl(card, id) {
     })()`);
 }
 
-async function pasteWebsiteDetails(card, ticket) {
+async function pasteWebsiteDetails(card, ticket, { mayDiscard = false } = {}) {
     let fieldState;
     try {
         await card.until("visible editable website details", async () => {
@@ -725,9 +761,14 @@ async function pasteWebsiteDetails(card, ticket) {
         "trusted click focused the website details textarea");
     assert.ok(await card.evaluate("document.querySelector('#website-details').value === ''"),
         "the website details textarea starts empty");
+    const priorEdits = await card.evaluate("window.passkeyFixture.websiteEdits");
     await card.devtools.send("Input.insertText", { text: ticket }, card.hostSession);
-    assert.ok(await card.evaluate("document.querySelector('#website-details').value === "
-        + JSON.stringify(ticket)), "the browser entered the supplied details");
+    assert.equal(await card.evaluate("window.passkeyFixture.websiteEdits"), priorEdits + 1,
+        "the focused textarea received a trusted input event");
+    if (!mayDiscard) {
+        assert.ok(await card.evaluate("document.querySelector('#website-details').value === "
+            + JSON.stringify(ticket)), "the browser entered the supplied details");
+    }
     await card.settle();
     assert.deepEqual(await card.operations(), [], "pasting requested an assertion");
 }
@@ -810,6 +851,38 @@ async function expiredOrInvalidWebsiteDetails(card, expired) {
     console.log("PASS " + (expired ? "expired" : "malformed") + " website details stay local and passive");
 }
 
+async function idleWebsiteDetailsExpire(card, valid) {
+    await card.load({ allowCreate: false, controlledTimers: true });
+    await checkFallbackLink(card);
+    const initialValue = valid ? card.ticket : "fictional-invalid-details-a720";
+
+    if (valid) {
+        // Give an already-issued ticket four minutes of age before pasting it.
+        await card.evaluate("window.passkeyFixture.advanceTimers(240_000)");
+    }
+    await pasteWebsiteDetails(card, initialValue, { mayDiscard: !valid });
+    if (valid) {
+        await card.evaluate("window.passkeyFixture.advanceTimers(50_000)");
+        assert.ok(await card.evaluate("document.querySelector('#website-details')?.value === "
+            + JSON.stringify(initialValue)), "late-pasted valid details remain usable before the original deadline");
+        await card.evaluate("window.passkeyFixture.advanceTimers(11_000)");
+    } else {
+        await card.evaluate("window.passkeyFixture.advanceTimers(301_000)");
+    }
+
+    await card.until("website details erased while idle", () => card.evaluate(`(() => {
+        const field = document.querySelector("#website-details");
+        return !field?.value && !document.body.innerText.includes(${JSON.stringify(initialValue)});
+    })()`));
+    assert.deepEqual(await card.operations(), [], "idle cleanup requested credentials");
+    assert.notEqual(await card.status(), approved);
+    assert.ok(await card.evaluate("window.passkeyFixture.clicks.every(click => click.id !== 'verify-website')"),
+        "the test never presses Verify");
+    await card.assertPassiveBridge();
+    console.log("PASS " + (valid ? "late-pasted website details expire at the original deadline"
+        : "malformed website details are discarded within five minutes") + " without a verification request");
+}
+
 async function checkWebsiteWithNoDelegation(card) {
     await card.load({ allowCreate: false, allowGet: false });
     await checkFallbackLink(card);
@@ -874,6 +947,8 @@ async function main(cardPath, websitePath, headersPath, mcpUrl) {
             await checkWebsiteWithNoDelegation(card);
             await expiredOrInvalidWebsiteDetails(card, true);
             await expiredOrInvalidWebsiteDetails(card, false);
+            await idleWebsiteDetailsExpire(card, true);
+            await idleWebsiteDetailsExpire(card, false);
             checkWellKnownRequests(fixture, false);
             await checkRelatedOriginAssertion(card, true);
             checkWellKnownRequests(fixture, true);

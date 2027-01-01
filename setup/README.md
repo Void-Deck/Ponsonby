@@ -207,8 +207,10 @@ clients still block verification.
   archived choice. Check the recovery warnings before proceeding.
 
 The supported Traefik setup adds only `GET /.well-known/webauthn` on the
-sign-in site for this option. The response must list exactly the approved
-card address. Leave it off when planning Caddy or Nginx routes.
+sign-in site for this option. Setup checks the public HTTPS response for exactly the
+approved address before reporting success. When you turn the setting off,
+the upgrade checks for HTTP 404 at that address on the sign-in site.
+Leave it off when planning Caddy or Nginx routes.
 
 ### Read local status and run diagnostics
 

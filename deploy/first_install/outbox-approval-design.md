@@ -170,7 +170,9 @@ This path requires verification permission in chat but no registration there.
 Each assertion checks its relying party, exact signed origin, frame context,
 user verification, challenge and ES256 signature. In chat the signed top
 origin must also match ChatGPT. A fresh nonce, test purpose, decision and
-visible example bind the approval. An ended or expired five-minute test
+visible example bind the approval. Pasting details alone never starts
+verification. Unsubmitted details clear by their deadline, including
+when the user leaves the card idle. An ended or expired five-minute test
 cannot accept a late result. The user can remove the test key separately.
 
 No credential, assertion or decision returns to Ponsonby or the assistant.

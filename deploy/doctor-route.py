@@ -1,6 +1,7 @@
 """Check the two enrolled public origins without following discovered URLs."""
 import socket
 
+DOCTOR_PASSKEY_PATH = "/.well-known/webauthn"
 DOCTOR_ISSUER_PATH = "/.well-known/oauth-authorization-server"
 DOCTOR_IPV6_UNICAST = ipaddress.IPv6Network("2000::/3")
 
@@ -104,6 +105,11 @@ def doctor_public_request(address, targets, method, path):
                 body = b"{}"
             connection.request(method, path, body=body, headers=headers)
             with connection.getresponse() as response:
+                if path == DOCTOR_PASSKEY_PATH and response.status == 200 and (
+                    len(response.headers.get_all("Content-Type", [])) != 1
+                    or response.headers.get_content_type() != "application/json"
+                ):
+                    raise ValueError
                 challenges = response.headers.get_all("WWW-Authenticate", [])
                 detail = response.read(MCP_METADATA_LIMIT + 1) if method == "GET" and response.status == 200 else b""
                 return response.status, challenges, detail
@@ -125,7 +131,7 @@ def doctor_metadata_document(status, content):
     return {}
 
 
-def doctor_check_route(record, identity):
+def doctor_check_route(record, identity, *, passkey_origins=None):
     resource, issuer, identify_issuer = identity
     try:
         address = doctor_https_address(resource)
@@ -183,3 +189,18 @@ def doctor_check_route(record, identity):
         record("issuer_metadata", "issuer_metadata_mismatch")
         return
     record("issuer_metadata", "issuer_metadata_matches")
+
+    # Reuse the verified sign-in target. A missing route proves withdrawal
+    # only when the operator actually requested removal.
+    if passkey_origins is None:
+        return
+    try:
+        status, _, detail = doctor_public_request(authority, targets, "GET", DOCTOR_PASSKEY_PATH)
+    except (OSError, HTTPException, ValueError):
+        record("chat_passkeys", "route_tls_unavailable")
+        return
+    if passkey_origins:
+        matches = doctor_metadata_document(status, detail) == {"origins": passkey_origins}
+    else:
+        matches = status == 404
+    record("chat_passkeys", "chat_passkeys_match" if matches else "chat_passkeys_mismatch")

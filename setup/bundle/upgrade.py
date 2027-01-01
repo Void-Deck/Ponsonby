@@ -340,5 +340,13 @@ def run_upgrade(command, options, image, route):
         needs_adoption = plan.get("direct", {}).get("adoptionRequired", False)
         if needs_adoption != (adopt == "yes"):
             raise SetupError("Review the direct settings. Use --adopt only to approve the first upgrade.")
-        perform(fd, installed, target, observed, notify, route, encrypted)
+        def verify_route(host):
+            # Always check public OAuth. A broken old listing must not
+            # prevent its own removal. Verify the new listing or its removal
+            # once the replacement stack is healthy.
+            changed = installed.host.chat_passkeys != target.host.chat_passkeys
+            check_passkeys = host is target.host and (changed or host.chat_passkeys)
+            return route(host, check_passkeys=check_passkeys)
+
+        perform(fd, installed, target, observed, notify, verify_route, encrypted)
         return 0

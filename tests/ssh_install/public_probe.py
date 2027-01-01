@@ -19,7 +19,10 @@ CHALLENGE_CHECK = "mcp-challenge"
 METADATA_CHECKS = {"resource-metadata", "issuer-metadata"}
 ROUTE_CHECKS = {CHALLENGE_CHECK} | METADATA_CHECKS
 GRANT_CHECKS = {"mailbox-1-tools", "mailbox-2-tools"}
-REQUEST_CHECKS = ROUTE_CHECKS | GRANT_CHECKS
+PASSKEY_ASSOCIATED = "passkey-associated"
+PASSKEY_WITHDRAWN = "passkey-withdrawn"
+PASSKEY_CHECKS = {PASSKEY_ASSOCIATED, PASSKEY_WITHDRAWN}
+REQUEST_CHECKS = ROUTE_CHECKS | GRANT_CHECKS | PASSKEY_CHECKS
 MAILBOX_TOOLS = ["check_client_capabilities", "get_message", "list_messages"]
 DIRECT_GRANT_PROOF = (json.dumps([MAILBOX_TOOLS, MAILBOX_TOOLS]) + "\n").encode("ascii")
 ROUTE_RECEIPT = b"probe ok\n"
@@ -61,7 +64,7 @@ def _is_failure(check, outcome, status, request_checks):
     if check not in request_checks:
         return False
 
-    expected = 401 if check == CHALLENGE_CHECK else 200
+    expected = {CHALLENGE_CHECK: 401, PASSKEY_WITHDRAWN: 404}.get(check, 200)
     match outcome:
         case "http-status":
             return 100 <= status <= 599 and status != expected
@@ -70,7 +73,7 @@ def _is_failure(check, outcome, status, request_checks):
         case "invalid-challenge":
             return check == CHALLENGE_CHECK and status == expected
         case "invalid-metadata":
-            return check in METADATA_CHECKS and status == expected
+            return check in METADATA_CHECKS | {PASSKEY_ASSOCIATED} and status == expected
         case "invalid-grant":
             return check in GRANT_CHECKS and status == expected
         case "invalid-json":
@@ -222,7 +225,13 @@ def _read_probe_reply(process, data, deadline):
     return bytes(reply)
 
 
-def run_https_probe(command, stage, *, timeout, data=b"", expected_proof=b""):
+def run_https_probe(command, stage, *, timeout, data=b"", expected_proof=b"", passkey_check=None):
+    if passkey_check is None:
+        request_checks = GRANT_CHECKS if expected_proof else ROUTE_CHECKS
+    elif passkey_check in PASSKEY_CHECKS and not expected_proof:
+        request_checks = {passkey_check}
+    else:
+        raise RehearsalError(f"{stage} (invalid expected passkey probe)")
     if expected_proof not in (b"", DIRECT_GRANT_PROOF):
         raise RehearsalError(f"{stage} (invalid expected HTTPS probe proof)")
 
@@ -264,7 +273,6 @@ def run_https_probe(command, stage, *, timeout, data=b"", expected_proof=b""):
     if match is None:
         raise RehearsalError(f"{stage} ({completion}; malformed HTTPS probe receipt)")
     check, outcome, status = (part.decode("ascii") for part in match.groups())
-    request_checks = GRANT_CHECKS if expected_proof else ROUTE_CHECKS
     if check in REQUEST_CHECKS and check not in request_checks:
         raise RehearsalError(f"{stage} ({completion}; unexpected HTTPS probe receipt for this operation)")
     if not _is_failure(check, outcome, int(status), request_checks):

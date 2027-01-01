@@ -6,6 +6,7 @@ from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import stat
 import subprocess
@@ -16,13 +17,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from enrollment import registration
 from fixtures import DIRECT_MCP_ADDRESS
 from public_probe import (
-    DIRECT_GRANT_PROOF, MAILBOX_TOOLS, ProbeFailure, https_response, json_body, probe_context, probe_worker,
+    DIRECT_GRANT_PROOF, MAILBOX_TOOLS, PASSKEY_ASSOCIATED, PASSKEY_WITHDRAWN, ProbeFailure,
+    https_response, json_body, probe_context, probe_worker,
     response_body, run_https_probe,
 )
 from restore import classified_restore_error, require_no_service_start
 from ssh_session import OUTPUT_LIMIT, RehearsalError, require, run, terminal
 from upgrade import (
-    APPROVAL, APPLY_CHOICE, BACKUP_CHOICE, CHAT_PASSKEY_ORIGIN, CONFIRM_SERVER_WIDE_SIGN_IN,
+    APPROVAL, APPLY_CHOICE, BACKUP_CHOICE, CHAT_PASSKEY_ISSUER, CHAT_PASSKEY_ORIGIN, CONFIRM_SERVER_WIDE_SIGN_IN,
     check_chat_passkey_plan, check_encrypted_backup, confirm_sign_in,
     durable_roles, enrollment_hashes, error_outcome, new_encrypted_recovery,
     project_snapshot, review_same_image_chat_passkey_opt_in, reviewed_automatic_recovery, reviewed_plan,
@@ -268,6 +270,40 @@ def public_mailbox_tools():
     return DIRECT_GRANT_PROOF
 
 
+def public_chat_passkey_document(*, enabled):
+    require(os.environ.get("SSH_CONNECTION"), "check public passkey association through fixture SSH")
+    check = PASSKEY_ASSOCIATED if enabled else PASSKEY_WITHDRAWN
+    context = probe_context()
+    with https_response(check, SIGN_IN_HOST, context, "GET", "/.well-known/webauthn",
+                        headers={"Accept": "application/json"}) as response:
+        if not enabled:
+            if response.status != 404:
+                raise ProbeFailure(check, "http-status", response.status)
+            return
+        body = response_body(response, check, 200)
+        content_type = response.getheader("Content-Type", "").split(";", 1)[0].strip().lower()
+        if content_type != "application/json":
+            raise ProbeFailure(check, "invalid-metadata", 200)
+        try:
+            # An exact tuple of pairs rejects duplicate JSON keys as well as extra fields.
+            fields = json.loads(body, object_pairs_hook=tuple)
+        except (ValueError, RecursionError):
+            raise ProbeFailure(check, "invalid-json", 200) from None
+        if fields != (("origins", [CHAT_PASSKEY_ORIGIN]),):
+            raise ProbeFailure(check, "invalid-metadata", 200)
+
+
+def verify_direct_chat_passkey_route(login, *, enabled):
+    if enabled:
+        option = PASSKEY_ASSOCIATED
+        stage = "verify the exact passkey association on public sign-in HTTPS"
+    else:
+        option = PASSKEY_WITHDRAWN
+        stage = "verify HTTP 404 on public sign-in HTTPS after withdrawing passkey tests"
+    run_https_probe(login.command(sys.executable, "-I", "-B", Path(__file__), option), stage, timeout=20,
+                    passkey_check=option)
+
+
 def check_direct_runtime(login, directory, project, image, expected, volume_metadata, verify_public, clients, phase):
     actual = effective_direct(login, directory, project)
     require(actual == expected, f"{phase}: preserve direct settings apart from the reviewed image pins")
@@ -335,25 +371,30 @@ def apply_upgrade(login, binary, directory, approval, recovery, private_values, 
                            private_identities=(recovery.identity,), private_values=private_values)
 
 
-def change_direct_chat_passkeys(login, binary, directory, project, image, recovery, original, enrollment,
-                                private_values):
-    options = recovery.options()
-    identity = (recovery.identity,)
-    approval, confirm = review_same_image_chat_passkey_opt_in(
-        login, binary, directory, project, image, *options, private_identities=identity,
-        private_values=private_values,
-    )
+def apply_direct_chat_passkey_change(login, binary, directory, project, image, recovery, choice, approval,
+                                     confirm, enrollment, private_values):
     before = project_snapshot(login, directory, project)
     records = upgrade_command(
-        login, binary, directory, "apply", "--approve", approval, "--chat-passkeys", "on", *options, *confirm,
-        expected="verified", stage="enable direct passkey tests without changing the running image", timeout=150,
-        private_identities=identity, private_values=private_values,
+        login, binary, directory, "apply", "--approve", approval, "--chat-passkeys", choice, *recovery.options(),
+        *confirm, expected="verified", stage=f"apply direct passkey tests {choice} without changing the image",
+        timeout=150, private_identities=(recovery.identity,), private_values=private_values,
     )
     require([row.get("backup") for row in records if row["status"] == "backedUp"] == [str(recovery.backup)]
             and records[-1].get("image") == image,
             "back up the reviewed direct project and retain the tested image")
     check_encrypted_backup(recovery.backup, recovery.identity, before.files[COMPOSE][-1], DURABLE, enrollment,
                            compose_inputs={name: before.files[name][-1] for name in (OVERRIDE, EVENTS, ENV)})
+
+
+def change_direct_chat_passkeys(login, binary, directory, project, image, opt_in_backup, opt_out_backup, original,
+                                enrollment, private_values):
+    approval, confirm = review_same_image_chat_passkey_opt_in(
+        login, binary, directory, project, image, *opt_in_backup.options(),
+        private_identities=(opt_in_backup.identity,), private_values=private_values,
+    )
+    apply_direct_chat_passkey_change(login, binary, directory, project, image, opt_in_backup, "on", approval,
+                                     confirm, enrollment, private_values)
+    verify_direct_chat_passkey_route(login, enabled=True)
 
     actual = effective_direct(login, directory, project)
     services = actual["services"]
@@ -381,12 +422,21 @@ def change_direct_chat_passkeys(login, binary, directory, project, image, recove
     )
     check_chat_passkey_plan(current, enabled=True)
     off, = upgrade_command(
-        login, binary, directory, "plan", "--chat-passkeys", "off", expected="ready",
-        stage="review turning off direct passkey tests", private_values=private_values,
+        login, binary, directory, "plan", "--chat-passkeys", "off", *opt_out_backup.options(), expected="ready",
+        stage="review turning off direct passkey tests", private_identities=(opt_out_backup.identity,),
+        private_values=private_values,
     )
     check_chat_passkey_plan(off, enabled=False)
     require(APPROVAL.fullmatch(off.get("approval", "")) and off["approval"] != approval,
             "require a fresh approval to disable direct passkey tests")
+    confirm = (CONFIRM_SERVER_WIDE_SIGN_IN,) if off.get("requiresServerWideSignInConfirmation") else ()
+    enabled_files = direct_files(directory)
+    apply_direct_chat_passkey_change(login, binary, directory, project, image, opt_out_backup, "off", off["approval"],
+                                     confirm, enrollment, private_values)
+    require(effective_direct(login, directory, project) == original,
+            "remove exactly the passkey association from direct Compose")
+    verify_direct_chat_passkey_route(login, enabled=False)
+    return enabled_files
 
 
 def await_original_services(login, directory, project, before):
@@ -652,9 +702,12 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
                 and all(upgraded_files[name] == original_files[name] for name in (OVERRIDE, EVENTS, ENV, PREVIOUS)),
                 "preserve the earlier recovery copies and restore the event pin on an ordinary upgrade")
 
-        chat_backup = new_encrypted_recovery(login, root, "direct-chat-passkeys")
-        change_direct_chat_passkeys(login, binary, directory, project, fixture.image, chat_backup, original,
-                                    enrollment, private_values)
+        opt_in_backup = new_encrypted_recovery(login, root, "direct-chat-passkeys-opt-in")
+        opt_out_backup = new_encrypted_recovery(login, root, "direct-chat-passkeys-opt-out")
+        enabled_files = change_direct_chat_passkeys(
+            login, binary, directory, project, fixture.image, opt_in_backup, opt_out_backup, original,
+            enrollment, private_values,
+        )
 
         run(direct_compose(login, directory, project, "down"),
             "stop direct services before restoring the original adoption archive", timeout=90)
@@ -662,6 +715,24 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
                                       "--filter", f"label=com.docker.compose.project={project}")
         require(not run(no_containers, "verify the direct project is offline before restore").strip(),
                 "start the direct restore after all project containers are gone")
+        started = time_ns()
+        enabled_plan = restore_command(login, binary, directory, opt_out_backup, "plan", private_values)
+        warnings = enabled_plan.get("warnings", [])
+        require(isinstance(warnings, list) and all(isinstance(warning, str) for warning in warnings),
+                "report enabled trust in the offline restore warning list")
+        warning = " ".join(warnings)
+        require(enabled_plan.get("status") == "ready" and APPROVAL.fullmatch(enabled_plan.get("approval", ""))
+                and "ChatGPT passkey tests" in warning and CHAT_PASSKEY_ISSUER in warning and CHAT_PASSKEY_ORIGIN in warning
+                and re.search(r"\b(?:all|every)\s+(?:signed.in\s+)?mailbox(?:es)?\b", warning, re.I),
+                "warn that offline restore re-enables the exact ChatGPT trust for every mailbox")
+        restored_enabled = restore_command(login, binary, directory, opt_out_backup, "apply", private_values,
+                                           approval=enabled_plan["approval"])
+        require(restored_enabled.get("status") == "restored" and direct_files(directory) == enabled_files,
+                "restore the exact opt-in files without starting the direct project")
+        require_no_service_start(login, project, started, time_ns())
+        require(not run(no_containers, "verify restored opt-in stays offline").strip(),
+                "keep the project offline until the original disabled configuration has been restored")
+
         started = time_ns()
         plan = restore_command(login, binary, directory, backup, "plan", private_values)
         require(plan.get("status") == "ready" and plan.get("project") == project
@@ -687,4 +758,8 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
 
 if __name__ == "__main__":
     signal.signal(signal.SIGINT, signal.SIG_DFL)
+    if sys.argv[1:] == [PASSKEY_ASSOCIATED]:
+        sys.exit(probe_worker(lambda: public_chat_passkey_document(enabled=True)))
+    if sys.argv[1:] == [PASSKEY_WITHDRAWN]:
+        sys.exit(probe_worker(lambda: public_chat_passkey_document(enabled=False)))
     sys.exit(probe_worker(public_mailbox_tools))

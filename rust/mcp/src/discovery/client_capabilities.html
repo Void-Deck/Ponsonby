@@ -197,13 +197,15 @@ function offerTest() {
   let websiteKey;
   let mode;
   let busy = false;
+  const clearDetails = limitPasteLifetime(details, lifetime.signal, () => {
+    status.textContent = feedback.invalid;
+  });
 
   function finish(text) {
     if (lifetime.signal.aborted) return;
     clearTimeout(timer);
     lifetime.abort();
     passkey = websiteKey = undefined;
-    details.value = "";
     byId("website-test").hidden = true;
     create.hidden = approve.hidden = end.hidden = true;
     status.textContent = text;
@@ -226,22 +228,21 @@ function offerTest() {
     if (!initial[action] || (mode && mode !== action)) return;
     mode = action;
     if (!deadline) {
-      const duration = 5 * 60 * 1000;
-      deadline = {wall:Date.now() + duration, monotonic:performance.now() + duration};
-      timer = setTimeout(expire, duration);
+      deadline = {wall:Date.now() + testDuration, monotonic:performance.now() + testDuration};
+      timer = setTimeout(expire, testDuration);
     }
     if (!current()) return;
     busy = button.disabled = true;
     end.hidden = false;
     if (button === website) create.hidden = true;
     else {
-      details.value = "";
+      clearDetails();
       byId("website-test").hidden = true;
     }
     try {
       if (button === website) {
         const text = details.value;
-        details.value = "";
+        clearDetails();
         try {
           if (!websiteKey) {
             const candidate = await readTestDetails(text);

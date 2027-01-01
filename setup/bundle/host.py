@@ -41,12 +41,17 @@ def check_public_names(host):
             ) from None
 
 
-def route(host):
+def route(host, *, check_passkeys=None):
     probe = route_probe()
     observed = {}
+    if check_passkeys is None:
+        check_passkeys = host.chat_passkeys
+    origins = [host.chat_passkey_origin] if host.chat_passkeys else []
     probe["doctor_check_route"](observed.__setitem__,
-                                (f"https://{host.mcp}/mcp", f"https://{host.issuer}", False))
-    return observed.get("issuer_metadata") == "issuer_metadata_matches"
+                                (f"https://{host.mcp}/mcp", f"https://{host.issuer}", False),
+                                passkey_origins=origins if check_passkeys else None)
+    return (observed.get("issuer_metadata") == "issuer_metadata_matches"
+            and (not check_passkeys or observed.get("chat_passkeys") == "chat_passkeys_match"))
 
 
 def options(args):
