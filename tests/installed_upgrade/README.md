@@ -237,6 +237,31 @@ server checks that Ponsonby peeks only at the source subject. Cases also
 cover a source that disappears before append, stale folder consent, a
 destination that becomes shared and attempts to change or remove lineage.
 
+## Use Your connections with a keyboard
+
+Use the absolute path of the current native stage. Run as a non-root
+user on a Unix host with Python 3.12, OpenSSL, Node.js 24 and Chromium.
+Set `CHROME` to the browser executable if needed. Keep the two local
+relay ports free. Run from the repository root.
+
+```sh
+python3 -I -B tests/installed_upgrade/owner_connections_browser.py \
+  --candidate "$stage" --scratch-root /tmp
+```
+
+The rehearsal opens two isolated browser contexts at 390 CSS pixels.
+It uses the installed service, a temporary loopback HTTPS bridge and
+fictional Mailcow and IMAP accounts. The browser submits the actual
+forms. It checks visible keyboard focus, the signed-in mailbox, renewal
+and notification permissions, cancellation, disconnection and sign-out.
+It also checks that unrelated connections can still renew.
+
+This exercises the missing subscription and disabled permission states.
+Use the [notification rehearsals](#check-new-mail-calendar-changes-and-appointment-reminders)
+for delivery.
+The bridge does not exercise a production proxy, a physical phone or
+assistive technology.
+
 ## Check the 0.3.2 consent screen
 
 The current mailbox-owner rehearsal also exercises independent permissions
