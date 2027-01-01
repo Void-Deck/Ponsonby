@@ -35,7 +35,7 @@ const hypotheticalOrigin =
 const walkthrough = "https://issuer.example.test/authorize?view=passkey-test";
 const localParentReason = window.location.protocol === "file:"
     ? "The browser hides the enclosing site."
-    : "The enclosing site isn’t ChatGPT.";
+    : "Ponsonby can’t verify the enclosing site as ChatGPT. Use the browser test.";
 
 const rowLabels = ["Secure context", "Passkey API", "Passkey verification", "Passkey registration"];
 const cases = [

@@ -96,7 +96,7 @@ function start() {
         approve.focus();
       } else {
         status.textContent = "Verify the example with your test passkey.";
-        await verify(site, passkey, message, lifetime.signal);
+        await verify(site, passkey, message, lifetime.signal, current);
         if (current()) finish("Test approval verified. No email was sent.");
       }
     } catch (error) {

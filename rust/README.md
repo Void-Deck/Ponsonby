@@ -293,14 +293,17 @@ capture=$(mktemp -d)
 python3 -I -B tests/client_card_host.py "$capture/card.html" > "$capture/index.html"
 node tests/browser_passkey_test.mjs "$capture/response.html" "$capture/headers.json"
 node tests/passkey_rehearsal.mjs "$capture/card.html" "$capture/response.html" \
-  "$capture/headers.json" https://reader.example.test/mcp
+  "$capture/headers.json" https://reader.example.test/mcp "$capture/card-off.html"
 ```
 
 Open `index.html` as a local file to review the simulated browser policies
 and display bridge. The two Node commands use temporary Chrome profiles and
 a virtual authenticator. The tests exercise the standalone and in-chat
 ceremonies, including verification with a website key when registration
-in chat is blocked. A loopback HTTPS fixture serves the related-origin
+in chat is blocked. With policy inspection unavailable, compare a browser
+that permits verification with one that refuses it. The second card
+capture checks the installation with website passkeys turned off.
+A loopback HTTPS fixture serves the related-origin
 list so Chrome can accept the exact card or reject an omitted address.
 They also cover scripted clicks, forged decisions, bad signatures and late
 results. Remove the temporary directory afterwards. A real device in a

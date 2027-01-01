@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Inspect only local browser state. A policy that cannot be queried
-// isn't a denial, but it cannot enable a rehearsal either.
+// Keep a missing inspection API distinct from an inconclusive or failed query.
 const chatEnabled = "{{chatEnabled}}" === "true";
 const chat = "https://chatgpt.com";
 const widget = "{{widget}}";
@@ -8,7 +7,8 @@ const widget = "{{widget}}";
 function policyFor(name) {
   try {
     const policy = document.permissionsPolicy ?? document.featurePolicy;
-    if (typeof policy?.allowsFeature !== "function") return "Unknown";
+    if (policy == null) return "No API";
+    if (typeof policy.allowsFeature !== "function") return "Unknown";
     if (typeof policy.features === "function" && !policy.features().includes(name)) return "Unknown";
     const allowed = policy.allowsFeature(name);
     // An unknown directive can also produce false.
@@ -18,16 +18,47 @@ function policyFor(name) {
   return "Unknown";
 }
 
+// These public names are safe to display. They never authorize a request.
+const publicSites = new Set([
+  "https://openai.com", "https://www.openai.com", "https://chat.openai.com",
+  "https://www.chatgpt.com", "https://platform.openai.com"
+]);
+
+function describeMismatch(origin) {
+  if (publicSites.has(origin)) return origin;
+  if (origin === widget) return "Same as card address";
+  try {
+    const site = new URL(origin);
+    if (site.protocol !== "https:" && site.protocol !== "http:") return "App or other non-web address";
+    if (site.origin !== origin) return "Unrecognized address";
+    const host = site.hostname;
+    if (!host.includes(".") || host.startsWith("[") || /^\d+(\.\d+){3}$/.test(host) ||
+        host.endsWith(".localhost") || host.endsWith(".local")) return "Local or IP address";
+    if (site.protocol === "http:") return "Other HTTP site";
+    if (site.port) return "Nonstandard HTTPS port";
+    if (host.endsWith(".chatgpt.com")) return "ChatGPT subdomain";
+    if (host.endsWith(".openai.com")) return "OpenAI subdomain";
+    if (host.endsWith(".web-sandbox.oaiusercontent.com")) return "Sandbox subdomain";
+    return "Other HTTPS site";
+  } catch {
+    return "Unrecognized address";
+  }
+}
+
 function enclosingSite() {
-  if (window.parent === window) return "Outside a chat";
+  if (window.parent === window) return {label:"Outside a chat", problem:"Open this card inside ChatGPT."};
   try {
     const parents = location.ancestorOrigins;
     if (parents?.length) {
       const top = parents[parents.length - 1];
-      if (top && top !== "null") return top === chat ? "ChatGPT" : "Unexpected";
+      if (top === chat) return {label:chat, matches:true};
+      if (top && top !== "null") return {
+        label:"Unexpected · " + describeMismatch(top),
+        problem:"Ponsonby can’t verify the enclosing site as ChatGPT. Use the browser test."
+      };
     }
   } catch {}
-  return "Hidden";
+  return {label:"Hidden", problem:"The browser hides the enclosing site."};
 }
 
 function inspect() {
@@ -49,9 +80,11 @@ function inspect() {
   const get = policyFor("publickey-credentials-get");
   const create = policyFor("publickey-credentials-create");
   const rows = {
-    secure, api:getApi, get, create, cryptoApi, activation, createApi,
+    secure, api:getApi, cryptoApi, activation, createApi,
+    get:get === "No API" ? "Unknown" : get,
+    create:create === "No API" ? "Unknown" : create,
     address:address === "Matches" ? widget : address,
-    parentSite:parentSite === "ChatGPT" ? chat : parentSite,
+    parentSite:parentSite.label,
     websiteAccess:chatEnabled ? "Enabled" : "Off"
   };
   // Keep every individual result visible even when several checks fail.
@@ -59,16 +92,21 @@ function inspect() {
     [!secure, "This card needs a secure connection."],
     [!getApi, "This browser doesn’t provide the passkey verification API."],
     [get === "Blocked", "This chat blocks passkey verification inside the card."],
-    [get === "Unknown", "The browser doesn’t tell this card whether passkey verification is allowed."],
+    [get !== "Allowed" && get !== "No API", "Ponsonby couldn’t confirm passkey verification permission. Use the browser test."],
     [address === "Hidden", "This card has no visible web address."],
     [address === "Mismatch", "The card address doesn’t match this installation."],
-    [parentSite === "Outside a chat", "Open this card inside ChatGPT."],
-    [parentSite === "Hidden", "The browser hides the enclosing site."],
-    [parentSite === "Unexpected", "The enclosing site isn’t ChatGPT."],
+    [parentSite.matches !== true, parentSite.problem],
     [!cryptoApi, "This browser can’t check the passkey signature."],
     [!activation, "This browser can’t confirm a button press."]
   ].find(([failed]) => failed);
   if (blocked) return {rows, reason:blocked[1], verify:false, register:false};
+  if (get === "No API") {
+    // Only the fictional website test may ask the browser to decide on click.
+    const reason = chatEnabled
+      ? "Permission is unknown. You can try a website test passkey below. Your browser may block the request."
+      : "Permission is unknown and website passkeys are off in chat. Use the browser test.";
+    return {rows, reason, verify:chatEnabled, register:false};
+  }
   const register = createApi && create === "Allowed";
   if (!chatEnabled && !register) {
     return {rows, reason:"Registration is unavailable here and your operator hasn’t enabled website passkeys. Use the browser test.", verify:false, register:false};

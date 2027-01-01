@@ -8,8 +8,12 @@ import json
 from protocol import ISSUER, MAILCOW, RESOURCE, request, require
 
 TOOL = "check_client_capabilities"
-URI = "ui://ponsonby/client-capabilities-v3.html"
-RETIRED_URIS = ("ui://ponsonby/client-capabilities-v1.html", "ui://ponsonby/client-capabilities-v2.html")
+URI = "ui://ponsonby/client-capabilities-v4.html"
+RETIRED_URIS = (
+    "ui://ponsonby/client-capabilities-v1.html",
+    "ui://ponsonby/client-capabilities-v2.html",
+    "ui://ponsonby/client-capabilities-v3.html",
+)
 TEST_PAGE = "/authorize?view=passkey-test"
 MIME = "text/html;profile=mcp-app"
 SEND_TOOLS = ("request_send_draft", "decide_send_draft")
@@ -38,8 +42,10 @@ def require_refusal(reader, token, payload, case, *, protocol_version="2025-11-2
     require(status == 200, f"{case} returned unexpected HTTP {status}")
     envelope = json.loads(body)
     error = envelope.get("error")
-    tool_error = envelope.get("result", {}).get("isError") is True
+    result = envelope.get("result", {})
+    tool_error = result.get("isError") is True
     require(isinstance(error, dict) or tool_error, f"{case} did not refuse the request")
+    require("contents" not in result, f"{case} returned resource contents")
 
 
 def raw_call(method, params, *, request_id=7):
@@ -121,7 +127,8 @@ def check_card(reader, session, *, private=(), malformed=False):
     listing = reader.rpc(token, "resources/list")["resources"]
     require(len(listing) == 1 and listing[0].get("uri") == URI and listing[0].get("mimeType") == MIME,
             "installed reader did not advertise exactly the agreed UI resource")
-    require(reader.rpc(token, "resources/templates/list").get("resourceTemplates") == [],
+    templates = reader.rpc(token, "resources/templates/list")
+    require(templates.get("resourceTemplates") == [],
             "installed reader exposed a dynamically supplied resource")
     contents = reader.rpc(token, "resources/read", {"uri": URI})["contents"]
     require(len(contents) == 1 and contents[0].get("uri") == URI and contents[0].get("mimeType") == MIME,
@@ -149,7 +156,7 @@ def check_card(reader, session, *, private=(), malformed=False):
     words = instruction.casefold()
     require("card" in words and "headline" in words and "rows" in words and TEST_PAGE in instruction,
             "the check did not give the card and relative walkthrough instructions")
-    require_no_disclosure([metadata, listing, without_arguments], (*private, ISSUER))
+    require_no_disclosure([initial, metadata, listing, templates, without_arguments], (*private, ISSUER))
     require_no_disclosure(contents, private)
     if malformed:
         require_malformed_requests_refused(reader, session)
@@ -176,7 +183,7 @@ def require_malformed_requests_refused(reader, session):
 
     for uri in RETIRED_URIS:
         require_refusal(reader, session.access, raw_call("resources/read", {"uri": uri}),
-                        "retired capabilities URI")
+                        f"retired capabilities URI {uri}")
 
     for method, params, case in (
         ("resources/read", {"uri": URI + "#extra"}, "different card URI"),

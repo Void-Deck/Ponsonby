@@ -152,12 +152,20 @@ without prompting for a passkey. The assistant can’t see your result.
 
 The headline explains the first problem. Check the rows for other limits.
 
-- **Blocked** means the chat prevents that operation. **Unknown** means
-  the browser could not confirm permission. **Allowed** lets you try.
+- **Allowed** lets you try. **Blocked** means the chat prevents that operation.
+- **Unknown** means the browser could not confirm permission. If the
+  browser offers no way to check in advance, you may still see **Verify
+  website passkey**. This lets you try the fictional example only. Your
+  browser may refuse the request. Use the browser test if that happens.
 - Verification needs a secure connection, a matching card address, a
   visible ChatGPT site around the card, a way to check the signature and
   a browser that can confirm your button press.
-- **Create test passkey** also needs registration support and permission.
+- If **Enclosing site** says **Unexpected**, use the browser test.
+  The card shows the site type or the exact address of a recognized
+  public site. It hides private and unfamiliar addresses. Seeing a
+  familiar name here does not enable verification.
+- **Create test passkey** in chat needs **Allowed** for both verification
+  and registration, plus support for creating a passkey.
   **Verify website passkey** can work without registration in chat if your
   [operator enables it](../../setup/README.md#chatgpt-passkey-tests).
   Some browsers restrict passkeys to the site that created them.
@@ -184,12 +192,14 @@ is at `/authorize?view=passkey-test` on that site. It needs no sign-in.
 
 #### Use the website test key in chat
 
-When **Verify website passkey** appears, open the browser test from the
-card and create a fresh test passkey there. Before approving on the website,
+First check that the card shows **Verify website passkey**. Open the
+browser test from the card and create a fresh test passkey there.
+Under **Try this key in chat**, before approving on the website,
 choose **Copy test details** or copy the contents of **Website test details**.
 Paste directly into the matching box in the card. Keep these details out
 of chat messages. They contain public verification data for this test.
-Your private key stays in your password manager.
+Your private key stays in your password manager. Completing the website
+test clears the details. You need a fresh test key to try again in chat.
 
 Review the example in the card, choose **Verify website passkey** and
 verify on your device. If the browser refuses, finish on the sign-in site
