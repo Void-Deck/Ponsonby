@@ -45,15 +45,45 @@ The [MCP Apps bridge](https://developers.openai.com/plugins/build/chatgpt-ui)
 carries the message and challenge in [component metadata](https://developers.openai.com/plugins/reference).
 The decision tool has app-only visibility. Treat all client data as
 untrusted. Tool visibility and host prompts cannot authorize a send.
-The card displays plain text. It offers **Send this message** and
-**Decline**. Both require passkey verification. A decline leaves the
-draft intact.
+The card displays plain text. **Approve in browser** stays available even
+when **Send this message** and **Decline** are available in chat. Either
+decision requires passkey verification. A decline leaves the draft intact.
+
+#### Choose where to verify
+
+The development adapter `http::send_review::ReviewSite` builds the v2 card
+from the configured sign-in site and MCP endpoint. Review starts in the
+card. Use the website by default. The browser link opens a new tab for the
+same request. It carries only the private review nonce in the URL fragment.
+The holder must sign in through Mailcow, check the message and confirm
+with their website passkey. Opening or sharing the link grants no access.
+
+Offer the inline buttons only in the exact approved card, directly inside
+`https://chatgpt.com`, with positive verification permission and an
+available credential API. Check again on a trusted click and before
+forwarding a proof. Native app frames, unrecognized hosts and unavailable
+policy checks use the website. Canceling the prompt leaves the link
+available. Switching to the browser during a prompt discards its result.
+Once the card submits a decision, hide all approval controls. If the
+receipt is missing, check the outcome before taking further action.
+
+Both paths use one server-side `PendingReview`. The website adapter must
+remove the fragment before sign-in, keep the locator private and resolve
+it only after authenticating the holder. Match the original pairing and
+check the saved draft again. The website gets a separate challenge for
+the same request. It cannot extend the original five-minute window.
+The installed service still needs the sign-in handoff and route bindings.
 
 #### What the server verifies
 
 The [WebAuthn assertion](https://www.w3.org/TR/webauthn-3/#sctn-verifying-assertion)
 must match the registered credential, app origin and embedding origin.
-The relying party ID is the full host of the dedicated app origin.
+For v2 the relying party ID is the full host of the sign-in site on
+both paths. The operator must authorize the exact card as a
+[related origin](https://www.w3.org/TR/webauthn-3/#sctn-related-origins).
+For inline decisions the server also requires that exact signed card
+origin, a cross-origin assertion and the exact ChatGPT web top origin.
+The isolated v1 fixture continues to use its own app host.
 This adapter accepts previously verified, counterless ES256 credentials
 without extensions. It requires the registered backup eligibility, user
 presence and user verification. Unsupported credentials fail closed.
@@ -414,6 +444,24 @@ From the `rust` directory on a Unix host, run
 `cargo test --frozen --release --test outbox_approval --test outbox_delivery`.
 The tests use fictional messages, temporary databases and a local TLS capture
 server. They need no provider account and deliver no mail to real addresses.
+
+### Check the card and browser link
+
+From the repository root, use a temporary private directory, Node.js 24
+and a Chromium executable. Set `CHROME` if needed.
+
+```sh
+capture=$(mktemp -d)
+(cd rust && PONSONBY_REVIEW_CAPTURE="$capture" cargo test --frozen --release \
+  --test outbox_delivery entry::capture_send_review_assets -- --ignored --exact)
+node tests/approval_card.mjs "$capture"
+```
+
+Remove the temporary directory after the check. The browser exercise
+uses simulated frames and credential responses to verify button choices,
+keyboard access and handoff. The Rust suite separately verifies signed
+assertions and competing decisions against the same local mail sink.
+Neither check qualifies a live client or a real mailbox.
 
 ### Test the browser fallback
 

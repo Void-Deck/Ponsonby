@@ -7,6 +7,8 @@ mod browser_journey;
 mod chat;
 #[path = "outbox_delivery/chat_journey.rs"]
 mod chat_journey;
+#[path = "outbox_delivery/entry.rs"]
+mod entry;
 #[path = "imap/tls.rs"]
 mod imap_tls;
 #[path = "outbox_delivery/peer.rs"]

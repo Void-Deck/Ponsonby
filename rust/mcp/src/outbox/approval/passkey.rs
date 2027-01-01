@@ -78,6 +78,9 @@ pub(crate) struct Registration {
     handle: Vec<u8>,
     origin: String,
     top: Option<String>,
+    // An opted-in embedded review signs from this exact related origin.
+    // The registered website and its RP ID stay unchanged.
+    related_card_origin: Option<String>,
     backup_eligible: bool,
 }
 
@@ -89,8 +92,13 @@ impl Registration {
             handle: passkey.user_handle.to_vec(),
             origin: passkey.origin.to_owned(),
             top: passkey.top_origin.map(str::to_owned),
+            related_card_origin: None,
             backup_eligible: passkey.backup_eligible,
         }
+    }
+
+    pub(super) fn require_chatgpt_card(&mut self, widget: &str) {
+        self.related_card_origin = Some(widget.to_owned());
     }
 
     pub(crate) fn matches(&self, key: &[u8], passkey: Passkey<'_>) -> bool {
@@ -148,13 +156,11 @@ impl Registration {
             return Err(ApprovalError::Denied);
         }
         let raw = decode(proof.client_data_json)?;
-        check_client_data(
-            &raw,
-            "webauthn.get",
-            challenge,
-            &self.origin,
-            self.top.as_deref(),
-        )?;
+        let (origin, top) = match &self.related_card_origin {
+            Some(widget) => (widget, Some("https://chatgpt.com")),
+            None => (&self.origin, self.top.as_deref()),
+        };
+        check_client_data(&raw, "webauthn.get", challenge, origin, top)?;
         let auth = decode(proof.authenticator_data)?;
         self.check_authenticator(&auth)?;
         let mut signed = auth;

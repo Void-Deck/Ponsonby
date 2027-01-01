@@ -3,7 +3,10 @@
 //! Review a single delivery request after a separate Mailcow browser sign-in.
 //! The installed service does not register this route yet.
 
+mod card;
 mod document;
+
+pub use card::{PendingReview, ReviewSite};
 
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use hyper::{Method, Request, Response, header};
