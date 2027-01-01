@@ -11,11 +11,11 @@ use subtle::ConstantTimeEq;
 
 use super::{
     ApprovalError, Authority, Confirmation, EnrollmentAction, EnrollmentLogin, EnrollmentStart,
-    PasskeyStore, Registration, object, random,
+    PairingVersion, PasskeyStore, Registration, object, random,
 };
 
 pub const PASSKEY_PATH: &str = "/passkeys";
-pub const PASSKEY_BODY_LIMIT: usize = 16384;
+pub const PASSKEY_BODY_LIMIT: usize = crate::MAX_BODY_BYTES;
 pub const PASSKEY_VIEW_HEADER: &str = "x-ponsonby-passkey-view";
 
 const STYLE: &str = include_str!("../dispatch/browser/page.css");
@@ -33,7 +33,7 @@ pub enum EnrollmentPageStep {
 }
 
 enum Stage {
-    Choose,
+    Choose(PairingVersion),
     Register(Registration),
     Confirm(Confirmation),
 }
@@ -68,13 +68,17 @@ impl EnrollmentPage {
         {
             return Err(ApprovalError::Denied);
         }
-        let paired = store.pairing(login)?.is_some();
+        login.rp_id()?;
+        let (store_id, generation, credential) = store.current(login)?;
         let page = Self {
             authority: Authority::new(login),
             view: URL64.encode(random()?),
-            stage: Box::new(Stage::Choose),
+            stage: Box::new(Stage::Choose(PairingVersion {
+                store_id,
+                generation,
+            })),
         };
-        let response = document(&page.view, display_mailbox, paired)?;
+        let response = document(&page.view, display_mailbox, credential.is_some())?;
         Ok((page, response))
     }
 
@@ -102,14 +106,14 @@ impl EnrollmentPage {
             )?));
         }
         let (stage, options) = match *self.stage {
-            Stage::Choose => {
+            Stage::Choose(pairing) => {
                 let choice: Choice = object(request.body(), 256)?;
                 let action = match choice.action {
                     Action::Enroll => EnrollmentAction::Enroll,
                     Action::Replace => EnrollmentAction::Replace,
                     Action::Remove => EnrollmentAction::Remove,
                 };
-                match store.begin(login, action)? {
+                match store.begin_change(login, action, Some(&pairing))? {
                     EnrollmentStart::Create(registration, options) => {
                         (Stage::Register(registration), json!({"create": options}))
                     }
@@ -203,13 +207,15 @@ fn document(view: &str, mailbox: &str, paired: bool) -> Result<Response<String>,
 <title>Mailbox passkey · Ponsonby</title><style>{STYLE}</style></head>
 <body><main data-view="{view}" data-path="{PASSKEY_PATH}"><header>Ponsonby</header>
 <h1>Mailbox passkey</h1><p>Signed in as <bdi>{mailbox}</bdi>.</p>
-<p>Verify with a passkey when you review a draft. Setting up a passkey sends no mail.</p>
+<p>Set up a passkey for future draft reviews. Sending is currently unavailable.</p>
 <div id="choices">{choices}</div>
 <p id="status" role="status" tabindex="-1">Open this page in a browser with JavaScript and passkeys enabled.</p>
 <div id="options" hidden>
 <button type="button" id="continue">Continue</button>
 <button type="button" id="cancel">Cancel</button>
-</div></main><script>{SCRIPT}</script></body></html>"#
+</div>
+<p><a href="/authorize?view=connections">Return to Your connections</a></p>
+</main><script>{SCRIPT}</script></body></html>"#
     );
     Response::builder()
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")

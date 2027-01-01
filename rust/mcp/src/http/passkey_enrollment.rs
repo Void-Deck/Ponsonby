@@ -23,7 +23,7 @@ use crate::outbox::approval::{
     passkey::{CredentialAssertion, Passkey, Registration as AssertionRegistration, dns_host},
 };
 
-const WINDOW_SECONDS: i64 = 300;
+pub(super) const WINDOW_SECONDS: i64 = 300;
 
 #[derive(Clone, Copy)]
 pub struct EnrollmentLogin<'a> {
@@ -102,6 +102,11 @@ pub enum EnrollmentStart {
     Prove(Confirmation, Value),
 }
 
+struct PairingVersion {
+    store_id: String,
+    generation: Option<String>,
+}
+
 struct CeremonyBinding {
     authority: Authority,
     store_id: String,
@@ -166,8 +171,22 @@ impl PasskeyStore {
         login: EnrollmentLogin<'_>,
         action: EnrollmentAction,
     ) -> Result<EnrollmentStart, ApprovalError> {
+        self.begin_change(login, action, None)
+    }
+
+    fn begin_change(
+        &self,
+        login: EnrollmentLogin<'_>,
+        action: EnrollmentAction,
+        viewed_pairing: Option<&PairingVersion>,
+    ) -> Result<EnrollmentStart, ApprovalError> {
         let rp = login.rp_id()?;
         let (store_id, expected_pairing_generation, previous) = self.current(login)?;
+        if viewed_pairing.is_some_and(|view| {
+            view.store_id != store_id || view.generation != expected_pairing_generation
+        }) {
+            return Err(ApprovalError::Changed);
+        }
         let binding = CeremonyBinding {
             authority: Authority::new(login),
             store_id,
@@ -366,7 +385,7 @@ fn object<'a, T: Deserialize<'a>>(bytes: &'a [u8], limit: usize) -> Result<T, Ap
     serde_json::from_slice(bytes).map_err(|_| ApprovalError::Denied)
 }
 
-fn random() -> Result<[u8; 32], ApprovalError> {
+pub(super) fn random() -> Result<[u8; 32], ApprovalError> {
     rand::generate(&SystemRandom::new())
         .map(|value| value.expose())
         .map_err(|_| ApprovalError::Unavailable)

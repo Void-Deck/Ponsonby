@@ -49,6 +49,16 @@ pub(crate) fn is_active() -> bool {
     CURRENT.try_with(RequestBudget::active).unwrap_or(true)
 }
 
+/// Narrow the active HTTP budget without dropping its cancellation binding.
+pub(crate) fn with_deadline<T>(deadline: Instant, work: impl FnOnce() -> T) -> Option<T> {
+    let mut budget = CURRENT.try_with(Clone::clone).ok()?;
+    budget.deadline = budget.deadline.min(deadline);
+    if !budget.active() {
+        return None;
+    }
+    Some(budget.run(work))
+}
+
 pub(crate) async fn track_mutation<T>(work: impl Future<Output = T>) -> T {
     SETTLEMENT.scope(Cell::new(None), work).await
 }

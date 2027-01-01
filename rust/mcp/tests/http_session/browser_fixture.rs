@@ -4,7 +4,7 @@ use std::fs::{self, DirBuilder};
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -220,6 +220,18 @@ impl BrowserFixture {
             scratch,
             imap,
         }
+    }
+
+    pub(super) fn passkey_configuration(&self, directory: &Path, key: [u8; 32]) -> Vec<u8> {
+        let mut configuration: serde_json::Value =
+            serde_json::from_slice(&self.configuration).expect("decode the fixture configuration");
+        configuration["passkeyStore"] = json!({"directory": directory, "key": key});
+        serde_json::to_vec(&configuration).expect("encode the fixture passkey store")
+    }
+
+    pub(super) async fn enable_passkey_store(&mut self, directory: &Path, key: [u8; 32]) {
+        self.configuration = self.passkey_configuration(directory, key);
+        self.restart().await;
     }
 
     pub(super) async fn restart(&mut self) {

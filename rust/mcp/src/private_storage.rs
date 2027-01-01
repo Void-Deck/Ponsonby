@@ -343,10 +343,11 @@ impl PrivateDirectory {
         temporary: &str,
         bytes: &[u8],
     ) -> Result<(), Unavailable> {
-        self.publish_file(name, temporary, bytes, Publication::Record)
+        self.publish_file(name, temporary, bytes, Publication::Record, || true)
     }
 
-    /// Replace the exact checked 0600 record while the caller holds the directory lock.
+    /// Replace the exact checked 0600 record under the directory lock.
+    /// During an HTTP request, recheck its deadline just before publication.
     pub(crate) fn replace_record(
         &self,
         name: &str,
@@ -354,7 +355,13 @@ impl PrivateDirectory {
         previous: &CheckedFile,
         bytes: &[u8],
     ) -> Result<(), Unavailable> {
-        self.publish_file(name, temporary, bytes, Publication::ReplaceRecord(previous))
+        self.publish_file(
+            name,
+            temporary,
+            bytes,
+            Publication::ReplaceRecord(previous),
+            crate::request_budget::is_active,
+        )
     }
 
     /// Replace the caller's checked configuration, keeping its owner-only mode.
@@ -366,7 +373,13 @@ impl PrivateDirectory {
         previous: &[u8],
         bytes: &[u8],
     ) -> Result<(), Unavailable> {
-        self.publish_file(name, temporary, bytes, Publication::ReplaceConfig(previous))
+        self.publish_file(
+            name,
+            temporary,
+            bytes,
+            Publication::ReplaceConfig(previous),
+            || true,
+        )
     }
 
     fn publish_file(
@@ -375,6 +388,7 @@ impl PrivateDirectory {
         temporary: &str,
         bytes: &[u8],
         publication: Publication<'_>,
+        may_publish: impl FnOnce() -> bool,
     ) -> Result<(), Unavailable> {
         self.verify()?;
         let directory = OpenOptions::new()
@@ -451,6 +465,10 @@ impl PrivateDirectory {
                     return Err(Unavailable);
                 }
             }
+        }
+        if !may_publish() {
+            fs::remove_file(pending)?;
+            return Err(Unavailable);
         }
         fs::rename(pending, destination)?;
         directory.sync_all()?;

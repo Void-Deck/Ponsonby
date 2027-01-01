@@ -66,12 +66,31 @@ pub(super) async fn send(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> TcpStream {
+    send_to_host(
+        port,
+        &format!("127.0.0.1:{port}"),
+        method,
+        path,
+        headers,
+        body,
+    )
+    .await
+}
+
+pub(super) async fn send_to_host(
+    port: u16,
+    host: &str,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> TcpStream {
     timeout(IO_LIMIT, async {
         let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
             .await
             .expect("connect to the loopback fixture");
         let mut request =
-            format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+            format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
         for (name, value) in headers {
             use std::fmt::Write as _;
             write!(request, "{name}: {value}\r\n").expect("format request header");
