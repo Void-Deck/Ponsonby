@@ -143,6 +143,7 @@ function present(result) {
   phase = "loading";
   try {
     const raw = result._meta["ponsonby/review"];
+    if (typeof raw !== "string") return finish(fallback);
     const review = JSON.parse(raw);
     if (result.isError || typeof review.nonce !== "string" || !/^[a-f0-9]{64}$/.test(review.nonce) ||
         !/^04[a-f0-9]{128}$/.test(review.device) || typeof review.from !== "string" ||
@@ -180,7 +181,7 @@ function present(result) {
           if (phase === "closed" || phase === "browser") return;
           if (phase === "verifying" && error?.name === "NotAllowedError" && canVerifyHere(review)) {
             phase = "review";
-            statusLine.textContent = "Passkey verification didn’t finish. Nothing was sent. Try again or review in Ponsonby.";
+            statusLine.textContent = "Passkey verification didn’t finish. Try again or review in Ponsonby.";
             actions.hidden = false;
             return;
           }
@@ -203,7 +204,7 @@ window.addEventListener("message", event => {
   if (message?.jsonrpc !== "2.0") return;
   if (phase === "starting" && message.id === 1 && !message.method) {
     if (message.error || message.result?.protocolVersion !== version) return finish(fallback);
-    serverTools = Boolean(message.result.hostCapabilities?.serverTools);
+    serverTools = supportsServerTools(message.result.hostCapabilities?.serverTools);
     if (!site && !serverTools) return finish(fallback);
     hostOrigin = event.origin;
     phase = "waiting";

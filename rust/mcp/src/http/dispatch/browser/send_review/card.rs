@@ -62,12 +62,12 @@ impl ReviewSite {
         })
     }
 
-    fn website_key(&self, access: CardAccess<'_>) -> bool {
+    fn uses_website_passkey(&self, access: CardAccess<'_>) -> bool {
         access.passkey.origin == self.issuer && access.passkey.top_origin.is_none()
     }
 
     pub fn tools(&self, access: CardAccess<'_>) -> Vec<Value> {
-        if !self.website_key(access) {
+        if !self.uses_website_passkey(access) {
             return Vec::new();
         }
         chat::tools_for(access, URI)
@@ -82,7 +82,7 @@ impl ReviewSite {
         arguments: &[u8],
         fresh: impl FnOnce() -> Option<FreshDraft<'a>>,
     ) -> Result<(PendingReview, Value), ApprovalError> {
-        if !self.website_key(access) {
+        if !self.uses_website_passkey(access) {
             return Err(ApprovalError::Denied);
         }
         let (mut review, result) = ChatReview::request(ledger, access, arguments, fresh)?;
@@ -118,7 +118,7 @@ impl PendingReview {
         login: ReviewLogin<'_>,
         fresh: impl FnOnce() -> Option<FreshDraft<'a>>,
     ) -> Result<(SendReview, Response<String>), ApprovalError> {
-        let id = self.review.website_request(
+        let id = self.review.resolve_browser_request(
             locator,
             login.holder_id,
             login.paired_key,

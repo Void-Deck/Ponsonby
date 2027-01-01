@@ -151,7 +151,7 @@ impl ChatReview {
 
     /// The locator selects an existing request. The independent browser login
     /// must match its original holder and website enrollment before any read.
-    pub(crate) fn website_request(
+    pub(crate) fn resolve_browser_request(
         &self,
         locator: &str,
         holder: &str,

@@ -24,7 +24,7 @@ const hostPage = "/approval-fixture-host";
 const cardPage = "/approval-fixture-card";
 const bootstrapPage = "/approval-fixture-bootstrap";
 
-function mountHost(cardUrl, mayUsePasskey, serverTools, toolResult) {
+function mountHost(cardUrl, mayUsePasskey, hostCapabilities, toolResult) {
     const frame = document.createElement("iframe");
     frame.title = "Fictional approval card";
     frame.style = "display:block;border:0;width:100%;height:100vh";
@@ -44,7 +44,7 @@ function mountHost(cardUrl, mayUsePasskey, serverTools, toolResult) {
                 result: {
                     protocolVersion: "2026-01-26",
                     hostInfo: { name: "Fictional approval host", version: "1.0.0" },
-                    hostCapabilities: serverTools ? { serverTools: {} } : {},
+                    hostCapabilities,
                     hostContext: {},
                 }
             });
@@ -66,8 +66,14 @@ function observeCard({ inspection, noWebAuthn, noCrypto, noActivation, rawError 
         approvePolicy: true,
         trustedClicks: [],
         pendingTimers: [],
+        hostResultCount: 0,
     };
     window.approvalFixture = observer;
+    window.addEventListener("message", event => {
+        if (event.source === parent && event.data?.method === "ui/notifications/tool-result") {
+            observer.hostResultCount += 1;
+        }
+    });
     if (inspection) {
         const api = {
             allowsFeature(feature) {
@@ -185,7 +191,7 @@ class ApprovalCard {
 
     constructor(devtools, html, toolResult, config) {
         const {
-            host = chatOrigin, cardAddress = widget, mayUsePasskey = true, serverTools = true,
+            host = chatOrigin, cardAddress = widget, mayUsePasskey = true, hostCapabilities = { serverTools: {} },
             inspection, noWebAuthn = false, noCrypto = false, noActivation = false,
         } = config;
         this.devtools = devtools;
@@ -201,7 +207,7 @@ class ApprovalCard {
             + '<meta name="viewport" content="width=device-width, initial-scale=1">'
             + '<title>Fictional approval rehearsal</title><body style="margin:0">'
             + `<script>(${mountHost})(${JSON.stringify(this.sameOrigin ? this.cardUrl : this.bootstrapUrl)},`
-            + `${mayUsePasskey},${serverTools},`
+            + `${mayUsePasskey},${JSON.stringify(hostCapabilities)},`
             + JSON.stringify(toolResult).replaceAll("<", "\\u003c") + ")</script>";
         devtools.listen("Runtime.executionContextCreated", ({ context }, session) => {
             if (session === this.hostSession && context.auxData?.isDefault) {
@@ -222,7 +228,7 @@ class ApprovalCard {
         });
     }
 
-    async open() {
+    async open(expectsReview = true) {
         this.target = (await this.devtools.send("Target.createTarget", { url: "about:blank" })).targetId;
         this.hostSession = (await this.devtools.send("Target.attachToTarget", {
             targetId: this.target, flatten: true,
@@ -259,7 +265,11 @@ class ApprovalCard {
         await this.until("card initialization", async () => this.hostValue(
             '(window.approvalMessages ?? []).some(message => message?.method === "ui/notifications/initialized")'
         ));
-        await this.until("initial browser approval link", async () => (await this.controls()).browser.length);
+        await this.until("tool result delivered to the card", () =>
+            this.evaluate("approvalFixture.hostResultCount === 1"));
+        if (expectsReview) {
+            await this.until("initial browser approval link", async () => (await this.controls()).browser.length);
+        }
         await this.settle();
         const protocolIsExact = await this.hostValue(`(() => {
             const init = window.approvalMessages.filter(message => message?.method === "ui/initialize");
@@ -472,8 +482,9 @@ async function main(captureDirectory) {
         async function run(name, config, exercise, html = onHtml, result = toolResult) {
             const card = new ApprovalCard(devtools, html, result, config);
             try {
-                await card.open();
-                await card.reviewLink(expectedLink);
+                const expectsReview = config.expectsReview !== false;
+                await card.open(expectsReview);
+                if (expectsReview) await card.reviewLink(expectedLink);
                 await exercise(card);
                 await card.assertPrivateBridgeValues(privateValues);
                 process.stdout.write("OK " + name + "\n");
@@ -515,7 +526,11 @@ async function main(captureDirectory) {
             await card.until("inline decision available after passkey cancellation", async () =>
                 (await card.controls()).send.some(button => button.enabled));
             await card.reviewLink(expectedLink);
-            assert(!(await card.evaluate("document.body.innerText")).includes(rawError), "authenticator detail became public");
+            const canceledText = await card.evaluate("document.body.innerText");
+            assert(!canceledText.includes(rawError), "authenticator detail became public");
+            const globalSendDenial = /\b(?:no (?:message|mail|e-?mail)|nothing) (?:(?:was|has been) )?sent(?=[.!?\n]|$)|\b(?:message|mail|e-?mail) (?:was|has) not (?:been )?sent(?=[.!?\n]|$)/i;
+            assert(!globalSendDenial.test(canceledText),
+                "canceling in this card cannot establish whether another route sent the message");
             await card.assertNoEffects(1);
 
             await card.clickSend();
@@ -583,11 +598,33 @@ async function main(captureDirectory) {
             await card.assertNoInline();
         });
 
+        await run("server tools capability accepts listChanged false", {
+            hostCapabilities: { serverTools: { listChanged: false } },
+        }, async card => {
+            await card.assertNoEffects();
+            await card.clickSend();
+            await card.until("explicit verification with listChanged false", () =>
+                card.evaluate("approvalFixture.prompts.length === 1"));
+            await card.evaluate("approvalFixture.releases.shift()(false)");
+            await card.assertNoEffects(1);
+            await card.reviewLink(expectedLink);
+        });
+
         for (const [name, config] of [
             ["ChatGPT policy denies the credential", { mayUsePasskey: false }],
             ["undetectable browser policy", { inspection: "unknown" }],
             ["failed browser policy inspection", { inspection: "throws" }],
-            ["host offers no server tools", { serverTools: false }],
+            ["host offers no server tools", { hostCapabilities: {} }],
+            ["host reports null capabilities", { hostCapabilities: null }],
+            ["host reports capabilities as an array", { hostCapabilities: [{ serverTools: {} }] }],
+            ["host reports server tools as a boolean", { hostCapabilities: { serverTools: true } }],
+            ["host reports server tools as null", { hostCapabilities: { serverTools: null } }],
+            ["host reports server tools as an array", { hostCapabilities: { serverTools: [] } }],
+            ["host reports listChanged as a string", { hostCapabilities: { serverTools: { listChanged: "false" } } }],
+            ["host reports listChanged as null", { hostCapabilities: { serverTools: { listChanged: null } } }],
+            ["host reports an unrecognized server tools field", {
+                hostCapabilities: { serverTools: { listChanged: false, available: true } },
+            }],
             ["browser lacks WebAuthn", { noWebAuthn: true }],
             ["browser lacks Web Crypto", { noCrypto: true }],
             ["browser lacks activation inspection", { noActivation: true }],
@@ -608,6 +645,16 @@ async function main(captureDirectory) {
             await card.screenshot("approval-browser-390");
             await card.openBrowserLink(expectedLink);
         }, offHtml);
+
+        const malformed = {
+            ...toolResult,
+            _meta: { ...toolResult._meta, [metadataKey]: [reviewRaw] },
+        };
+        await run("array-wrapped private review is rejected", { expectsReview: false }, async card => {
+            assert.equal((await card.controls()).browser.length, 0, "malformed review offered browser approval");
+            await card.assertNoInline();
+            await card.assertNoEffects();
+        }, onHtml, malformed);
 
         const modified = {
             ...toolResult,

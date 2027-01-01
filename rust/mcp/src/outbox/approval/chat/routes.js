@@ -4,6 +4,12 @@
 const browser = document.getElementById("browser");
 let serverTools = false;
 
+function supportsServerTools(capability) {
+  if (!capability || Object.getPrototypeOf(capability) !== Object.prototype) return false;
+  return Object.keys(capability).every(name =>
+    name === "listChanged" && typeof capability.listChanged === "boolean");
+}
+
 function policyPermitsVerification() {
   const name = "publickey-credentials-get";
   const policy = document.permissionsPolicy === undefined
