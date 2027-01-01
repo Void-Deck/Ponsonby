@@ -23,6 +23,7 @@ const statusText = document.querySelector('#status');
 const card = document.querySelector('#card');
 const decision = '__FIXTURE_DECISION__';
 const message = '__FIXTURE_MESSAGE__';
+const sentCopy = __FIXTURE_SENT_COPY__;
 const label = decision === 'send' ? 'Send this message' : 'Decline';
 const text = new TextEncoder();
 const urlAlphabet = /\+/g;
@@ -125,6 +126,13 @@ function replyMismatch(reply) {
   if (!exactDetail(detailTerms('References'), reply.references.join('\n'))) return 'ordered references';
   return null;
 }
+function sentCopyMismatch() {
+  const terms = detailTerms('Save a private copy with Bcc in');
+  if (sentCopy) {
+    return exactDetail(terms, expectedMail.sentFolder) ? null : 'private Sent folder and Bcc disclosure';
+  }
+  return terms.some(visible) ? 'review without a private Sent copy' : null;
+}
 function displayMismatch() {
   if (!exactTag('h1', expectedMail.subject)) return 'subject';
   if (!exactTag('article', expectedMail.body)) return 'message body';
@@ -134,7 +142,9 @@ function displayMismatch() {
     const terms = detailTerms(label).filter(visible);
     if (!exactDetail(terms, values.length ? values.join('\n') : 'None')) return `${label} addresses`;
   }
-  return replyMismatch(expectedMail.reply);
+  const reply = replyMismatch(expectedMail.reply);
+  if (reply !== null) return reply;
+  return sentCopyMismatch();
 }
 function verifyDisplay() {
   const mismatch = displayMismatch();
@@ -155,15 +165,52 @@ async function confirmVisibleStatus(result) {
   displayFailure('terminal status');
   throw new Error('The card never displayed the Rust terminal status.');
 }
-function readyDecisionButton() {
-  const ready = [...card.contentDocument.querySelectorAll('button')].filter(button => (
-    visible(button) && !button.matches(':disabled') && button.getAttribute('aria-disabled') !== 'true'
+function enabledDecisionButtons() {
+  return [...card.contentDocument.querySelectorAll('button')].filter(button => (
+    ['Send this message', 'Decline'].includes(buttonName(button)) && visible(button)
+      && !button.matches(':disabled') && !button.closest('[inert]')
       && [...button.getClientRects()].some(rect => rect.width > 0 && rect.height > 0)
   ));
+}
+function readyDecisionButton() {
+  const ready = enabledDecisionButtons().filter(button => button.getAttribute('aria-disabled') !== 'true');
   const sendButtons = ready.filter(button => buttonName(button) === 'Send this message');
   const declineButtons = ready.filter(button => buttonName(button) === 'Decline');
   if (sendButtons.length !== 1 || declineButtons.length !== 1) return null;
   return decision === 'send' ? sendButtons[0] : declineButtons[0];
+}
+function decisionWaitingNotice() {
+  return [...card.contentDocument.querySelectorAll('[role="status"]')]
+    .filter(visible)
+    .map(status => buttonName(status))
+    .find(text => /\bdo not send again\b/i.test(text) && /\bcheck\b[^.!?]*\brequest\b/i.test(text));
+}
+async function checkLateResult(originalId) {
+  if (decisionWaitingNotice()) throw new Error('The waiting notice appeared before 30 seconds.');
+  const frame = card.contentWindow;
+  frame.advanceFixtureDecisionClock();
+  const notice = decisionWaitingNotice();
+  if (!notice || enabledDecisionButtons().length !== 0) {
+    displayFailure('waiting notice with both decisions unavailable');
+    throw new Error('The review did not stay non-actionable during the wait.');
+  }
+  const wrongId = 'fixture-unmatched-decision';
+  if (originalId === wrongId) throw new Error('Fixture response ID must differ from the decision ID.');
+  const receivedWrongId = new Promise(resolve => {
+    function observe(event) {
+      if (event.source !== window || event.origin !== window.location.origin || event.data?.id !== wrongId) return;
+      frame.removeEventListener('message', observe);
+      resolve();
+    }
+    frame.addEventListener('message', observe);
+  });
+  send({id: wrongId, result: {content: [{type: 'text', text: 'Unmatched fixture outcome.'}]}});
+  await receivedWrongId;
+  if (toolCalls !== 1 || verificationCalls !== 2 || decisionWaitingNotice() !== notice
+      || enabledDecisionButtons().length !== 0) {
+    displayFailure('unchanged waiting notice after an unrelated result');
+    throw new Error('An unmatched result changed the review.');
+  }
 }
 async function waitForReviewDisplay() {
   let mismatch = null;
@@ -227,7 +274,8 @@ window.resolveFictionalPasskey = async (source, options) => {
     }
     verifyDisplay();
     const publicKey = options?.publicKey;
-    const challenge = await sha256(text.encode(`ponsonby/chat-send/v1\n${decision}\n${reviewRaw}`));
+    const domain = sentCopy ? 'ponsonby/chat-send/v2' : 'ponsonby/chat-send/v1';
+    const challenge = await sha256(text.encode(`${domain}\n${decision}\n${reviewRaw}`));
     const allowed = publicKey?.allowCredentials;
     if (publicKey?.rpId !== rp || publicKey?.userVerification !== 'required'
         || allowed?.length !== 1 || allowed[0].type !== 'public-key'
@@ -290,12 +338,13 @@ window.addEventListener('message', async event => {
         && params?.name === 'decide_send_draft' && params?.arguments?.decision === decision;
       await request('/decision', {verifiedClick, arguments: params?.arguments ?? {}});
       if (!verifiedClick || typeof id === 'undefined') return fail();
-      statusText.textContent = 'Verified passkey assertion reached the Rust decision adapter.';
+      await checkLateResult(id);
+      statusText.textContent = 'The card showed its waiting notice. Both decisions remain unavailable while Rust completes.';
       const result = await awaitValue('/result', 180);
       send({id, result});
       await confirmVisibleStatus(result);
       await request('/terminal', {statusMatches: true});
-      statusText.textContent = 'The review card displayed the exact verified outcome from Rust.';
+      statusText.textContent = 'The card displayed the exact verified outcome from Rust after the waiting notice.';
     }
   } catch (_) {
     fail();
@@ -306,13 +355,17 @@ async function start() {
   if (keyPair.privateKey.extractable) throw new Error('Private key is extractable.');
   const publicKey = new Uint8Array(await crypto.subtle.exportKey('raw', keyPair.publicKey));
   const device = Array.from(publicKey, byte => byte.toString(16).padStart(2, '0')).join('');
-  await request('/pair', {device, decision, message});
+  await request('/pair', {device, decision, message, sentCopy});
   // Both files must be present before loading the iframe and starting its handshake.
   [expectedMail, cardResult] = await Promise.all([awaitValue('/expected', 300), awaitValue('/review', 300)]);
   reviewRaw = cardResult?._meta?.['ponsonby/review'];
   const review = JSON.parse(reviewRaw);
   if (review.device !== device || review.credentialId !== base64url(credentialId.buffer) || review.rpId !== rp) {
     throw new Error('Rust review and fictional passkey do not match.');
+  }
+  if (sentCopy ? !expectedMail.sentFolder || review.sentFolder !== expectedMail.sentFolder
+      : Object.hasOwn(review, 'sentFolder')) {
+    throw new Error('The private Sent folder in the review does not match the fixture.');
   }
   statusText.textContent = 'Waiting for the sandboxed review card.';
   card.src = '/card';
@@ -322,8 +375,30 @@ start().catch(fail);
 </html>
 """
 
-# Run before the resource's scripts. No call can escape to the real WebAuthn API.
+# Run before the resource's scripts. Stub WebAuthn and advance only the waiting timer.
 CARD_PRELUDE = b"""<script>
+{
+    const schedule = window.setTimeout.bind(window);
+    const cancel = window.clearTimeout.bind(window);
+    const waitingTimer = -1;
+    let waiting = null;
+    window.setTimeout = (callback, milliseconds, ...args) => {
+        if (milliseconds !== 30000) return schedule(callback, milliseconds, ...args);
+        if (waiting !== null) throw new Error('Multiple decision waiting timers.');
+        waiting = () => callback.apply(window, args);
+        return waitingTimer;
+    };
+    window.clearTimeout = id => {
+        if (id === waitingTimer) waiting = null;
+        else cancel(id);
+    };
+    window.advanceFixtureDecisionClock = () => {
+        if (waiting === null) throw new Error('The card did not schedule a 30-second waiting notice.');
+        const callback = waiting;
+        waiting = null;
+        callback();
+    };
+}
 Object.defineProperty(window.navigator, 'credentials', {
     configurable: false,
     value: Object.freeze({ get: options => window.parent.resolveFictionalPasskey(window, options) })
@@ -350,6 +425,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/":
             page = HOST_PAGE.replace("__FIXTURE_DECISION__", self.server.decision)
             page = page.replace("__FIXTURE_MESSAGE__", self.server.message)
+            page = page.replace("__FIXTURE_SENT_COPY__", json.dumps(self.server.sent_copy))
             self.send_bytes(200, page.encode(), "text/html; charset=utf-8")
             return
         resource = {
@@ -382,10 +458,11 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("request did not originate from the local fixture")
             value = json.loads(self.rfile.read(size), object_pairs_hook=unique_object)
             if self.path == "/pair" and isinstance(value, dict):
-                if (set(value) != {"device", "decision", "message"}
+                if (set(value) != {"device", "decision", "message", "sentCopy"}
                         or not isinstance(value["device"], str)
                         or value["decision"] != self.server.decision
-                        or value["message"] != self.server.message):
+                        or value["message"] != self.server.message
+                        or value["sentCopy"] is not self.server.sent_copy):
                     raise ValueError("pairing shape")
                 if re.fullmatch(r"04[0-9a-f]{128}", value["device"]) is None:
                     raise ValueError("invalid device key")
@@ -436,6 +513,7 @@ def main():
     parser.add_argument("--decision", choices=("send", "decline"), default="send")
     parser.add_argument("--message", choices=("standard", "whitespace", "empty"),
                         help="defaults to standard for send and whitespace-only subject for decline")
+    parser.add_argument("--sent-copy", action="store_true", help="exercise review with a fictional private Sent grant")
     args = parser.parse_args()
     if (args.state.is_symlink() or not args.state.is_dir()
             or args.state.stat().st_mode & 0o077 or any(args.state.iterdir())):
@@ -443,6 +521,7 @@ def main():
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.state = args.state
         server.decision = args.decision
+        server.sent_copy = args.sent_copy
         server.message = args.message or ("standard" if args.decision == "send" else "whitespace")
         server.write_lock = threading.Lock()
         print(f"http://127.0.0.1:{server.server_port}/", flush=True)

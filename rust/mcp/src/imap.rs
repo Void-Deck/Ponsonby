@@ -8,12 +8,25 @@ mod draft;
 mod listing;
 mod private_folder;
 mod read_state;
+pub(crate) mod sent;
 mod session;
 
 /// Only buffer APPEND plaintext under the operator and holder locks.
 /// Socket progress is outside the authorization transaction.
 pub(crate) trait AppendAuthority {
     fn enqueue(&self, write: Box<dyn FnOnce() -> Option<()> + '_>) -> Option<()>;
+
+    /// Called under the grant lock immediately before buffering each output.
+    /// Drafts settle from the first write. A Sent copy can still be canceled
+    /// while waiting for permission to release its synchronizing literal.
+    fn begin_output(&self) -> AppendOutput {
+        AppendOutput::Mutation
+    }
+}
+
+pub(crate) enum AppendOutput {
+    Preamble,
+    Mutation,
 }
 
 pub use arrivals::{InboxCursor, InboxObservation};

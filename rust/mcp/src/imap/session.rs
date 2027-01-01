@@ -472,12 +472,15 @@ impl Session {
                             authority
                                 .enqueue(Box::new(|| {
                                     self.require_no_pending_response().ok()?;
+                                    // The grant lock may have outlived the request.
+                                    self.stream.sock.timeout().ok()?;
+                                    if let super::AppendOutput::Mutation = authority.begin_output()
+                                    {
+                                        self.stream.sock.settling_mutation = true;
+                                    }
                                     self.stream.conn.writer().write_all(&bytes).ok()
                                 }))
                                 .ok_or(MessageUnavailable)?;
-                            // The authorized APPEND may now cross the wire.
-                            // Finish its receipt within the original IMAP session bound.
-                            self.stream.sock.settling_mutation = true;
                         } else {
                             self.stream
                                 .write_all(&bytes)

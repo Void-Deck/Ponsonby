@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    ApprovalError, ApprovalId, ApprovalLedger, FreshDraft, ReviewStamp, SmtpCredential,
+    ApprovalError, ApprovalId, ApprovalLedger, FreshDraft, ReviewStamp, SentStatus, SmtpCredential,
     SmtpEndpoint, SubmissionOutcome, is_lowercase_hex, valid_request_id,
 };
 
@@ -75,6 +75,7 @@ pub struct ChatReview {
     registration: Registration,
     nonce: String,
     review: String,
+    includes_copy: bool,
 }
 
 impl ChatReview {
@@ -116,6 +117,7 @@ impl ChatReview {
         })?;
         let (review, live) = preview.ok_or(ApprovalError::Unavailable)?;
         let opened = live.now;
+        let includes_copy = live.saved.sent_folder().is_some();
         let stamp = ledger.review(&id, access.holder_id, || Some(live))?;
         let result = json!({
             "content": [{"type":"text", "text":"Waiting for the mailbox holder to review this draft. Nothing has been sent."}],
@@ -132,6 +134,7 @@ impl ChatReview {
                 registration: Registration::new(access.paired_key, access.passkey),
                 nonce,
                 review,
+                includes_copy,
             },
             result,
         ))
@@ -159,8 +162,14 @@ impl ChatReview {
         if access.now < self.opened || access.now - self.opened >= LIFETIME {
             return Err(ApprovalError::Closed);
         }
-        self.registration
-            .verify(&self.nonce, Review::Card(&self.review), arguments)
+        self.registration.verify(
+            &self.nonce,
+            Review::Card {
+                raw: &self.review,
+                includes_copy: self.includes_copy,
+            },
+            arguments,
+        )
     }
 
     /// Supply the current grant and freshly read draft under the ledger claim.
@@ -194,6 +203,15 @@ impl ChatReview {
                 match outcome {
                     SubmissionOutcome::Accepted => {
                         "The mail server accepted the message. Final delivery is unconfirmed."
+                    }
+                    SubmissionOutcome::AcceptedWithCopy(SentStatus::Saved) => {
+                        "The mail server accepted the message. A private copy was saved. Final delivery is unconfirmed."
+                    }
+                    SubmissionOutcome::AcceptedWithCopy(SentStatus::NotSaved) => {
+                        "The mail server accepted the message. The copy wasn’t saved. Do not send again."
+                    }
+                    SubmissionOutcome::AcceptedWithCopy(SentStatus::Unknown) => {
+                        "The mail server accepted the message. The copy could not be verified. Do not send again."
                     }
                     SubmissionOutcome::Rejected => {
                         "The mail server rejected the submission. A new review is required."

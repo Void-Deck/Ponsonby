@@ -111,13 +111,14 @@ pub(super) fn review(
             "mode":mode, "inReplyTo":context.in_reply_to(), "references":context.references()
         })
     });
-    Some(
-        json!({
-            "nonce":nonce, "device":message::hex(access.paired_key),
-            "credentialId":access.passkey.id(), "rpId":access.passkey.rp_id()?, "from":saved.sender(),
-            "to":draft.to, "cc":draft.cc, "bcc":draft.bcc,
-            "subject":draft.subject, "body":draft.body, "reply":reply
-        })
-        .to_string(),
-    )
+    let mut review = json!({
+        "nonce":nonce, "device":message::hex(access.paired_key),
+        "credentialId":access.passkey.id(), "rpId":access.passkey.rp_id()?, "from":saved.sender(),
+        "to":draft.to, "cc":draft.cc, "bcc":draft.bcc,
+        "subject":draft.subject, "body":draft.body, "reply":reply
+    });
+    if let Some(folder) = saved.sent_folder() {
+        review["sentFolder"] = json!(folder);
+    }
+    Some(review.to_string())
 }

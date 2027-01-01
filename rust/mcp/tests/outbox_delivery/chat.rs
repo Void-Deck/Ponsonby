@@ -50,7 +50,7 @@ pub(super) fn holder_key() -> EcdsaKeyPair {
     EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, private_key.as_ref(), &rng).unwrap()
 }
 
-fn access<'a>(snapshot: &'a Snapshot, paired_key: &'a EcdsaKeyPair) -> CardAccess<'a> {
+pub(super) fn access<'a>(snapshot: &'a Snapshot, paired_key: &'a EcdsaKeyPair) -> CardAccess<'a> {
     CardAccess {
         holder_id: HOLDER,
         connection_id: &snapshot.scope.connection_id,
@@ -62,7 +62,7 @@ fn access<'a>(snapshot: &'a Snapshot, paired_key: &'a EcdsaKeyPair) -> CardAcces
     }
 }
 
-fn request_arguments(snapshot: &Snapshot) -> Vec<u8> {
+pub(super) fn request_arguments(snapshot: &Snapshot) -> Vec<u8> {
     serde_json::to_vec(&json!({
         "reference": snapshot.reference.request_id,
         "expectedRevision": snapshot.reference.revision,
@@ -85,7 +85,7 @@ fn request(
     .expect("eligible fixture can request chat review")
 }
 
-fn review_text(result: &Value) -> &str {
+pub(super) fn review_text(result: &Value) -> &str {
     result["_meta"][REVIEW_KEY]
         .as_str()
         .expect("review metadata is the exact JSON string to sign")
@@ -172,7 +172,7 @@ fn to_bytes(value: &Value) -> Vec<u8> {
     serde_json::to_vec(value).unwrap()
 }
 
-fn signed_decision(paired_key: &EcdsaKeyPair, decision: &str, review: &str) -> Vec<u8> {
+pub(super) fn signed_decision(paired_key: &EcdsaKeyPair, decision: &str, review: &str) -> Vec<u8> {
     to_bytes(&valid_assertion(paired_key, decision, review))
 }
 
@@ -183,7 +183,7 @@ fn response_text(result: &Value) -> &str {
     content[0]["text"].as_str().expect("MCP status text")
 }
 
-fn assert_status(result: &Value, expected: &str) {
+pub(super) fn assert_status(result: &Value, expected: &str) {
     let message = response_text(result);
     assert!(
         message

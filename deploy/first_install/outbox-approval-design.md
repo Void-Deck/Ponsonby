@@ -58,11 +58,17 @@ This adapter accepts previously verified, counterless ES256 credentials
 without extensions. It requires the registered backup eligibility, user
 presence and user verification. Unsupported credentials fail closed.
 
-The challenge is SHA-256 of the UTF-8 bytes of `ponsonby/chat-send/v1`,
+The challenge is SHA-256 of the UTF-8 bytes of the review domain,
 LF, the literal decision (`send` or `decline`), LF and the exact review
 JSON string. This string includes a fresh random nonce and every field
 presented for review. Do not reserialize it. A proof for another decision,
 message or card fails without consuming the pending review.
+
+Use `ponsonby/chat-send/v1` for the original review. A review that includes
+a private Sent copy displays the exact folder and explains that the copy
+includes Bcc. It carries `sentFolder` only in the private review and uses
+`ponsonby/chat-send/v2`. An older card cannot approve an effect it did
+not show. The signed-in browser binds the same choice in its review stamp.
 
 Keep `ChatReview` only in memory, bound to the holder, connection, session
 and pairing. Discard it at expiry or restart. Bound outstanding views
@@ -245,10 +251,38 @@ credential from an unavailable service. Success cannot authorize sending.
   the approval consumed and blocks another request for that managed root.
   Choose and qualify a holder-visible recovery procedure before activation.
   [RFC 5321, reliable delivery and replies](https://www.rfc-editor.org/rfc/rfc5321.html#section-6.1)
-- **Sent copy.** Submission leaves the draft intact. Qualify what Mailcow
-  stores. If a separate Sent append is required, decide its rights,
-  destination, privacy and receipt. Failure of a Sent copy must never trigger
-  another SMTP submission.
+- **Sent copy.** Submission leaves the draft intact. Only offer **Save a
+  copy in Sent** with a separate, initially unchecked holder grant. Verify
+  the provider does not file automatically and identify one private Sent
+  folder before supplying `SentCopy`. Without this evidence omit the option.
+  The assistant cannot select a folder. Neither the send request nor draft
+  access grants permission to file a copy.
+
+#### Filing after acceptance
+
+The component for [issue #171](https://github.com/Void-Deck/Ponsonby/issues/171)
+checks that the folder belongs to the same holder, connection, mailbox and
+grant revision as the approved draft. A changed destination, folder identity
+or grant needs a fresh review. The caller owns the live grant lock. It must
+check the grant and provider policy each time it releases APPEND data.
+
+After recording SMTP acceptance durably, the worker can make one bounded
+IMAPS attempt. Run this synchronous IMAP step on a worker that permits
+blocking. Require the personal namespace, an explicit Sent role, an
+owner-only ACL, lookup, read, insert and seen rights, UIDPLUS and the
+reviewed UIDVALIDITY. Check the mailbox object ID when supported. EXAMINE
+checks identity without reading messages. A server-side folder or sharing
+change after the last check can still race APPEND.
+
+The copy keeps Bcc, omits the private reply marker and sets only the seen
+flag. Only a matching APPENDUID confirms the copy. A refusal or withdrawal
+before releasing the message leaves no copy. After release, a lost or
+invalid receipt leaves the copy uncertain. Report filing separately from
+acceptance. The card keeps listening for the result after its waiting
+notice, with both actions disabled. After restart the ledger
+remembers acceptance but cannot confirm the copy. Never repeat SMTP or
+automatically retry filing. The installed service still needs provider
+qualification, opt-in and a worker that supplies this authority.
 
 Before enabling delivery, update the [permissions guide](permissions.md) and
 exercise two fictional mailboxes with a captured mail sink. Verify the explicit
@@ -363,3 +397,9 @@ a new directory with `--decision decline` and **Decline**. That test expects
 no connection to the mail server. The host checks all displayed addresses,
 the subject, the message and the final result. The decline case includes
 a subject made up of spaces. A separate cue marks it as blank.
+
+For the optional private copy, start again with a fresh directory and
+`--decision send --sent-copy`. Check the exact folder and the notice
+that the copy includes Bcc. The host verifies that the signed review
+includes the destination. The local peers check the submitted message
+and private copy separately. A filing failure must never repeat submission.

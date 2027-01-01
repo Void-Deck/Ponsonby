@@ -95,7 +95,7 @@ pub(super) struct BrowserProof {
 }
 
 impl BrowserProof {
-    fn read(html: &str, stamp: ReviewStamp) -> Self {
+    pub(super) fn read(html: &str, stamp: ReviewStamp) -> Self {
         let proof = Self {
             value: proof(html).to_owned(),
             stamp,
@@ -160,7 +160,7 @@ impl BrowserProof {
         ))
     }
 
-    fn decline(&self) -> Request<Vec<u8>> {
+    pub(super) fn decline(&self) -> Request<Vec<u8>> {
         form(self.body(
             "decision=decline",
             &self.sign("decline", TRUSTED_ORIGIN, TRUSTED_HOST),

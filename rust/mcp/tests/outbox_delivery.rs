@@ -13,6 +13,8 @@ mod imap_tls;
 mod peer;
 #[path = "outbox_delivery/review.rs"]
 mod review;
+#[path = "outbox_delivery/sent.rs"]
+mod sent;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;

@@ -540,7 +540,7 @@ impl Fetched {
     }
 }
 
-fn wire_path(path: &str) -> String {
+pub(super) fn wire_path(path: &str) -> String {
     fn flush(unicode: &mut Vec<u8>, wire: &mut String) {
         if !unicode.is_empty() {
             wire.push('&');
