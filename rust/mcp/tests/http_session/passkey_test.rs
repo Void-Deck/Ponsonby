@@ -26,7 +26,7 @@ use super::client::{CLIENT_CAPABILITIES, Response, receive, rpc, send};
 
 const TARGET: &str = "/authorize?view=passkey-test";
 const RELATED_ORIGINS: &str = "/.well-known/webauthn";
-pub(super) const CARD_URI: &str = "ui://ponsonby/client-capabilities-v6.html";
+pub(super) const CARD_URI: &str = "ui://ponsonby/client-capabilities-v7.html";
 const WIDGET_ORIGIN: &str =
     "https://mcp-endpoint-30393706bcee2d33c92320f6edcb845b.web-sandbox.oaiusercontent.com";
 
@@ -374,7 +374,7 @@ async fn read_card(port: u16, bearer: &str) -> String {
     assert_eq!(contents.len(), 1);
     assert_eq!(contents[0]["uri"], CARD_URI);
     assert_eq!(contents[0]["mimeType"], "text/html;profile=mcp-app");
-    let html = contents[0]["text"].as_str().expect("v6 card HTML");
+    let html = contents[0]["text"].as_str().expect("v7 card HTML");
     assert_installation_card(html);
     html.to_owned()
 }
@@ -403,7 +403,7 @@ async fn read_card_with_forwarding_headers(port: u16, bearer: &str) -> String {
         .rpc_result();
     response["contents"][0]["text"]
         .as_str()
-        .expect("v6 card HTML with forwarding headers")
+        .expect("v7 card HTML with forwarding headers")
         .to_owned()
 }
 
@@ -445,6 +445,12 @@ pub(super) fn assert_installation_card(html: &str) {
             "missing or duplicate paste control"
         );
     }
+    let status = Selector::parse("#rehearsal-status").expect("rehearsal status selector");
+    assert_eq!(
+        document.select(&status).count(),
+        1,
+        "rehearsal status region"
+    );
     let network = Selector::parse(
         "form, iframe, object, embed, script[src], link[href], img[src], meta[http-equiv=refresh]",
     )

@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::protocol::{Revision, request_id, valid_envelope};
 
 pub(crate) const TOOL: &str = "check_client_capabilities";
-const URI: &str = "ui://ponsonby/client-capabilities-v6.html";
+const URI: &str = "ui://ponsonby/client-capabilities-v7.html";
 const MIME: &str = "text/html;profile=mcp-app";
 
 pub(crate) fn available() -> bool {
@@ -69,6 +69,10 @@ fn card(issuer: &str, resource: &str, chat_enabled: bool) -> Option<Value> {
         .replace(
             "{{website}}",
             include_str!("client_capabilities/website.js"),
+        )
+        .replace(
+            "{{deadlines}}",
+            include_str!("client_capabilities/deadlines.js"),
         )
         .replace("{{ceremony}}", &TestSite::Chat.ceremony())
         .replace("{{chatEnabled}}", &chat_enabled.to_string())

@@ -155,10 +155,11 @@ read the card it displays.
 The headline explains the first problem. Check the rows for other limits.
 
 - **Allowed** lets you try. **Blocked** means the chat prevents that operation.
-- **Unknown** means the browser could not confirm permission. If the
-  browser offers no way to check in advance, you may still see **Verify
-  website passkey**. This lets you try the fictional example only. Your
-  browser may refuse the request. Use the browser test if that happens.
+- **Unknown** means the card couldn’t confirm permission. If the browser
+  offers no way to check in advance, you can still try the fictional
+  example. Your browser decides when you press the button. If the browser
+  offers a check but it fails or gives no clear answer, the card keeps
+  that operation off. You can still use the browser test.
 - Verification needs a secure connection, a matching card address and a
   browser that can check the signature and confirm your button press.
   **Enclosing site** can show `https://chatgpt.com`,
@@ -175,8 +176,9 @@ The headline explains the first problem. Check the rows for other limits.
   passkeys.
 - **Hidden** means the browser didn't provide an address to reveal.
   Use the browser test.
-- **Create test passkey** in chat needs **Allowed** for both verification
-  and registration, plus support for creating a passkey.
+- **Create test passkey** in chat needs support for both creation and
+  verification. When the browser can report permissions, both must say
+  **Allowed**.
   **Verify website passkey** can work without registration in chat if your
   [operator enables it](../../setup/README.md#chatgpt-passkey-tests).
   Some browsers restrict passkeys to the site that created them.
@@ -200,6 +202,11 @@ is at `/authorize?view=passkey-test` on that site. It needs no sign-in.
 4. After either test, remove only the matching **Ponsonby test** entry from
    your password manager. Do this even if you canceled after saving the key.
    Closing the test cannot remove a saved passkey.
+
+The card shows when it’s waiting for your device and when it’s checking
+the response. Each step has up to 60 seconds within the five-minute test.
+Choose **End test** to stop waiting. If a step times out, open a new
+card or use the browser test. A saved key alone doesn’t confirm approval.
 
 #### Use the website test key in chat
 

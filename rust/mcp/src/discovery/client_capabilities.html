@@ -26,6 +26,8 @@ h3{margin:1rem 0 .4rem;font-size:1.06rem}
 .instructions,.next:not([hidden]){display:grid}
 .instructions p,.next button{grid-area:1 / 1}
 .instructions p{color:#124932;font-weight:580}
+#rehearsal-status[data-pending]{border-left:4px solid #23815e;padding-left:.6rem}
+.instructions [aria-hidden]{padding-left:calc(.6rem + 4px)}
 .instructions [aria-hidden],.actions button[hidden]{display:block;visibility:hidden}
 .actions{display:flex;gap:.6rem;flex-wrap:wrap;margin-top:.85rem}
 button{font:inherit;font-weight:650;cursor:pointer;color:white;background:#146144;border:1px solid #146144;padding:.62rem 1rem;border-radius:.5rem}
@@ -96,7 +98,7 @@ button{overflow-wrap:anywhere;max-width:100%}
 <p class="note" id="local-key">Your password manager may save and sync a real passkey for <bdi id="site"></bdi>.
 You can remove <strong id="key-name"></strong> there after the test. It won’t be linked to your mailbox.</p>
 <div class="instructions">
-<p id="rehearsal-status" role="status" tabindex="-1"></p>
+<p id="rehearsal-status" role="status" aria-atomic="true" tabindex="-1"></p>
 </div>
 <div class="actions">
 <div class="next">
@@ -149,7 +151,7 @@ if (window.parent !== window) {
     if (typeof ResizeObserver === "function") new ResizeObserver(resize).observe(main);
   });
   post({id:1,method:"ui/initialize",params:{
-    appInfo:{name:"Ponsonby compatibility check",version:"6.0.0"},
+    appInfo:{name:"Ponsonby compatibility check",version:"7.0.0"},
     appCapabilities:{},protocolVersion:"2026-01-26"
   }});
 }
@@ -164,6 +166,7 @@ const random = () => crypto.getRandomValues(new Uint8Array(32));
 
 {{website}}
 {{ceremony}}
+{{deadlines}}
 
 function matchesChatFrame(client) {
   // A response for one supported host must never work in a different host.
@@ -199,18 +202,28 @@ function offerTest() {
       "Use a passkey from the browser test below.",
     invalid:"These details are invalid or expired. Copy fresh test details from this sign-in site.",
     denied:"The browser refused this site. Nothing approved. Use the browser test.",
-    checking:"Verify with the test passkey you created on Ponsonby’s sign-in site.",
+    preparing:"Preparing to verify the test passkey. You can choose End test.",
     expired:"Test expired. Open a new card to try again.",
+    creationExpired:"Test expired. Passkey creation didn’t finish in time. Check for a saved key before opening a new card.",
+    verificationExpired:"Test expired. Verification didn’t finish in time. Nothing approved. Open a new card to try again.",
     changed:"Test ended. The card changed. Open a new card to try again.",
-    creating:"Follow your device’s instructions to create the test passkey.",
+    creating:"Waiting for your device to create a passkey. Allow up to 60 seconds or choose End test.",
+    checkingKey:"Your device returned a passkey. Checking the site and key on this device.",
     ready:"Test passkey ready. Review the email above, then verify with your passkey.",
-    verifying:"Verify this example with your test passkey.",
+    verifying:"Waiting for your device to verify the test approval. Allow up to 60 seconds or choose End test.",
+    checkingApproval:"Your device responded. Checking the site and signature on this device.",
+    createTimeout:"Passkey creation timed out. No response arrived in time. Check for a saved test key before opening a new card.",
+    verifyTimeout:"Verification timed out. No response arrived in time. Nothing approved. Open a new card to try again.",
+    prepareTimeout:"Preparing the verification timed out. Nothing approved. Open a new card to try again.",
+    checkTimeout:"The response arrived but checking it timed out. Nothing approved. Open a new card to try again.",
     verified:"Test approval verified. No email was sent.",
     notAllowed:"The browser didn’t allow the passkey request. Nothing approved. Try the browser test.",
     aborted:"The passkey request was interrupted. Nothing approved. Try again or use the browser test.",
     frameMismatch:"The passkey response didn’t match the enclosing site. Nothing approved. Use the browser test.",
-    failed:"Test ended. Setup failed. Check your password manager for a saved key.",
-    unverified:"Couldn’t verify the test approval. Try again or end the test.",
+    failed:"Test ended. The browser didn’t return a passkey. Check for a saved test key or try the browser test.",
+    invalidKey:"Test ended. The card couldn’t verify the returned passkey. Check for a saved test key.",
+    invalidProof:"The card couldn’t verify the signed response. Nothing approved. Try again or end the test.",
+    unverified:"Couldn’t get a verification response. Nothing approved. Try again or end the test.",
     ended:"Test ended. Nothing was approved or sent.",
     closed:"Test ended. Open a new card to try again."
   };
@@ -225,90 +238,121 @@ function offerTest() {
   const preview = byId("message");
   const message = preview.innerText;
   const lifetime = new AbortController();
-  let timer;
-  let deadline;
-  const expire = () => finish(feedback.expired);
+  const deadlines = rehearsalDeadlines(lifetime.signal, expire, timeOut);
   let passkey;
   let websiteKey;
   let mode;
-  let busy = false;
+  let stage;
   const clearDetails = limitPasteLifetime(details, lifetime.signal, () => {
     status.textContent = feedback.invalid;
   });
 
+  function hideWebsiteForm() {
+    // Keep the reserved height below the fallback link so people can
+    // reach it immediately after a refusal or timeout on a small screen.
+    const form = byId("website-test");
+    if (form.hidden) return;
+    form.hidden = true;
+    form.before(document.querySelector("footer"));
+  }
+
   function finish(text) {
     if (lifetime.signal.aborted) return;
-    clearTimeout(timer);
     lifetime.abort();
+    status.removeAttribute("data-pending");
     passkey = websiteKey = undefined;
-    byId("website-test").hidden = true;
+    hideWebsiteForm();
     create.hidden = approve.hidden = end.hidden = true;
     status.textContent = text;
     status.focus();
   }
 
+  function progress(next) {
+    stage = next;
+    status.setAttribute("data-pending", "");
+    status.textContent = feedback[next];
+  }
+
+  function expire() {
+    if (!stage) finish(feedback.expired);
+    else if (stage === "creating" || stage === "checkingKey") finish(feedback.creationExpired);
+    else finish(feedback.verificationExpired);
+  }
+
+  function timeOut() {
+    switch (stage) {
+      case "creating": return finish(feedback.createTimeout);
+      case "verifying": return finish(feedback.verifyTimeout);
+      case "preparing": return finish(feedback.prepareTimeout);
+      case "checkingKey":
+      case "checkingApproval": return finish(feedback.checkTimeout);
+    }
+  }
+
   function current() {
-    if (lifetime.signal.aborted) return false;
-    if (Date.now() >= deadline.wall || performance.now() >= deadline.monotonic) expire();
-    else if (!inspect()[mode] || !preview.isConnected || preview.innerText !== message)
+    if (!deadlines.current()) return false;
+    if (!inspect()[mode] || !preview.isConnected || preview.innerText !== message)
       finish(feedback.changed);
     return !lifetime.signal.aborted;
   }
 
   function canRequest() {
-    return current() && navigator.userActivation?.isActive === true;
+    if (!current() || navigator.userActivation?.isActive !== true) return false;
+    progress("verifying");
+    return true;
+  }
+
+  function received() {
+    requireMatch(current());
+    progress(stage === "creating" ? "checkingKey" : "checkingApproval");
   }
 
   async function step(event) {
     const button = event.currentTarget;
-    if (!event.isTrusted || !navigator.userActivation?.isActive || busy || lifetime.signal.aborted ||
+    if (!event.isTrusted || !navigator.userActivation?.isActive || stage || lifetime.signal.aborted ||
         button.hidden || (button === approve) !== Boolean(passkey)) return;
     const action = button === website ? "verify" : "register";
     if (!initial[action] || (mode && mode !== action)) return;
     mode = action;
-    if (!deadline) {
-      deadline = {wall:Date.now() + testDuration, monotonic:performance.now() + testDuration};
-      timer = setTimeout(expire, testDuration);
-    }
+    progress(button === create ? "creating" : "preparing");
+    deadlines.beginStep();
     if (!current()) return;
-    busy = button.disabled = true;
+    button.disabled = true;
     end.hidden = false;
-    if (button === website) create.hidden = true;
-    else {
+    if (button === website) {
+      create.hidden = true;
+      status.focus();
+    } else {
       clearDetails();
-      byId("website-test").hidden = true;
+      hideWebsiteForm();
     }
     try {
       if (button === website) {
         const text = details.value;
         clearDetails();
+        details.readOnly = true;
         try {
           if (!websiteKey) {
             const candidate = await readTestDetails(text);
             if (!current()) return;
             websiteKey = candidate;
-            details.readOnly = true;
             details.placeholder = "Test key ready. End the test to clear it.";
           }
         } catch {
           if (current()) {
+            details.readOnly = false;
             status.textContent = feedback.invalid;
             details.focus();
           }
           return;
         }
-        deadline.wall = Math.min(deadline.wall, websiteKey.until);
-        const remaining = deadline.wall - Date.now();
-        deadline.monotonic = Math.min(deadline.monotonic, performance.now() + remaining);
-        clearTimeout(timer);
-        timer = setTimeout(expire, Math.max(0, remaining));
+        deadlines.limitToWebsite(websiteKey.until);
         if (!current()) return;
-        status.textContent = feedback.checking;
-        await verify(issuer.hostname, websiteKey, message, lifetime.signal, canRequest);
+        await verify(issuer.hostname, websiteKey, message, lifetime.signal, canRequest, received);
         if (current()) finish(feedback.verified);
       } else if (button === create) {
-        status.textContent = feedback.creating;
-        const key = await register(rpId, name, lifetime.signal);
+        // Prefer a local manager without excluding a nearby phone or a security key.
+        const key = await register(rpId, name, lifetime.signal, {hints:["client-device"], onResponse:received});
         if (!current()) return;
         passkey = key;
         create.hidden = true;
@@ -316,14 +360,17 @@ function offerTest() {
         status.textContent = feedback.ready;
         approve.focus();
       } else {
-        status.textContent = feedback.verifying;
-        await verify(rpId, passkey, message, lifetime.signal, canRequest);
+        await verify(rpId, passkey, message, lifetime.signal, canRequest, received);
         if (current()) finish(feedback.verified);
       }
     } catch (error) {
       if (!current()) return;
       if (error instanceof FrameMismatch) {
         finish(feedback.frameMismatch);
+      } else if (stage === "checkingKey") {
+        finish(feedback.invalidKey);
+      } else if (stage === "checkingApproval") {
+        status.textContent = feedback.invalidProof;
       } else if (error?.name === "NotAllowedError") {
         status.textContent = feedback.notAllowed;
       } else if (error?.name === "AbortError") {
@@ -336,7 +383,10 @@ function offerTest() {
         status.textContent = feedback.unverified;
       }
     } finally {
-      busy = button.disabled = false;
+      deadlines.endStep();
+      stage = undefined;
+      status.removeAttribute("data-pending");
+      button.disabled = false;
     }
   }
   website.addEventListener("click", step);

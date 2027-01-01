@@ -165,12 +165,18 @@ function inspect(outerSite = enclosingSite()) {
     [!activation, "This browser can’t confirm a button press."]
   ].find(([failed]) => failed);
   if (blocked) return {rows, reason:blocked[1], verify:false, register:false};
-  if (get === "No API") {
-    // Only the fictional website test may ask the browser to decide on click.
-    const reason = chatEnabled
-      ? "Permission is unknown. You can try a website test passkey below. Your browser may block the request."
-      : "Permission is unknown and website passkeys are off in chat. Use the browser test.";
-    return {rows, reason, verify:chatEnabled, register:false};
+  // Only an absent inspection interface leaves the decision to the browser.
+  // A failed query, partial answer or explicit refusal never qualifies.
+  if (get === "No API" && create === "No API") {
+    const reason = createApi
+      ? "Permission is unknown. This chat can’t check in advance. You can try creating a test passkey below. Your browser may block the request."
+      : chatEnabled
+        ? "Permission is unknown. You can try a website test passkey below. Your browser may block the request."
+        : "Permission is unknown. Use the browser test to create a passkey.";
+    return {rows, reason, verify:chatEnabled, register:createApi};
+  }
+  if (get === "No API" || create === "No API") {
+    return {rows, reason:"Passkey settings changed during the check. Open a new card.", verify:false, register:false};
   }
   const register = createApi && create === "Allowed";
   if (!chatEnabled && !register) {
