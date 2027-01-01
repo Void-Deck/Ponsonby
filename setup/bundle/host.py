@@ -4,7 +4,6 @@
 from contextlib import nullcontext
 import json
 from pathlib import Path
-import runpy
 import subprocess
 import sys
 
@@ -20,21 +19,14 @@ from first_install.handoff import installation_signals, report_status, run_insta
 from first_install.stack import SetupError, Stack
 from first_install.terminal import Enrollment, install_terminal, read_private_json, unique_object
 from plan import build_plan, read_settings, settings
-
-
-def route_probe():
-    # Reuse the existing pinned-target, no-redirect checks. The upgrade
-    # launcher's fragments are loaded only from the private bundled tree.
-    common = runpy.run_path(str(ROOT / "deploy/install-project.py"), init_globals={"sys": sys})
-    return runpy.run_path(str(ROOT / "deploy/doctor-route.py"), init_globals=common)
+import public_route
 
 
 def check_public_names(host):
-    probe = route_probe()
     for role, name in (("assistant", host.mcp), ("sign-in", host.issuer)):
         try:
-            address = probe["doctor_https_address"](f"https://{name}", origin_only=True)
-            probe["doctor_resolve_public"](address)
+            address = public_route.doctor_https_address(f"https://{name}", origin_only=True)
+            public_route.doctor_resolve_public(address)
         except (ValueError, OSError, subprocess.SubprocessError):
             raise SetupError(
                 f"Check DNS for the {role} name. It must resolve only to public addresses from this server."
@@ -42,10 +34,9 @@ def check_public_names(host):
 
 
 def route(host):
-    probe = route_probe()
     observed = {}
-    probe["doctor_check_route"](observed.__setitem__,
-                                (f"https://{host.mcp}/mcp", f"https://{host.issuer}", False))
+    public_route.doctor_check_route(observed.__setitem__,
+                                    (f"https://{host.mcp}/mcp", f"https://{host.issuer}", False))
     return observed.get("issuer_metadata") == "issuer_metadata_matches"
 
 

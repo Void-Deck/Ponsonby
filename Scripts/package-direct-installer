@@ -44,12 +44,14 @@ def bundle(digest):
         fingerprint.update(name.encode("ascii") + b"\0" + len(contents).to_bytes(8, "big") + contents)
         templates[name] = contents
 
-    # Use the release's own protected file, address override, Docker identity
-    # and public HTTPS checks. No second implementation of the challenge parser.
-    shared = "import sys\nCOMPOSE_LIMIT = 1024 * 1024\n"
+    # The launcher imports these modules before running its deployment code.
+    modules = {}
+    for name in ("json_fields", "mcp_address_override", "public_route"):
+        modules[name] = (DEPLOY / (name + ".py")).read_text(encoding="utf-8")
+    deployment = "import sys\nCOMPOSE_LIMIT = 1024 * 1024\n"
     for filename in ("install-project.py", "upgrade-install.py", "doctor-route.py", "doctor-install.py"):
-        shared += (DEPLOY / filename).read_text(encoding="utf-8") + "\n"
-    modules = {"deployment": shared}
+        deployment += (DEPLOY / filename).read_text(encoding="utf-8") + "\n"
+    modules["deployment"] = deployment
     for name in ("direct_layout", "direct_install", "installed_probes", "direct_host"):
         modules[name] = (RUST / (name + ".py")).read_text(encoding="utf-8")
     modules["launcher"] = (
