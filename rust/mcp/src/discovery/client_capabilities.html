@@ -38,7 +38,7 @@ a{color:#12593d;font-weight:650;text-underline-offset:.2em}
 a:hover{text-decoration-thickness:.14em}
 label{display:block;font-weight:650;margin-top:.75rem}
 #paste-help{margin-top:.2rem}
-textarea{display:block;resize:none;margin:.5rem 0 .75rem;padding:.55rem;width:100%;border-radius:.45rem;border:1px solid #587367;color:inherit;font:1rem/1.4 monospace}
+textarea{display:block;resize:none;margin:.5rem 0 .75rem;padding:.55rem;width:100%;border-radius:.45rem;border:1px solid #587367;color:inherit;background:#fff;font:1rem/1.4 monospace}
 button{overflow-wrap:anywhere;max-width:100%}
 #result[data-caution]{background:#fff4dc;color:#61420a}
 #website-test[hidden]{visibility:hidden;display:block}
@@ -86,7 +86,7 @@ button{overflow-wrap:anywhere;max-width:100%}
 
 <section id="rehearsal" aria-labelledby="test-title" hidden>
 <h2 id="test-title">Try approving a fictional email</h2>
-<p>Nothing will be sent. Only you can see the result.</p>
+<p>No email will be sent. The card keeps the result out of chat.</p>
 <article id="message" aria-label="Fictional email">
 <p><span>From</span> robin@example.invalid</p>
 <p><span>To</span> sam@example.invalid</p>
@@ -107,8 +107,9 @@ You can remove <strong id="key-name"></strong> there after the test. It won’t 
 </div>
 <div id="website-test">
 <h3>Use a passkey from Ponsonby</h3>
-<p>Open the browser test below and create a test passkey for <bdi id="website-site"></bdi>.
-Choose <strong>Copy test details</strong> before approving on the website.</p>
+<p>Use the link below <strong>Verify website passkey</strong> to open the browser test.
+Create a test passkey for <bdi id="website-site"></bdi>.
+Choose <strong>Copy test details</strong> and return here before approving on the website.</p>
 <label for="website-details">Website test details</label>
 <p class="note" id="paste-help">Paste the test details here within five minutes. Keep them out of chat messages.</p>
 <textarea id="website-details" rows="2" maxlength="2048" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-describedby="paste-help"></textarea>
@@ -146,7 +147,7 @@ if (window.parent !== window) {
     if (typeof ResizeObserver === "function") new ResizeObserver(resize).observe(main);
   });
   post({id:1,method:"ui/initialize",params:{
-    appInfo:{name:"Ponsonby compatibility check",version:"5.0.0"},
+    appInfo:{name:"Ponsonby compatibility check",version:"6.0.0"},
     appCapabilities:{},protocolVersion:"2026-01-26"
   }});
 }
@@ -161,6 +162,19 @@ const random = () => crypto.getRandomValues(new Uint8Array(32));
 
 {{website}}
 {{ceremony}}
+
+class FrameMismatch extends Error {}
+
+function checkChatFrame(client) {
+  // A response for one supported host must never work in a different host.
+  const expected = initialSite.origin;
+  if (!expected || enclosingSite().origin !== expected) throw new FrameMismatch();
+  const matches = expected === widget
+    ? sameOriginResponse(client)
+    : client.crossOrigin === true && client.topOrigin === expected;
+  if (!matches) throw new FrameMismatch();
+}
+
 function offerTest() {
   const rpId = new URL(window.origin).hostname;
   const name = "Ponsonby test " + base64url(random()).slice(0, 8);
@@ -185,7 +199,7 @@ function offerTest() {
     start:initial.register ? "Create a test passkey, then verify it within five minutes." :
       "Use a passkey from the browser test below.",
     invalid:"These details are invalid or expired. Copy fresh test details from this sign-in site.",
-    denied:"The browser refused this site. Check the operator’s exact card address and browser support for related origins.",
+    denied:"The browser refused this site. Nothing approved. Use the browser test.",
     checking:"Verify with the test passkey you created on Ponsonby’s sign-in site.",
     expired:"Test expired. Open a new card to try again.",
     changed:"Test ended. The card changed. Open a new card to try again.",
@@ -193,7 +207,9 @@ function offerTest() {
     ready:"Test passkey ready. Review the email above, then verify with your passkey.",
     verifying:"Verify this example with your test passkey.",
     verified:"Test approval verified. No email was sent.",
-    canceled:"Request canceled or blocked. Nothing approved. Try again or end the test.",
+    notAllowed:"The browser didn’t allow the passkey request. Nothing approved. Try the browser test.",
+    aborted:"The passkey request was interrupted. Nothing approved. Try again or use the browser test.",
+    frameMismatch:"The passkey response didn’t match the enclosing site. Nothing approved. Use the browser test.",
     failed:"Test ended. Setup failed. Check your password manager for a saved key.",
     unverified:"Couldn’t verify the test approval. Try again or end the test.",
     ended:"Test ended. Nothing was approved or sent.",
@@ -307,9 +323,13 @@ function offerTest() {
       }
     } catch (error) {
       if (!current()) return;
-      if (error?.name === "NotAllowedError" || error?.name === "AbortError") {
-        status.textContent = feedback.canceled;
-      } else if (button === website && error?.name === "SecurityError") {
+      if (error instanceof FrameMismatch) {
+        finish(feedback.frameMismatch);
+      } else if (error?.name === "NotAllowedError") {
+        status.textContent = feedback.notAllowed;
+      } else if (error?.name === "AbortError") {
+        status.textContent = feedback.aborted;
+      } else if (error?.name === "SecurityError") {
         status.textContent = feedback.denied;
       } else if (button === create) {
         finish(feedback.failed);

@@ -8,12 +8,13 @@ import json
 from protocol import ISSUER, MAILCOW, RESOURCE, request, require
 
 TOOL = "check_client_capabilities"
-URI = "ui://ponsonby/client-capabilities-v5.html"
+URI = "ui://ponsonby/client-capabilities-v6.html"
 RETIRED_URIS = (
     "ui://ponsonby/client-capabilities-v1.html",
     "ui://ponsonby/client-capabilities-v2.html",
     "ui://ponsonby/client-capabilities-v3.html",
     "ui://ponsonby/client-capabilities-v4.html",
+    "ui://ponsonby/client-capabilities-v5.html",
 )
 TEST_PAGE = "/authorize?view=passkey-test"
 MIME = "text/html;profile=mcp-app"
@@ -152,8 +153,11 @@ def check_card(reader, session, *, private=(), malformed=False):
     require(isinstance(content, list) and len(content) == 1 and content[0].get("type") == "text" and
             set(content[0]) == {"type", "text"}, "the check returned more than one static instruction")
     instruction = content[0]["text"]
-    require("Only the user can see the result." in instruction and "No passkey was requested." in instruction,
-            "the check did not describe its private, passive result")
+    require("The card does not send the result to the assistant." in instruction,
+            "the check did not describe the limit on result sharing")
+    require("Only the user can see the result." not in instruction,
+            "the check promised exclusive visibility")
+    require("No passkey was requested." in instruction, "the check did not describe its passive behavior")
     words = instruction.casefold()
     require("card" in words and "headline" in words and "rows" in words and TEST_PAGE in instruction,
             "the check did not give the card and relative walkthrough instructions")

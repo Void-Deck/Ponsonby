@@ -126,15 +126,34 @@ route disabled until they pass.
 #### Fictional approval in the compatibility card
 
 The [optional device test](permissions.md#try-a-fictional-approval)
-uses `client-capabilities-v5.html`. Refresh cached tool metadata to load
+uses `client-capabilities-v6.html`. Refresh cached tool metadata to load
 it. The catalog names, grants and session marker stay the same. Opening
 the card inspects policy without invoking WebAuthn. It displays each
 precondition and always links to the issuer’s standalone test.
 
 Both in-chat paths require the exact [generated sandbox
 origin](https://developers.openai.com/plugins/guides/widget-origin-migration)
-for the configured MCP URL, the outermost site `https://chatgpt.com` and
-a trusted user gesture. Hidden or unexpected origins disable both paths.
+for the configured MCP URL and a trusted user gesture. The fictional
+test compares the browser's initial frame information with the current
+frame and the returned [WebAuthn client data](https://www.w3.org/TR/webauthn-3/#dictdef-collectedclientdata).
+
+- Under `https://chatgpt.com` or `https://skybridge.oaistatic.com`,
+  require `crossOrigin: true` and a `topOrigin` equal to the exact
+  outermost site that started this test. The two sites cannot substitute
+  for each other.
+- When the app embeds the card at its own generated origin, require at
+  least one ancestor. Every ancestor must report that exact origin and
+  be accessible as such all the way to the top. Require `crossOrigin`
+  to be false or absent and `topOrigin` to be absent. A top-level copy
+  of the card cannot qualify.
+
+These arrangements describe browser behavior. They cannot identify a
+particular app or establish authority to send mail. The desktop and
+mobile tests add no site to the issuer's related-origin list. A same-origin
+parent can read the card, so use fictional data only. Keep the signed-in
+review and real approval checks separate.
+
+An unavailable or unexpected outermost site disables both paths.
 The enclosing-site row describes a mismatch locally. By default it names
 only a fixed list of public sites. For an unexpected site shown as a
 category, a trusted press can reveal the exact HTTP or HTTPS origin
@@ -142,8 +161,7 @@ reported by the browser for the outermost frame. If the row says
 **Hidden**, there is no address to reveal.
 The card shows plain text and clears it on hide, page exit or loss of
 document visibility. The address stays out of messages and storage.
-Revealing or hiding it leaves the card height unchanged. Only the exact
-expected top origin satisfies the host check.
+Revealing or hiding it leaves the card height unchanged.
 The card reserves space for the steps to avoid signaling decisions by resizing.
 
 The chat-only path requires affirmative verification and registration
@@ -186,9 +204,12 @@ requesting a credential and before accepting a result. This exception
 never applies to a mailbox enrollment or a send decision.
 
 Each assertion checks its relying party, exact signed origin, frame context,
-user verification, challenge and ES256 signature. In chat the signed top
-origin must also match ChatGPT. A fresh nonce, test purpose, decision and
-visible example bind the approval. Pasting details alone never starts
+user verification, challenge and ES256 signature. A fresh nonce, test
+purpose, decision and visible example bind the approval. A mismatch in
+the returned frame details ends the test. The card distinguishes a
+browser refusal (`NotAllowedError`), interruption (`AbortError`) and
+site refusal (`SecurityError`) without displaying exception details or
+assuming the person canceled. Pasting details alone never starts
 verification. Unsubmitted details clear by their deadline, including
 when the user leaves the card idle. An ended or expired five-minute test
 cannot accept a late result. The user can remove the test key separately.

@@ -148,7 +148,9 @@ Set up your notification subscriptions and pairing again.
 
 Ask the assistant to run `check_client_capabilities`. You can do this
 without granting draft access. Opening the card checks browser settings
-without prompting for a passkey. The assistant can’t see your result.
+without prompting for a passkey. The card does not send the result to
+the assistant. Use only fictional data because the app can sometimes
+read the card it displays.
 
 The headline explains the first problem. Check the rows for other limits.
 
@@ -157,9 +159,12 @@ The headline explains the first problem. Check the rows for other limits.
   browser offers no way to check in advance, you may still see **Verify
   website passkey**. This lets you try the fictional example only. Your
   browser may refuse the request. Use the browser test if that happens.
-- Verification needs a secure connection, a matching card address, a
-  visible ChatGPT site around the card, a way to check the signature and
-  a browser that can confirm your button press.
+- Verification needs a secure connection, a matching card address and a
+  browser that can check the signature and confirm your button press.
+  **Enclosing site** can show `https://chatgpt.com`,
+  `https://skybridge.oaistatic.com` or **Same as card address**.
+  These describe how the app displays the card. Your device can still
+  decline the request.
 - If **Enclosing site** says **Unexpected**, use the browser test.
   To investigate, choose **Reveal enclosing site** if available.
   The card shows the web address around it, including any nonstandard
@@ -211,6 +216,12 @@ Review the example in the card, choose **Verify website passkey** and
 verify on your device. If the browser refuses, finish on the sign-in site
 instead. A successful website test only confirms support in that browser
 tab. Leave the browser’s privacy settings in place.
+
+If no prompt appears, check the message in the card. The browser may
+refuse the request, interrupt it or refuse the site. If the returned site
+details do not match the card, the test ends. You can finish in the
+browser tab instead.
+Share only the result, never the test details.
 
 ### Review future send requests
 

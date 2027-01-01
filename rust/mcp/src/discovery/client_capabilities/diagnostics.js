@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Keep a missing inspection API distinct from an inconclusive or failed query.
 const chatEnabled = "{{chatEnabled}}" === "true";
-const chat = "https://chatgpt.com";
+const chatHosts = new Set(["https://chatgpt.com", "https://skybridge.oaistatic.com"]);
 const widget = "{{widget}}";
 
 function policyFor(name) {
@@ -26,7 +26,7 @@ const publicSites = new Set([
 
 function describeMismatch(origin) {
   if (publicSites.has(origin)) return origin;
-  if (origin === widget) return "Same as card address";
+  if (origin === widget) return "Couldn’t verify all enclosing sites";
   try {
     const site = new URL(origin);
     if (site.protocol !== "https:" && site.protocol !== "http:") return "App or other non-web address";
@@ -54,10 +54,28 @@ function outerOrigin() {
   return "";
 }
 
+// A matching outer address alone can conceal a cross-origin frame in the middle.
+function allFramesMatchCard() {
+  try {
+    const parents = location.ancestorOrigins;
+    if (!parents?.length || window.origin !== widget) return false;
+    let frame = window;
+    for (let index = 0; index < parents.length; index++) {
+      if (parents[index] !== widget || frame === window.top) return false;
+      frame = frame.parent;
+      if (frame.origin !== widget) return false;
+    }
+    return frame === window.top;
+  } catch {
+    return false;
+  }
+}
+
 function enclosingSite() {
   if (window.parent === window) return {label:"Outside a chat", problem:"Open this card inside ChatGPT."};
   const top = outerOrigin();
-  if (top === chat) return {label:chat, matches:true};
+  if (chatHosts.has(top)) return {label:top, origin:top};
+  if (top === widget && allFramesMatchCard()) return {label:"Same as card address", origin:widget};
   if (top) return {
     label:"Unexpected · " + describeMismatch(top),
     problem:"Ponsonby can’t verify the enclosing site as ChatGPT. Use the browser test."
@@ -69,7 +87,7 @@ function enclosingSite() {
 function undisclosedOrigin() {
   if (window.parent === window) return "";
   const origin = outerOrigin();
-  if (!origin || origin === chat || origin === widget || publicSites.has(origin)) return "";
+  if (!origin || chatHosts.has(origin) || origin === widget || publicSites.has(origin)) return "";
   try {
     const site = new URL(origin);
     if ((site.protocol === "https:" || site.protocol === "http:") && site.origin === origin)
@@ -106,7 +124,9 @@ function offerSiteDisclosure() {
   document.getElementById("site-disclosure").hidden = false;
 }
 
-function inspect() {
+const initialSite = enclosingSite();
+
+function inspect(parentSite = enclosingSite()) {
   let getApi = false;
   let createApi = false;
   try {
@@ -118,7 +138,6 @@ function inspect() {
   } catch {}
   const address = !window.origin || window.origin === "null" ? "Hidden" :
     window.origin === widget ? "Matches" : "Mismatch";
-  const parentSite = enclosingSite();
   const secure = window.isSecureContext === true;
   const cryptoApi = Boolean(window.crypto?.subtle && window.crypto.getRandomValues);
   const activation = Boolean(navigator.userActivation);
@@ -140,7 +159,8 @@ function inspect() {
     [get !== "Allowed" && get !== "No API", "Ponsonby couldn’t confirm passkey verification permission. Use the browser test."],
     [address === "Hidden", "This card has no visible web address."],
     [address === "Mismatch", "The card address doesn’t match this installation."],
-    [parentSite.matches !== true, parentSite.problem],
+    [!parentSite.origin, parentSite.problem],
+    [parentSite.origin !== initialSite.origin, "The enclosing site changed. Open a new card."],
     [!cryptoApi, "This browser can’t check the passkey signature."],
     [!activation, "This browser can’t confirm a button press."]
   ].find(([failed]) => failed);
@@ -163,7 +183,7 @@ function inspect() {
   return {rows, reason, verify:chatEnabled, register};
 }
 
-const initial = inspect();
+const initial = inspect(initialSite);
 for (const [id, value] of Object.entries(initial.rows)) {
   document.getElementById(id).textContent = value === true ? "Yes" : value === false ? "No" : value;
 }

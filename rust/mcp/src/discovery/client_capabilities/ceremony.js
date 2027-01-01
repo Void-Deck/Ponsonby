@@ -33,14 +33,19 @@ function signatureBytes(buffer) {
   return signature;
 }
 
+function sameOriginResponse(client) {
+  return (client.crossOrigin === false || client.crossOrigin === undefined) &&
+    client.topOrigin === undefined;
+}
+
 async function checkCeremony(credential, challenge, rpId, creating) {
   requireMatch(credential?.type === "public-key" && credential.rawId.byteLength > 0 &&
     credential.rawId.byteLength <= 1023);
   const response = credential.response;
   const client = JSON.parse(new TextDecoder("utf-8", {fatal:true}).decode(response.clientDataJSON));
   requireMatch(client.type === (creating ? "webauthn.create" : "webauthn.get") &&
-    client.challenge === base64url(challenge) && client.origin === window.origin &&
-    {{context}});
+    client.challenge === base64url(challenge) && client.origin === window.origin);
+  {{checkFrame}}
 
   const data = new Uint8Array(creating ? response.getAuthenticatorData() : response.authenticatorData);
   requireMatch(data.length >= 37 && equal(data.subarray(0, 32), await hash(utf8.encode(rpId))));

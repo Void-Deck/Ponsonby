@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::protocol::{Revision, request_id, valid_envelope};
 
 pub(crate) const TOOL: &str = "check_client_capabilities";
-const URI: &str = "ui://ponsonby/client-capabilities-v5.html";
+const URI: &str = "ui://ponsonby/client-capabilities-v6.html";
 const MIME: &str = "text/html;profile=mcp-app";
 
 pub(crate) fn available() -> bool {
@@ -42,13 +42,11 @@ pub(crate) enum TestSite {
 
 impl TestSite {
     pub(crate) fn ceremony(self) -> String {
-        let context = match self {
-            Self::Chat => "client.crossOrigin === true && client.topOrigin === chat",
-            Self::Issuer => {
-                "(client.crossOrigin === false || client.crossOrigin === undefined) && client.topOrigin === undefined"
-            }
+        let check = match self {
+            Self::Chat => "checkChatFrame(client);",
+            Self::Issuer => "requireMatch(sameOriginResponse(client));",
         };
-        include_str!("client_capabilities/ceremony.js").replace("{{context}}", context)
+        include_str!("client_capabilities/ceremony.js").replace("{{checkFrame}}", check)
     }
 }
 
@@ -153,7 +151,7 @@ pub(crate) fn response(
             (
                 request.id,
                 json!({"content":[{"type":"text","text":
-                    "Only the user can see the result. Ask them to read the card’s headline and check the rows for any blockers. No passkey was requested. The user can try a fictional approval on the card or follow its link to the browser test. Never ask for test details in chat. If the card or buttons are missing, open /authorize?view=passkey-test on the usual Ponsonby sign-in site in a regular browser. Never infer approval or ask for credential details."
+                    "The card does not send the result to the assistant. Ask the user to read the card’s headline and check the rows for any blockers. No passkey was requested. The user can try a fictional approval on the card or follow its link to the browser test. Never ask for test details in chat. If the card or buttons are missing, open /authorize?view=passkey-test on the usual Ponsonby sign-in site in a regular browser. Never infer approval or ask for credential details."
                 }]}),
             )
         }
