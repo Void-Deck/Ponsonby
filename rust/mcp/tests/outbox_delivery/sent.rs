@@ -756,3 +756,109 @@ async fn decline_expiry_and_missing_proof_with_sent_enabled_do_not_connect() {
         assert_no_connection(&imap);
     }
 }
+
+#[tokio::test]
+async fn restoring_preclaim_state_cannot_repeat_a_refused_or_uncertain_sent_copy() {
+    use super::recovery_fixture::{
+        RecoveryDirectories, assert_unavailable, copy_contents, private_directory,
+    };
+    use ponsonby_mcp::outbox::approval::ApprovalStorage;
+
+    for (case, response, expected) in [
+        (
+            "refused-sent-copy",
+            Response::RefusedBeforeContinuation,
+            SentStatus::NotSaved,
+        ),
+        (
+            "uncertain-sent-copy",
+            Response::Interrupted,
+            SentStatus::Unknown,
+        ),
+    ] {
+        let directory = TemporaryDirectory::new();
+        let paths = RecoveryDirectories::new(&directory.0);
+        paths.initialize();
+
+        let snapshot = Snapshot::new(case, "Fictional Sent recovery").reply();
+        let destination = sent_scope(&snapshot);
+        let authority = Authority::active();
+        let imap_listener = idle_listener();
+        let account = account(imap_listener.local_addr().unwrap());
+        let saved = snapshot
+            .saved()
+            .with_sent_copy(copy(&destination, &account, &authority))
+            .expect("supply the fictional holder-approved Sent folder");
+        let mut storage = paths.open();
+        let pending = request(&snapshot, &saved, storage.ledger()).expect("request before backup");
+        storage
+            .shutdown()
+            .expect("stop before backing up pending approval");
+        let stale = private_directory(&paths.root, "stale");
+        copy_contents(&paths.state, &stale);
+
+        let mut storage = paths.open();
+        assert_state(storage.ledger(), &pending, ApprovalState::Invalidated);
+        let id = request(&snapshot, &saved, storage.ledger()).expect("obtain a fresh approval");
+        let stamp = review_stamp(&snapshot, &saved, storage.ledger(), &id)
+            .expect("review the exact message and Sent destination");
+        let imap = imap_peer::start_on(
+            imap_listener,
+            expected_copy(&snapshot),
+            response,
+            None,
+            None,
+        );
+        let (port, smtp) = peer::start(accepted_smtp(&snapshot)).await;
+        assert_eq!(
+            submit(
+                storage.ledger(),
+                &id,
+                &stamp,
+                || Some(snapshot.fresh(&saved)),
+                &endpoint(port, SMTP_BUDGET),
+            )
+            .await,
+            Ok(SubmissionOutcome::AcceptedWithCopy(expected)),
+        );
+        peer::finish(smtp).await;
+        let imap_listener = imap
+            .join()
+            .expect("the Sent peer observed the original attempt");
+        assert_no_connection(&imap_listener);
+        storage
+            .shutdown()
+            .expect("checkpoint SMTP acceptance after the Sent attempt");
+
+        assert_unavailable(
+            ApprovalStorage::open(&stale, &paths.anchor, paths.owner),
+            "restoring a preclaim backup after a Sent attempt",
+        );
+        let replacement = private_directory(&paths.root, "replacement");
+        copy_contents(&paths.state, &replacement);
+        let mut storage = ApprovalStorage::open(&replacement, &paths.anchor, paths.owner)
+            .expect("resume the exact checkpoint with the current independent anchor");
+        assert_state(storage.ledger(), &id, ApprovalState::Accepted);
+        assert_eq!(
+            request(&snapshot, &saved, storage.ledger()),
+            Err(ApprovalError::AlreadyRequested)
+        );
+        let replay_smtp = idle_listener();
+        assert_eq!(
+            submit(
+                storage.ledger(),
+                &id,
+                &stamp,
+                || Some(snapshot.fresh(&saved)),
+                &endpoint(replay_smtp.local_addr().unwrap().port(), SMTP_BUDGET),
+            )
+            .await,
+            Err(ApprovalError::Closed),
+        );
+        assert_no_connection(&replay_smtp);
+        assert_no_connection(&imap_listener);
+        storage
+            .shutdown()
+            .expect("checkpoint after verifying the restored state");
+    }
+}

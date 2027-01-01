@@ -6,9 +6,11 @@ pub mod chat;
 mod ledger;
 pub(crate) mod passkey;
 mod smtp;
+mod storage;
 
 pub use crate::imap::sent::{SentAuthority, SentCopy, SentStatus};
 pub use ledger::ApprovalLedger;
+pub use storage::ApprovalStorage;
 pub use smtp::{SmtpAccess, SmtpCredential, SmtpEndpoint};
 
 use std::fmt;

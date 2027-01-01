@@ -4,5 +4,9 @@ mod evidence;
 mod fixture;
 #[path = "passkey_enrollment/lifecycle.rs"]
 mod lifecycle;
+#[path = "passkey_enrollment/recovery.rs"]
+mod recovery;
+#[path = "support/approval_recovery.rs"]
+mod recovery_fixture;
 #[path = "passkey_enrollment/web.rs"]
 mod web;

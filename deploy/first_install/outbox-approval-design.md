@@ -311,6 +311,40 @@ the affected drafts. Neither signing in again nor an empty Sent folder
 proves a previous submission failed. The installed recovery path has
 not yet qualified for sending.
 
+### Recovering approval history
+
+The development component `ApprovalStorage` owns the ledger and the
+[mailbox passkey store](passkey-enrollment.md) for one service lifetime.
+It keeps a checkpoint outside the backup that an operator can restore.
+The installed application does not use this component yet.
+
+1. For a new installation only, call `initialize` with two empty, separate
+   service-owned directories with mode 0700. The **state** directory holds
+   the approval database and pairing record. The **anchor** directory holds
+   the randomly generated key and the current authenticated checkpoint.
+   All four files require mode 0600. The host must protect the directories,
+   their ancestors and mounts against replacement.
+2. Call `open` once at startup. It checks the exact stopped files against
+   the current anchor before opening SQLite. It reserves the anchor and
+   durably marks it in use before changing either file. It invalidates
+   pending reviews and unfinished passkey ceremonies. Existing pairings
+   and claims survive. The ledger has a 64 MiB limit and the pairing
+   record a 4 MiB limit. A full store cannot accept new records.
+3. Drain requests and call `shutdown` before backup. Only a successful
+   shutdown publishes a new checkpoint. Include the two stopped state
+   files together in an encrypted backup. Keep the current anchor in
+   independently protected storage. Never restore it from that backup.
+4. Restore only while stopped. Both the original and a replacement host
+   require the latest state and exclusive access to the current anchor.
+   Fence the old host first. An older snapshot, missing anchor, unexpected
+   files or unclean stop leaves all approvals unavailable. Keep the files
+   for investigation. Never initialize fresh stores to clear a failure.
+
+A simultaneous rollback of both directories cannot be detected from their
+contents. Before enabling sending, qualify independent anchor custody,
+crash recovery and the installer backup and restore paths. Reopening the
+low-level ledger or passkey store alone does not check recovery history.
+
 ## Guarded SMTP submission
 
 The component connects only to a configured IPv4 loopback port. It verifies

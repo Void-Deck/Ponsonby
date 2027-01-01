@@ -109,6 +109,26 @@ impl PasskeyStore {
         })
     }
 
+    /// Invalidate unfinished ceremonies across a service restart. The caller
+    /// holds the state directory lock. Pairing generations remain unchanged.
+    pub(crate) fn restart(&self) -> Result<String, ApprovalError> {
+        let (mut state, previous) = self.read()?;
+        state.id = URL64.encode(random()?);
+        let updated = self.encode(&state)?;
+        storage(
+            self.directory
+                .replace_record(NAME, PENDING, &previous, &updated),
+        )?;
+        Ok(state.id)
+    }
+
+    pub(crate) fn require_run(&self, id: &str) -> Result<(), ApprovalError> {
+        if self.read()?.0.id != id {
+            return Err(ApprovalError::Unavailable);
+        }
+        Ok(())
+    }
+
     pub fn pairing(&self, login: EnrollmentLogin<'_>) -> Result<Option<Pairing>, ApprovalError> {
         login.rp_id()?;
         let (_, generation, credential) = self.current(login)?;

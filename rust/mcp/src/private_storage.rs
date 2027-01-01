@@ -217,6 +217,22 @@ impl PrivateDirectory {
         Ok(false)
     }
 
+    pub(crate) fn require_files(&self, names: &[&str]) -> Result<(), Unavailable> {
+        self.verify()?;
+        let mut count = 0;
+        for item in fs::read_dir(&self.canonical)? {
+            let name = item?.file_name();
+            if !names.iter().any(|expected| name == *expected) {
+                return Err(Unavailable);
+            }
+            count += 1;
+        }
+        if count != names.len() {
+            return Err(Unavailable);
+        }
+        Ok(())
+    }
+
     pub(crate) fn require_separate(&self, other: &Self) -> Result<(), Unavailable> {
         if self.contains(other)? || other.contains(self)? {
             return Err(Unavailable);
@@ -466,6 +482,7 @@ pub(crate) enum Database {
     TaskClaimAnchor,
     TaskClaimAttemptLock,
     DraftLedger,
+    Approvals,
     DraftSelection,
     Notifications,
 }
@@ -488,6 +505,7 @@ impl Database {
             Self::TaskClaims => "task-note-claims.sqlite",
             Self::TaskClaimAnchor => "task-note-claims-anchor.sqlite",
             Self::TaskClaimAttemptLock => "task-note-claims-lock.sqlite",
+            Self::Approvals => "approvals.sqlite",
             Self::DraftLedger => "outbox-ledger.sqlite",
             Self::DraftSelection => "selection.sqlite",
         }
@@ -678,6 +696,13 @@ impl DatabaseFile {
             return Err(Unavailable);
         }
         Ok(db)
+    }
+
+    pub(crate) fn connect_approvals(&self) -> Result<Connection, Unavailable> {
+        if !matches!(self.database, Database::Approvals) {
+            return Err(Unavailable);
+        }
+        self.open_connection(OpenFlags::SQLITE_OPEN_READ_WRITE)
     }
 
     pub(crate) fn connect_draft_ledger(&self) -> Result<Connection, Unavailable> {
