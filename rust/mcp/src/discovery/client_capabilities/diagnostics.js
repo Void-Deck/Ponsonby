@@ -18,7 +18,7 @@ function policyFor(name) {
   return "Unknown";
 }
 
-// These public names are safe to display. They never authorize a request.
+// These public names can be shown without asking. They never authorize a request.
 const publicSites = new Set([
   "https://openai.com", "https://www.openai.com", "https://chat.openai.com",
   "https://www.chatgpt.com", "https://platform.openai.com"
@@ -45,20 +45,65 @@ function describeMismatch(origin) {
   }
 }
 
-function enclosingSite() {
-  if (window.parent === window) return {label:"Outside a chat", problem:"Open this card inside ChatGPT."};
+function outerOrigin() {
   try {
     const parents = location.ancestorOrigins;
-    if (parents?.length) {
-      const top = parents[parents.length - 1];
-      if (top === chat) return {label:chat, matches:true};
-      if (top && top !== "null") return {
-        label:"Unexpected · " + describeMismatch(top),
-        problem:"Ponsonby can’t verify the enclosing site as ChatGPT. Use the browser test."
-      };
-    }
+    const top = parents?.[parents.length - 1];
+    if (typeof top === "string" && top !== "null") return top;
   } catch {}
+  return "";
+}
+
+function enclosingSite() {
+  if (window.parent === window) return {label:"Outside a chat", problem:"Open this card inside ChatGPT."};
+  const top = outerOrigin();
+  if (top === chat) return {label:chat, matches:true};
+  if (top) return {
+    label:"Unexpected · " + describeMismatch(top),
+    problem:"Ponsonby can’t verify the enclosing site as ChatGPT. Use the browser test."
+  };
   return {label:"Hidden", problem:"The browser hides the enclosing site."};
+}
+
+// This display path has no role in deciding which site can request a passkey.
+function undisclosedOrigin() {
+  if (window.parent === window) return "";
+  const origin = outerOrigin();
+  if (!origin || origin === chat || origin === widget || publicSites.has(origin)) return "";
+  try {
+    const site = new URL(origin);
+    if ((site.protocol === "https:" || site.protocol === "http:") && site.origin === origin)
+      return site.origin;
+  } catch {}
+  return "";
+}
+
+function offerSiteDisclosure() {
+  if (!undisclosedOrigin()) return;
+  const button = document.getElementById("reveal-site");
+  const text = document.getElementById("enclosing-origin");
+  const hint = document.getElementById("site-hint");
+  const [reveal, hide] = button.children;
+
+  function display(origin) {
+    const shown = origin !== "";
+    text.textContent = origin;
+    text.hidden = !shown;
+    button.setAttribute("aria-expanded", String(shown));
+    reveal.setAttribute("aria-hidden", String(shown));
+    hide.setAttribute("aria-hidden", String(!shown));
+    hint.setAttribute("aria-hidden", String(shown));
+  }
+
+  button.addEventListener("click", event => {
+    if (!event.isTrusted || document.hidden) return;
+    display(text.hidden ? undisclosedOrigin() : "");
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) display("");
+  });
+  window.addEventListener("pagehide", () => display(""));
+  document.getElementById("site-disclosure").hidden = false;
 }
 
 function inspect() {
@@ -123,3 +168,4 @@ for (const [id, value] of Object.entries(initial.rows)) {
   document.getElementById(id).textContent = value === true ? "Yes" : value === false ? "No" : value;
 }
 document.getElementById("result").textContent = initial.reason;
+offerSiteDisclosure();

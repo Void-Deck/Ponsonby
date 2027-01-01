@@ -8,11 +8,12 @@ import json
 from protocol import ISSUER, MAILCOW, RESOURCE, request, require
 
 TOOL = "check_client_capabilities"
-URI = "ui://ponsonby/client-capabilities-v4.html"
+URI = "ui://ponsonby/client-capabilities-v5.html"
 RETIRED_URIS = (
     "ui://ponsonby/client-capabilities-v1.html",
     "ui://ponsonby/client-capabilities-v2.html",
     "ui://ponsonby/client-capabilities-v3.html",
+    "ui://ponsonby/client-capabilities-v4.html",
 )
 TEST_PAGE = "/authorize?view=passkey-test"
 MIME = "text/html;profile=mcp-app"

@@ -44,6 +44,14 @@ button{overflow-wrap:anywhere;max-width:100%}
 #website-test[hidden]{visibility:hidden;display:block}
 #website-test[hidden][data-off]{display:none}
 #address,#parentSite{font-size:.87rem;max-width:100%}
+#site-disclosure{width:100%;font-weight:400}
+/* Keep both labels and the hint's space so revealing an address never resizes the card. */
+#reveal-site{display:inline-grid;background:white;color:#146144;font-size:.94rem}
+#reveal-site span{grid-area:1/1}
+#reveal-site [aria-hidden=true],#site-hint[aria-hidden=true]{visibility:hidden}
+#site-detail{position:relative;min-height:3em;margin:.5rem 0 0}
+#enclosing-origin{position:absolute;inset:0;overflow:auto;color:#202e28;font-weight:600}
+@media(max-width:30rem){#site-detail{min-height:4.5em}}
 </style>
 </head>
 <body>
@@ -57,7 +65,18 @@ button{overflow-wrap:anywhere;max-width:100%}
 <div><dt>Passkey verification</dt><dd id="get">Unknown</dd></div>
 <div><dt>Passkey registration</dt><dd id="create">Unknown</dd></div>
 <div><dt>Card address</dt><dd id="address">Unknown</dd></div>
-<div><dt>Enclosing site</dt><dd id="parentSite">Unknown</dd></div>
+<div>
+<dt>Enclosing site</dt><dd id="parentSite">Unknown</dd>
+<dd id="site-disclosure" hidden>
+<button type="button" id="reveal-site" aria-expanded="false" aria-controls="enclosing-origin" aria-describedby="site-hint">
+<span>Reveal enclosing site</span><span aria-hidden="true">Hide enclosing site</span>
+</button>
+<p class="note" id="site-detail">
+<span id="site-hint">This address may be private. Hide it before sharing a screenshot.</span>
+<bdi id="enclosing-origin" dir="ltr" tabindex="0" hidden></bdi>
+</p>
+</dd>
+</div>
 <div><dt>Signature checks</dt><dd id="cryptoApi">Unknown</dd></div>
 <div><dt>Button press detection</dt><dd id="activation">Unknown</dd></div>
 <div><dt>Website passkeys in chat</dt><dd id="websiteAccess">Unknown</dd></div>
@@ -127,7 +146,7 @@ if (window.parent !== window) {
     if (typeof ResizeObserver === "function") new ResizeObserver(resize).observe(main);
   });
   post({id:1,method:"ui/initialize",params:{
-    appInfo:{name:"Ponsonby compatibility check",version:"4.0.0"},
+    appInfo:{name:"Ponsonby compatibility check",version:"5.0.0"},
     appCapabilities:{},protocolVersion:"2026-01-26"
   }});
 }

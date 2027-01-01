@@ -161,9 +161,13 @@ The headline explains the first problem. Check the rows for other limits.
   visible ChatGPT site around the card, a way to check the signature and
   a browser that can confirm your button press.
 - If **Enclosing site** says **Unexpected**, use the browser test.
-  The card shows the site type or the exact address of a recognized
-  public site. It hides private and unfamiliar addresses. Seeing a
-  familiar name here does not enable verification.
+  To investigate, choose **Reveal enclosing site** if available.
+  The card shows the web address around it, including any nonstandard
+  port, without the page path or query. This address may be private.
+  Choose **Hide enclosing site** before sharing a screenshot. Leaving
+  the page or switching to another tab also clears the revealed text.
+  The card keeps this check local. Revealing the site never enables
+  passkeys.
 - **Create test passkey** in chat needs **Allowed** for both verification
   and registration, plus support for creating a passkey.
   **Verify website passkey** can work without registration in chat if your

@@ -126,7 +126,7 @@ route disabled until they pass.
 #### Fictional approval in the compatibility card
 
 The [optional device test](permissions.md#try-a-fictional-approval)
-uses `client-capabilities-v4.html`. Refresh cached tool metadata to load
+uses `client-capabilities-v5.html`. Refresh cached tool metadata to load
 it. The catalog names, grants and session marker stay the same. Opening
 the card inspects policy without invoking WebAuthn. It displays each
 precondition and always links to the issuer’s standalone test.
@@ -135,10 +135,13 @@ Both in-chat paths require the exact [generated sandbox
 origin](https://developers.openai.com/plugins/guides/widget-origin-migration)
 for the configured MCP URL, the outermost site `https://chatgpt.com` and
 a trusted user gesture. Hidden or unexpected origins disable both paths.
-The enclosing-site row describes a mismatch locally. It prints exact
-origins only from a fixed list of public sites and hides other addresses.
-Only the exact expected top origin satisfies the host check. Displaying
-a category or a public name gives the enclosing site no authority.
+The enclosing-site row describes a mismatch locally. By default it names
+only a fixed list of public sites. A trusted press can reveal a hidden
+HTTP or HTTPS origin reported by the browser for the outermost frame.
+The card shows plain text and clears it on hide, page exit or loss of
+document visibility. The address stays out of messages and storage.
+Revealing or hiding it leaves the card height unchanged. Only the exact
+expected top origin satisfies the host check.
 The card reserves space for the steps to avoid signaling decisions by resizing.
 
 The chat-only path requires affirmative verification and registration

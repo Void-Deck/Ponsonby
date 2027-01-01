@@ -16,10 +16,11 @@ const otherHost = "https://fixture.invalid";
 
 const approved = "Test approval verified. No email was sent.";
 const unverifiedHost = /Ponsonby can[’']t verify the enclosing site as ChatGPT\. Use the browser test\./i;
-function mountHost(cardUrl, allow, opaqueHost) {
+function mountHost(cardUrl, allow, opaqueHost, frameWidth) {
     const frame = document.createElement("iframe");
     frame.title = "Offline passkey rehearsal";
     frame.style = "display:block; border:0; width:100%; height:100vh";
+    if (frameWidth) frame.style.width = frameWidth + "px";
     frame.sandbox = "allow-scripts allow-same-origin";
     frame.allow = allow;
     const cardTargetOrigin = opaqueHost ? "*" : new URL(cardUrl).origin;
@@ -185,7 +186,7 @@ class OfflineCard {
 
     async load({
         host = chatOrigin, allowCreate = true, allowGet = true, opaqueHost = false,
-        cardAddress = cardOrigin, missingApi = false, policyInspection, controlledTimers = false
+        cardAddress = cardOrigin, missingApi = false, policyInspection, controlledTimers = false, frameWidth
     } = {}) {
         const allowedOrigin = opaqueHost ? "*" : cardAddress;
         const allow = [
@@ -201,7 +202,7 @@ class OfflineCard {
             body: "<!doctype html><meta charset=utf-8><title>Offline passkey rehearsal</title>"
                 + "<body style='margin:0'><script>(" + mountHost + ")("
                 + JSON.stringify(this.bootstrapUrl) + ", " + JSON.stringify(allow)
-                + ", " + JSON.stringify(opaqueHost) + ")</script>"
+                + ", " + JSON.stringify(opaqueHost) + ", " + JSON.stringify(frameWidth ?? null) + ")</script>"
         };
         if (this.target) {
             await this.devtools.send("Target.closeTarget", { targetId: this.target });
@@ -747,6 +748,7 @@ async function checkSiteDiagnostic(card, {
     const displayedUrls = display.value.match(/https?:\/\/[^\s()<>"“”]+/g) ?? [];
     assert.deepEqual(displayedUrls.map(url => url.replace(/\.$/, "")), showsOrigin ? [host] : [], label);
     if (category) assert.match(display.value, category, label + " did not explain the enclosing site");
+    assert.equal(await canSeeControl(card, "reveal-site"), !showsOrigin && !opaqueHost, label);
 
     const bridge = JSON.stringify(await card.messages());
     assert.ok(!bridge.includes(host), label + " sent its origin to the host bridge");
@@ -754,6 +756,123 @@ async function checkSiteDiagnostic(card, {
         assert.ok(!display.text.includes(marker), label + " displayed a private address detail");
         assert.ok(!bridge.includes(marker), label + " sent an address detail to the host bridge");
     }
+}
+
+async function checkRevealState(card, origin, revealed) {
+    const label = revealed ? "Hide enclosing site" : "Reveal enclosing site";
+    await checkControl(card, "reveal-site", label);
+    const { nativeButton, expanded, text, visible, interactive, markup } = await card.evaluate(`(() => {
+        const button = document.getElementById("reveal-site");
+        const region = document.getElementById("enclosing-origin");
+        const interactive = "a, button, input, select, textarea, [contenteditable], [role=link], [role=button]";
+        return {
+            nativeButton: button instanceof HTMLButtonElement && !button.disabled,
+            expanded: button.getAttribute("aria-expanded"),
+            text: region.textContent,
+            visible: Boolean(region.getClientRects().length && getComputedStyle(region).visibility === "visible"),
+            interactive: Boolean(region.closest(interactive) || region.querySelector(interactive)),
+            markup: document.documentElement.outerHTML
+        };
+    })()`);
+    assert.equal(nativeButton, true);
+    assert.equal(expanded, String(revealed));
+    assert.equal(text, revealed ? origin : "");
+    if (revealed) {
+        assert.equal(visible, true, "the revealed origin must be displayed");
+        assert.equal(interactive, false, "the origin must be plain text");
+    } else {
+        assert.ok(!markup.includes(new URL(origin).hostname), "the hidden origin is present in the DOM");
+    }
+    const { nodes } = await card.devtools.send("Accessibility.getFullAXTree", {}, card.frame.session);
+    assert.ok(nodes.some(node => node.role?.value === "button" && node.name?.value === label),
+        "the toggle must have its current accessible name");
+    const accessibleText = nodes.flatMap(node => [node.name?.value, node.description?.value, node.value?.value])
+        .filter(value => typeof value === "string").join("\n");
+    assert.equal(accessibleText.includes(new URL(origin).hostname), revealed,
+        "the accessibility tree must reflect the current privacy state");
+}
+
+async function enclosingSiteLayout(card) {
+    return card.evaluate(`({
+        viewportWidth: innerWidth,
+        documentWidth: document.documentElement.scrollWidth,
+        documentHeight: document.documentElement.scrollHeight,
+        bodyHeight: document.body.scrollHeight
+    })`);
+}
+
+async function checkRevealLifecycle(card, host) {
+    await card.click("reveal-site");
+    await checkRevealState(card, host, true);
+    // The offline fixture drives the browser lifecycle notifications deterministically.
+    await card.evaluate(`(() => {
+        Object.defineProperty(document, "hidden", { configurable: true, value: true });
+        Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+        document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
+    })()`);
+    await checkRevealState(card, host, false);
+    await card.evaluate(`(() => {
+        delete document.hidden;
+        delete document.visibilityState;
+        document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
+    })()`);
+    await checkRevealState(card, host, false);
+
+    await card.click("reveal-site");
+    await checkRevealState(card, host, true);
+    await card.evaluate('window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }))');
+    await checkRevealState(card, host, false);
+}
+
+async function checkLocalEnclosingSiteReveal(card, { policyInspection, frameWidth } = {}) {
+    const longHost = ["north".repeat(11), "archive".repeat(7), "preview".repeat(7), "invalid"].join(".");
+    const host = frameWidth ? "https://" + longHost + ":18443" : otherHost;
+    await unavailableReviewStaysPassive(card, { host, policyInspection, frameWidth },
+        "Unexpected enclosing site before reveal", unverifiedHost);
+    assert.deepEqual(await card.evaluate("Array.from(location.ancestorOrigins)"), [host]);
+    await checkRevealState(card, host, false);
+
+    const initialMessages = await card.messages();
+    const initialLayout = await enclosingSiteLayout(card);
+    if (frameWidth) assert.equal(initialLayout.viewportWidth, frameWidth);
+    assert.ok(initialLayout.documentWidth <= initialLayout.viewportWidth, "fixture starts without horizontal overflow");
+
+    await card.evaluate("document.getElementById('reveal-site').click()");
+    assert.deepEqual(await card.evaluate("window.passkeyFixture.clicks.at(-1)"),
+        { id: "reveal-site", trusted: false });
+    await checkRevealState(card, host, false);
+
+    const suppliedHost = "https://site-in-host-message.invalid/synthetic-path?value=opaque";
+    await card.evaluate(`window.sendToCard({
+        jsonrpc: "2.0", method: "ui/notifications/host-context-changed",
+        params: { origin: ${JSON.stringify(suppliedHost)}, url: ${JSON.stringify(suppliedHost)} }
+    })`, card.hostSession);
+    await card.activateByKeyboard("reveal-site");
+    await checkRevealState(card, host, true);
+    assert.equal(await card.evaluate(`document.documentElement.outerHTML.includes(
+        ${JSON.stringify(new URL(suppliedHost).hostname)})`), false, "host message supplied the address");
+    assert.equal(await card.evaluate("document.activeElement?.id"), "reveal-site");
+    assert.match(await card.evaluate("document.querySelector('#parentSite').innerText"), /\bUnexpected\b/);
+    for (const id of ["register-test", "approve-test", "website-details", "verify-website"]) {
+        assert.equal(await canUseControl(card, id), false, "revealing an origin exposed " + id);
+    }
+    assert.deepEqual(await card.operations(), []);
+    await checkFallbackLink(card);
+    await card.settle();
+    assert.deepEqual(await card.messages(), initialMessages, "revealing the origin sent a host message");
+    assert.deepEqual(await enclosingSiteLayout(card), initialLayout, "revealing the origin changed outer layout");
+
+    await card.evaluate("document.getElementById('reveal-site').click()");
+    await checkRevealState(card, host, true);
+    await card.activateByKeyboard("reveal-site");
+    await checkRevealState(card, host, false);
+    assert.equal(await card.evaluate("document.activeElement?.id"), "reveal-site");
+    if (frameWidth) await checkRevealLifecycle(card, host);
+    await card.settle();
+    assert.deepEqual(await card.messages(), initialMessages, "hiding the origin sent a host message");
+    assert.deepEqual(await enclosingSiteLayout(card), initialLayout, "hiding the origin changed outer layout");
+    await card.assertPassiveBridge();
+    console.log("PASS keyboard reveal and hide stay local with no layout or host message changes");
 }
 
 async function checkEnclosingSiteDiagnostics(card) {
@@ -1129,7 +1248,7 @@ function checkWellKnownRequests(fixture, expected) {
 
 async function main(cardPath, websitePath, headersPath, mcpUrl, optOutCardPath) {
     assert.ok(cardPath && websitePath && headersPath && mcpUrl && optOutCardPath,
-        "usage: node passkey_rehearsal.mjs V4_CARD_HTML RESPONSE_HTML HEADERS_JSON MCP_URL OPT_OUT_CARD_HTML");
+        "usage: node passkey_rehearsal.mjs V5_CARD_HTML RESPONSE_HTML HEADERS_JSON MCP_URL OPT_OUT_CARD_HTML");
     const mcp = new URL(mcpUrl);
     assert.ok(mcp.protocol === "https:" && !mcp.username && !mcp.password);
     const digest = createHash("sha256").update(mcpUrl).digest("hex").slice(0, 32);
@@ -1145,6 +1264,7 @@ async function main(cardPath, websitePath, headersPath, mcpUrl, optOutCardPath) 
     await withOfflineChrome(async devtools => {
         const card = new OfflineCard(devtools, html);
         await approvalWithBadSignatureControl(card);
+        assert.equal(await canSeeControl(card, "reveal-site"), false, "trusted ChatGPT offered reveal");
         await endingRejectsPendingAssertion(card);
         await changedReviewCannotApprove(card);
         await expiredReviewCannotApprove(card);
@@ -1153,6 +1273,7 @@ async function main(cardPath, websitePath, headersPath, mcpUrl, optOutCardPath) 
         await unavailableReviewStaysPassive(card, { missingApi: true },
             "Missing passkey API", /passkey|webauthn/i);
         await checkEnclosingSiteDiagnostics(card);
+        await checkLocalEnclosingSiteReveal(card, { frameWidth: 280 });
         await unavailableReviewStaysPassive(card, { cardAddress: otherHost },
             "Wrong card address", /card address/i);
         await unavailableReviewStaysPassive(card, { policyInspection: "unavailable", missingApi: true },
@@ -1172,6 +1293,7 @@ async function main(cardPath, websitePath, headersPath, mcpUrl, optOutCardPath) 
         const card = new OfflineCard(devtools, optOutHtml);
         await unavailableReviewStaysPassive(card, { policyInspection: "unavailable" },
             "Unknown policy without operator opt-in");
+        await checkLocalEnclosingSiteReveal(card, { policyInspection: "unavailable" });
     });
     await withRelatedOriginFixture(issuer, [cardOrigin], async fixture => {
         await withOfflineChrome(async devtools => {
