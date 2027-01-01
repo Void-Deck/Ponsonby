@@ -197,21 +197,22 @@ function offerTest() {
   const status = byId("rehearsal-status");
   // Size the card for every step before reporting its height. Changing
   // the visible instruction or buttons must not tell the host the outcome.
+  const pendingHelp = " Allow up to 60 seconds per step or choose End test.";
   const feedback = {
     start:initial.register ? "Create a test passkey, then verify it within five minutes." :
       "Use a passkey from the browser test below.",
     invalid:"These details are invalid or expired. Copy fresh test details from this sign-in site.",
     denied:"The browser refused this site. Nothing approved. Use the browser test.",
-    preparing:"Preparing to verify the test passkey. You can choose End test.",
+    preparing:"Preparing to verify the test passkey." + pendingHelp,
     expired:"Test expired. Open a new card to try again.",
     creationExpired:"Test expired. Passkey creation didn’t finish in time. Check for a saved key before opening a new card.",
     verificationExpired:"Test expired. Verification didn’t finish in time. Nothing approved. Open a new card to try again.",
     changed:"Test ended. The card changed. Open a new card to try again.",
-    creating:"Waiting for your device to create a passkey. Allow up to 60 seconds or choose End test.",
-    checkingKey:"Your device returned a passkey. Checking the site and key on this device.",
+    creating:"Waiting for your device to create a passkey." + pendingHelp,
+    checkingKey:"Passkey received. Checking the site and key." + pendingHelp,
     ready:"Test passkey ready. Review the email above, then verify with your passkey.",
-    verifying:"Waiting for your device to verify the test approval. Allow up to 60 seconds or choose End test.",
-    checkingApproval:"Your device responded. Checking the site and signature on this device.",
+    verifying:"Waiting for your device to verify the test approval." + pendingHelp,
+    checkingApproval:"Response received. Checking the site and signature." + pendingHelp,
     createTimeout:"Passkey creation timed out. No response arrived in time. Check for a saved test key before opening a new card.",
     verifyTimeout:"Verification timed out. No response arrived in time. Nothing approved. Open a new card to try again.",
     prepareTimeout:"Preparing the verification timed out. Nothing approved. Open a new card to try again.",
@@ -333,7 +334,10 @@ function offerTest() {
         details.readOnly = true;
         try {
           if (!websiteKey) {
-            const candidate = await readTestDetails(text);
+            const parsed = readTestDetails(text);
+            deadlines.limitToWebsite(parsed.until);
+            if (!current()) return;
+            const candidate = await importTestKey(parsed);
             if (!current()) return;
             websiteKey = candidate;
             details.placeholder = "Test key ready. End the test to clear it.";
@@ -346,8 +350,6 @@ function offerTest() {
           }
           return;
         }
-        deadlines.limitToWebsite(websiteKey.until);
-        if (!current()) return;
         await verify(issuer.hostname, websiteKey, message, lifetime.signal, canRequest, received);
         if (current()) finish(feedback.verified);
       } else if (button === create) {
