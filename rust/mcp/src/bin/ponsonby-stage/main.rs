@@ -29,57 +29,16 @@ use tokio::{
 
 const DRAIN_LIMIT: Duration = Duration::from_secs(30);
 
-enum Enrollment {
-    Profile {
-        settings: PathBuf,
-        link: Option<PathBuf>,
-    },
-    Installed {
-        root: PathBuf,
-        ca: PathBuf,
-        link: PathBuf,
-    },
-}
-
-struct Launch {
-    enrollment: Enrollment,
+struct ReaderPaths {
+    root: PathBuf,
+    ca: PathBuf,
     mcp: PathBuf,
     sign_in: PathBuf,
+    link: PathBuf,
 }
 
-impl Launch {
-    fn read(mut args: impl Iterator<Item = OsString>) -> Option<Self> {
-        let settings = PathBuf::from(args.next()?);
-        let mcp = PathBuf::from(args.next()?);
-        let sign_in = PathBuf::from(args.next()?);
-        if [&settings, &mcp, &sign_in]
-            .into_iter()
-            .any(|path| !path.is_absolute())
-        {
-            return None;
-        }
-        let mail_link = match args.next() {
-            None => None,
-            Some(flag) if flag == "--mail-link" => {
-                let path = PathBuf::from(args.next()?);
-                if !path.is_absolute() || args.next().is_some() {
-                    return None;
-                }
-                Some(path)
-            }
-            Some(_) => return None,
-        };
-        Some(Self {
-            enrollment: Enrollment::Profile {
-                settings,
-                link: mail_link,
-            },
-            mcp,
-            sign_in,
-        })
-    }
-
-    fn installed(args: impl Iterator<Item = OsString>) -> Option<Self> {
+impl ReaderPaths {
+    fn parse(args: impl Iterator<Item = OsString>) -> Option<Self> {
         let [root, ca, mcp, sign_in, link]: [PathBuf; 5] = args
             .map(PathBuf::from)
             .collect::<Vec<_>>()
@@ -92,46 +51,25 @@ impl Launch {
             return None;
         }
         Some(Self {
-            enrollment: Enrollment::Installed { root, ca, link },
+            root,
+            ca,
             mcp,
             sign_in,
+            link,
         })
     }
 
-    async fn open(
-        self,
-        uid: u32,
-    ) -> Result<(Listeners, Option<mail_link::MailLink>), &'static str> {
+    async fn open(self, uid: u32) -> Result<(Listeners, mail_link::MailLink), &'static str> {
         const LINK: &str = "The Mailcow link could not start.";
         const START: &str = "The private HTTP listeners could not start.";
-        let (mcp, issuer) = (&self.mcp, &self.sign_in);
-        match self.enrollment {
-            Enrollment::Profile { settings, link } => {
-                let input =
-                    settings::read(&settings, uid).ok_or("Private settings were refused.")?;
-                let forward = match link {
-                    Some(path) => Some(
-                        mail_link::MailLink::open(&path, &input, mcp, issuer)
-                            .await
-                            .ok_or(LINK)?,
-                    ),
-                    None => None,
-                };
-                let listeners = Listeners::open_private(&input, now, mcp, issuer)
-                    .await
-                    .ok_or(START)?;
-                Ok((listeners, forward))
-            }
-            Enrollment::Installed { root, ca, link } => {
-                let pem = settings::trust(&ca, uid).ok_or(START)?;
-                let reader = InstalledReader::prepare(&root, uid, &pem, now).ok_or(START)?;
-                let forward = mail_link::MailLink::installed(&root, &link, mcp, issuer)
-                    .await
-                    .ok_or(LINK)?;
-                let listeners = reader.bind(mcp, issuer).await.ok_or(START)?;
-                Ok((listeners, Some(forward)))
-            }
-        }
+        let pem = settings::trust(&self.ca, uid).ok_or(START)?;
+        let reader = InstalledReader::prepare(&self.root, uid, &pem, now).ok_or(START)?;
+        let forward =
+            mail_link::MailLink::installed(&self.root, &self.link, &self.mcp, &self.sign_in)
+                .await
+                .ok_or(LINK)?;
+        let listeners = reader.bind(&self.mcp, &self.sign_in).await.ok_or(START)?;
+        Ok((listeners, forward))
     }
 }
 
@@ -155,7 +93,7 @@ fn shutdown() -> Result<impl Future<Output = ()>, &'static str> {
     })
 }
 
-async fn serve(launch: Launch) -> Result<(), &'static str> {
+async fn serve(paths: ReaderPaths) -> Result<(), &'static str> {
     let stopping = shutdown()?;
     tokio::pin!(stopping);
 
@@ -163,13 +101,11 @@ async fn serve(launch: Launch) -> Result<(), &'static str> {
     let (listeners, mail_link) = tokio::select! {
         biased;
         _ = &mut stopping => return Ok(()),
-        result = launch.open(uid) => result?,
+        result = paths.open(uid) => result?,
     };
 
     let mut forwards = JoinSet::new();
-    if let Some(mail_link) = mail_link {
-        mail_link.start(&mut forwards);
-    }
+    mail_link.start(&mut forwards);
     let (close, closed) = oneshot::channel();
     let http = listeners.serve_until(async {
         let _ = closed.await;
@@ -207,7 +143,7 @@ async fn serve(launch: Launch) -> Result<(), &'static str> {
 enum Service {
     Upgrade(Vec<OsString>),
     VerifyServerInstall(Vec<OsString>),
-    Reader(Launch),
+    Reader(ReaderPaths),
     Provider(PathBuf),
     EventTrial(PathBuf),
     EventDelivery { shared: PathBuf, control: PathBuf },
@@ -242,7 +178,7 @@ async fn run_service(service: Service) -> Result<(), &'static str> {
     match service {
         Service::Upgrade(args) => owner::verify_upgrade(args).await,
         Service::VerifyServerInstall(args) => owner::verify_server_install(args).await,
-        Service::Reader(launch) => serve(launch).await,
+        Service::Reader(paths) => serve(paths).await,
         Service::WatchOAuth { root, duration } => {
             let uid = settings::current_uid().ok_or("Reader identity is unavailable.")?;
             watch_oauth(&root, uid, duration, shutdown()?).await
@@ -294,22 +230,19 @@ fn run() -> Result<(), &'static str> {
         Some("revoke-installed") => owner::REVOCATION_REFUSED,
         Some("verify-upgrade") => owner::UPGRADE_REFUSED,
         Some("verify-server-install") => owner::SERVER_INSTALL_REFUSED,
-        Some("verify-installed") => owner::ENROLLMENT_REFUSED,
         Some("watch-oauth") => "The private OAuth watch could not start.",
         _ => "The private command failed.",
     };
     std::panic::set_hook(Box::new(move |_| eprintln!("{refusal}")));
     let launch = match command {
-        Some(mode) if mode == "verify-installed" => return owner::verify_installed(args),
         Some(mode) if mode == "revoke-installed" => return owner::revoke_installed(args),
         Some(mode) if mode == "verify-upgrade" => Some(Service::Upgrade(args.collect())),
         Some(mode) if mode == "verify-server-install" => {
             Some(Service::VerifyServerInstall(args.collect()))
         }
-        Some(mode) if mode == "serve-installed" => Launch::installed(args).map(Service::Reader),
+        Some(mode) if mode == "serve-installed" => ReaderPaths::parse(args).map(Service::Reader),
         Some(mode) if mode == "owner-installed" => return owner::installed(args),
         Some(mode) if mode == "owner" => return owner::run(args),
-        Some(mode) if mode == "serve" => Launch::read(args).map(Service::Reader),
         Some(mode) if mode == "event-delivery" => {
             match args.map(PathBuf::from).collect::<Vec<_>>().as_slice() {
                 [shared, control]

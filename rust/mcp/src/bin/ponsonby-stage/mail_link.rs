@@ -11,31 +11,10 @@ use std::{
 };
 
 use ponsonby_mcp::socket_proxy::serve;
-use serde::Deserialize;
 use tokio::{net::TcpListener, task::JoinSet};
 
 const IMAPS: u16 = 1993;
 const HTTPS: u16 = 1443;
-
-#[derive(Deserialize)]
-struct ProviderPorts {
-    imap: PortSettings,
-    calendar: Option<PortSettings>,
-    browser: Option<PortSettings>,
-    outbox: Option<Outbox>,
-}
-
-#[derive(Deserialize)]
-struct PortSettings {
-    port: u16,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Outbox {
-    imap_host: String,
-    imap_port: u16,
-}
 
 pub(super) struct MailLink {
     imaps: TcpListener,
@@ -44,27 +23,6 @@ pub(super) struct MailLink {
 }
 
 impl MailLink {
-    pub(super) async fn open(
-        directory: &Path,
-        input: &[u8],
-        mcp: &Path,
-        sign_in: &Path,
-    ) -> Option<Self> {
-        let ports: ProviderPorts = serde_json::from_slice(input).ok()?;
-        if ports.imap.port != IMAPS
-            || [ports.calendar, ports.browser]
-                .into_iter()
-                .flatten()
-                .any(|settings| settings.port != HTTPS)
-            || ports
-                .outbox
-                .is_some_and(|outbox| outbox.imap_host != "127.0.0.1" || outbox.imap_port != IMAPS)
-        {
-            return None;
-        }
-        Self::fixed(directory, mcp, sign_in).await
-    }
-
     pub(super) fn verify_directory(directory: &Path) -> Option<fs::Metadata> {
         let info = fs::symlink_metadata(directory).ok()?;
         if !info.is_dir()
