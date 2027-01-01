@@ -76,10 +76,12 @@ async function register(rpId, name, signal) {
   return {id:new Uint8Array(credential.rawId), handle, key, publicKey, backupEligible:data[32] & 8};
 }
 
-async function verify(rpId, passkey, message, signal) {
+async function verify(rpId, passkey, message, signal, canRequest) {
   // A distinct purpose prevents this proof from ever representing a send.
   const review = JSON.stringify({nonce:base64url(random()), message});
   const challenge = await hash(utf8.encode("ponsonby/fictional-email/v1\napprove\n" + review));
+  // The test can expire or lose permission while the challenge is prepared.
+  requireMatch(canRequest());
   const credential = await navigator.credentials.get({signal, publicKey:{
     challenge, rpId, userVerification:"required", timeout:60000,
     allowCredentials:[{type:"public-key", id:passkey.id}]

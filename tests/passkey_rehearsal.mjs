@@ -1004,6 +1004,45 @@ async function checkReinspectionBeforeVerification(card) {
     console.log("PASS an explicit denial observed at the trusted press stops verification");
 }
 
+async function checkInterruptedWebsitePreparation(card, interruption) {
+    await card.load({ policyInspection: "unavailable" });
+    await checkUnknownVerificationPermission(card, { create: true, get: true });
+    await pasteWebsiteDetails(card, card.ticket);
+
+    // Hold the real challenge digest after the trusted click and before WebAuthn.
+    await card.evaluate(`(() => {
+        const fixture = window.passkeyFixture;
+        const digest = crypto.subtle.digest.bind(crypto.subtle);
+        crypto.subtle.digest = async (...args) => {
+            const result = await digest(...args);
+            const click = fixture.clicks.at(-1);
+            if (click?.id === "verify-website" && click.trusted && !fixture.resumePreparation) {
+                await new Promise(resolve => { fixture.resumePreparation = resolve; });
+            }
+            return result;
+        };
+    })()`);
+    await card.click("verify-website");
+    await card.until("challenge preparation after the trusted Verify press", () =>
+        card.evaluate("typeof window.passkeyFixture.resumePreparation === 'function'"));
+    assert.deepEqual(await card.operations(), [], "WebAuthn ran before the prepared challenge returned");
+
+    if (interruption === "denied") {
+        assert.equal(await card.evaluate("document.permissionsPolicy === undefined"), true);
+        await card.evaluate('window.passkeyFixture.setPolicyInspection("denied-without-list")');
+        assert.equal(await card.evaluate('document.permissionsPolicy.allowsFeature("publickey-credentials-get")'), false);
+    } else {
+        await card.evaluate("window.passkeyFixture.expire()");
+    }
+    await card.evaluate("window.passkeyFixture.resumePreparation()");
+    await card.assertNoDecisionMessage("Interrupted website verification");
+    assert.deepEqual(await card.operations(), [], "interrupted preparation requested credentials");
+    assert.notEqual(await card.status(), approved);
+    await checkFallbackLink(card);
+    await card.assertPassiveBridge();
+    console.log(`PASS verification ${interruption} during challenge preparation makes no credential request`);
+}
+
 function checkWellKnownRequests(fixture, expected) {
     if (expected) {
         assert.ok(fixture.requests.length > 0, "Chromium fetched the relying party’s related-origin list");
@@ -1077,6 +1116,8 @@ async function main(cardPath, websitePath, headersPath, mcpUrl, optOutCardPath) 
             await expiredOrInvalidWebsiteDetails(card, true, "unavailable");
             await expiredOrInvalidWebsiteDetails(card, false, "unavailable");
             await checkReinspectionBeforeVerification(card);
+            await checkInterruptedWebsitePreparation(card, "denied");
+            await checkInterruptedWebsitePreparation(card, "expired");
             checkWellKnownRequests(fixture, false);
             await checkNativeRefusalWithUnknownPermission(card);
             await checkRelatedOriginAssertion(card, true);

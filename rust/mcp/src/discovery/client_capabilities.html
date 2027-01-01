@@ -221,6 +221,10 @@ function offerTest() {
     return !lifetime.signal.aborted;
   }
 
+  function canRequest() {
+    return current() && navigator.userActivation?.isActive === true;
+  }
+
   async function step(event) {
     const button = event.currentTarget;
     if (!event.isTrusted || !navigator.userActivation?.isActive || busy || lifetime.signal.aborted ||
@@ -266,7 +270,7 @@ function offerTest() {
         timer = setTimeout(expire, Math.max(0, remaining));
         if (!current()) return;
         status.textContent = feedback.checking;
-        await verify(issuer.hostname, websiteKey, message, lifetime.signal);
+        await verify(issuer.hostname, websiteKey, message, lifetime.signal, canRequest);
         if (current()) finish(feedback.verified);
       } else if (button === create) {
         status.textContent = feedback.creating;
@@ -279,7 +283,7 @@ function offerTest() {
         approve.focus();
       } else {
         status.textContent = feedback.verifying;
-        await verify(rpId, passkey, message, lifetime.signal);
+        await verify(rpId, passkey, message, lifetime.signal, canRequest);
         if (current()) finish(feedback.verified);
       }
     } catch (error) {
