@@ -10,6 +10,7 @@ import socket
 import ssl
 import subprocess
 import sys
+from typing import NamedTuple
 from urllib.parse import urlsplit
 from urllib.request import parse_http_list
 
@@ -90,6 +91,58 @@ class DoctorRouteDeadline(HTTPException):
     pass
 
 
+class _TLSHandshakeFailure(HTTPException):
+    """Only the TLS negotiation failed. Later SSL errors describe connection I/O."""
+
+
+class RouteDiagnostic(NamedTuple):
+    """Public facts from the first failed check. Never retain the request or response."""
+
+    check: str
+    outcome: str
+    status: int | None = None
+
+
+def _request_outcome(error):
+    if isinstance(error, (DoctorRouteDeadline, TimeoutError, subprocess.TimeoutExpired)):
+        return "timeout"
+    if isinstance(error, ssl.SSLCertVerificationError):
+        return "certificate"
+    if isinstance(error, _TLSHandshakeFailure):
+        return "tls-handshake"
+    if isinstance(error, DoctorRouteTargetError):
+        return "invalid-target"
+    if isinstance(error, OSError):
+        return "connection"
+    return "unknown"
+
+
+class _ResponseFailure(HTTPException):
+    """Headers arrived, but the body could not be verified."""
+
+    def __init__(self, status, outcome):
+        super().__init__(outcome)
+        self.status = status
+        self.outcome = outcome
+
+
+def _failed_request(check, error):
+    if isinstance(error, _ResponseFailure):
+        if check == "passkey-withdrawn":
+            return _mismatch(check, error.status, 404)
+        return RouteDiagnostic(check, error.outcome, error.status)
+    return RouteDiagnostic(check, _request_outcome(error))
+
+
+def _mismatch(check, status, expected):
+    if type(status) is not int or not 100 <= status <= 599:
+        return RouteDiagnostic(check, "unknown")
+    if status != expected:
+        return RouteDiagnostic(check, "http-status", status)
+    outcome = "invalid-challenge" if check == "mcp-challenge" else "invalid-metadata"
+    return RouteDiagnostic(check, outcome, status)
+
+
 def doctor_https_address(value, *, origin_only=False):
     if not isinstance(value, str) or not re.fullmatch(r"https://[!-~]{1,1016}", value):
         raise DoctorRouteTargetError
@@ -148,20 +201,29 @@ class DoctorPublicConnection(HTTPSConnection):
         self.targets = targets
 
     def connect(self):
+        last_timeout = False
         for family, destination in self.targets:
             connection = socket.socket(family, socket.SOCK_STREAM)
             try:
                 connection.settimeout(self.timeout)
                 connection.connect(destination)
-                self.sock = self._context.wrap_socket(connection, server_hostname=self.host)
+                try:
+                    self.sock = self._context.wrap_socket(connection, server_hostname=self.host)
+                except ssl.SSLCertVerificationError:
+                    raise
+                except ssl.SSLError:
+                    raise _TLSHandshakeFailure from None
                 return
             except ssl.SSLError:
                 raise
-            except OSError:
+            except OSError as error:
+                last_timeout = isinstance(error, TimeoutError)
                 continue
             finally:
                 if self.sock is None:
                     connection.close()
+        if last_timeout:
+            raise TimeoutError
         raise OSError
 
 
@@ -185,9 +247,14 @@ def doctor_public_request(address, targets, method, path):
                     len(response.headers.get_all("Content-Type", [])) != 1
                     or response.headers.get_content_type() != "application/json"
                 ):
-                    raise ValueError
+                    raise _ResponseFailure(200, "invalid-metadata")
                 challenges = response.headers.get_all("WWW-Authenticate", [])
-                detail = response.read(MCP_METADATA_LIMIT + 1) if method == "GET" and response.status == 200 else b""
+                try:
+                    detail = response.read(MCP_METADATA_LIMIT + 1) if method == "GET" and response.status == 200 else b""
+                except (OSError, HTTPException, ValueError, RuntimeError) as error:
+                    # A TLS read error after headers is not a failed handshake.
+                    cause = "connection" if isinstance(error, ssl.SSLError) else _request_outcome(error)
+                    raise _ResponseFailure(200, cause) from None
                 return response.status, challenges, detail
         finally:
             connection.close()
@@ -196,10 +263,17 @@ def doctor_public_request(address, targets, method, path):
         signal.signal(signal.SIGALRM, previous_handler)
 
 
+def _reject_nonfinite_number(_value):
+    raise ValueError
+
+
 def doctor_metadata_document(status, content):
     if status == 200 and len(content) <= MCP_METADATA_LIMIT:
         try:
-            document = json.loads(content.decode("utf-8"), object_pairs_hook=unique_json_fields)
+            document = json.loads(
+                content.decode("utf-8"), object_pairs_hook=unique_json_fields,
+                parse_constant=_reject_nonfinite_number,
+            )
         except (ValueError, RecursionError):
             return {}
         if isinstance(document, dict):
@@ -207,7 +281,8 @@ def doctor_metadata_document(status, content):
     return {}
 
 
-def doctor_check_route(record, identity, *, passkey_origins=None):
+def doctor_check_route(record, identity, *, passkey_origins=None) -> RouteDiagnostic | None:
+    """Keep the doctor callbacks stable and also return the first failure for upgrade receipts."""
     resource, issuer, identify_issuer = identity
     try:
         address = doctor_https_address(resource)
@@ -216,7 +291,7 @@ def doctor_check_route(record, identity, *, passkey_origins=None):
             raise DoctorRouteTargetError
     except ValueError:
         record("public_challenge", "route_target_invalid")
-        return
+        return RouteDiagnostic("mcp-challenge", "invalid-target")
 
     resource_path = address.path or "/"
     metadata_path = MCP_METADATA_PATH + (resource_path if resource_path != "/" else "")
@@ -224,38 +299,38 @@ def doctor_check_route(record, identity, *, passkey_origins=None):
     try:
         targets = doctor_resolve_public(address)
         status, challenges, _ = doctor_public_request(address, targets, "POST", resource_path)
-    except (OSError, HTTPException, subprocess.SubprocessError):
+    except (OSError, HTTPException, subprocess.SubprocessError, RuntimeError) as error:
         # TLS certificate verification errors also inherit ValueError.
         record("public_challenge", "route_tls_unavailable")
-        return
+        return _failed_request("mcp-challenge", error)
     except ValueError:
         record("public_challenge", "route_target_invalid")
-        return
+        return RouteDiagnostic("mcp-challenge", "invalid-target")
     if status != 401 or not has_bearer_metadata_challenge(challenges, metadata_url):
         record("public_challenge", "unexpected_challenge")
-        return
+        return _mismatch("mcp-challenge", status, 401)
     record("public_challenge", "expected_challenge")
 
     try:
         status, _, detail = doctor_public_request(address, targets, "GET", metadata_path)
-    except (OSError, HTTPException, ValueError):
+    except (OSError, HTTPException, ValueError, RuntimeError) as error:
         record("resource_metadata", "route_tls_unavailable")
-        return
+        return _failed_request("resource-metadata", error)
     metadata = doctor_metadata_document(status, detail)
     if metadata.get("resource") != resource or metadata.get("authorization_servers") != [issuer]:
         record("resource_metadata", "resource_metadata_mismatch")
-        return
+        return _mismatch("resource-metadata", status, 200)
     record("resource_metadata", "resource_metadata_matches")
 
     try:
         targets = doctor_resolve_public(authority)
         status, _, detail = doctor_public_request(authority, targets, "GET", DOCTOR_ISSUER_PATH)
-    except (OSError, HTTPException, subprocess.SubprocessError):
+    except (OSError, HTTPException, subprocess.SubprocessError, RuntimeError) as error:
         record("issuer_metadata", "route_tls_unavailable")
-        return
+        return _failed_request("issuer-metadata", error)
     except ValueError:
         record("issuer_metadata", "route_target_invalid")
-        return
+        return RouteDiagnostic("issuer-metadata", "invalid-target")
     metadata = doctor_metadata_document(status, detail)
     matches = metadata.get("issuer") == issuer and metadata.get("authorization_endpoint") == issuer + "/authorize"
     matches = matches and metadata.get("token_endpoint") == issuer + "/token"
@@ -263,20 +338,23 @@ def doctor_check_route(record, identity, *, passkey_origins=None):
     identify = not identify_issuer or metadata.get("authorization_response_iss_parameter_supported") is True
     if not matches or not isinstance(methods, list) or "S256" not in methods or not identify:
         record("issuer_metadata", "issuer_metadata_mismatch")
-        return
+        return _mismatch("issuer-metadata", status, 200)
     record("issuer_metadata", "issuer_metadata_matches")
 
     # Reuse the verified sign-in target. A missing route proves withdrawal
     # only when the operator actually requested removal.
     if passkey_origins is None:
         return
+    check = "passkey-associated" if passkey_origins else "passkey-withdrawn"
     try:
         status, _, detail = doctor_public_request(authority, targets, "GET", DOCTOR_PASSKEY_PATH)
-    except (OSError, HTTPException, ValueError):
+    except (OSError, HTTPException, ValueError, RuntimeError) as error:
         record("chat_passkeys", "route_tls_unavailable")
-        return
+        return _failed_request(check, error)
     if passkey_origins:
         matches = doctor_metadata_document(status, detail) == {"origins": passkey_origins}
     else:
         matches = status == 404
     record("chat_passkeys", "chat_passkeys_match" if matches else "chat_passkeys_mismatch")
+    if not matches:
+        return _mismatch(check, status, 200 if passkey_origins else 404)

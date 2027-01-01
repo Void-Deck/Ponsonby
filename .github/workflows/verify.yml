@@ -77,6 +77,7 @@ jobs:
         run: |
           export IMAGE="ghcr.io/void-deck/ponsonby-server@sha256:$(printf '%064d' 1)"
           bash Scripts/package-setup
+          python3 -I -B tests/check_packaged_route.py "$RUNNER_TEMP/setup/ponsonby-setup"
       - name: Check the packaged setup and standalone direct launcher
         run: python3 -I -B tests/check_setup_bundle.py "$RUNNER_TEMP/setup/ponsonby-setup"
       - name: Verify encrypted backups without an installation
@@ -94,6 +95,10 @@ jobs:
         run: python3 -I -B tests/ssh_install/check_confirmation.py
       - name: Check how the SSH rehearsal reports HTTPS failures
         run: python3 -I -B tests/ssh_install/check_public_probe.py
+      - name: Check upgrade diagnostics and recovery after a sign-in failure
+        run: |
+          python3 -I -B tests/check_upgrade_route.py
+          python3 -I -B tests/check_upgrade_route_receipts.py
       - name: Exercise the one-time browser flow on loopback
         run: python3 -I -B tests/check_setup_browser.py
       - name: Get the v0.3.1 enrollment fixture

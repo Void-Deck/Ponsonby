@@ -20,6 +20,7 @@ from first_install.stack import SetupError, _trusted_parent
 from direct import DirectProject, installed_project
 from direct_files import check_exchange, exchange_project, read_project
 from installed import lock_installation, read_compose
+from upgrade_route import RouteCheckFailed
 
 
 _SERVER_WIDE_WARNING = (
@@ -212,12 +213,16 @@ def perform(fd, installed, target, observed, notify, route, encrypted=None):
             recovery_check = "discovery"
             if not route(installed.host):
                 raise SetupError("Check public sign-in.")
-        except (SetupError, OSError, ValueError, KeyError, TypeError):
+        except (SetupError, OSError, ValueError, KeyError, TypeError) as recovery_failure:
+            if isinstance(recovery_failure, RouteCheckFailed):
+                reason = f"{reason} {recovery_failure}"
             error = UpgradeFailure(
                 f"{reason} Check Compose and the original services before retrying. Check the {backup_kind} at {backup}.",
                 stage, "checkOriginal", backup,
             )
             error.outcome["recoveryCheck"] = recovery_check
+            if isinstance(recovery_failure, RouteCheckFailed):
+                error.outcome.update(recovery_failure.outcome)
             raise error from None
         raise UpgradeFailure(
             f"{reason} The original services restarted and passed the public checks.",
@@ -271,10 +276,13 @@ def perform(fd, installed, target, observed, notify, route, encrypted=None):
         except SetupError:
             state = "Isolate public access and notifications now."
             recovery = "isolateNow"
-        raise UpgradeFailure(
+        error = UpgradeFailure(
             f"{reason} {state} Check the installation and review recovery from {backup}.",
             stage, recovery, backup,
-        ) from None
+        )
+        if isinstance(failure, RouteCheckFailed):
+            error.outcome.update(failure.outcome)
+        raise error from None
     notify("verified", "The upgraded services and public addresses passed. Keep the backup and previous image. "
            f"{_SERVER_WIDE_WARNING} {_RECONNECT_WARNING}",
            image=target.host.image, backup=str(backup), project=target.host.project,
