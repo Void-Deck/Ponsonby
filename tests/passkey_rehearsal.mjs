@@ -786,9 +786,23 @@ async function checkRelatedOriginAssertion(card, listed) {
     assert.deepEqual(policy, { create: false, get: true });
     assert.equal(await canUseControl(card, "register-test"), false, "registration lacks delegation");
     assert.deepEqual(await card.operations(), [], "loading the card starts no ceremony");
-    const originRows = await card.evaluate("document.body.innerText");
-    assert.ok(originRows.includes(cardOrigin), "the card shows its full address");
-    assert.ok(originRows.includes(chatOrigin), "the card shows its enclosing site");
+    const originRows = await card.evaluate(`(() => {
+        const visible = element => Boolean(element?.getClientRects().length)
+            && getComputedStyle(element).visibility === "visible";
+        return ["address", "parentSite"].map(id => {
+            const field = document.getElementById(id);
+            const definition = field?.closest("dd");
+            const term = definition?.previousElementSibling;
+            if (term?.localName !== "dt" || !visible(term) || !visible(definition) || !visible(field)) {
+                return null;
+            }
+            return [term.innerText.trim(), definition.innerText.trim()];
+        });
+    })()`);
+    assert.deepEqual(originRows, [
+        ["Card address", cardOrigin],
+        ["Enclosing site", chatOrigin]
+    ], "the visible origin rows show the exact card and enclosing origins");
     assert.equal(await card.evaluate(`(() => {
         const verify = document.querySelector("#verify-website");
         const fallback = document.querySelector("#standalone");
