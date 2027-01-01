@@ -23,6 +23,7 @@ use super::{ALICE, BOB, LISTING, PasswordEntry, Session, approve, assert_tools, 
 const RETIRED_V1_URI: &str = "ui://ponsonby/client-capabilities-v1.html";
 const RETIRED_V2_URI: &str = "ui://ponsonby/client-capabilities-v2.html";
 const RETIRED_V3_URI: &str = "ui://ponsonby/client-capabilities-v3.html";
+const RETIRED_V4_URI: &str = "ui://ponsonby/client-capabilities-v4.html";
 const CARD_TYPE: &str = "text/html;profile=mcp-app";
 const CARD_HEADING: &str = "Can this chat use passkeys?";
 const ROWS: [&str; 4] = [
@@ -147,6 +148,26 @@ async fn list_only_session_discovers_and_reads_the_static_capabilities_card() {
             .await;
             assert_eq!(read_with_metadata.rpc_result(), card);
 
+            for retired_uri in [
+                RETIRED_V1_URI,
+                RETIRED_V2_URI,
+                RETIRED_V3_URI,
+                RETIRED_V4_URI,
+            ] {
+                let retired = receive(
+                    rpc(
+                        port,
+                        Some(bearer),
+                        "resources/read",
+                        Some(json!({"uri": retired_uri})),
+                    )
+                    .await,
+                )
+                .await;
+                assert_rejection(&retired, &format!("retired capabilities URI {retired_uri}"));
+                assert_private_values_absent(&retired, &holder);
+            }
+
             let omitted = receive(
                 rpc(
                     port,
@@ -212,9 +233,6 @@ async fn installed_capabilities_reject_malformed_calls_and_forged_send_requests(
                 ("resources/templates/list", json!([])),
                 ("resources/read", json!({"uri": format!("{CARD_URI}?preview=true")})),
                 ("resources/read", json!({"uri": format!("{CARD_URI}#preview")})),
-                ("resources/read", json!({"uri": RETIRED_V1_URI})),
-                ("resources/read", json!({"uri": RETIRED_V2_URI})),
-                ("resources/read", json!({"uri": RETIRED_V3_URI})),
                 ("resources/read", json!({"uri": "ui://ponsonby/send-review-v1.html"})),
                 ("resources/read", json!({"uri": false})),
                 ("resources/read", json!({"uri": CARD_URI, "cursor": "fictional-page"})),
@@ -235,7 +253,7 @@ async fn installed_capabilities_reject_malformed_calls_and_forged_send_requests(
                 ("2025-11-25", r#"{"jsonrpc":"2.0","method":"resources/list"}"#),
                 ("2025-11-25", r#"{"jsonrpc":"2.0","id":7,"id":7,"method":"resources/list"}"#),
                 ("2025-11-25", r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"check_client_capabilities","arguments":{},"arguments":{}}}"#),
-                ("2025-11-25", r#"{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"ui://ponsonby/client-capabilities-v4.html","uri":"ui://ponsonby/client-capabilities-v4.html"}}"#),
+                ("2025-11-25", r#"{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"ui://ponsonby/client-capabilities-v5.html","uri":"ui://ponsonby/client-capabilities-v5.html"}}"#),
             ] {
                 let reply = receive_raw(port, bearer, protocol, request).await;
                 assert_rejection(&reply, request);
@@ -465,7 +483,7 @@ async fn assert_duplicate_metadata_rejected(port: u16, bearer: &str) {
         ("resources/templates/list", ""),
         (
             "resources/read",
-            r#""uri":"ui://ponsonby/client-capabilities-v4.html","#,
+            r#""uri":"ui://ponsonby/client-capabilities-v5.html","#,
         ),
     ];
     // Build from raw JSON so the client cannot collapse repeated keys before sending.
