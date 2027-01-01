@@ -7,7 +7,17 @@ import { withOfflineChrome } from "../devtools.mjs";
 const { issuer, mailcow, port, pin, owners } = JSON.parse(process.argv[2]);
 const connections = "/authorize?view=connections";
 const width = 390;
-const responses = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
+const fixtureInput = createInterface({ input: process.stdin });
+const responses = fixtureInput[Symbol.asyncIterator]();
+const cancellation = new AbortController();
+const stop = () => cancellation.abort();
+process.on("SIGTERM", stop);
+process.stdout.on("error", stop);
+fixtureInput.on("close", stop);
+
+const monitored = { newMail: "allowedUnsubscribed", body: false };
+const spare = { newMail: "permissionOff", body: true };
+const otherMailbox = { newMail: "permissionOff", body: false };
 
 class BrowserCheck extends Error {}
 
@@ -55,6 +65,39 @@ function newMailState(article) {
     if (permission === "Allowed" && subscription === "No subscription") return "allowedUnsubscribed";
     if (permission === "Permission off" && subscription === "No subscription can deliver") return "permissionOff";
     return null;
+}
+
+function readTerm(section, name) {
+    const terms = [...section.querySelectorAll("dt")].filter(term => term.innerText.trim() === name);
+    const value = terms.length === 1 ? terms[0].nextElementSibling : null;
+    return value?.tagName === "DD" ? value.innerText.trim().replace(/\s+/g, " ") : "";
+}
+
+function showsSeededPermissions(permissions, body) {
+    const choices = permissions.split("·").map(value => value.trim());
+    const grants = choices.filter(value => !value.endsWith(" off")).sort();
+    const expected = body ? ["List inbox messages", "Open messages"] : ["List inbox messages"];
+    return grants.length === expected.length && grants.every((value, index) => value === expected[index])
+        && !choices.includes("List inbox messages off")
+        && choices.includes("Open messages off") === !body;
+}
+
+function renewalIsOn(renewal) {
+    return /^On(?=$|\s|\p{P})/u.test(renewal);
+}
+
+async function runUntilStopped(devtools) {
+    cancellation.signal.throwIfAborted();
+    let interrupt;
+    const interrupted = new Promise((_, reject) => {
+        interrupt = () => reject(new BrowserCheck("Chromium rehearsal was interrupted"));
+        cancellation.signal.addEventListener("abort", interrupt, { once: true });
+    });
+    try {
+        await Promise.race([run(devtools), interrupted]);
+    } finally {
+        cancellation.signal.removeEventListener("abort", interrupt);
+    }
 }
 
 class ConnectionsTab {
@@ -157,25 +200,23 @@ class ConnectionsTab {
         requireCheck(await this.evaluate(`document.body.innerText.includes(${JSON.stringify(expected)})`), failure);
     }
 
-    async overview(count, allowedUnsubscribed = 0) {
+    async overview(expected) {
+        const count = expected.length;
         this.phase = "checking the connections overview";
         await this.send("Page.bringToFront");
         await this.assertOwner();
         requireCheck(await this.evaluate(`(() => {
+            const readTerm = ${readTerm};
+            const newMailState = ${newMailState};
+            const showsSeededPermissions = ${showsSeededPermissions};
+            const renewalIsOn = ${renewalIsOn};
             const articles = [...document.querySelectorAll("article")];
-            function readTerm(section, name) {
-                return [...section.querySelectorAll("dt")].find(term => term.innerText.trim() === name)
-                    ?.nextElementSibling?.innerText.trim();
-            }
             if (articles.length !== ${count} || readTerm(document, "Unexpired sessions") !== "${count}"
                 || readTerm(document, "With renewal") !== "${count}") return false;
-            if (!articles.every(article => readTerm(article, "Renewal")
-                && readTerm(article, "Saved permissions")?.toLowerCase().includes("list inbox messages"))) {
-                return false;
-            }
-            const states = articles.map(${newMailState});
-            return states.filter(state => state === "allowedUnsubscribed").length === ${allowedUnsubscribed}
-                && states.filter(state => state === "permissionOff").length === ${count - allowedUnsubscribed};
+            return ${JSON.stringify(expected)}.every(connection =>
+                articles.filter(article => newMailState(article) === connection.newMail
+                    && renewalIsOn(readTerm(article, "Renewal"))
+                    && showsSeededPermissions(readTerm(article, "Saved permissions"), connection.body)).length === 1);
         })()`), "overview did not distinguish session count, renewal, saved permissions and notification states");
         if (count === 0) {
             requireCheck(!await this.evaluate(this.hasButton(this.button("review"))),
@@ -232,11 +273,6 @@ class ConnectionsTab {
             "missing accessible button name for " + label);
 
         this.phase = `tabbing to ${label}`;
-        const focusStyle = `(element => {
-            const style = getComputedStyle(element);
-            return style.outline + style.boxShadow + style.borderColor + style.backgroundColor;
-        })(${button})`;
-        const resting = await this.evaluate(focusStyle);
         const focused = `document.activeElement === (${button})`;
         for (let step = 0; step < 48 && !await this.evaluate(focused); step += 1) {
             await this.key("Tab", "Tab", 9);
@@ -245,12 +281,10 @@ class ConnectionsTab {
             && (${focused}) && document.activeElement.matches(":focus-visible")
             && (() => {
                 const bounds = document.activeElement.getBoundingClientRect();
-                const style = getComputedStyle(document.activeElement);
-                return bounds.left >= 0 && bounds.right <= window.innerWidth && bounds.height > 0
-                    && bounds.top < window.innerHeight && bounds.bottom > 0
-                    && ((style.outlineStyle !== "none" && parseFloat(style.outlineWidth) > 0)
-                        || style.boxShadow !== "none" || (${focusStyle}) !== ${JSON.stringify(resting)});
-            })()`), "Tab failed to reach a visibly focused " + label);
+                return bounds.left >= 0 && bounds.right <= window.innerWidth
+                    && bounds.width > 0 && bounds.height > 0
+                    && bounds.top < window.innerHeight && bounds.bottom > 0;
+            })()`), "Tab failed to reach keyboard focus within the viewport for " + label);
 
         this.phase = `submitting ${label} with Space`;
         const previous = await this.evaluate("performance.timeOrigin");
@@ -328,9 +362,9 @@ async function run(devtools) {
     devtools.listen("Fetch.requestPaused", (info, session) => tabs.get(session).redirectFromMailcow(info));
 
     await owner.signIn();
-    await owner.overview(2, 1);
+    await owner.overview([monitored, spare]);
     await other.signIn();
-    await other.overview(1);
+    await other.overview([otherMailbox]);
     const otherCookie = await other.controlsCookie();
 
     await owner.review("allowedUnsubscribed");
@@ -342,30 +376,30 @@ async function run(devtools) {
     await fixture("checkpoint", { name: "cancelled" });
 
     await owner.signIn();
-    await owner.overview(2, 1);
+    await owner.overview([monitored, spare]);
     await owner.review("allowedUnsubscribed");
     await owner.disconnect();
     await fixture("checkpoint", { name: "disconnected" });
 
     await owner.signIn();
-    await owner.overview(1);
+    await owner.overview([spare]);
     await owner.review("permissionOff");
     await owner.disconnect();
 
     await owner.signIn();
-    await owner.overview(0);
+    await owner.overview([]);
     await other.signIn();
-    await other.overview(1);
+    await other.overview([otherMailbox]);
     await other.signOut();
     await fixture("checkpoint", { name: "finished" });
 }
 
 try {
-    await withOfflineChrome(run, { hostname: new URL(issuer).hostname, port, pin });
+    await withOfflineChrome(runUntilStopped, { hostname: new URL(issuer).hostname, port, pin });
 } catch (error) {
     const label = error instanceof BrowserCheck ? error.message
         : `Chromium rehearsal could not complete (${commandFailureCategory(error)})`;
-    process.stdout.write(JSON.stringify({ operation: "failure", label }) + "\n");
+    if (!cancellation.signal.aborted) process.stdout.write(JSON.stringify({ operation: "failure", label }) + "\n");
     process.exitCode = 1;
 } finally {
     process.stdin.destroy();

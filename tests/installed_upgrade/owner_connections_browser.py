@@ -24,12 +24,14 @@ SOURCE = Path(__file__).resolve().parent
 sys.path[:0] = [str(SOURCE), str(SOURCE.parent)]
 
 from event_trial import TRIAL_ENV, no_callback
-from live_events import approve_monitoring, notify_peer, rotate
+from live_events import ACTION, inbox_review, notify_peer, rotate
 from mailbox_consent import BODY, LISTING, binary_path, install_runtime
 from mailbox_owner_peers import ExistingOwnerDraftPeers
 from mailbox_owners import CONNECTIONS, activate, prepare_owner
 from mailbox_peers import ALICE, BOB
+from oauth_diagnostics import exchange_rendered_approval
 from protocol import ISSUER, MAILCOW, RehearsalError, UPSTREAM_ID, form_query, request, require
+from renewable_access import require_renewable
 
 ISSUER_HOST = urlsplit(ISSUER).hostname
 ACCOUNTS = {"owner": ALICE, "other": BOB}
@@ -236,18 +238,70 @@ def complete_checkpoint(name, steps, index, submitted):
     check()
 
 
+def interrupt_rehearsal(_signal, _frame):
+    raise RehearsalError("owner browser rehearsal interrupted by SIGTERM")
+
+
+def close_browser_driver(browser):
+    browser.stdin.close()
+    browser.stdout.close()
+    try:
+        browser.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        # Only signal our direct child. Node orderly closes its own Chromium on pipe EOF or SIGTERM.
+        browser.terminate()
+        try:
+            browser.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            browser.kill()
+            browser.wait(timeout=5)
+
+
+@contextmanager
+def browser_driver(command, environment):
+    browser = None
+    interrupted = False
+    primary_failure = None
+
+    def defer_interrupt(_signal, _frame):
+        nonlocal interrupted
+        interrupted = True
+
+    # Defer the exception only while acquiring or releasing our child. Both processes stay in the caller's job group.
+    previous_handler = signal.signal(signal.SIGTERM, defer_interrupt)
+    try:
+        browser = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, env=environment)
+        signal.signal(signal.SIGTERM, previous_handler)
+        if interrupted:
+            interrupt_rehearsal(None, None)
+        yield browser
+    except BaseException as error:
+        primary_failure = error
+        raise
+    finally:
+        signal.signal(signal.SIGTERM, defer_interrupt)
+        try:
+            if browser is not None:
+                close_browser_driver(browser)
+        except (OSError, subprocess.SubprocessError):
+            if primary_failure is None:
+                raise RehearsalError("Chromium driver did not stop within its cleanup deadline") from None
+        finally:
+            signal.signal(signal.SIGTERM, previous_handler)
+        if interrupted and primary_failure is None:
+            interrupt_rehearsal(None, None)
+
+
 def run_browser(work, reader, private, steps):
     with serve_browser_issuer(work, reader.issuer, private) as (bridge, pin):
         config = {"issuer": ISSUER, "mailcow": MAILCOW, "port": bridge.server_port,
                   "pin": pin, "owners": {role: account.address for role, account in ACCOUNTS.items()}}
         command = ["node", str(SOURCE / "owner_connections_browser.mjs"), json.dumps(config)]
         environment = {**os.environ, "TMPDIR": str(work)}
-        browser = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.DEVNULL, start_new_session=True, env=environment)
-        primary_failure = None
         completed = 0
         submitted = []
-        try:
+        with browser_driver(command, environment) as browser:
             replies = browser.stdin.fileno()
             os.set_blocking(replies, False)
             for message in browser_messages(browser.stdout):
@@ -278,26 +332,6 @@ def run_browser(work, reader, private, steps):
             require(completed == len(steps), "Chromium exited before all three rehearsal checkpoints")
             require(bridge.failure is None and not bridge.actions,
                     "browser left a failed or unmatched form submission")
-        except BaseException as error:
-            primary_failure = error
-            raise
-        finally:
-            browser.stdin.close()
-            browser.stdout.close()
-            try:
-                browser.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(browser.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                try:
-                    browser.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    if primary_failure is None:
-                        raise RehearsalError("Chromium process did not stop within the cleanup deadline") from None
-
-
 def exercise(stage, work):
     runtime, reader = install_runtime(work, stage, peer_type=ExistingOwnerDraftPeers)
     peers = reader.peers
@@ -308,7 +342,10 @@ def exercise(stage, work):
         with runtime.listening(stage, environment=environment):
             review = prepare_owner(reader, ALICE, password=ALICE.password)
             spare = reader.finish_prepared(ALICE, review, {**LISTING, **BODY})
-            target = approve_monitoring(reader, ALICE, first=False)
+            review = inbox_review(reader, ALICE)
+            target = require_renewable(exchange_rendered_approval(reader, review, {
+                "listing": True, "body": False, "renew": True, ACTION: True,
+            }), "monitoring and listing without message body access")
             review = prepare_owner(reader, BOB, password=BOB.password)
             other = reader.finish_prepared(BOB, review, LISTING)
             private = [item.encode("ascii") for item in (
@@ -368,6 +405,7 @@ def main():
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, interrupt_rehearsal)
     try:
         main()
     except RehearsalError as error:

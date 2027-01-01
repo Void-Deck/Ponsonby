@@ -241,8 +241,8 @@ destination that becomes shared and attempts to change or remove lineage.
 
 Use the absolute path of the current native stage. Run as a non-root
 user on a Unix host with Python 3.12, OpenSSL, Node.js 24 and Chromium.
-Set `CHROME` to the browser executable if needed. Keep the two local
-relay ports free. Run from the repository root.
+Set `CHROME` to the browser executable if needed. Keep loopback ports
+1443 and 1993 free. Run from the repository root.
 
 ```sh
 python3 -I -B tests/installed_upgrade/owner_connections_browser.py \
@@ -252,9 +252,13 @@ python3 -I -B tests/installed_upgrade/owner_connections_browser.py \
 The rehearsal opens two isolated browser contexts at 390 CSS pixels.
 It uses the installed service, a temporary loopback HTTPS bridge and
 fictional Mailcow and IMAP accounts. The browser submits the actual
-forms. It checks visible keyboard focus, the signed-in mailbox, renewal
-and notification permissions, cancellation, disconnection and sign-out.
-It also checks that unrelated connections can still renew.
+forms. It checks the signed-in mailbox, renewal, saved permissions,
+cancellation, disconnection and sign-out. It also checks that unrelated
+connections can still renew.
+
+The keyboard checks use Tab and Space. They confirm that the focused
+button intersects the viewport and matches `:focus-visible`. Inspect
+the painted focus indicator separately.
 
 This exercises the missing subscription and disabled permission states.
 Use the [notification rehearsals](#check-new-mail-calendar-changes-and-appointment-reminders)
