@@ -173,6 +173,7 @@ class OfflineCard {
     #frames = new Map();
     #unexpectedRequests = [];
     #hostDocument;
+    #parentDocument;
     #initialLayout;
 
     constructor(devtools, cardHtml, website) {
@@ -186,7 +187,8 @@ class OfflineCard {
 
     async load({
         host = chatOrigin, allowCreate = true, allowGet = true, opaqueHost = false,
-        cardAddress = cardOrigin, missingApi = false, policyInspection, controlledTimers = false, frameWidth
+        cardAddress = cardOrigin, missingApi = false, policyInspection, controlledTimers = false, frameWidth,
+        intermediateOrigin
     } = {}) {
         const allowedOrigin = opaqueHost ? "*" : cardAddress;
         const allow = [
@@ -196,13 +198,22 @@ class OfflineCard {
         this.cardUrl = cardAddress + "/client-card.html";
         this.bootstrapUrl = cardAddress + "/bootstrap.html";
         this.frameFixture = { missingApi, policyInspection, controlledTimers };
+        const hostBody = (childUrl, childAllow, opaque, width) =>
+            "<!doctype html><meta charset=utf-8><title>Offline passkey rehearsal</title>"
+                + "<body style='margin:0'><script>(" + mountHost + ")("
+                + JSON.stringify(childUrl) + ", " + JSON.stringify(childAllow)
+                + ", " + JSON.stringify(opaque) + ", " + JSON.stringify(width ?? null) + ")</script>";
+        this.#parentDocument = intermediateOrigin ? {
+            url: intermediateOrigin + "/passkey-intermediate.html",
+            body: hostBody(this.bootstrapUrl, allow, false)
+        } : undefined;
         this.#hostDocument = {
             url: host + "/passkey-fixture.html",
             opaque: opaqueHost,
-            body: "<!doctype html><meta charset=utf-8><title>Offline passkey rehearsal</title>"
-                + "<body style='margin:0'><script>(" + mountHost + ")("
-                + JSON.stringify(this.bootstrapUrl) + ", " + JSON.stringify(allow)
-                + ", " + JSON.stringify(opaqueHost) + ", " + JSON.stringify(frameWidth ?? null) + ")</script>"
+            body: this.#parentDocument
+                ? hostBody(this.#parentDocument.url, "publickey-credentials-create *; publickey-credentials-get *",
+                    false, frameWidth)
+                : hostBody(this.bootstrapUrl, allow, opaqueHost, frameWidth)
         };
         if (this.target) {
             await this.devtools.send("Target.closeTarget", { targetId: this.target });
@@ -226,8 +237,14 @@ class OfflineCard {
             await this.enrollOnWebsite();
         }
         await this.devtools.send("Page.navigate", { url: this.#hostDocument.url }, this.hostSession);
+        this.bridgeSession = this.hostSession;
+        if (this.#parentDocument) {
+            const bridgeFrame = await this.until("intermediate frame target", () =>
+                [...this.#frames.values()].find(frame => frame.intermediate && frame.ready));
+            this.bridgeSession = bridgeFrame.session;
+        }
         this.frame = await this.until("cross-origin iframe target", () =>
-            [...this.#frames.values()].find(frame => frame.ready));
+            [...this.#frames.values()].find(frame => !frame.intermediate && frame.ready));
         await this.until("frame bootstrap document", () =>
             this.evaluate("location.href === " + JSON.stringify(this.bootstrapUrl)));
         // Navigating the attached target guarantees that its observer runs before the card.
@@ -266,15 +283,22 @@ class OfflineCard {
 
     async #attachFrame({ sessionId, targetInfo }) {
         if (targetInfo.type !== "iframe") return;
-        const frame = { session: sessionId };
+        const firstFrame = this.#frames.size === 0;
+        const frame = { session: sessionId, intermediate: Boolean(this.#parentDocument) && firstFrame };
         this.#frames.set(sessionId, frame);
         await this.devtools.send("Fetch.enable", {}, sessionId);
         await this.devtools.send("Page.enable", {}, sessionId);
         await this.devtools.send("Runtime.enable", {}, sessionId);
-        await this.devtools.send("Page.addScriptToEvaluateOnNewDocument", {
-            source: "(" + observeCredentials + ")(" + JSON.stringify(this.frameFixture) + ")", runImmediately: true
-        }, sessionId);
-        if (!this.website) frame.authenticator = await this.#addAuthenticator(sessionId);
+        if (frame.intermediate) {
+            await this.devtools.send("Target.setAutoAttach", {
+                autoAttach: true, waitForDebuggerOnStart: true, flatten: true
+            }, sessionId);
+        } else {
+            await this.devtools.send("Page.addScriptToEvaluateOnNewDocument", {
+                source: "(" + observeCredentials + ")(" + JSON.stringify(this.frameFixture) + ")", runImmediately: true
+            }, sessionId);
+            if (!this.website) frame.authenticator = await this.#addAuthenticator(sessionId);
+        }
         frame.ready = true;
         await this.devtools.send("Runtime.runIfWaitingForDebugger", {}, sessionId);
     }
@@ -298,11 +322,13 @@ class OfflineCard {
         let html;
         if (resourceType === "Document" && request.method === "GET") {
             if (request.url === this.#hostDocument.url) html = this.#hostDocument.body;
+            if (request.url === this.#parentDocument?.url) html = this.#parentDocument.body;
             if (request.url === this.bootstrapUrl) html = "<!doctype html><title>Offline iframe bootstrap</title>";
             if (request.url === this.cardUrl) html = this.cardHtml;
             if (this.website && request.url === standaloneUrl) html = this.website.html;
         }
         const favicons = [new URL("/favicon.ico", this.#hostDocument.url).href, issuer + "/favicon.ico"];
+        if (this.#parentDocument) favicons.push(new URL("/favicon.ico", this.#parentDocument.url).href);
         if (request.method === "GET" && favicons.includes(request.url)) {
             await this.devtools.send("Fetch.fulfillRequest", { requestId, responseCode: 204 }, session);
         } else if (html === undefined) {
@@ -400,14 +426,14 @@ class OfflineCard {
     }
 
     async messages() {
-        return this.evaluate("window.bridgeMessages ?? []", this.hostSession);
+        return this.evaluate("window.bridgeMessages ?? []", this.bridgeSession);
     }
 
     async settle() {
         // Let the card and parent process queued messages and UI updates before inspecting side effects.
         await this.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
         await this.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))",
-            this.hostSession);
+            this.bridgeSession);
     }
 
     async assertNoDecisionMessage(label) {
@@ -875,6 +901,35 @@ async function checkLocalEnclosingSiteReveal(card, { policyInspection, frameWidt
     console.log("PASS keyboard reveal and hide stay local with no layout or host message changes");
 }
 
+async function checkNestedEnclosingSiteReveal(card) {
+    await unavailableReviewStaysPassive(card, { host: otherHost, intermediateOrigin: chatOrigin },
+        "Unexpected outer site with a trusted intermediate frame", unverifiedHost);
+    assert.equal(await card.evaluate("location.origin", card.hostSession), otherHost);
+    assert.equal(await card.evaluate("location.origin", card.bridgeSession), chatOrigin);
+    const environment = await card.evaluate(`(() => {
+        const policy = document.permissionsPolicy ?? document.featurePolicy;
+        return {
+            ancestors: Array.from(location.ancestorOrigins),
+            create: policy?.allowsFeature("publickey-credentials-create"),
+            get: policy?.allowsFeature("publickey-credentials-get")
+        };
+    })()`);
+    assert.deepEqual(environment, { ancestors: [chatOrigin, otherHost], create: true, get: true },
+        "Chromium must report the immediate ancestor first and affirm both permissions");
+    await checkRevealState(card, otherHost, false);
+    await card.click("reveal-site");
+    await checkRevealState(card, otherHost, true);
+    assert.match(await card.evaluate("document.querySelector('#parentSite').innerText"), /\bUnexpected\b/);
+    for (const id of ["register-test", "approve-test", "website-details", "verify-website"]) {
+        assert.equal(await canUseControl(card, id), false, "revealing the outer origin exposed " + id);
+    }
+    assert.deepEqual(await card.operations(), []);
+    await checkFallbackLink(card);
+    await card.assertNoDecisionMessage("Revealing the outer origin");
+    await card.assertPassiveBridge();
+    console.log("PASS the outer site is revealed even with ChatGPT as the immediate ancestor, with both passkey paths blocked");
+}
+
 async function checkEnclosingSiteDiagnostics(card) {
     for (const hostname of ["openai.com", "www.openai.com", "chat.openai.com", "www.chatgpt.com", "platform.openai.com"]) {
         await checkSiteDiagnostic(card, {
@@ -1274,6 +1329,7 @@ async function main(cardPath, websitePath, headersPath, mcpUrl, optOutCardPath) 
             "Missing passkey API", /passkey|webauthn/i);
         await checkEnclosingSiteDiagnostics(card);
         await checkLocalEnclosingSiteReveal(card, { frameWidth: 280 });
+        await checkNestedEnclosingSiteReveal(card);
         await unavailableReviewStaysPassive(card, { cardAddress: otherHost },
             "Wrong card address", /card address/i);
         await unavailableReviewStaysPassive(card, { policyInspection: "unavailable", missingApi: true },

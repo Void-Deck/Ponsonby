@@ -168,6 +168,8 @@ The headline explains the first problem. Check the rows for other limits.
   the page or switching to another tab also clears the revealed text.
   The card keeps this check local. Revealing the site never enables
   passkeys.
+- **Hidden** means the browser didn't provide an address to reveal.
+  Use the browser test.
 - **Create test passkey** in chat needs **Allowed** for both verification
   and registration, plus support for creating a passkey.
   **Verify website passkey** can work without registration in chat if your

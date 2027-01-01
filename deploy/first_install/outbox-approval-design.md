@@ -136,8 +136,10 @@ origin](https://developers.openai.com/plugins/guides/widget-origin-migration)
 for the configured MCP URL, the outermost site `https://chatgpt.com` and
 a trusted user gesture. Hidden or unexpected origins disable both paths.
 The enclosing-site row describes a mismatch locally. By default it names
-only a fixed list of public sites. A trusted press can reveal a hidden
-HTTP or HTTPS origin reported by the browser for the outermost frame.
+only a fixed list of public sites. For an unexpected site shown as a
+category, a trusted press can reveal the exact HTTP or HTTPS origin
+reported by the browser for the outermost frame. If the row says
+**Hidden**, there is no address to reveal.
 The card shows plain text and clears it on hide, page exit or loss of
 document visibility. The address stays out of messages and storage.
 Revealing or hiding it leaves the card height unchanged. Only the exact
