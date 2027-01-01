@@ -252,9 +252,19 @@ async fn delivery_signs_the_minimal_event_and_propagates_transport_failure() {
             .deliver_with(RECEIPT, async |request| {
                 let (id, body) = signed_json(request, started).await;
                 let timestamp = body["timestamp"].as_str().expect("event occurrence time");
-                let occurred_at = chrono::DateTime::parse_from_rfc3339(timestamp)
-                    .expect("timestamp with timezone")
-                    .timestamp();
+                let timestamp_shape = b"0000-00-00T00:00:00.000Z";
+                assert_eq!(timestamp.len(), timestamp_shape.len(), "{timestamp}");
+                for (actual, &expected) in timestamp.bytes().zip(timestamp_shape) {
+                    if expected == b'0' {
+                        assert!(actual.is_ascii_digit(), "{timestamp}");
+                    } else {
+                        assert_eq!(actual, expected, "{timestamp}");
+                    }
+                }
+                let occurred_at = timestamp
+                    .parse::<jiff::Timestamp>()
+                    .expect("valid UTC event occurrence time")
+                    .as_second();
                 let occurred_at = u64::try_from(occurred_at).expect("event time since epoch");
                 assert!((started..=unix_seconds()).contains(&occurred_at));
                 assert_eq!(
@@ -476,10 +486,6 @@ async fn notification_signs_exact_change_and_existing_reference_payloads() {
             .expect("signed callback request");
         let (id, body) = signed_json(request, started).await;
         assert_eq!(id, NOTICE_ID);
-        let timestamp = body["timestamp"].as_str().expect("event occurrence time");
-        let occurrence = chrono::DateTime::parse_from_rfc3339(timestamp)
-            .expect("event occurrence has a timezone");
-        assert_eq!(occurrence.timestamp_millis(), NOTICE_TIME_MS);
         let data = match (change, fields) {
             (Some(value), Some(fields)) => {
                 json!({"reference": NOTICE_REFERENCE, "change": value, "changedFields": fields})
@@ -493,12 +499,56 @@ async fn notification_signs_exact_change_and_existing_reference_payloads() {
             json!({
                 "eventId": NOTICE_ID,
                 "name": kind,
-                "timestamp": timestamp,
+                "timestamp": "2027-01-15T08:00:00.123Z",
                 "data": data,
                 "cursor": null
             }),
             "{kind} {change:?}"
         );
+    }
+}
+
+#[test]
+fn notification_formats_signed_epoch_milliseconds_as_utc() {
+    use super::super::delivery::notification_body;
+    use ponsonby_mcp::http::trial_callback::notification::Notice;
+
+    for (occurred_ms, expected) in [
+        (-8_334_601_228_800_000_i64, "-262143-01-01T00:00:00.000Z"),
+        (-62_198_755_200_000, "-0001-01-01T00:00:00.000Z"),
+        (-62_167_219_200_000, "0000-01-01T00:00:00.000Z"),
+        (-1, "1969-12-31T23:59:59.999Z"),
+        (0, "1970-01-01T00:00:00.000Z"),
+        (120, "1970-01-01T00:00:00.120Z"),
+        (253_402_300_799_999, "9999-12-31T23:59:59.999Z"),
+        (253_402_300_800_000, "+10000-01-01T00:00:00.000Z"),
+        (8_210_266_876_799_999, "+262142-12-31T23:59:59.999Z"),
+    ] {
+        let mut socket = socket_notice("ponsonby.inbox.arrived", None);
+        socket["occurred_ms"] = json!(occurred_ms);
+        let notice: Notice =
+            serde_json::from_value(socket).expect("valid local notification fixture");
+        let body = notification_body(&notice).expect("representable event occurrence time");
+        assert_eq!(body["timestamp"].as_str(), Some(expected), "{occurred_ms}");
+    }
+}
+
+#[test]
+fn notification_rejects_out_of_range_epoch_milliseconds() {
+    use super::super::delivery::notification_body;
+    use ponsonby_mcp::http::trial_callback::notification::Notice;
+
+    for occurred_ms in [
+        i64::MIN,
+        -8_334_601_228_800_001,
+        8_210_266_876_800_000,
+        i64::MAX,
+    ] {
+        let mut socket = socket_notice("ponsonby.inbox.arrived", None);
+        socket["occurred_ms"] = json!(occurred_ms);
+        let notice: Notice =
+            serde_json::from_value(socket).expect("valid local notification fixture");
+        assert!(notification_body(&notice).is_none(), "{occurred_ms}");
     }
 }
 

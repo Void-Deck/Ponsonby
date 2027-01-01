@@ -2,8 +2,27 @@
 
 [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html)
 is a maintenance notice with no patched version. Use the already-pinned Jiff
-for Ponsonby's date handling. Track the remaining IMAP work in
-[Ponsonby #144](https://github.com/Void-Deck/Ponsonby/issues/144).
+for Ponsonby's date handling. Track the application work in
+[#144](https://github.com/Void-Deck/Ponsonby/issues/144) and the remaining
+IMAP dependency in [#197](https://github.com/Void-Deck/Ponsonby/issues/197).
+
+## Notification timestamps
+
+The reader and sender now share the [notification formatter](mcp/src/http/trial_callback/notification.rs)
+for subscription deadlines and callback timestamps. It preserves UTC, three
+fractional digits and the occurrence instant. Trial delivery still takes a
+single clock reading for the timestamp and the signing time.
+
+Jiff reserves space for time zone offsets at the ends of its timestamp range.
+The formatter uses a repeating 400-year Gregorian cycle for UTC and restores
+the original year. This preserves the previous range of −262143 through
+262142, including the end of year 9999. The [sender checks](mcp/src/bin/ponsonby-stage/event_trial/webhook/tests.rs)
+cover both endpoints, rollover, signed milliseconds and the exact callback
+timestamp. The [installed journeys](README.md#test-event-delivery) check
+the deadline format and expiry.
+
+Other application paths still require the direct Chrono dependency.
+The dependency graph and lockfile are unchanged.
 
 ## Baseline
 
@@ -40,7 +59,7 @@ DAV values and callback bytes compatible with the released service.
 | `stored_session/tasks/mutation/request.rs`, `task_calendar/fields.rs`, `task_calendar/render.rs`, `task_calendar/render/shape.rs` | Keep date-only, floating, UTC and named-local task due projections. Pass the zone identifier through for a named-local due value. Keep create input to a date or whole-second UTC. Preserve `DUE`, `DTSTAMP`, retained `DTSTART`, and shared parsing of UTC `COMPLETED`. Task due date validation and event start validation currently differ on year zero. |
 | `imap/listing/search.rs`, `imap/listing.rs` | Validate canonical positive four-digit dates at the search boundary. Filter on the UTC day of `INTERNALDATE`, inclusive `since` and exclusive `before`. Listing implicitly uses a Chrono value via `imap-types`. Preserve `.000Z` and the signed six-digit UTC year when a legal local IMAP date crosses the year range. |
 | `http/dispatch/events.rs`, `http/dispatch/events/live.rs`, `http/dispatch/events/live/status.rs` | Keep trial and live `refreshBefore` fixed to three fractional digits and UTC `Z`, including status and renewal. Keep the same expiry instant and invalid timestamp handling. |
-| `bin/ponsonby-stage/event_trial/{delivery.rs,webhook.rs,webhook/tests.rs}` | Keep the event and trial `timestamp` fixed to three fractional digits and UTC `Z`. Preserve the occurrence instant, trial clock precision and the serialized body used for signing. The sender tests currently parse two timestamps with Chrono. |
+| `bin/ponsonby-stage/event_trial/{delivery.rs,webhook.rs,webhook/tests.rs}` | Keep the event and trial `timestamp` fixed to three fractional digits and UTC `Z`. Preserve the occurrence instant, trial clock precision and the serialized body used for signing. |
 | `http/dispatch/browser/controls.rs` | Keep browser grant expiry text in `DD Mon YYYY, hh:mm:ss UTC` form and keep the `Unknown` fallback. |
 
 ### Fit with Jiff 1.1.1
@@ -92,7 +111,7 @@ released-version fixture or obtain a maintainer decision before writing tests.
 | Appointment precision | Read `1969-12-31T23:59:59.9999999999Z` as millisecond `-1`. For an otherwise valid save, `1970-01-01T00:00:00.0000000001Z` and `1970-01-01T00:00:00.0009Z` both align to second zero. Reject `1970-01-01T00:00:00.001Z` on a write. | Verify both endpoints against the released service. Keep the public whole-second guidance and test these extra spellings for compatibility. Reject a non-digit anywhere in the fraction. |
 | Task due dates | Date `2024-02-29` writes `DUE;VALUE=DATE:20240229`. UTC `2024-02-29T09:15:00Z` writes `DUE:20240229T091500Z`. A provider record with `DUE;TZID=America/New_York:20240229T091500` has a local due value and a separate zone. Refuse `2023-02-29`, offsets or fractional seconds in create input. | `task_calendar` checks due projections and invalid provider dates. `task_reader` checks due and zone changes. `account_calendar.py` covers date-only create. Exercise the timed create and rejected spellings through MCP and verify the DAV values and write counts. |
 | IMAP date filters | Query `[2024-02-29, 2024-03-01)`. An `INTERNALDATE` of `01-Mar-2024 00:30:00 +0100` matches and yields `2024-02-29T23:30:00.000Z`. Exclude an item at March 1 midnight UTC and reject `2023-02-29`. Listing `31-Dec-9999 23:59:59 -0100` yields `+010000-01-01T00:59:59.000Z`. A date-filtered search that reads this row returns unavailable because the UTC day lies outside years 0001–9999. | `search_messages` checks argument rejection and authorization before provider work. `imap/search.rs` and `imap_listing` exercise UTC day filtering and `INTERNALDATE` projection with local peers. Add an extended-year check when replacing the bridge. |
-| Notification and browser timestamps | Format an event or expiry at epoch millisecond `0` as `1970-01-01T00:00:00.000Z` and a value at `120` as `1970-01-01T00:00:00.120Z`. Verify the exact signed payload, the deadline returned by registration and status, and the browser rendering `01 Jan 1970, 00:00:00 UTC` for epoch second `0`. | `ponsonby-stage` callback tests verify signatures and parsed occurrence times. `event_trial.py` and `live_events.py` check deadline behavior. Add exact string comparisons and a browser summary check with a fixed clock. |
+| Notification and browser timestamps | Format an event or expiry at epoch millisecond `0` as `1970-01-01T00:00:00.000Z` and a value at `120` as `1970-01-01T00:00:00.120Z`. Verify the exact signed payload, the deadline returned by registration and status, and the browser rendering `01 Jan 1970, 00:00:00 UTC` for epoch second `0`. | `ponsonby-stage` callback tests verify signatures and exact occurrence timestamps. `event_trial.py` and `live_events.py` check deadline spelling and behavior. Add a browser summary check with a fixed clock when migrating browser controls. |
 
 The wire references are [RFC 5545 date-time](https://www.rfc-editor.org/rfc/rfc5545.html#section-3.3.5),
 [RFC 5545 recurrence](https://www.rfc-editor.org/rfc/rfc5545.html#section-3.3.10),
@@ -114,9 +133,9 @@ date fixes. [Part 2](https://github.com/duesee/imap-codec/pull/755) is open and
 removes the codec's own dependency. The `imap-types` removal is planned for a
 third change. No compatible published update removes both edges.
 
-The Ponsonby Rust dependency maintainer owns the remaining IMAP work. When the
-application migration opens, record a linked issue for the IMAP pins and the
-`INTERNALDATE` bridge. Check upstream #752 during dependency triage and when a
+The Ponsonby Rust dependency maintainer owns the remaining IMAP work.
+[#197](https://github.com/Void-Deck/Ponsonby/issues/197) tracks the IMAP
+pins and the `INTERNALDATE` bridge. Check upstream #752 during dependency triage and when a
 new IMAP version ships. Adopt a released, compatible codec and types pair in a
 separate PR. Verify protocol behavior with the existing IMAP and Outbox suites,
 including receipt handling and the date bridge checks above.

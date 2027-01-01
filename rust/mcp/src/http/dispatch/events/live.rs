@@ -15,7 +15,6 @@ use std::{
 };
 
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
-use chrono::{DateTime, SecondsFormat};
 use ring::{
     hmac,
     rand::{SecureRandom, SystemRandom},
@@ -30,7 +29,7 @@ use crate::{
     event_calendar::AppointmentField,
     http::trial_callback::{
         callback_target,
-        notification::{Change, Kind},
+        notification::{Change, Kind, format_timestamp},
         signing_key,
     },
     stored_session::{
@@ -424,7 +423,7 @@ impl Endpoint {
         } else {
             None
         };
-        let time = DateTime::from_timestamp_millis(expires as i64).ok_or(Failure::Invalid)?;
+        let refresh_before = format_timestamp(expires as i64).ok_or(Failure::Invalid)?;
         {
             let claims = self
                 .trial
@@ -492,7 +491,7 @@ impl Endpoint {
             request.enqueue(
                 "result",
                 json!({"id":id, "cursor":null, "truncated":false,
-                "refreshBefore":time.to_rfc3339_opts(SecondsFormat::Millis,true)}),
+                "refreshBefore":refresh_before}),
             )
         })
     }

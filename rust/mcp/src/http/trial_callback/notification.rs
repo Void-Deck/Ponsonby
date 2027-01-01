@@ -3,12 +3,38 @@
 //! Closed reader-to-sender protocol. There is no arbitrary HTTP body,
 //! provider identity, appointment text or mailbox credential on this link.
 
+use jiff::{Timestamp, tz::Offset};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::event_calendar::ChangedAppointmentFields;
 
 pub const SOCKET: &str = "notify.sock";
 pub const MAX_FRAME: usize = 20 * 1024;
+
+/// Format a notification deadline or occurrence with exactly three UTC
+/// fractional digits. Preserve the signed year range of earlier senders.
+pub fn format_timestamp(unix_ms: i64) -> Option<String> {
+    // The Gregorian calendar repeats every 400 years. Project into a cycle
+    // starting in 1970 so Jiff can also render dates beyond its UTC limits.
+    const CYCLE_MS: i64 = 146_097 * 86_400_000;
+    let within_cycle = Timestamp::from_millisecond(unix_ms.rem_euclid(CYCLE_MS)).ok()?;
+    let utc = Offset::UTC.to_datetime(within_cycle);
+    let year = i64::from(utc.year()) + 400 * unix_ms.div_euclid(CYCLE_MS);
+    if !(-262_143..=262_142).contains(&year) {
+        return None;
+    }
+    let year = if (0..=9999).contains(&year) {
+        format!("{year:04}")
+    } else {
+        format!("{year:+05}")
+    };
+    Some(format!(
+        "{year}-{:02}-{:02}T{:.3}Z",
+        utc.month(),
+        utc.day(),
+        utc.time()
+    ))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
