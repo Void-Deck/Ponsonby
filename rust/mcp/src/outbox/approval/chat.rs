@@ -8,6 +8,7 @@ mod component;
 
 pub use super::passkey::Passkey;
 pub use component::{resource, tools};
+pub(crate) use component::{review_resource, tools_for};
 
 use super::passkey::{Choice, Registration, Review};
 use serde::Deserialize;
@@ -142,6 +143,28 @@ impl ChatReview {
 
     pub fn id(&self) -> &ApprovalId {
         &self.id
+    }
+
+    pub(crate) fn require_chatgpt_card(&mut self, widget: &str) {
+        self.registration.require_chatgpt_card(widget);
+    }
+
+    /// The locator selects an existing request. The independent browser login
+    /// must match its original holder and website enrollment before any read.
+    pub(crate) fn website_request(
+        &self,
+        locator: &str,
+        holder: &str,
+        key: &[u8],
+        passkey: Passkey<'_>,
+    ) -> Result<&ApprovalId, ApprovalError> {
+        if locator != self.nonce
+            || holder != self.holder
+            || !self.registration.matches(key, passkey)
+        {
+            return Err(ApprovalError::Denied);
+        }
+        Ok(&self.id)
     }
 
     /// Verify the decision even if the caller bypasses host tool visibility.

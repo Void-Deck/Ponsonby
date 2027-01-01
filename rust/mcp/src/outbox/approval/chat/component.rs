@@ -15,12 +15,20 @@ use crate::outbox::{
 const URI: &str = "ui://ponsonby/send-review-v1.html";
 
 pub fn tools(access: CardAccess<'_>) -> Vec<Value> {
+    tools_for(access, URI)
+}
+
+pub(crate) fn tools_for(access: CardAccess<'_>, uri: &str) -> Vec<Value> {
     if !access.available()
         || ![super::REQUEST_TOOL, super::DECISION_TOOL]
             .into_iter()
             .all(crate::session_ledger::tool_review::registered)
     {
         return Vec::new();
+    }
+    let mut request_meta = json!({"ui":{"resourceUri":uri,"visibility":["model"]}});
+    if uri != URI {
+        request_meta["openai/outputTemplate"] = json!(uri);
     }
     vec![
         json!({
@@ -36,7 +44,7 @@ pub fn tools(access: CardAccess<'_>) -> Vec<Value> {
                 "required":["reference","expectedRevision"]
             },
             "annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false},
-            "_meta":{"ui":{"resourceUri":URI,"visibility":["model"]}}
+            "_meta":request_meta
         }),
         json!({
             "name":super::DECISION_TOOL,
@@ -62,15 +70,21 @@ pub fn tools(access: CardAccess<'_>) -> Vec<Value> {
 }
 
 pub fn resource(uri: &str) -> Option<Value> {
-    (uri == URI).then(|| json!({"contents":[{
-        "uri":URI,
+    (uri == URI).then(|| review_resource(uri, Value::Null))
+}
+
+pub(crate) fn review_resource(uri: &str, site: Value) -> Value {
+    json!({"contents":[{
+        "uri":uri,
         "mimeType":"text/html;profile=mcp-app",
-        "text":include_str!("review.html"),
+        "text":include_str!("review.html")
+            .replace("{{routes}}", include_str!("routes.js"))
+            .replace("{{reviewSite}}", &site.to_string()),
         "_meta":{"ui":{
             "prefersBorder":true,
             "csp":{"connectDomains":[],"resourceDomains":[],"frameDomains":[],"baseUriDomains":[]}
         }}
-    }]}))
+    }]})
 }
 
 pub(super) fn nonce() -> Result<String, ApprovalError> {

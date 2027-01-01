@@ -232,7 +232,7 @@ async fn sandboxed_card_requires_a_verified_passkey() {
     assert_eq!(terminal, json!({"statusMatches": true}));
 }
 
-fn fixture_mail(message_case: &str) -> (Snapshot, Value) {
+pub(super) fn fixture_mail(message_case: &str) -> (Snapshot, Value) {
     const REFERENCES: [&str; 3] = [
         "<first@example.invalid>",
         "<second@example.invalid>",
@@ -298,7 +298,7 @@ fn public_key(device: &str) -> Vec<u8> {
         .collect()
 }
 
-fn publish(directory: &Path, filename: &str, bytes: &[u8]) {
+pub(super) fn publish(directory: &Path, filename: &str, bytes: &[u8]) {
     let destination = directory.join(filename);
     let staging = destination.with_extension("staging");
     let mut file = fs::OpenOptions::new()

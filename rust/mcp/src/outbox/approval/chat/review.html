@@ -23,7 +23,10 @@ button { padding: .65rem 1rem; min-height: 44px; border-radius: .65rem; font: in
   font-weight: 600; font-size: .94rem; color: #154832; background: #fff;
   border: 1px solid #b0c9bc; cursor: pointer }
 button:last-child { color: white; background: #165740; border-color: #165740 }
-button:focus-visible { outline: 3px solid #248354; outline-offset: 3px }
+a { display: block; min-height: 44px; margin-top: .75rem; padding: .65rem;
+  color: #12583f; text-align: center; font-weight: 650; text-underline-offset: .2em }
+nav[hidden] + a { background: #165740; color: white; border-radius: .65rem }
+:is(a,button):focus-visible { outline: 3px solid #248354; outline-offset: 3px }
 button:hover { box-shadow: inset 0 0 0 2px currentColor }
 [hidden] { display: none }
 @media(max-width: 420px) { section { padding: 1rem } button { flex:auto; padding: .6rem } }
@@ -43,6 +46,7 @@ button:hover { box-shadow: inset 0 0 0 2px currentColor }
 <button type="button" id="decline">Decline</button>
 <button type="button" id="send">Send this message</button>
 </nav>
+<a id="browser" aria-label="Approve in browser" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" hidden>Approve in browser <span aria-hidden="true">↗</span></a>
 </section>
 </main>
 <script>
@@ -54,6 +58,9 @@ const fallback = "A passkey is needed to confirm this decision. Nothing was sent
 const uncertain = "The decision could not be confirmed. Do not send again. Check the request in Ponsonby.";
 let phase = "starting";
 let hostOrigin;
+let promptController;
+const site = {{reviewSite}};
+{{routes}}
 
 function post(message) {
   const destination = !hostOrigin || hostOrigin === "null" ? "*" : hostOrigin;
@@ -61,6 +68,9 @@ function post(message) {
 }
 function finish(message) {
   phase = "closed";
+  promptController?.abort();
+  browser.hidden = true;
+  browser.removeAttribute("href");
   actions.hidden = true;
   statusLine.textContent = message;
 }
@@ -77,8 +87,9 @@ async function requestAssertion(review, raw, decision) {
   const version = Object.hasOwn(review, "sentFolder") ? "v2" : "v1";
   const data = new TextEncoder().encode("ponsonby/chat-send/" + version + "\n" + decision + "\n" + raw);
   const challenge = await crypto.subtle.digest("SHA-256", data);
-  if (phase !== "verifying") throw new Error();
-  const credential = await navigator.credentials.get({publicKey:{
+  if (phase !== "verifying" || !canVerifyHere(review) || !navigator.userActivation?.isActive)
+    throw new Error();
+  const credential = await navigator.credentials.get({signal:promptController.signal, publicKey:{
     challenge, rpId:review.rpId, userVerification:"required", timeout:60000,
     allowCredentials:[{type:"public-key", id:credentialBytes(review.credentialId)}]
   }});
@@ -133,24 +144,31 @@ function present(result) {
   try {
     const raw = result._meta["ponsonby/review"];
     const review = JSON.parse(raw);
-    if (result.isError || !/^[a-f0-9]{64}$/.test(review.nonce) ||
+    if (result.isError || typeof review.nonce !== "string" || !/^[a-f0-9]{64}$/.test(review.nonce) ||
         !/^04[a-f0-9]{128}$/.test(review.device) || typeof review.from !== "string" ||
         typeof review.subject !== "string" || typeof review.body !== "string") return finish(fallback);
-    if (!window.isSecureContext || !navigator.credentials?.get || !crypto.subtle ||
-        typeof review.rpId !== "string" || typeof review.credentialId !== "string") return finish(fallback);
+    if (typeof review.rpId !== "string" || typeof review.credentialId !== "string") return finish(fallback);
     render(review);
+    offerBrowser(review);
+    const goToBrowser = "No attachments. Review in Ponsonby. Sign in and use your passkey to send or decline.";
+    if (!canVerifyHere(review)) return site ? browserOnly(goToBrowser) : finish(fallback);
     for (const button of actions.querySelectorAll("button")) {
       button.addEventListener("click", async event => {
         if (phase !== "review" || !event.isTrusted || !navigator.userActivation?.isActive) return;
+        if (!canVerifyHere(review)) return site ? browserOnly(goToBrowser) : finish(fallback);
         const decision = button.id;
         phase = "verifying";
+        promptController = new AbortController();
         actions.hidden = true;
         statusLine.textContent = decision === "send"
           ? "Use your passkey to send this message." : "Use your passkey to decline this request.";
         try {
           const proof = await requestAssertion(review, raw, decision);
           if (phase !== "verifying") return;
+          if (!canVerifyHere(review)) return site ? browserOnly(goToBrowser) : finish(fallback);
           phase = "submitting";
+          browser.hidden = true;
+          browser.removeAttribute("href");
           statusLine.textContent = "Checking this version…";
           post({id:2,method:"tools/call",params:{name:"decide_send_draft",arguments:proof}});
           // A slow receipt can still settle this request. Leave the controls
@@ -159,13 +177,14 @@ function present(result) {
             if (phase === "submitting") statusLine.textContent = uncertain;
           }, 30000);
         } catch (error) {
-          if (phase === "closed") return;
-          if (phase === "verifying" && error?.name === "NotAllowedError") {
+          if (phase === "closed" || phase === "browser") return;
+          if (phase === "verifying" && error?.name === "NotAllowedError" && canVerifyHere(review)) {
             phase = "review";
             statusLine.textContent = "Passkey verification didn’t finish. Nothing was sent. Try again or review in Ponsonby.";
             actions.hidden = false;
             return;
           }
+          if (phase === "verifying" && site) return browserOnly(goToBrowser);
           finish(phase === "submitting" ? uncertain : fallback);
         }
       });
@@ -183,8 +202,9 @@ window.addEventListener("message", event => {
   const message = event.data;
   if (message?.jsonrpc !== "2.0") return;
   if (phase === "starting" && message.id === 1 && !message.method) {
-    if (message.error || message.result?.protocolVersion !== version ||
-        !message.result?.hostCapabilities?.serverTools) return finish(fallback);
+    if (message.error || message.result?.protocolVersion !== version) return finish(fallback);
+    serverTools = Boolean(message.result.hostCapabilities?.serverTools);
+    if (!site && !serverTools) return finish(fallback);
     hostOrigin = event.origin;
     phase = "waiting";
     post({method:"ui/notifications/initialized",params:{}});
@@ -192,6 +212,9 @@ window.addEventListener("message", event => {
       params:{height:document.body.scrollHeight}})).observe(document.body);
   } else if (message.method === "ui/notifications/tool-result" && phase === "waiting") {
     present(message.params);
+  } else if (message.method === "ui/resource-teardown") {
+    finish(phase === "submitting" ? uncertain : "Review closed.");
+    post({id:message.id, result:{}});
   } else if (message.method === "ui/notifications/tool-cancelled") {
     if (phase !== "closed") finish(phase === "submitting" ? uncertain : "Review cancelled.");
   } else if (phase === "submitting" && message.id === 2 && !message.method) {

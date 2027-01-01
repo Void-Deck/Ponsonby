@@ -184,7 +184,7 @@ fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
-fn proof(html: &str) -> &str {
+pub(super) fn proof(html: &str) -> &str {
     let mut matching =
         tags(html, "input").filter(|input| attribute(input, "name") == Some("proof"));
     let input = matching.next().expect("review has a proof field");
