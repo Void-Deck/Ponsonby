@@ -13,14 +13,15 @@ mod entry;
 mod imap_tls;
 #[path = "outbox_delivery/peer.rs"]
 mod peer;
-#[path = "outbox_delivery/recovery.rs"]
-mod recovery;
-#[path = "support/approval_recovery.rs"]
-mod recovery_fixture;
 #[path = "outbox_delivery/review.rs"]
 mod review;
 #[path = "outbox_delivery/sent.rs"]
 mod sent;
+
+#[path = "outbox_delivery/recovery.rs"]
+mod recovery;
+#[path = "support/approval_recovery.rs"]
+mod recovery_fixture;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
