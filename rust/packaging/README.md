@@ -17,6 +17,26 @@ still builds the legacy launcher. Both installers use the same
 [address override parser](../../deploy/mcp_address_override.py). The legacy
 launcher bundles its own Docker project checks and recovery code.
 
+## Check custom commands before upgrading
+
+The image built from this checkout rejects two private commands. Check
+custom entrypoints, scheduled jobs and upgrade scripts for either one.
+
+- Replace `ponsonby-stage serve` with the installed reader in the
+  [Compose layout](compose.direct.yaml). Its `serve-installed` command
+  requires an enrolled installation and a CA bundle. The reader creates
+  the MCP and sign-in sockets at the supplied paths. The Mailcow link
+  directory must already contain the relay's `imaps.sock` and `https.sock`.
+  A settings file alone is insufficient.
+- `ponsonby-stage verify-installed` has no standalone replacement.
+  Use the [installer upgrade checks](../../README.md#upgrade-an-existing-installation)
+  for upgrades. If a script needs a separate enrollment check, keep the
+  current image until you have replaced that check.
+
+Both commands exit with status 1, write nothing to standard output and
+report `Invalid private service arguments.` on standard error. Installed
+startup and calendar enrollment checks remain in place.
+
 ## Build and check the image
 
 Use a clean checkout on Linux x86-64 with Python 3.11+, Git, Bash, Docker Engine with
@@ -45,6 +65,11 @@ The [image check](../../tests/check_image.sh) verifies image metadata, the
 binaries, trust roots and license files. It runs with a read-only filesystem,
 no external network and no mailbox data. An unenrolled server must refuse to
 start. The proxy must listen and stop cleanly on a termination signal.
+The [retired command check](../../tests/check_retired_commands.py) runs
+both forms of `serve` and `verify-installed` against the same image ID.
+It checks the exit status, exact output and unchanged temporary files
+and socket paths. To repeat it against a native release build, run
+`python3 -I -B tests/check_retired_commands.py --binary rust/target/release/ponsonby-stage`.
 
 The [source workflow](../../.github/workflows/verify.yml) builds the installed
 candidate once on GitHub-hosted Linux. Building and testing need no registry

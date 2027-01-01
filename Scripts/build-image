@@ -40,6 +40,7 @@ git archive --format=tar "$revision" -- \
 
 image_id=$(cat "$scratch/image-id")
 bash tests/check_image.sh "$image_id" "$revision"
+python3 -I -B tests/check_retired_commands.py --image "$image_id"
 docker image tag "$image_id" "$tag"
 if [[ -n ${output:-} ]]; then
     skopeo copy --format v2s2 --dest-compress "docker-daemon:$image_id" "dir:$output/image"

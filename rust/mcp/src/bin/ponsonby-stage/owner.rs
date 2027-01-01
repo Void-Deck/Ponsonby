@@ -25,7 +25,6 @@ use tokio::runtime::Builder;
 
 use super::settings;
 
-pub(super) const ENROLLMENT_REFUSED: &str = "Installed enrollment could not be verified.";
 pub(super) const REVOCATION_REFUSED: &str = "Installed session revocation refused.";
 pub(super) const UPGRADE_REFUSED: &str = "Installed upgrade could not be verified.";
 pub(super) const SERVER_INSTALL_REFUSED: &str =
@@ -176,18 +175,6 @@ fn owner_uid() -> Result<u32, &'static str> {
         .map_err(|_| NO_IDENTITY)?;
     let _entered = runtime.enter();
     settings::current_uid().ok_or(NO_IDENTITY)
-}
-
-pub(super) fn verify_installed(
-    mut args: impl Iterator<Item = OsString>,
-) -> Result<(), &'static str> {
-    let root = PathBuf::from(args.next().ok_or(ENROLLMENT_REFUSED)?);
-    if args.next().is_some() {
-        return Err(ENROLLMENT_REFUSED);
-    }
-    let uid = owner_uid().map_err(|_| ENROLLMENT_REFUSED)?;
-    ponsonby_mcp::grant_snapshot::verify_installed(&root, uid).map_err(|_| ENROLLMENT_REFUSED)?;
-    write_reply(br#"{"status":"verified"}"#.to_vec()).map_err(|_| ENROLLMENT_REFUSED)
 }
 
 pub(super) fn revoke_installed(
