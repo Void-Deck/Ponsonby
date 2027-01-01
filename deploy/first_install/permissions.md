@@ -165,17 +165,26 @@ You don’t need a new connection or permission to read or save drafts.
 If you still see the older card, refresh the app’s tool list and ask for
 a new check. Some hosts can show the four rows but cannot run the test.
 
+**If the card or test buttons are missing**, open **Your connections**
+on your usual Ponsonby sign-in site and select **Try a fictional passkey
+approval in a new tab**. You can also open `/authorize?view=passkey-test`
+directly on that site. The page needs no sign-in. Use a regular browser
+tab with passkey support. Leave your browser’s privacy settings in place.
+This checks your browser and device on the sign-in site. A missing chat
+card still leaves in-chat support unknown.
+
 1. Review **Saturday at the marina**. The addresses and message are
    fictional. No mail will be opened or sent.
 2. Choose **Create test passkey** only if you want to save a real test
-   credential. Check the site shown in the card and the device prompt.
-   The passkey belongs to the chat app’s sandbox and may sync across devices.
+   credential. Check the site shown on screen and in the device prompt.
+   The passkey belongs to the site where you start the test, either the
+   chat app’s sandbox or Ponsonby’s sign-in site. It may sync across devices.
 3. Within five minutes, choose **Approve test email** and verify again.
    Look for **Test approval verified. No email was sent.** You can cancel
    the prompt or choose **End test** instead.
 4. In your password manager, remove only the **Ponsonby test** entry
-   matching the name and site shown on this card. Do this even after an
-   interrupted test if a passkey was saved. Closing the card cannot delete it.
+   matching the displayed name and site. Do this even after an
+   interrupted test if a passkey was saved. Closing the test cannot delete it.
 
 You can share the outcome in words. Keep credential details private.
 A successful test does not link a passkey to your mailbox or let anyone

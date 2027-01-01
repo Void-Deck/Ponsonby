@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Check frame policy and rehearse a fictional approval locally. The server handles
-//! only static MCP App resources and never receives an inspection result.
+//! only static resources and never receives an inspection result.
 
 mod metadata;
 
@@ -33,9 +33,30 @@ pub(super) fn descriptor() -> Value {
     })
 }
 
+// Keep the v2 card byte-for-byte stable. Only this context permits an
+// embedded challenge. The issuer rehearsal must instead be top-level.
+pub(crate) enum TestSite {
+    Chat,
+    Issuer,
+}
+
+impl TestSite {
+    pub(crate) fn ceremony(self) -> String {
+        let context = match self {
+            Self::Chat => "client.crossOrigin === true && client.topOrigin === chat",
+            Self::Issuer => {
+                "(client.crossOrigin === false || client.crossOrigin === undefined) && client.topOrigin === undefined"
+            }
+        };
+        include_str!("client_capabilities/ceremony.js").replace("{{context}}", context)
+    }
+}
+
 fn card() -> Value {
+    let html = include_str!("client_capabilities.html")
+        .replace("{{ceremony}}", &TestSite::Chat.ceremony());
     json!({"contents":[{
-        "uri": URI, "mimeType": MIME, "text": include_str!("client_capabilities.html"),
+        "uri": URI, "mimeType": MIME, "text": html,
         "_meta":{"ui":{
             "prefersBorder":true,
             "csp":{"connectDomains":[],"resourceDomains":[],"frameDomains":[],"baseUriDomains":[]}
@@ -104,7 +125,7 @@ pub(crate) fn response(route: &Value, body: &[u8], version: Option<&str>) -> Opt
             (
                 request.id,
                 json!({"content":[{"type":"text","text":
-                    "Only the user can see the result. Ask them to read the card’s headline and four rows. No passkey was requested. The user can try the optional test on the card. Never infer approval or ask for credential details."
+                    "Only the user can see the result. Ask them to read the card’s headline and four rows. No passkey was requested. The user can try the optional test on the card. If the card or buttons are missing, open /authorize?view=passkey-test on the usual Ponsonby sign-in site in a regular browser. Never infer approval or ask for credential details."
                 }]}),
             )
         }

@@ -1,10 +1,12 @@
 """Generate an offline browser check for the public MCP Apps client card."""
 
+import hashlib
 import json
 import sys
 from pathlib import Path
 
-CARD_PATH = Path("rust/mcp/src/discovery/client_capabilities.html")
+DISCOVERY = Path("rust/mcp/src/discovery")
+V2_CARD_SHA256 = "3da3f01bf7b47bf9689b14d7208528861689af20ca624fa03411917f450018bb"
 
 BROWSER_JOURNEY = r"""<!doctype html>
 <html lang="en">
@@ -330,8 +332,20 @@ document.getElementById("preview").addEventListener("click", event => {
 """
 
 
+def read_v2_card():
+    template = (DISCOVERY / "client_capabilities.html").read_bytes()
+    ceremony = (DISCOVERY / "client_capabilities/ceremony.js").read_bytes()
+    if template.count(b"{{ceremony}}") != 1 or ceremony.count(b"{{context}}") != 1:
+        raise ValueError("The v2 card requires one ceremony slot and one context slot")
+    context = b"client.crossOrigin === true && client.topOrigin === chat"
+    card = template.replace(b"{{ceremony}}", ceremony.replace(b"{{context}}", context))
+    if hashlib.sha256(card).hexdigest() != V2_CARD_SHA256:
+        raise ValueError("The assembled v2 card does not match its published bytes")
+    return card.decode("utf-8")
+
+
 def main():
-    card = json.dumps(CARD_PATH.read_bytes().decode("utf-8")).replace("<", "\\u003c")
+    card = json.dumps(read_v2_card()).replace("<", "\\u003c")
     sys.stdout.write(BROWSER_JOURNEY.replace("__MCP_UI_RESOURCE__", card))
 
 

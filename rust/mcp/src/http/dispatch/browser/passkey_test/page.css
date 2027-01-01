@@ -1,0 +1,18 @@
+* { box-sizing: border-box }
+body { margin: 0; background: #f3f8f4; color: #182e23; font: 1rem/1.55 system-ui, sans-serif }
+main { max-width: 38rem; margin: clamp(0rem, 4vw, 3rem) auto; padding: clamp(1rem, 5vw, 2rem); background: white; border-radius: 1rem; overflow-wrap: anywhere }
+header { color: #146144; font-weight: 700; letter-spacing: .03em }
+h1, h2 { line-height: 1.2; font-size: 1.65rem; margin: .65rem 0 }
+h2 { font-size: 1.15rem; margin-top: 1rem }
+article { border-left: .25rem solid #247d59; padding: 1rem; background: #edf7f0 }
+article p, dl, dd { margin: 0 }
+dl div { display: flex; flex-wrap: wrap; gap: 0 .7rem }
+dt { min-width: 3rem; color: #40554b }
+#status { color: #124932; font-weight: 600 }
+.actions { display: flex; flex-wrap: wrap; gap: .7rem }
+button { font: inherit; font-weight: 650; border: 1px solid #146144; color: white; background: #146144; padding: .65rem 1rem; border-radius: .55rem; cursor: pointer }
+button:hover { text-decoration: underline }
+#end { color: #146144; background: white }
+button:disabled { background: #52665d; cursor: wait }
+:focus-visible { outline: 3px solid #176346; outline-offset: 3px }
+.note { margin-bottom: 0; color: #40554b; font-size: .925rem }

@@ -7,6 +7,7 @@ mod account;
 mod calendar;
 mod controls;
 mod page;
+mod passkey_test;
 pub mod send_review;
 
 use super::{
@@ -201,6 +202,14 @@ impl Endpoint {
                 match path {
                     "/.well-known/oauth-authorization-server" if uri.query().is_none() => {
                         json_bytes(client.metadata().to_string().into_bytes())
+                    }
+                    "/authorize" if target == "/authorize?view=passkey-test" => {
+                        if Some(one(headers, header::HOST)?)
+                            != self.config.issuer.strip_prefix("https://")
+                        {
+                            return Err(Invalid);
+                        }
+                        passkey_test::page()?
                     }
                     "/authorize" if target == "/authorize?view=connections" => {
                         let _writer = self.issuer_writer.lock().map_err(|_| Unavailable)?;

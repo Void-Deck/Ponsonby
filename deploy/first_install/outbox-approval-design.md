@@ -130,13 +130,13 @@ uses the `client-capabilities-v2.html` resource. Refresh cached tool
 metadata to load it. The catalog names, grants and session marker stay
 the same. Opening the card inspects policy without invoking WebAuthn.
 
-The test runs only inside a ChatGPT sandbox with affirmative create and
+The embedded test runs only inside a ChatGPT sandbox with affirmative create and
 get permissions. It checks the top frame before offering the test.
 If the browser hides the enclosing site, the card stays passive. It
 reserves space for all steps so the host receives no resize messages
 when the user makes a decision.
 
-The test uses the full generated widget hostname as the relying
+The embedded test uses the full generated widget hostname as the relying
 party and requires the browser to report that exact origin and
 `https://chatgpt.com` as the cross-origin top frame. The card requires
 two separate user actions. The first creates a discoverable test credential.
@@ -145,6 +145,19 @@ The challenge hashes a test-only purpose, the approval decision and a fresh
 review including a random nonce and the visible message. Web Crypto verifies
 the ES256 signature over the original authenticator data and client data hash.
 An ended or expired test cannot accept a late result.
+
+The sign-in site also serves the fictional test directly at
+`GET /authorize?view=passkey-test`. The issuer must receive its configured
+Host. The issuer rejects the decoded test selector mixed with OAuth
+parameters before it can begin sign-in or set a cookie.
+The page ignores cookies, uses no login transaction and requests no
+mailbox data. The response forbids framing and network connections, pins
+inline scripts and styles by hash and permits passkey operations only on
+the site itself. This route works independently of the chat host’s frame
+permissions. It checks the exact HTTPS origin and uses the sign-in hostname
+as the relying party. Both ceremonies reject a cross-origin assertion or
+any top origin. No test credential or result is sent back to Ponsonby.
+A successful test here cannot qualify the embedded origin.
 
 The card checks possession of the key created in that view. It cannot
 verify mailbox ownership, qualify a credential for the server or establish

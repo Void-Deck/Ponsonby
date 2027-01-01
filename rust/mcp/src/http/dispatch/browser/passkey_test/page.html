@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Try a passkey · Ponsonby</title>
+<style>{{style}}</style>
+</head>
+<body>
+<main>
+<header>Ponsonby · Browser check</header>
+<h1>Try approving a fictional email</h1>
+<p>No email will be sent. This test stays in your browser. It won’t open your mailbox or give anyone permission to send mail.</p>
+<article id="message" aria-label="Fictional email">
+<dl>
+<div><dt>From</dt><dd>robin@example.invalid</dd></div>
+<div><dt>To</dt><dd>sam@example.invalid</dd></div>
+</dl>
+<h2>Saturday at the marina</h2>
+<p>Meet me by the blue sailboat at ten.</p>
+</article>
+<p id="key" hidden>Check that your device shows <bdi id="site"></bdi> and <strong id="name"></strong>. Your password manager may save and sync this test passkey.</p>
+<p id="status" role="status" tabindex="-1">Open this page directly in a browser with JavaScript and passkeys enabled.</p>
+<div class="actions">
+<button type="button" id="create" hidden>Create test passkey</button>
+<button type="button" id="approve" hidden>Approve test email</button>
+<button type="button" id="end" hidden>End test</button>
+</div>
+<p class="note">After the test, remove only the matching Ponsonby test passkey from your password manager. Closing this page won’t remove it.</p>
+</main>
+<script type="module">{{script}}</script>
+</body>
+</html>
