@@ -260,6 +260,11 @@ The keyboard checks use Tab and Space. They confirm that the focused
 button intersects the viewport and matches `:focus-visible`. Inspect
 the painted focus indicator separately.
 
+Run this as a standalone command. To cancel, press Ctrl+C or send
+SIGTERM to the Python process. It stops its dedicated browser process
+group. A forced kill of Python prevents cleanup. A process that leaves
+the group is outside its control.
+
 This exercises the missing subscription and disabled permission states.
 Use the [notification rehearsals](#check-new-mail-calendar-changes-and-appointment-reminders)
 for delivery.

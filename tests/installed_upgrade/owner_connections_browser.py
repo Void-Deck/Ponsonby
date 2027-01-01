@@ -38,6 +38,16 @@ ACCOUNTS = {"owner": ALICE, "other": BOB}
 MAX_FORM = 8192
 MAX_CONTROL = 16384
 BROWSER_DEADLINE = 120
+BROWSER_STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM)
+# Report Node's exit without asking the outer harness to reap the group leader first.
+DRIVER_GROUP_LEADER = """
+import json
+import subprocess
+import sys
+
+status = subprocess.run(sys.argv[1:], check=False).returncode
+print(json.dumps({"operation": "driver-exit", "status": status}), flush=True)
+"""
 
 
 def browser_tls(work):
@@ -238,59 +248,87 @@ def complete_checkpoint(name, steps, index, submitted):
     check()
 
 
-def interrupt_rehearsal(_signal, _frame):
-    raise RehearsalError("owner browser rehearsal interrupted by SIGTERM")
+def interrupt_rehearsal(signum, _frame):
+    raise RehearsalError(f"owner browser rehearsal interrupted by {signal.Signals(signum).name}")
 
 
-def close_browser_driver(browser):
-    browser.stdin.close()
-    browser.stdout.close()
+def wait_for_browser_eof(stream):
+    descriptor = stream.fileno()
+    os.set_blocking(descriptor, False)
+    deadline = monotonic() + 15
+    while monotonic() < deadline:
+        ready, _, _ = select([descriptor], [], [], max(0, deadline - monotonic()))
+        if not ready or not os.read(descriptor, MAX_CONTROL):
+            return
+
+
+def close_browser_driver(browser, *, allow_grace):
     try:
-        browser.wait(timeout=15)
-    except subprocess.TimeoutExpired:
-        # Only signal our direct child. Node orderly closes its own Chromium on pipe EOF or SIGTERM.
-        browser.terminate()
+        browser.stdin.close()
+        if allow_grace:
+            wait_for_browser_eof(browser.stdout)
+    finally:
+        # The unreaped child owns this session ID even if Node or the group leader already exited.
         try:
-            browser.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            browser.kill()
+            os.killpg(browser.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        finally:
+            browser.stdout.close()
             browser.wait(timeout=5)
 
 
 @contextmanager
 def browser_driver(command, environment):
     browser = None
-    interrupted = False
+    interrupted = None
+    interrupt_during_run = False
     primary_failure = None
 
-    def defer_interrupt(_signal, _frame):
-        nonlocal interrupted
-        interrupted = True
+    def record_interrupt(signum, _frame):
+        nonlocal interrupted, interrupt_during_run
+        if interrupted is None:
+            interrupted = signum
+        if interrupt_during_run:
+            interrupt_during_run = False
+            interrupt_rehearsal(interrupted, None)
 
-    # Defer the exception only while acquiring or releasing our child. Both processes stay in the caller's job group.
-    previous_handler = signal.signal(signal.SIGTERM, defer_interrupt)
+    # Defer the exception while acquiring or releasing the group. Keep the leader waitable until group cleanup.
+    previous_handlers = {kind: signal.getsignal(kind) for kind in BROWSER_STOP_SIGNALS}
+    previous_child_handler = signal.getsignal(signal.SIGCHLD)
     try:
-        browser = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.DEVNULL, env=environment)
-        signal.signal(signal.SIGTERM, previous_handler)
-        if interrupted:
-            interrupt_rehearsal(None, None)
-        yield browser
-    except BaseException as error:
-        primary_failure = error
-        raise
+        try:
+            for kind in BROWSER_STOP_SIGNALS:
+                signal.signal(kind, record_interrupt)
+            signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+            leader = [sys.executable, "-I", "-B", "-c", DRIVER_GROUP_LEADER, *command]
+            browser = subprocess.Popen(leader, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       stderr=subprocess.DEVNULL, env=environment, start_new_session=True)
+            interrupt_during_run = True
+            if interrupted is not None:
+                interrupt_during_run = False
+                interrupt_rehearsal(interrupted, None)
+            yield browser
+            interrupt_during_run = False
+        except BaseException as error:
+            interrupt_during_run = False
+            primary_failure = error
+            raise
     finally:
-        signal.signal(signal.SIGTERM, defer_interrupt)
         try:
             if browser is not None:
-                close_browser_driver(browser)
+                close_browser_driver(browser, allow_grace=primary_failure is not None or interrupted is not None)
         except (OSError, subprocess.SubprocessError):
             if primary_failure is None:
                 raise RehearsalError("Chromium driver did not stop within its cleanup deadline") from None
         finally:
-            signal.signal(signal.SIGTERM, previous_handler)
-        if interrupted and primary_failure is None:
-            interrupt_rehearsal(None, None)
+            try:
+                signal.signal(signal.SIGCHLD, previous_child_handler)
+                signal.signal(signal.SIGTERM, previous_handlers[signal.SIGTERM])
+            finally:
+                signal.signal(signal.SIGINT, previous_handlers[signal.SIGINT])
+        if interrupted is not None and primary_failure is None:
+            interrupt_rehearsal(interrupted, None)
 
 
 def run_browser(work, reader, private, steps):
@@ -301,6 +339,7 @@ def run_browser(work, reader, private, steps):
         environment = {**os.environ, "TMPDIR": str(work)}
         completed = 0
         submitted = []
+        driver_status = None
         with browser_driver(command, environment) as browser:
             replies = browser.stdin.fileno()
             os.set_blocking(replies, False)
@@ -308,6 +347,9 @@ def run_browser(work, reader, private, steps):
                 require(bridge.failure is None, bridge.failure)
                 require(isinstance(message, dict), "Chromium sent an invalid rehearsal operation")
                 operation = message.get("operation")
+                if operation == "driver-exit":
+                    driver_status = message.get("status")
+                    break
                 if operation == "failure":
                     # The driver sends only its own assertion labels.
                     raise RehearsalError("Chromium: " + message["label"])
@@ -328,10 +370,13 @@ def run_browser(work, reader, private, steps):
                 else:
                     raise RehearsalError("Chromium sent an unknown rehearsal operation")
                 browser_reply(replies, reply)
-            require(browser.wait(timeout=10) == 0, "Chromium rehearsal did not exit successfully")
+            require(type(driver_status) is int, "Chromium rehearsal ended before the driver reported its exit")
+            require(driver_status == 0, "Chromium driver did not exit successfully")
             require(completed == len(steps), "Chromium exited before all three rehearsal checkpoints")
             require(bridge.failure is None and not bridge.actions,
                     "browser left a failed or unmatched form submission")
+
+
 def exercise(stage, work):
     runtime, reader = install_runtime(work, stage, peer_type=ExistingOwnerDraftPeers)
     peers = reader.peers
@@ -405,7 +450,8 @@ def main():
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, interrupt_rehearsal)
+    for kind in BROWSER_STOP_SIGNALS:
+        signal.signal(kind, interrupt_rehearsal)
     try:
         main()
     except RehearsalError as error:
