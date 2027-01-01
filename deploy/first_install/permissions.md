@@ -160,6 +160,10 @@ The headline explains the first problem. Check the rows for other limits.
 - Verification needs a secure connection, a matching card address, a
   visible ChatGPT site around the card, a way to check the signature and
   a browser that can confirm your button press.
+- If **Enclosing site** says **Unexpected**, use the browser test.
+  The card shows the site type or the exact address of a recognized
+  public site. It hides private and unfamiliar addresses. Seeing a
+  familiar name here does not enable verification.
 - **Create test passkey** in chat needs **Allowed** for both verification
   and registration, plus support for creating a passkey.
   **Verify website passkey** can work without registration in chat if your

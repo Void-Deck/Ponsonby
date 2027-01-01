@@ -715,6 +715,77 @@ async function unavailableReviewStaysPassive(card, options, label, reason) {
     console.log("PASS " + label + " stays passive");
 }
 
+async function checkSiteDiagnostic(card, {
+    label, host, category, showsOrigin = false, hidesPolicy = false, opaqueHost = false, omitted = []
+}) {
+    await unavailableReviewStaysPassive(card, {
+        host, opaqueHost, policyInspection: hidesPolicy ? "unavailable" : undefined
+    }, label, opaqueHost ? /visible web address|enclosing site/i : unverifiedHost);
+
+    const display = await card.evaluate(`(() => {
+        const row = document.querySelector("#parentSite")?.closest("dd");
+        const policy = document.permissionsPolicy ?? document.featurePolicy;
+        return {
+            label: row?.previousElementSibling?.innerText.trim(),
+            value: row?.getClientRects().length ? row.innerText.trim() : "",
+            text: document.body.innerText,
+            ancestors: Array.from(location.ancestorOrigins ?? []),
+            permission: policy ? {
+                get: policy.allowsFeature("publickey-credentials-get"),
+                create: policy.allowsFeature("publickey-credentials-create")
+            } : null,
+            nativePermission: window.passkeyFixture.nativePolicy ?? null
+        };
+    })()`);
+    assert.equal(display.label, "Enclosing site", label);
+    assert.deepEqual(display.ancestors, [opaqueHost ? "null" : host], label);
+    assert.deepEqual(display.permission, hidesPolicy ? null : { get: true, create: true }, label);
+    if (hidesPolicy) {
+        assert.deepEqual(display.nativePermission, { get: true, create: true }, label);
+    }
+    if (!opaqueHost) assert.match(display.value, /\bUnexpected\b/, label);
+    const displayedUrls = display.value.match(/https?:\/\/[^\s()<>"“”]+/g) ?? [];
+    assert.deepEqual(displayedUrls.map(url => url.replace(/\.$/, "")), showsOrigin ? [host] : [], label);
+    if (category) assert.match(display.value, category, label + " did not explain the enclosing site");
+
+    const bridge = JSON.stringify(await card.messages());
+    assert.ok(!bridge.includes(host), label + " sent its origin to the host bridge");
+    for (const marker of ["/passkey-fixture.html", ...omitted]) {
+        assert.ok(!display.text.includes(marker), label + " displayed a private address detail");
+        assert.ok(!bridge.includes(marker), label + " sent an address detail to the host bridge");
+    }
+}
+
+async function checkEnclosingSiteDiagnostics(card) {
+    for (const hostname of ["openai.com", "www.openai.com", "chat.openai.com", "www.chatgpt.com", "platform.openai.com"]) {
+        await checkSiteDiagnostic(card, {
+            label: "Recognized public site " + hostname,
+            host: "https://" + hostname,
+            showsOrigin: true,
+            hidesPolicy: hostname === "www.chatgpt.com"
+        });
+    }
+
+    const otherHttps = /\bHTTPS\b|secure (?:web ?site|address|origin)/i;
+    for (const site of [
+        { label: "Unfamiliar HTTPS site", host: otherHost, category: otherHttps,
+            omitted: ["fixture.invalid"] },
+        { label: "Private network address", host: "https://192.168.165.27", category: /local|private|\bIP\b/i,
+            omitted: ["192.168.165.27"] },
+        { label: "Hostile ChatGPT suffix", host: "https://chatgpt.com.ponsonby-fixture.invalid",
+            category: otherHttps, omitted: ["chatgpt.com.ponsonby-fixture.invalid", "ponsonby-fixture.invalid"] },
+        { label: "Nondefault OpenAI port", host: "https://www.openai.com:18443",
+            category: /port|HTTPS|openai\.com/i, omitted: ["www.openai.com", "18443"], hidesPolicy: true },
+        { label: "ChatGPT subdomain", host: "https://internal-example.chatgpt.com",
+            category: /chatgpt(?:\.com)?/i, omitted: ["internal-example"] },
+        { label: "Opaque embedding host", host: otherHost, opaqueHost: true,
+            category: /opaque|unavailable|hidden|unknown|not (?:available|reported|visible)/i,
+            omitted: ["fixture.invalid"] }
+    ]) {
+        await checkSiteDiagnostic(card, site);
+    }
+}
+
 async function checkFallbackLink(card) {
     const link = await card.evaluate(`(() => {
         const element = document.querySelector("#standalone");
@@ -1081,10 +1152,7 @@ async function main(cardPath, websitePath, headersPath, mcpUrl, optOutCardPath) 
             "Denied credential policy", /blocks passkey verification/i);
         await unavailableReviewStaysPassive(card, { missingApi: true },
             "Missing passkey API", /passkey|webauthn/i);
-        await unavailableReviewStaysPassive(card, { host: otherHost },
-            "Wrong embedding host", unverifiedHost);
-        await unavailableReviewStaysPassive(card, { opaqueHost: true },
-            "Opaque embedding host", /visible web address|enclosing site/i);
+        await checkEnclosingSiteDiagnostics(card);
         await unavailableReviewStaysPassive(card, { cardAddress: otherHost },
             "Wrong card address", /card address/i);
         await unavailableReviewStaysPassive(card, { policyInspection: "unavailable", missingApi: true },

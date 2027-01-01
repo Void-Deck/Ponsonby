@@ -18,16 +18,47 @@ function policyFor(name) {
   return "Unknown";
 }
 
+// These public names are safe to display. They never authorize a request.
+const publicSites = new Set([
+  "https://openai.com", "https://www.openai.com", "https://chat.openai.com",
+  "https://www.chatgpt.com", "https://platform.openai.com"
+]);
+
+function describeMismatch(origin) {
+  if (publicSites.has(origin)) return origin;
+  if (origin === widget) return "Same as card address";
+  try {
+    const site = new URL(origin);
+    if (site.protocol !== "https:" && site.protocol !== "http:") return "App or other non-web address";
+    if (site.origin !== origin) return "Unrecognized address";
+    const host = site.hostname;
+    if (!host.includes(".") || host.startsWith("[") || /^\d+(\.\d+){3}$/.test(host) ||
+        host.endsWith(".localhost") || host.endsWith(".local")) return "Local or IP address";
+    if (site.protocol === "http:") return "Other HTTP site";
+    if (site.port) return "Nonstandard HTTPS port";
+    if (host.endsWith(".chatgpt.com")) return "ChatGPT subdomain";
+    if (host.endsWith(".openai.com")) return "OpenAI subdomain";
+    if (host.endsWith(".web-sandbox.oaiusercontent.com")) return "Sandbox subdomain";
+    return "Other HTTPS site";
+  } catch {
+    return "Unrecognized address";
+  }
+}
+
 function enclosingSite() {
-  if (window.parent === window) return "Outside a chat";
+  if (window.parent === window) return {label:"Outside a chat", problem:"Open this card inside ChatGPT."};
   try {
     const parents = location.ancestorOrigins;
     if (parents?.length) {
       const top = parents[parents.length - 1];
-      if (top && top !== "null") return top === chat ? "ChatGPT" : "Unexpected";
+      if (top === chat) return {label:chat, matches:true};
+      if (top && top !== "null") return {
+        label:"Unexpected · " + describeMismatch(top),
+        problem:"Ponsonby can’t verify the enclosing site as ChatGPT. Use the browser test."
+      };
     }
   } catch {}
-  return "Hidden";
+  return {label:"Hidden", problem:"The browser hides the enclosing site."};
 }
 
 function inspect() {
@@ -53,7 +84,7 @@ function inspect() {
     get:get === "No API" ? "Unknown" : get,
     create:create === "No API" ? "Unknown" : create,
     address:address === "Matches" ? widget : address,
-    parentSite:parentSite === "ChatGPT" ? chat : parentSite,
+    parentSite:parentSite.label,
     websiteAccess:chatEnabled ? "Enabled" : "Off"
   };
   // Keep every individual result visible even when several checks fail.
@@ -64,9 +95,7 @@ function inspect() {
     [get !== "Allowed" && get !== "No API", "Ponsonby couldn’t confirm passkey verification permission. Use the browser test."],
     [address === "Hidden", "This card has no visible web address."],
     [address === "Mismatch", "The card address doesn’t match this installation."],
-    [parentSite === "Outside a chat", "Open this card inside ChatGPT."],
-    [parentSite === "Hidden", "The browser hides the enclosing site."],
-    [parentSite === "Unexpected", "Ponsonby can’t verify the enclosing site as ChatGPT. Use the browser test."],
+    [parentSite.matches !== true, parentSite.problem],
     [!cryptoApi, "This browser can’t check the passkey signature."],
     [!activation, "This browser can’t confirm a button press."]
   ].find(([failed]) => failed);

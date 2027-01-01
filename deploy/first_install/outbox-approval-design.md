@@ -135,6 +135,10 @@ Both in-chat paths require the exact [generated sandbox
 origin](https://developers.openai.com/plugins/guides/widget-origin-migration)
 for the configured MCP URL, the outermost site `https://chatgpt.com` and
 a trusted user gesture. Hidden or unexpected origins disable both paths.
+The enclosing-site row describes a mismatch locally. It prints exact
+origins only from a fixed list of public sites and hides other addresses.
+Only the exact expected top origin satisfies the host check. Displaying
+a category or a public name gives the enclosing site no authority.
 The card reserves space for the steps to avoid signaling decisions by resizing.
 
 The chat-only path requires affirmative verification and registration
