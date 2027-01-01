@@ -29,6 +29,13 @@ ERROR_STAGES = (
 )
 RECOVERY_OUTCOMES = ("originalVerified", "checkOriginal", "stopped", "isolated", "isolateNow")
 RECOVERY_CHECKS = ("configuration", "stopped", "restart", "installation", "discovery")
+ROUTE_EXPECTED_STATUS = {
+    "mcp-challenge": 401,
+    "resource-metadata": 200,
+    "issuer-metadata": 200,
+    "passkey-associated": 200,
+    "passkey-withdrawn": 404,
+}
 CONFIRM_SERVER_WIDE_SIGN_IN = "--confirm-server-wide-sign-in"
 CHAT_PASSKEY_ORIGIN = "https://mcp-endpoint-8d48b730d904d452b90e924b35cdfc29.web-sandbox.oaiusercontent.com"
 CHAT_PASSKEY_ISSUER = "https://login.example.org"
@@ -107,15 +114,57 @@ def known_value(value, allowed):
     return value if value in allowed else "unknown"
 
 
+def _route_error_fields(receipt):
+    keys = ("routeCheck", "routeOutcome", "routeHttpStatus")
+    if not any(key in receipt for key in keys):
+        return ()
+
+    unknown = ("routeCheck=unknown", "routeOutcome=unknown")
+    check = receipt.get("routeCheck")
+    outcome = receipt.get("routeOutcome")
+    status = receipt.get("routeHttpStatus")
+    if type(check) is not str or type(outcome) is not str:
+        return unknown
+    expected = ROUTE_EXPECTED_STATUS.get(check)
+    if expected is None:
+        return unknown
+    if "routeHttpStatus" in receipt and (type(status) is not int or not 100 <= status <= 599):
+        return unknown
+
+    match outcome:
+        case "http-status":
+            valid = status is not None and status != expected
+        case "invalid-challenge":
+            valid = check == "mcp-challenge" and status == expected
+        case "invalid-metadata":
+            valid = expected == 200 and status == expected
+        case "invalid-target" | "certificate" | "tls-handshake":
+            valid = status is None
+        case "connection" | "timeout" | "unknown":
+            # Only a successful header for a metadata check leads to a body read.
+            valid = status is None or (expected == 200 and status == expected)
+        case _:
+            valid = False
+
+    if not valid:
+        return unknown
+    fields = (f"routeCheck={check}", f"routeOutcome={outcome}")
+    if status is not None:
+        return (*fields, f"routeHttpStatus={status}")
+    return fields
+
+
 def error_outcome(receipt):
     fields = (
         ("preflight", PREFLIGHT_CHECKS), ("check", ADMISSION_CHECKS),
         ("stage", ERROR_STAGES), ("recovery", RECOVERY_OUTCOMES),
         ("recoveryCheck", RECOVERY_CHECKS), ("service", KNOWN_SERVICES),
     )
-    return ", ".join(
+    details = [
         f"{field}={known_value(receipt[field], allowed)}" for field, allowed in fields if field in receipt
-    ) or "no structured error fields"
+    ]
+    details.extend(_route_error_fields(receipt))
+    return ", ".join(details) or "no structured error fields"
 
 
 def machine_summary(records):

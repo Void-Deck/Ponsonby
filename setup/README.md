@@ -795,6 +795,30 @@ The separate `stage` field still identifies the original upgrade failure.
 | `installation` | Compare the running installation with its state before the upgrade. |
 | `discovery` | Check the public sign-in endpoints, HTTPS certificate and routing. |
 
+#### When a public sign-in check fails
+
+Development builds report the first failed check in the upgrade error. Look
+for `preflight=existingRoute` before downtime, `stage=discovery` on the new
+installation or `recoveryCheck=discovery` while checking the original services.
+Keep following the recovery instructions above. A failed check during recovery
+leaves the original failure in `stage`.
+
+- `routeCheck` identifies the assistant challenge (`mcp-challenge`), protected
+  resource (`resource-metadata`) or sign-in server (`issuer-metadata`).
+  A check of the website passkey setting can report `passkey-associated`
+  or `passkey-withdrawn`.
+- `routeOutcome` describes what failed. For example, `http-status` with
+  `routeHttpStatus=502` means the server returned HTTP 502. Check the proxy
+  and upstream service. `invalid-metadata` with HTTP 200 means the response
+  did not match the expected settings.
+- `routeHttpStatus` appears only when the installer observed a status code.
+  A connection failure or timeout can happen before a reply. `unknown` means
+  the installer could not classify the failure.
+
+These fields come from the original check. The installer does not repeat the
+upgrade to collect them. Keep the rest of the receipt private because it can
+include the backup location.
+
 ### Make an encrypted upgrade backup
 
 Both encrypted options need [age](https://age-encryption.org/) and

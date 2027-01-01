@@ -20,6 +20,7 @@ from first_install.stack import SetupError, Stack
 from first_install.terminal import Enrollment, install_terminal, read_private_json, unique_object
 from plan import build_plan, read_settings, settings
 import public_route
+from upgrade_route import RouteCheckFailed, verify_route
 
 
 def check_public_names(host):
@@ -33,17 +34,11 @@ def check_public_names(host):
             ) from None
 
 
-def route(host, *, check_passkeys=None):
-    observed = {}
-    if check_passkeys is None:
-        check_passkeys = host.chat_passkeys
-    origins = [host.chat_passkey_origin] if host.chat_passkeys else []
-    public_route.doctor_check_route(
-        observed.__setitem__, (f"https://{host.mcp}/mcp", f"https://{host.issuer}", False),
-        passkey_origins=origins if check_passkeys else None,
-    )
-    return (observed.get("issuer_metadata") == "issuer_metadata_matches"
-            and (not check_passkeys or observed.get("chat_passkeys") == "chat_passkeys_match"))
+def route(host):
+    try:
+        return verify_route(host, check_passkeys=host.chat_passkeys)
+    except RouteCheckFailed:
+        return False
 
 
 def options(args):
@@ -76,7 +71,7 @@ def execute(command, args):
         return 0
     if command in ("upgrade-plan", "upgrade-interactive", "upgrade-apply", "upgrade-verify-backup"):
         from upgrade import run_upgrade
-        return run_upgrade(command, args, (ROOT / "image").read_text().strip(), route)
+        return run_upgrade(command, args, (ROOT / "image").read_text().strip(), verify_route)
     if command in ("recover-plan", "recover-apply"):
         from replacement import run_replacement
         return run_replacement(command, args, (ROOT / "image").read_text().strip())
