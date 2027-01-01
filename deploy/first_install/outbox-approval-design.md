@@ -329,11 +329,13 @@ and snapshot again inside the shared ledger transaction for both actions.
 An open page cannot extend the original five-minute deadline.
 
 There is no installed HTTP route yet. Before activation, enroll the key
-through the verified holder account. Rotate the grant generation when
-pairing changes. Authenticate each request, keep the login secret on
-the server, cap forms at 8 KiB before buffering and bound outstanding
-views. Discard views on expiry, sign-out and restart. Qualify the complete
-browser and proxy path with a captured mail sink.
+through the verified holder account using the [mailbox passkey enrollment
+component](passkey-enrollment.md). Bind send review to the live pairing and
+its generation. Rotate the grant generation when pairing changes.
+Authenticate each request, keep the login secret on the server, cap forms
+at 8 KiB before buffering and bound outstanding views. Discard views on
+expiry, sign-out and restart. Qualify the complete browser and proxy path
+with a captured mail sink.
 
 ## Run the offline checks
 

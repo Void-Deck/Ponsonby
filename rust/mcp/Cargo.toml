@@ -26,6 +26,7 @@ imap-next = { version = "=0.3.4", default-features = false }
 jiff = { version = "=1.1.1", default-features = false, features = ["tzdb-bundle-always"] }
 libc = { version = "=0.2.191", default-features = false }
 mailparse = { version = "=0.19.0", default-features = false }
+minicbor = { version = "=2.3.1", default-features = false }
 mime = { version = "=0.3.18", default-features = false }
 percent-encoding = { version = "=2.3.2", default-features = false, features = ["alloc"] }
 quoted_printable = { version = "=0.5.2", default-features = false }
