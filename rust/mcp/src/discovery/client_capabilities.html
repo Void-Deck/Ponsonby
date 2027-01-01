@@ -40,7 +40,7 @@ label{display:block;font-weight:650;margin-top:.75rem}
 #paste-help{margin-top:.2rem}
 textarea{display:block;resize:none;margin:.5rem 0 .75rem;padding:.55rem;width:100%;border-radius:.45rem;border:1px solid #587367;color:inherit;font:1rem/1.4 monospace}
 button{overflow-wrap:anywhere;max-width:100%}
-#result[data-blocked]{background:#fff4dc;color:#61420a}
+#result[data-caution]{background:#fff4dc;color:#61420a}
 #website-test[hidden]{visibility:hidden;display:block}
 #website-test[hidden][data-off]{display:none}
 #address,#parentSite{font-size:.87rem;max-width:100%}
@@ -88,7 +88,8 @@ You can remove <strong id="key-name"></strong> there after the test. It won’t 
 </div>
 <div id="website-test">
 <h3>Use a passkey from Ponsonby</h3>
-<p>Open the browser test below and create a test passkey for <bdi id="website-site"></bdi>.</p>
+<p>Open the browser test below and create a test passkey for <bdi id="website-site"></bdi>.
+Choose <strong>Copy test details</strong> before approving on the website.</p>
 <label for="website-details">Website test details</label>
 <p class="note" id="paste-help">Paste the test details here within five minutes. Keep them out of chat messages.</p>
 <textarea id="website-details" rows="2" maxlength="2048" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-describedby="paste-help"></textarea>
@@ -126,7 +127,7 @@ if (window.parent !== window) {
     if (typeof ResizeObserver === "function") new ResizeObserver(resize).observe(main);
   });
   post({id:1,method:"ui/initialize",params:{
-    appInfo:{name:"Ponsonby compatibility check",version:"3.0.0"},
+    appInfo:{name:"Ponsonby compatibility check",version:"4.0.0"},
     appCapabilities:{},protocolVersion:"2026-01-26"
   }});
 }
@@ -305,12 +306,11 @@ function offerTest() {
   window.addEventListener("pagehide", () => finish(feedback.closed), {once:true});
 }
 
-if (initial.verify || initial.register) offerTest();
-else {
-  const result = byId("result");
-  result.setAttribute("data-blocked", "");
-  result.after(document.querySelector("footer"));
-}
+const result = byId("result");
+const canRehearse = initial.verify || initial.register;
+if (!canRehearse || initial.rows.get === "Unknown") result.setAttribute("data-caution", "");
+if (canRehearse) offerTest();
+else result.after(document.querySelector("footer"));
 </script>
 </body>
 </html>

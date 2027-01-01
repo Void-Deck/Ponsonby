@@ -26,7 +26,7 @@ use super::client::{CLIENT_CAPABILITIES, Response, receive, rpc, send};
 
 const TARGET: &str = "/authorize?view=passkey-test";
 const RELATED_ORIGINS: &str = "/.well-known/webauthn";
-pub(super) const CARD_URI: &str = "ui://ponsonby/client-capabilities-v3.html";
+pub(super) const CARD_URI: &str = "ui://ponsonby/client-capabilities-v4.html";
 const WIDGET_ORIGIN: &str =
     "https://mcp-endpoint-30393706bcee2d33c92320f6edcb845b.web-sandbox.oaiusercontent.com";
 
@@ -374,7 +374,7 @@ async fn read_card(port: u16, bearer: &str) -> String {
     assert_eq!(contents.len(), 1);
     assert_eq!(contents[0]["uri"], CARD_URI);
     assert_eq!(contents[0]["mimeType"], "text/html;profile=mcp-app");
-    let html = contents[0]["text"].as_str().expect("v3 card HTML");
+    let html = contents[0]["text"].as_str().expect("v4 card HTML");
     assert_installation_card(html);
     html.to_owned()
 }
@@ -403,7 +403,7 @@ async fn read_card_with_forwarding_headers(port: u16, bearer: &str) -> String {
         .rpc_result();
     response["contents"][0]["text"]
         .as_str()
-        .expect("v3 card HTML with forwarding headers")
+        .expect("v4 card HTML with forwarding headers")
         .to_owned()
 }
 
@@ -638,6 +638,22 @@ async fn capture_browser_passkey_response() {
             let card = read_card(fixture.mcp, &bearer).await;
             fixture.mailcow.assert_no_connection();
             fixture.assert_no_imap();
+            let disabled_fixture = BrowserFixture::launch().await;
+            let related_origins = request(
+                disabled_fixture.issuer,
+                "GET",
+                issuer_host(),
+                RELATED_ORIGINS,
+                "",
+                "",
+            )
+            .await;
+            assert_related_origins_refused(&related_origins);
+            let disabled_bearer = fixture_bearer(&disabled_fixture).await;
+            let disabled_card = read_card(disabled_fixture.mcp, &disabled_bearer).await;
+            disabled_fixture.mailcow.assert_no_connection();
+            disabled_fixture.assert_no_imap();
+
             let files = [
                 ("response.html", page.body),
                 (
@@ -645,6 +661,7 @@ async fn capture_browser_passkey_response() {
                     serde_json::to_vec(&headers).expect("encode fixture headers"),
                 ),
                 ("card.html", card.into_bytes()),
+                ("card-off.html", disabled_card.into_bytes()),
             ];
             use std::io::Write as _;
             for (name, bytes) in files {

@@ -22,6 +22,7 @@ use super::{ALICE, BOB, LISTING, PasswordEntry, Session, approve, assert_tools, 
 
 const RETIRED_V1_URI: &str = "ui://ponsonby/client-capabilities-v1.html";
 const RETIRED_V2_URI: &str = "ui://ponsonby/client-capabilities-v2.html";
+const RETIRED_V3_URI: &str = "ui://ponsonby/client-capabilities-v3.html";
 const CARD_TYPE: &str = "text/html;profile=mcp-app";
 const CARD_HEADING: &str = "Can this chat use passkeys?";
 const ROWS: [&str; 4] = [
@@ -52,9 +53,10 @@ async fn list_only_session_discovers_and_reads_the_static_capabilities_card() {
                 "capabilities": {},
                 "clientInfo": {"name": "Fictional card client", "version": "1"},
             });
-            let reply = receive(rpc(port, Some(bearer), "initialize", Some(initialize)).await)
-                .await
-                .rpc_result();
+            let initialized =
+                receive(rpc(port, Some(bearer), "initialize", Some(initialize)).await).await;
+            assert_private_values_absent(&initialized, &holder);
+            let reply = initialized.rpc_result();
             assert_eq!(reply["protocolVersion"], "2025-11-25");
             assert!(reply["capabilities"]["tools"].is_object());
             assert!(reply["capabilities"]["resources"].is_object());
@@ -103,9 +105,9 @@ async fn list_only_session_discovers_and_reads_the_static_capabilities_card() {
                 Some(json!({"_meta": metadata.clone()})),
             ] {
                 let listing =
-                    receive(rpc(port, Some(bearer), "resources/list", params.clone()).await)
-                        .await
-                        .rpc_result();
+                    receive(rpc(port, Some(bearer), "resources/list", params.clone()).await).await;
+                assert_private_values_absent(&listing, &holder);
+                let listing = listing.rpc_result();
                 let resources = listing["resources"].as_array().expect("resource list");
                 assert_eq!(resources.len(), 1);
                 assert_eq!(resources[0]["uri"], CARD_URI);
@@ -113,8 +115,9 @@ async fn list_only_session_discovers_and_reads_the_static_capabilities_card() {
                 assert!(listing.get("nextCursor").is_none());
                 let templates =
                     receive(rpc(port, Some(bearer), "resources/templates/list", params).await)
-                        .await
-                        .rpc_result();
+                        .await;
+                assert_private_values_absent(&templates, &holder);
+                let templates = templates.rpc_result();
                 assert_eq!(templates["resourceTemplates"], json!([]));
                 assert!(templates.get("nextCursor").is_none());
             }
@@ -211,6 +214,7 @@ async fn installed_capabilities_reject_malformed_calls_and_forged_send_requests(
                 ("resources/read", json!({"uri": format!("{CARD_URI}#preview")})),
                 ("resources/read", json!({"uri": RETIRED_V1_URI})),
                 ("resources/read", json!({"uri": RETIRED_V2_URI})),
+                ("resources/read", json!({"uri": RETIRED_V3_URI})),
                 ("resources/read", json!({"uri": "ui://ponsonby/send-review-v1.html"})),
                 ("resources/read", json!({"uri": false})),
                 ("resources/read", json!({"uri": CARD_URI, "cursor": "fictional-page"})),
@@ -231,7 +235,7 @@ async fn installed_capabilities_reject_malformed_calls_and_forged_send_requests(
                 ("2025-11-25", r#"{"jsonrpc":"2.0","method":"resources/list"}"#),
                 ("2025-11-25", r#"{"jsonrpc":"2.0","id":7,"id":7,"method":"resources/list"}"#),
                 ("2025-11-25", r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"check_client_capabilities","arguments":{},"arguments":{}}}"#),
-                ("2025-11-25", r#"{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"ui://ponsonby/client-capabilities-v3.html","uri":"ui://ponsonby/client-capabilities-v3.html"}}"#),
+                ("2025-11-25", r#"{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"ui://ponsonby/client-capabilities-v4.html","uri":"ui://ponsonby/client-capabilities-v4.html"}}"#),
             ] {
                 let reply = receive_raw(port, bearer, protocol, request).await;
                 assert_rejection(&reply, request);
@@ -461,7 +465,7 @@ async fn assert_duplicate_metadata_rejected(port: u16, bearer: &str) {
         ("resources/templates/list", ""),
         (
             "resources/read",
-            r#""uri":"ui://ponsonby/client-capabilities-v3.html","#,
+            r#""uri":"ui://ponsonby/client-capabilities-v4.html","#,
         ),
     ];
     // Build from raw JSON so the client cannot collapse repeated keys before sending.

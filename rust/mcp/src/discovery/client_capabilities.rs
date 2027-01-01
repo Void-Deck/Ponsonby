@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::protocol::{Revision, request_id, valid_envelope};
 
 pub(crate) const TOOL: &str = "check_client_capabilities";
-const URI: &str = "ui://ponsonby/client-capabilities-v3.html";
+const URI: &str = "ui://ponsonby/client-capabilities-v4.html";
 const MIME: &str = "text/html;profile=mcp-app";
 
 pub(crate) fn available() -> bool {

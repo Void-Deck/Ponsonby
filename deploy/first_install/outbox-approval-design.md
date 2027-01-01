@@ -126,20 +126,20 @@ route disabled until they pass.
 #### Fictional approval in the compatibility card
 
 The [optional device test](permissions.md#try-a-fictional-approval)
-uses `client-capabilities-v3.html`. Refresh cached tool metadata to load
+uses `client-capabilities-v4.html`. Refresh cached tool metadata to load
 it. The catalog names, grants and session marker stay the same. Opening
 the card inspects policy without invoking WebAuthn. It displays each
 precondition and always links to the issuer’s standalone test.
 
 Both in-chat paths require the exact [generated sandbox
 origin](https://developers.openai.com/plugins/guides/widget-origin-migration)
-for the configured MCP URL, the outermost site `https://chatgpt.com`,
-affirmative verification permission and a trusted user gesture.
-Hidden origins or unknown verification policy disable both paths. The
-card reserves space for the steps to avoid signaling decisions by resizing.
+for the configured MCP URL, the outermost site `https://chatgpt.com` and
+a trusted user gesture. Hidden or unexpected origins disable both paths.
+The card reserves space for the steps to avoid signaling decisions by resizing.
 
-The chat-only path also requires registration permission. The relying party
-is the full sandbox hostname. One action creates a discoverable test key.
+The chat-only path requires affirmative verification and registration
+permissions. The relying party is the full sandbox hostname.
+One action creates a discoverable test key.
 A second requests a user-verified assertion for the unmodified example.
 
 The standalone test at `GET /authorize?view=passkey-test` requires
@@ -165,7 +165,16 @@ establish website enrollment or mailbox identity. The card never accepts
 a relying party from pasted data. It uses its configured issuer hostname
 and requires the exact credential. No cross-site script bridge carries
 the details. The browser may fetch the issuer’s related-origin list.
-This path requires verification permission in chat but no registration there.
+This path needs no registration in chat.
+
+If the browser exposes neither policy inspection API, the card shows
+**Unknown**. Only the fictional website test can then offer a verification
+attempt. The browser still enforces its policy when the user presses
+**Verify website passkey**. If a policy API exists, its verification
+check must return an affirmative result. A denial, failed query or
+inconclusive answer disables the attempt. The card checks again before
+requesting a credential and before accepting a result. This exception
+never applies to a mailbox enrollment or a send decision.
 
 Each assertion checks its relying party, exact signed origin, frame context,
 user verification, challenge and ES256 signature. In chat the signed top
