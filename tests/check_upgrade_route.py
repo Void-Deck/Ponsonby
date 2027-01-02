@@ -125,9 +125,9 @@ class UpgradeRouteTests(unittest.TestCase):
         self.enterContext(patch.object(public_route, "DoctorPublicConnection", return_value=connection))
         return connection, response
 
-    def assert_route_failure(self, check, outcome, *, status=None, check_passkeys=False):
+    def assert_route_failure(self, check, outcome, *, status=None, check_passkeys=False, check_connections=True):
         with self.assertRaises(SetupError) as error:
-            verify_route(self.host, check_passkeys=check_passkeys)
+            verify_route(self.host, check_passkeys=check_passkeys, check_connections=check_connections)
         evidence = error.exception.outcome
         self.assertEqual(evidence["routeCheck"], check)
         self.assertEqual(evidence["routeOutcome"], outcome)
@@ -174,6 +174,32 @@ class UpgradeRouteTests(unittest.TestCase):
                 self.responses[SEND_REVIEW] = (review, [], b"")
                 self.assertIs(verify_route(self.host), True)
                 self.assertEqual(self.requests, [*CORE_REQUESTS, CONNECTIONS_ROOT, HOLDER_PASSKEYS, SEND_REVIEW])
+
+    def test_source_with_broken_sending_routes_can_be_replaced_with_sending_disabled(self):
+        self.host.connections = True
+        self.host.sending = ACTIVE_SENDING
+        self.responses[CONNECTIONS_ROOT] = (503, [], UNTRUSTED_DETAIL.encode())
+        self.responses[HOLDER_PASSKEYS] = (502, [], UNTRUSTED_DETAIL.encode())
+        self.responses[SEND_REVIEW] = (502, [], UNTRUSTED_DETAIL.encode())
+
+        self.assertIs(verify_route(self.host, check_connections=False), True)
+        self.assertEqual(self.requests, list(CORE_REQUESTS))
+        self.requests.clear()
+        self.assert_route_failure("connections", "http-status", status=503)
+        self.assertEqual(self.requests, [*CORE_REQUESTS, CONNECTIONS_ROOT])
+
+        self.requests.clear()
+        with patch.dict(self.responses, {ISSUER_METADATA: (503, [], UNTRUSTED_DETAIL.encode())}):
+            self.assert_route_failure("issuer-metadata", "http-status", status=503, check_connections=False)
+        self.assertEqual(self.requests, list(CORE_REQUESTS))
+
+        self.requests.clear()
+        replacement = SimpleNamespace(**(vars(self.host) | {"sending": Sending()}))
+        self.responses[CONNECTIONS_ROOT] = (302, [CONNECTIONS], b"")
+        self.responses[HOLDER_PASSKEYS] = (404, [], b"")
+        self.responses[SEND_REVIEW] = (404, [], b"")
+        self.assertIs(verify_route(replacement, check_connections=True), True)
+        self.assertEqual(self.requests, [*CORE_REQUESTS, CONNECTIONS_ROOT, HOLDER_PASSKEYS, SEND_REVIEW])
 
     def test_managed_root_refuses_missing_route_or_noncanonical_redirect(self):
         self.host.connections = True

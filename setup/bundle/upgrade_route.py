@@ -41,13 +41,13 @@ class RouteCheckFailed(SetupError):
         super().__init__(message)
 
 
-def verify_route(host, *, check_passkeys=False):
+def verify_route(host, *, check_passkeys=False, check_connections=True):
     observed = {}
     origins = [host.chat_passkey_origin] if host.chat_passkeys else []
     failure = doctor_check_route(
         observed.__setitem__, (f"https://{host.mcp}/mcp", f"https://{host.issuer}", False),
         passkey_origins=origins if check_passkeys else None,
-        sending=bool(host.sending.host) if host.connections else None,
+        sending=bool(host.sending.host) if check_connections and host.connections else None,
     )
     if failure is not None:
         raise RouteCheckFailed(failure)

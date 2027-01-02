@@ -3656,8 +3656,8 @@ class UpgradeSafetyTests(unittest.TestCase):
                 installed.stop_reviewed.assert_called_once_with(observed)
                 self.assertEqual(
                     [(probe.args, probe.kwargs) for probe in route.call_args_list],
-                    [((installed.host,), {"check_passkeys": False}),
-                     ((target.host,), {"check_passkeys": False})],
+                    [((installed.host,), {"check_passkeys": False, "check_connections": False}),
+                     ((target.host,), {"check_passkeys": False, "check_connections": True})],
                 )
                 self.assertEqual((directory / "compose.yaml").read_bytes(), target._compose_bytes)
 
@@ -3735,7 +3735,7 @@ class UpgradeSafetyTests(unittest.TestCase):
 
         target.mailbox_owners_active.side_effect = target_status
 
-        def route(host):
+        def route(host, *, check_passkeys=False, check_connections=True):
             if host is installed.host:
                 return True
             self.assertIs(host, target.host)
@@ -3860,7 +3860,7 @@ class UpgradeSafetyTests(unittest.TestCase):
                     state_marker.write_bytes(target_state)
                     events.append("target started")
 
-                def route(host):
+                def route(host, *, check_passkeys=False, check_connections=True):
                     if host == current_host:
                         events.append("current discovery passed")
                         return True
@@ -4191,6 +4191,12 @@ class ApprovalStorageContractTests(unittest.TestCase):
         with self.assertRaises(self.stack.SetupError):
             self.storage.inspect_stores(self.host)
 
+    @staticmethod
+    def open_journal_file(directory_fd, name, owner=0, create=False):
+        flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL) if create else os.O_RDONLY
+        descriptor = os.open(name, flags, 0o600, dir_fd=directory_fd)
+        return os.fdopen(descriptor, "wb" if create else "rb")
+
     def read_restore_journal(self, directory, **receipt_fields):
         receipt = {field: character * 64 for field, character in zip(
             ("approval", "scope", "archive", "before", "after"), "12345", strict=True,
@@ -4200,12 +4206,9 @@ class ApprovalStorageContractTests(unittest.TestCase):
         marker.write_text(json.dumps(receipt) + "\n", encoding="ascii")
         marker.chmod(0o600)
 
-        def private_file(directory_fd, name, owner=0):
-            return os.fdopen(os.open(name, os.O_RDONLY, dir_fd=directory_fd), "rb")
-
         directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            with patch.object(self.journal, "_private_file", side_effect=private_file):
+            with patch.object(self.journal, "_private_file", side_effect=self.open_journal_file):
                 return self.journal.read_journal(directory_fd)
         finally:
             os.close(directory_fd)
@@ -4281,6 +4284,151 @@ class ApprovalStorageContractTests(unittest.TestCase):
                 self.assertEqual(set(self.volumes), {self.names[0]})
                 self.assertEqual(self.creates, [])
 
+
+    def test_restore_apply_persists_the_pair_and_resumes_after_replacing_compose(self):
+        from contextlib import ExitStack
+
+        for kind in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+            self.addCleanup(signal.signal, kind, signal.getsignal(kind))
+        self.volumes = {name: self.volume(name) for name in self.names}
+        original_volumes = deepcopy(self.volumes)
+        with tempfile.TemporaryDirectory(prefix="ponsonby-restore-resume-") as folder:
+            parent = Path(folder).resolve()
+            directory = parent / "installation"
+            recovery = parent / "recovery"
+            directory.mkdir(mode=0o700)
+            recovery.mkdir(mode=0o700)
+            compose = directory / "compose.yaml"
+            marker = directory / ".ponsonby-restoring"
+            backup = recovery / "backup.age"
+            identity = recovery / "identity.txt"
+            backup.write_bytes(b"fixture encrypted backup")
+            identity.write_bytes(b"fixture recovery identity")
+            current_compose = b"name: storage-fixture\nservices: {mcp: {image: current}}\n"
+            earlier_compose = b"name: storage-fixture\nservices: {mcp: {image: earlier}}\n"
+            compose.write_bytes(current_compose)
+            compose.chmod(0o600)
+            resource = "https://mcp.example.test/mcp"
+            issuer = "https://login.example.test"
+
+            def project(content, character, sending, connections):
+                image_id = "sha256:" + character * 64
+                return SimpleNamespace(
+                    host=SimpleNamespace(
+                        directory=directory, project=self.project_name, image="fixture@" + image_id,
+                        sending=sending, chat_passkeys=False, connections=connections,
+                    ),
+                    _image_id=image_id, _compose_bytes=content, check_image=Mock(),
+                    check_chat_passkey_route=Mock(), recovery_warnings=lambda warnings: warnings,
+                    _helper=Mock(),
+                )
+
+            current = project(current_compose, "f", self.host.sending, True)
+            earlier = project(earlier_compose, "e", self.stack.Sending(), False)
+            projects = {current_compose: current, earlier_compose: earlier}
+            for installed in projects.values():
+                installed.candidate = Mock(return_value=earlier)
+
+            @contextmanager
+            def installation(path, owner):
+                self.assertEqual(Path(path), directory)
+                descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    yield directory, descriptor
+                finally:
+                    os.close(descriptor)
+
+            def read_compose(directory, fd, owner, preparation=None):
+                status = compose.stat()
+                return {"compose.yaml": compose.read_bytes()}, ((status.st_dev, status.st_ino), status.st_gid)
+
+            checks = []
+
+            def stopped_storage(installed, approval_store_id):
+                checks.append((installed.host.sending.store_id, approval_store_id))
+                stores = {
+                    name: (volume["Labels"][self.claim_label], volume["CreatedAt"])
+                    for name, volume in self.volumes.items()
+                    if volume["Labels"][self.store_label] == approval_store_id
+                }
+                return self.restore.StoppedStorage("fixture-engine", {}, stores, installed._image_id, {})
+
+            @contextmanager
+            def ciphertext(path, owner):
+                with backup.open("rb") as source:
+                    yield source, "d" * 64
+
+            def archive_entries(source, key, entries, enrollment, check_project):
+                check_project({"compose.yaml": earlier_compose})
+                return {}
+
+            def replace_then_interrupt(fd, content, owner, group):
+                staged = directory / "compose.staged"
+                staged.write_bytes(content)
+                staged.chmod(0o600)
+                os.replace(staged, compose)
+                raise OSError(errno.EIO, "fixture interruption after replacing Compose")
+
+            reports = Mock()
+            switch = Mock(side_effect=replace_then_interrupt)
+            fixtures = {
+                "_operator": os.getuid, "_installation": installation, "_read_compose": read_compose,
+                "installed_project": lambda directory, files: projects[files["compose.yaml"]],
+                "_recovery_program": lambda name: directory / name,
+                "_read_identity": Mock(return_value=SimpleNamespace(recipient="fixture-recipient")),
+                "prerequisites": Mock(), "_inspect_stopped_storage": stopped_storage,
+                "_inventory": Mock(return_value={}), "_enrollment": Mock(return_value=(object(), (resource, issuer))),
+                "_ciphertext": ciphertext, "_archive_entries": archive_entries, "_restore_files": Mock(),
+                "_restore_compose": switch, "report_status": reports,
+            }
+            options = {
+                "--directory": str(directory), "--backup-file": str(backup), "--recovery-identity": str(identity),
+            }
+            with ExitStack() as patches:
+                for name, fixture in fixtures.items():
+                    patches.enter_context(patch.object(self.restore, name, fixture))
+                patches.enter_context(patch.object(self.journal, "_private_file", self.open_journal_file))
+                self.restore.run_restore("restore-plan", options)
+                self.assertEqual(reports.call_args.args, ("ready",))
+                approved = reports.call_args.kwargs
+                warnings = " ".join(approved["warnings"]).lower()
+                self.assertRegex(warnings, r"(?:turns? off|disables?).*approved sending")
+                self.assertRegex(warnings, r"(?:keep|preserve|retain).*both.*approval.*(?:volumes|stores)")
+                apply = {**options, "--approve": approved["approval"]}
+                self.assertFalse(marker.exists())
+
+                with self.assertRaises(self.stack.SetupError):
+                    self.restore.run_restore("restore-apply", apply)
+                switch.assert_called_once()
+                self.assertEqual(compose.read_bytes(), earlier_compose)
+                self.assertTrue(marker.is_file())
+                with installation(str(directory), os.getuid()) as (_, descriptor):
+                    pending = self.journal.read_journal(descriptor)
+                self.assertEqual(pending.receipt["approvalStore"], self.store)
+                self.assertEqual(pending.receipt["approval"], approved["approval"])
+                self.assertEqual(self.volumes, original_volumes)
+
+                for volume in self.volumes.values():
+                    volume["Labels"][self.claim_label] = "c" * 32
+                changed_volumes = deepcopy(self.volumes)
+                with self.assertRaises(self.stack.SetupError):
+                    self.restore.run_restore("restore-apply", apply)
+                self.assertTrue(marker.is_file())
+                self.assertEqual(compose.read_bytes(), earlier_compose)
+                self.assertEqual(self.volumes, changed_volumes)
+                switch.assert_called_once()
+
+                self.volumes = deepcopy(original_volumes)
+                reports.reset_mock()
+                self.restore.run_restore("restore-apply", apply)
+                self.assertEqual(reports.call_args.args, ("restored",))
+                self.assertIn(("", self.store), checks)
+                self.assertFalse(marker.exists())
+                self.assertEqual(compose.read_bytes(), earlier_compose)
+                self.assertEqual(self.volumes, original_volumes)
+                current._helper.assert_not_called()
+                earlier._helper.assert_not_called()
+                self.assertEqual(self.creates, [])
 
 
 if __name__ == "__main__":

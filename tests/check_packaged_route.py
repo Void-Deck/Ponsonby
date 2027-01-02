@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""Check an upgrade route failure through the packaged installer and SSH summary."""
+"""Check upgrade preflight and bundled issuer route failures with the SSH summary."""
 
 from contextlib import ExitStack, contextmanager
 import json
@@ -22,6 +22,8 @@ APPROVAL = "7" * 64
 COMPOSE = b"services: {}\n"
 MCP_HOST = "fictional-installed-mcp.example"
 ISSUER_HOST = "fictional-installed-issuer.example"
+TARGET_MCP_HOST = "fictional-target-mcp.example"
+TARGET_ISSUER_HOST = "fictional-target-issuer.example"
 PRIVATE_HEADER = "fictional-private-route-header"
 PRIVATE_BODY = "fictional-private-route-body"
 CORE_REQUESTS = ("POST /mcp", "GET /.well-known/oauth-protected-resource/mcp",
@@ -44,8 +46,8 @@ def project(directory, name, *, connections, sending):
     fixture._compose_bytes = COMPOSE
     fixture.host = SimpleNamespace(
         directory=directory,
-        mcp=MCP_HOST if name == "installed" else "fictional-target-mcp.example",
-        issuer=ISSUER_HOST if name == "installed" else "fictional-target-issuer.example",
+        mcp=MCP_HOST if name == "installed" else TARGET_MCP_HOST,
+        issuer=ISSUER_HOST if name == "installed" else TARGET_ISSUER_HOST,
         chat_passkeys=False,
         connections=connections,
         sending=sending,
@@ -99,13 +101,16 @@ def run_host_fixture(workspace, scenario, arguments):
         operation = f"{method} {path}"
         record_effect(operation)
         private_body = f"::error::{PRIVATE_BODY}".encode()
-        mcp_url = f"https://{MCP_HOST}/mcp"
-        metadata_url = f"https://{MCP_HOST}/.well-known/oauth-protected-resource/mcp"
-        issuer = f"https://{ISSUER_HOST}"
+        mcp_host, issuer_host = (MCP_HOST, ISSUER_HOST) if scenario == "legacy-mcp" else (
+            TARGET_MCP_HOST, TARGET_ISSUER_HOST,
+        )
+        mcp_url = f"https://{mcp_host}/mcp"
+        metadata_url = f"https://{mcp_host}/.well-known/oauth-protected-resource/mcp"
+        issuer = f"https://{issuer_host}"
         if operation in CORE_REQUESTS[:2]:
-            assert address.hostname == MCP_HOST
+            assert address.hostname == mcp_host
         else:
-            assert address.hostname == ISSUER_HOST
+            assert address.hostname == issuer_host
         assert tuple(targets) == ((socket.AF_INET, ("192.0.2.10", 443)),)
         if scenario == "legacy-mcp":
             assert operation == CORE_REQUESTS[0]
@@ -138,7 +143,8 @@ def run_host_fixture(workspace, scenario, arguments):
 
     import public_route
     import upgrade
-    from first_install.stack import Sending
+    from first_install.stack import Sending, SetupError
+    from upgrade_route import verify_route
 
     sending = (Sending(host="postfix-mailcow", store_id="a" * 64)
                if scenario in {"holder-passkeys", "send-review"} else Sending())
@@ -151,6 +157,20 @@ def run_host_fixture(workspace, scenario, arguments):
         getattr(target, name).side_effect = forbidden_effect
 
     with ExitStack() as patches:
+        patches.enter_context(patch.multiple(
+            public_route,
+            doctor_resolve_public=Mock(return_value=[(socket.AF_INET, ("192.0.2.10", 443))]),
+            doctor_public_request=doctor_request,
+        ))
+        if scenario != "legacy-mcp":
+            # Test the verifier shipped inside the installer separately from the upgrade transaction.
+            try:
+                verify_route(target.host, check_connections=True)
+            except SetupError as fault:
+                print(json.dumps({"status": "error", "message": str(fault), **fault.outcome}))
+                raise SystemExit(1)
+            raise AssertionError("bundled verifier accepted a broken replacement route")
+
         patches.enter_context(patch.multiple(
             upgrade,
             prerequisites=lambda: None,
@@ -170,19 +190,16 @@ def run_host_fixture(workspace, scenario, arguments):
             save_backup=forbidden_effect,
             activate_stopped_project=forbidden_effect,
         ))
-        patches.enter_context(patch.multiple(
-            public_route,
-            doctor_resolve_public=Mock(return_value=[(socket.AF_INET, ("192.0.2.10", 443))]),
-            doctor_public_request=doctor_request,
-        ))
         runpy.run_path(str(host_script), run_name="__main__")
 
 
 def check_packaged_route(installer, scenario):
     check, outcome, status, expected_requests = FAILURES[scenario]
     expected_error = {
-        "preflight": "existingRoute", "routeCheck": check, "routeOutcome": outcome, "routeHttpStatus": status,
+        "routeCheck": check, "routeOutcome": outcome, "routeHttpStatus": status,
     }
+    if scenario == "legacy-mcp":
+        expected_error["preflight"] = "existingRoute"
     with tempfile.TemporaryDirectory(prefix="ponsonby-route-test-") as temporary:
         workspace = Path(temporary).resolve()
         directory = workspace / "installation"
@@ -210,14 +227,14 @@ def check_packaged_route(installer, scenario):
         effects = workspace / "effects"
         assert effects.is_file(), "bundled host did not reach the route fixture"
         assert tuple(effects.read_text(encoding="ascii").splitlines()) == expected_requests, (
-            "existing-route failure retried the probe or attempted a forbidden effect"
+            f"route failure in {scenario} retried the probe or attempted a forbidden effect"
         )
         assert list(directory.iterdir()) == [compose] and compose.read_bytes() == COMPOSE, (
             "failed existing-route preflight changed the installation"
         )
 
     output = result.stdout + result.stderr
-    for private_detail in (MCP_HOST, ISSUER_HOST, PRIVATE_HEADER, PRIVATE_BODY):
+    for private_detail in (MCP_HOST, ISSUER_HOST, TARGET_MCP_HOST, TARGET_ISSUER_HOST, PRIVATE_HEADER, PRIVATE_BODY):
         assert private_detail.encode() not in output, "installer leaked private route detail"
     assert b"::error::" not in output, "installer relayed a workflow command"
     try:
@@ -238,7 +255,8 @@ def check_packaged_route(installer, scenario):
     summary = machine_summary(records)
     for key, expected in expected_error.items():
         assert f"{key}={expected}" in summary.split(", "), f"SSH summary lost {key}"
-    for private_detail in (MCP_HOST, ISSUER_HOST, PRIVATE_HEADER, PRIVATE_BODY, "::error::"):
+    for private_detail in (MCP_HOST, ISSUER_HOST, TARGET_MCP_HOST, TARGET_ISSUER_HOST,
+                           PRIVATE_HEADER, PRIVATE_BODY, "::error::"):
         assert private_detail not in summary, "SSH summary leaked private route detail"
     print(f"Packaged {check} route failure and SSH summary passed.")
 

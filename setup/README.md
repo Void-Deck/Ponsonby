@@ -884,11 +884,13 @@ leaves the original failure in `stage`.
 - `routeCheck` identifies the assistant challenge (`mcp-challenge`), protected
   resource (`resource-metadata`) or sign-in server (`issuer-metadata`).
   A check of the website passkey setting can report `passkey-associated`
-  or `passkey-withdrawn`. On installations with the new home page,
+  or `passkey-withdrawn`. After installing the new home page,
   `connections` checks the exact redirect to **Your connections**.
   `holder-passkeys` checks whether the passkey page requires a signed-in
   owner or is absent as configured. `send-review` checks the public
   review page without using a message link or opening any draft.
+  The original services must pass OAuth discovery before an upgrade.
+  A broken optional page cannot prevent its own removal.
 - `routeOutcome` describes what failed. For example, `http-status` with
   `routeHttpStatus=502` means the server returned HTTP 502. Check the proxy
   and upstream service. `invalid-metadata` with HTTP 200 means the response

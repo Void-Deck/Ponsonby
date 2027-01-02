@@ -411,12 +411,12 @@ def run_upgrade(command, options, image, route):
         if needs_adoption != (adopt == "yes"):
             raise SetupError("Review the direct settings. Use --adopt only to approve the first upgrade.")
         def verify_route(host):
-            # Always check public OAuth. A broken old listing must not
-            # prevent its own removal. Verify the new listing or its removal
-            # once the replacement stack is healthy.
+            # Always verify OAuth. An operator must still be able to
+            # disable a broken optional route on the original installation.
+            replacement = host is target.host
             changed = installed.host.chat_passkeys != target.host.chat_passkeys
-            check_passkeys = host is target.host and (changed or host.chat_passkeys)
-            return route(host, check_passkeys=check_passkeys)
+            return route(host, check_passkeys=replacement and (changed or host.chat_passkeys),
+                         check_connections=replacement)
 
         perform(fd, installed, target, observed, notify, verify_route, encrypted,
                 requires_activation=requires_activation)

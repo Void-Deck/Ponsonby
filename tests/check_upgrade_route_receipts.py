@@ -106,16 +106,19 @@ class UpgradeRouteReceiptTests(unittest.TestCase):
         return fault.outcome
 
     def test_existing_route_failure_precedes_downtime(self):
-        outcome = self.fail_upgrade(verify_route)
+        def route(host, *, check_passkeys=False, check_connections=False):
+            return verify_route(host, check_passkeys=check_passkeys, check_connections=check_connections)
+
+        outcome = self.fail_upgrade(route)
 
         self.assertEqual(outcome.get("preflight"), "existingRoute")
         self.installed.stop_reviewed.assert_not_called()
         self.activate.assert_not_called()
 
     def fail_replacement(self, expected_recovery):
-        def route(host):
+        def route(host, *, check_passkeys=False, check_connections=True):
             if host is self.target.host:
-                return verify_route(host)
+                return verify_route(host, check_passkeys=check_passkeys, check_connections=check_connections)
             return True
 
         outcome = self.fail_upgrade(route)
@@ -139,9 +142,9 @@ class UpgradeRouteReceiptTests(unittest.TestCase):
     def test_recovery_route_failure_preserves_the_original_stage(self):
         self.target.owner_checks.side_effect = SetupError("synthetic enrollment failure")
 
-        def route(host):
+        def route(host, *, check_passkeys=False, check_connections=False):
             if host is self.installed.host and self.installed.restart_reviewed.called:
-                return verify_route(host)
+                return verify_route(host, check_passkeys=check_passkeys, check_connections=check_connections)
             return True
 
         outcome = self.fail_upgrade(route)
