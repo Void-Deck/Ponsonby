@@ -263,6 +263,14 @@ never sends it. Only a mailbox holder can authorize delivery.
    choose **Send this message**. To refuse, choose **Decline**. Either
    decision requires your enrolled passkey. You can also let the link expire.
 
+If Ponsonby couldn’t open the draft, that preview attempt sent no email.
+A review can stop opening after the link expires or is used, after the
+app renews or loses its access, or after the draft changes. If you were
+only opening the preview and haven’t approved a send for that draft,
+return to chat and ask for a new review of the same saved draft. A pending
+request can block a fresh review until it expires. If you already
+approved a send or are unsure, check the outcome first.
+
 The website reports Mailcow acceptance and any Sent copy separately.
 Acceptance does not guarantee final delivery. Ponsonby keeps the draft.
 If a receipt is missing or uncertain, ask your mail administrator to check
