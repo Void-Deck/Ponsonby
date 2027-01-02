@@ -22,8 +22,11 @@ use crate::{
     grant_snapshot::{EnrolledStores, GrantStore, InboxSnapshot, InstallationIdentity, installed},
     imap,
     mailcow_https::Origin,
+    outbox::approval::SubmissionProbe,
     session_ledger::SERVER_HOLDER,
 };
+
+pub use crate::outbox::approval::SubmissionFailure;
 
 fn trust(pem: &[u8]) -> Option<RootCertStore> {
     let mut roots = RootCertStore::empty();
@@ -411,8 +414,32 @@ pub fn submission_identity(root: &Path, uid: u32) -> Option<String> {
 
 /// Match the installed reader's certificate roots and SMTP greeting parser.
 pub async fn verify_submission(destination: &str, server_name: &str, pem: &[u8]) -> Option<()> {
-    crate::outbox::approval::SmtpEndpoint::probe_submission(destination, server_name, &trust(pem)?)
+    SubmissionDiagnostic::setup(destination, server_name)?
+        .check(pem)
         .await
+        .ok()
+}
+
+/// A validated read-only check of the installer or installed submission route.
+pub struct SubmissionDiagnostic(SubmissionProbe);
+
+impl SubmissionDiagnostic {
+    /// The installer must admit the destination in the relay network first.
+    pub fn setup(destination: &str, server_name: &str) -> Option<Self> {
+        SubmissionProbe::setup(destination, server_name).map(Self)
+    }
+
+    /// The installed reader checks its fixed private submission socket.
+    pub fn installed(server_name: &str) -> Option<Self> {
+        SubmissionProbe::installed(server_name).map(Self)
+    }
+
+    /// Use the same certificate roots as the installed reader.
+    pub async fn check(self, pem: &[u8]) -> Result<(), SubmissionFailure> {
+        self.0
+            .check(&trust(pem).ok_or(SubmissionFailure::Unknown)?)
+            .await
+    }
 }
 
 /// Check the live ledger rather than inferring the sign-in mode from the image.

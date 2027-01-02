@@ -14,6 +14,10 @@ from public_probe import (
     ProbeFailure, https_response, probe_context, probe_worker, run_https_probe,
 )
 from ssh_session import require, run, terminal
+from submission_diagnostics import (
+    MAILCOW_TLS_NAME, SUBMISSION_HOST, exercise_direct_diagnosis, missing_submission_alias,
+    operator_submission_report, refuse_unrelated_socket_role,
+)
 from upgrade import (
     APPROVAL, SENDING_QUESTION, SIGN_IN_QUESTION, check_submission_discovery, error_outcome,
     project_snapshot, reviewed_plan, upgrade_command,
@@ -22,8 +26,6 @@ from upgrade import (
 
 ISSUER = "login.example.org"
 CONNECTIONS = "/authorize?view=connections"
-SUBMISSION_HOST = "postfix-mailcow"
-MAILCOW_TLS_NAME = "mail.example.org"
 RELAY_SOCKET_DIRECTORY = "/run/ponsonby-mail-link"
 APPROVAL_STORES = {
     "approval-state": "approvals.sqlite",
@@ -106,10 +108,10 @@ def public_connections(*, sending):
             raise ProbeFailure(SEND_REVIEW_LANDING, "http-status", response.status)
 
 
-def check_plan(plan, *, enabled, provider_does_not_file_sent=False):
+def check_plan(plan, *, enabled, provider_does_not_file_sent=False, host=SUBMISSION_HOST):
     expected = {
         "enabled": enabled,
-        "host": SUBMISSION_HOST if enabled else "",
+        "host": host if enabled else "",
         "providerDoesNotFileSent": provider_does_not_file_sent,
     }
     sending = plan.get("approvedSending")
@@ -130,7 +132,7 @@ def check_mounts(snapshot, project, *, enabled):
                 "attach each writable external approval volume once and only to the enabled reader")
 
 
-def check_enabled_services(login, fixture, snapshot, recipe, project):
+def check_enabled_services(login, fixture, snapshot, recipe, project, *, host=SUBMISSION_HOST):
     names = approval_volumes(project)
     declared = {key: volume for key, volume in recipe["volumes"].items() if volume.get("name") in names.values()}
     require({row["name"] for row in declared.values()} == set(names.values()) and len(declared) == len(names)
@@ -156,8 +158,16 @@ def check_enabled_services(login, fixture, snapshot, recipe, project):
     opt_in = reader_args.index("--approved-sending")
     require(reader_args[opt_in:opt_in + len(reader_options)] == reader_options,
             "run the reader with both exact volume paths and the reviewed separate Sent filing choice")
-    require(relay_args == ["mail-link", RELAY_SOCKET_DIRECTORY, "--submission", SUBMISSION_HOST, "465"],
+    require(relay_args == ["mail-link", RELAY_SOCKET_DIRECTORY, "--submission", host, "465"],
             "run the real relay with the reviewed private submission host on implicit TLS port 465")
+    relay_networks = json.loads(run(login.command(
+        "docker", "inspect", "--format", "{{json .NetworkSettings.Networks}}", relay_id,
+    ), "read the running relay network attachments"))
+    bridge_id = run(login.command("docker", "network", "inspect", "--format", "{{.Id}}", fixture.mail_network),
+                    "identify the fixture mail bridge").decode("ascii").strip()
+    require(set(relay_networks) == {fixture.mail_network}
+            and relay_networks[fixture.mail_network].get("NetworkID") == bridge_id,
+            "keep the installed relay attached only to the exact private mail bridge")
     relay_mounts = [mount for mount in (json.loads(row) for row in relay.mounts)
                     if mount["Destination"] == RELAY_SOCKET_DIRECTORY and mount["Type"] == "volume"]
     require(len(relay_mounts) == 1, "find the installed relay socket inside its private Docker volume")
@@ -179,6 +189,7 @@ def check_enabled_services(login, fixture, snapshot, recipe, project):
     ), "verify implicit TLS through the actual submission socket as the packaged reader UID",
         data=Path(fixture.ca).read_bytes(), timeout=15)
     require(receipt == b"submission TLS verified\n", "read the exact successful submission TLS receipt")
+    refuse_unrelated_socket_role(login, fixture, relay.image, relay_volume, RELAY_SOCKET_DIRECTORY)
 
 
 def approval_store_roots(login, project):
@@ -230,8 +241,8 @@ def decline_submission_safety(login, binary, directory, options, recovery, priva
         session.finish(successful=False)
 
 
-def exercise_sending_switch(login, fixture, binary, directory, project, image, services, enable_backup, disable_backup,
-                            private_values, *, compose, check_backup):
+def exercise_sending_switch(login, fixture, binary, upgrade_binary, directory, project, image, services,
+                            enable_backup, repair_backup, disable_backup, private_values, *, compose, check_backup):
     def command(operation, *options, expected, stage, recovery=None):
         return upgrade_command(login, binary, directory, operation, *options,
                                *(recovery.options() if recovery else ()), expected=expected, stage=stage,
@@ -258,6 +269,8 @@ def exercise_sending_switch(login, fixture, binary, directory, project, image, s
                 "reach verified on the same image after writing the encrypted backup")
         check_backup(backup, snapshot)
 
+    gateway = fixture.mail_gateway
+    unrelated_gateway = "172.21.94.1" if gateway != "172.21.94.1" else "172.21.94.2"
     submission = ("--submission-host", SUBMISSION_HOST)
     enable = (*submission, "--provider-does-not-file-sent")
     disable = ("--submission-host", "off")
@@ -276,7 +289,7 @@ def exercise_sending_switch(login, fixture, binary, directory, project, image, s
             stage="refuse an otherwise matching apply without encryption")
     for invalid in (("--provider-does-not-file-sent",), (*disable, "--provider-does-not-file-sent"),
                     ("--submission-host", "Postfix-Mailcow"), ("--submission-host", "postfix-mailcow:465"),
-                    ("--submission-host", "127.0.0.1")):
+                    ("--submission-host", "127.0.0.1"), ("--submission-host", unrelated_gateway)):
         command("plan", *invalid, expected="error", stage="refuse an invalid approved-sending choice")
 
     missing_route = ("--submission-host", "missing-submission.invalid")
@@ -309,15 +322,83 @@ def exercise_sending_switch(login, fixture, binary, directory, project, image, s
             "keep the project unchanged when the operator declines the separate submission safety question")
     require_submission_handshakes(Path(fixture.observations), 2)
     apply(plan, enable, enable_backup, before, stage="enable approved sending on the same direct image")
-    require_submission_handshakes(Path(fixture.observations), 3)
+    require_submission_handshakes(Path(fixture.observations), 4)
     active = project_snapshot(login, directory, project)
     check_enabled_services(login, fixture, active, compose(), project)
     verify_connections(login, sending=True, phase="with approved sending enabled")
     roots, root_identities = approval_store_roots(login, project)
-    approval_store_contents(login, roots)
+    approval_fingerprints = approval_store_contents(login, roots)
     current, = command("plan", expected="current", stage="retain the installed sending choice when options are omitted")
     check_plan(current, enabled=True, provider_does_not_file_sent=True)
-    check_submission_discovery(current, choice_required=False, suggested_host="")
+    check_submission_discovery(current, choice_required=False, suggested_host=fixture.mail_gateway)
+
+    require_submission_handshakes(Path(fixture.observations), 5)
+    operator_submission_report(login, binary, directory, "status")
+    require_submission_handshakes(Path(fixture.observations), 5)
+    operator_submission_report(login, binary, directory, "doctor")
+    require_submission_handshakes(Path(fixture.observations), 6)
+    upgrade = reviewed_plan(
+        login, upgrade_binary, directory, project, image, fixture.upgrade_image, services, *disable_backup.options(),
+        stage="review an image upgrade without changing its saved sending choice",
+        private_identities=(disable_backup.identity,), private_values=private_values,
+    )
+    check_plan(upgrade, enabled=True, provider_does_not_file_sent=True)
+    before_repair = compose()
+    original_sending = json.loads(b"\n".join(
+        line for line in active.files["compose.yaml"][-1].splitlines() if not line.startswith(b"#")
+    ))["x-ponsonby-approved-sending"]
+    print("Checking the unavailable saved submission alias.", flush=True)
+    with missing_submission_alias(login, fixture):
+        operator_submission_report(login, binary, directory, "status")
+        operator_submission_report(login, binary, directory, "doctor", failure="dns")
+        failed = upgrade_command(
+            login, upgrade_binary, directory, "apply", "--approve", upgrade["approval"], *disable_backup.options(),
+            expected="error", stage="recheck an unchanged saved submission route before upgrade downtime",
+            timeout=55, private_identities=(disable_backup.identity,),
+            private_values=(*private_values, SUBMISSION_HOST.encode("ascii")),
+        )
+        require(failed[-1].get("preflight") == "submission" and failed[-1].get("submission") == "dns",
+                "report the missing alias as a bounded submission preflight failure")
+        require(not any(record["status"] in ("stopping", "backedUp", "installed") for record in failed)
+                and project_snapshot(login, directory, project) == active and not disable_backup.backup.exists(),
+                "leave active Compose files, running containers and backup untouched when the saved alias breaks")
+        require(approval_store_roots(login, project) == (roots, root_identities)
+                and approval_store_contents(login, roots) == approval_fingerprints,
+                "preserve both approval stores and their contents when an active route becomes unavailable")
+
+        repair = ("--submission-host", gateway, "--provider-does-not-file-sent")
+        repaired = plan_change(repair, repair_backup, stage="review repair of the saved alias through the mail gateway")
+        check_plan(repaired, enabled=True, provider_does_not_file_sent=True, host=gateway)
+        check_submission_discovery(repaired, choice_required=False, suggested_host=gateway)
+        verify_encrypted_review(repaired, repair_backup)
+        require(repaired["approval"] not in {plan["approval"], upgrade["approval"]},
+                "require explicit approval of the repaired route")
+
+        print("Starting the approved private gateway repair.", flush=True)
+        apply(repaired, repair, repair_backup, active, stage="repair approved sending while the saved alias is absent")
+        require_submission_handshakes(Path(fixture.observations), 2, gateway=True)
+        active = project_snapshot(login, directory, project)
+        repaired_recipe = compose()
+        check_enabled_services(login, fixture, active, repaired_recipe, project, host=gateway)
+        require(repaired_recipe["networks"] == before_repair["networks"]
+                and repaired_recipe["volumes"] == before_repair["volumes"],
+                "preserve exact networks and all volumes while repairing the submission destination")
+        require(approval_store_roots(login, project) == (roots, root_identities)
+                and approval_store_contents(login, roots) == approval_fingerprints,
+                "retain both approval volume identities and contents through the repair")
+        saved_recipe = json.loads(b"\n".join(
+            line for line in active.files["compose.yaml"][-1].splitlines() if not line.startswith(b"#")
+        ))
+        require(saved_recipe.get("x-ponsonby-approved-sending") == (original_sending | {"host": gateway}),
+                "persist only the updated gateway in the saved approval route")
+        current, = command("plan", expected="current", stage="read back the saved gateway after repair")
+        check_plan(current, enabled=True, provider_does_not_file_sent=True, host=gateway)
+        require_submission_handshakes(Path(fixture.observations), 3, gateway=True)
+        operator_submission_report(login, binary, directory, "status", private_host=gateway)
+        require_submission_handshakes(Path(fixture.observations), 3, gateway=True)
+        operator_submission_report(login, binary, directory, "doctor", private_host=gateway)
+        require_submission_handshakes(Path(fixture.observations), 4, gateway=True)
+        print("Private gateway repair verified through the installed relay.", flush=True)
 
     off = plan_change(disable, disable_backup, stage="review disabling approved sending without changing the image")
     check_plan(off, enabled=False)
@@ -337,10 +418,12 @@ def exercise_sending_switch(login, fixture, binary, directory, project, image, s
     verify_connections(login, sending=False, phase="after disabling approved sending")
     disabled, = command("plan", expected="current", stage="retain the saved disabling decision when options are omitted")
     check_plan(disabled, enabled=False)
-    check_submission_discovery(disabled, choice_required=False, suggested_host="")
+    check_submission_discovery(disabled, choice_required=False, suggested_host=gateway)
     require(approval_store_roots(login, project) == (roots, root_identities),
             "keep both original store identities when disabling approved sending")
     retained = approval_store_contents(login, roots)
+
+    exercise_direct_diagnosis(login, fixture, image)
 
     def assert_retained():
         require(approval_store_roots(login, project) == (roots, root_identities)

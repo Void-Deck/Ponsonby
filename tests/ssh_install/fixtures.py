@@ -4,12 +4,13 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
-from ipaddress import IPv4Address
+from ipaddress import IPv4Address, IPv4Interface, IPv4Network
 from pathlib import Path
 import json
 import os
 import platform
 import re
+import select
 import shutil
 import stat
 import subprocess
@@ -19,6 +20,7 @@ import tempfile
 import time
 import uuid
 
+from gateway_forwarder import PRIVATE_RANGES, READY
 from mail_peer import PEER_COUNTS, PEER_EVENTS
 
 
@@ -338,12 +340,15 @@ def _start_traefik(directory, image, name, label, proxy_network, user):
     )
 
 
-def _start_mail_peers(directory, observations, image, prefix, label, network, user):
+def _start_mail_peers(directory, observations, image, prefix, label, network, user, *, with_gateway):
     script = Path(__file__).resolve().with_name("mail_peer.py")
     for service, alias, port in MAIL_PEERS:
         name = f"{prefix}-{service}-1"
         service_observations = observations / service
         service_observations.mkdir(mode=0o700)
+        gateway_listener = with_gateway and service == "nginx-mailcow"
+        if gateway_listener:
+            (service_observations / "gateway-submission").mkdir(mode=0o700)
         _docker(
             f"fixture {service} startup", "run", "--detach", "--name", name, "--label", label,
             *CONTAINER_RESTRICTIONS, "--cap-add=NET_BIND_SERVICE", "--user", user,
@@ -352,7 +357,91 @@ def _start_mail_peers(directory, observations, image, prefix, label, network, us
             "--mount", f"type=bind,source={service_observations},target=/observations",
             "--mount", f"type=bind,source={script},target=/mail_peer.py,readonly",
             "--entrypoint", "python3", image, "-I", "-B", "/mail_peer.py", str(port),
+            *(("gateway-submission",) if gateway_listener else ()),
         )
+
+
+def _gateway_endpoints(fixture):
+    bridge = json.loads(_docker(
+        "read the exact fixture mail bridge", "network", "inspect", "--format", "{{json .}}", fixture.mail_network,
+    ))
+    label, value = fixture.cleanup_label.split("=", maxsplit=1)
+    if (bridge.get("Name") != fixture.mail_network or bridge.get("Driver") != "bridge"
+            or bridge.get("Scope") != "local" or bridge.get("Internal") is not True
+            or bridge.get("EnableIPv6") is not False or bridge.get("Labels", {}).get(label) != value
+            or not re.fullmatch(r"[a-f0-9]{64}", bridge.get("Id", ""))):
+        raise RuntimeError("mail bridge does not match the isolated runner fixture")
+    try:
+        entry, = bridge["IPAM"]["Config"]
+        subnet = IPv4Network(entry["Subnet"])
+        gateway = IPv4Address(entry["Gateway"])
+        peers = {row["Name"]: IPv4Interface(row["IPv4Address"]) for row in bridge["Containers"].values()}
+        prefix = fixture.mail_network.removesuffix("-mail")
+        https = peers[f"{prefix}-nginx-mailcow-1"]
+        imaps = peers[f"{prefix}-dovecot-mailcow-1"]
+    except (KeyError, TypeError, ValueError):
+        raise RuntimeError("mail bridge gateway or fixed peer inventory is invalid") from None
+    if (not any(subnet.subnet_of(private) for private in PRIVATE_RANGES)
+            or gateway not in subnet or https.network != subnet or imaps.network != subnet
+            or len({gateway, https.ip, imaps.ip}) != 3):
+        raise RuntimeError("mail bridge gateway and peer identities must be distinct private addresses")
+    device = "br-" + bridge["Id"][:12]
+    addresses = json.loads(_run("read the fixture bridge interface", "ip", "-j", "-4", "address", "show", "dev", device))
+    if len(addresses) != 1 or addresses[0].get("ifname") != device or not any(
+        row.get("family") == "inet" and row.get("local") == str(gateway) and row.get("prefixlen") == subnet.prefixlen
+        for row in addresses[0].get("addr_info", [])
+    ):
+        raise RuntimeError("mail bridge does not own the observed gateway address")
+    return device, str(gateway), str(subnet), str(https.ip), str(imaps.ip)
+
+
+def _stop_gateway_forwarder(process):
+    # EOF settles the exact process even when the isolated SSH rehearsal fails.
+    process.stdin.close()
+    try:
+        status = process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+        raise RuntimeError("private fixture gateway did not stop") from None
+    if status:
+        raise RuntimeError("private fixture gateway exited unsuccessfully")
+
+
+@contextmanager
+def mail_gateway_forwarding(fixture, *, duration):
+    if not (platform.system() == "Linux" and platform.machine() == "x86_64"
+            and os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+            and os.getuid() != 0 and fixture.failure_image):
+        raise RuntimeError("mail gateway forwarding requires the hosted candidate rehearsal")
+    device, gateway, subnet, https, imaps = _gateway_endpoints(fixture)
+    peer = _read_mail_counts(fixture.observations, "nginx-mailcow/gateway-submission")
+    if peer is None or peer["ready"] != 1 or peer["peer-unavailable"]:
+        raise RuntimeError("gateway-only submission peer did not become ready")
+    forwarder = Path(__file__).resolve().with_name("gateway_forwarder.py")
+    command = ["sudo", "-n", "--", sys.executable, "-I", "-B", str(forwarder),
+               device, gateway, subnet, https, https, imaps, str(duration)]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        failed = False
+        try:
+            readable, _, _ = select.select([process.stdout], [], [], 8)
+            if not readable or os.read(process.stdout.fileno(), len(READY) + 1) != READY:
+                raise RuntimeError("private fixture gateway did not start")
+            yield gateway
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            try:
+                _stop_gateway_forwarder(process)
+            except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                if not failed:
+                    raise
+                print("Additional fixture gateway cleanup failure.", file=sys.stderr, flush=True)
 
 
 def _verify_mail_bridge(image, prefix, label, network, user, ca):
@@ -388,10 +477,11 @@ def _read_mail_counts(observations, service):
     return dict(zip(PEER_EVENTS, PEER_COUNTS.unpack(encoded)))
 
 
-def require_submission_handshakes(observations: Path, expected: int) -> None:
-    counts = _read_mail_counts(observations, "postfix-mailcow")
+def require_submission_handshakes(observations: Path, expected: int, *, gateway=False) -> None:
+    peer = "nginx-mailcow/gateway-submission" if gateway else "postfix-mailcow"
+    counts = _read_mail_counts(observations, peer)
     if counts is None or counts["tls-handshake-ok"] != expected:
-        raise RuntimeError(f"fixture postfix-mailcow expected {expected} successful TLS handshakes")
+        raise RuntimeError(f"fixture submission peer expected {expected} successful TLS handshakes")
     if counts["tls-close-unexpected-data"]:
         raise RuntimeError("fixture submission peer received SMTP data during a greeting-only check")
 
@@ -411,7 +501,11 @@ def _report_mail_peers(observations, bridge_preflight_passed):
         f"fixture mail alias TLS preflight passed: {str(bridge_preflight_passed).lower()}",
         file=sys.stderr,
     )
-    for service, _, _ in MAIL_PEERS:
+    peers = [service for service, _, _ in MAIL_PEERS]
+    gateway = "nginx-mailcow/gateway-submission"
+    if (observations / gateway).is_dir():
+        peers.append(gateway)
+    for service in peers:
         counts = _read_mail_counts(observations, service)
         if counts is None:
             print(f"fixture {service} TLS events unavailable", file=sys.stderr)
@@ -512,7 +606,8 @@ def environment(root: Path, image: str, traefik: str, peer_image: str, *, retain
             observations = directory / "observations"
             observations.mkdir(mode=0o700)
             try:
-                _start_mail_peers(directory / "mail", observations, peer_image, prefix, label, mail_network, user)
+                _start_mail_peers(directory / "mail", observations, peer_image, prefix, label, mail_network, user,
+                                  with_gateway=previous_image is None)
                 _verify_mail_bridge(peer_image, prefix, label, mail_network, user, ca)
                 bridge_preflight_passed = True
                 require_mail_handshakes(observations, expected=2)
@@ -521,9 +616,10 @@ def environment(root: Path, image: str, traefik: str, peer_image: str, *, retain
                     proxy_network, mail_network, event_network, observations, direct_network, edge_container,
                     edge / "dynamic", peer_image, label,
                 )
-                # Two bridge preflights, one enable check and one check through the enabled relay.
+                # Keep the DNS and gateway SMTP peers' checks separate.
                 if previous_image is None:
-                    require_mail_handshakes(observations, expected=5, submission=4)
+                    require_mail_handshakes(observations, expected=5, submission=9)
+                    require_submission_handshakes(observations, 4, gateway=True)
                 else:
                     require_mail_handshakes(observations, expected=3)
             except BaseException:

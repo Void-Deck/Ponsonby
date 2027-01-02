@@ -6,6 +6,7 @@ import socket
 import ssl
 import struct
 import sys
+from threading import Thread
 import time
 
 
@@ -28,8 +29,8 @@ def server_context(certificate, key):
     return context
 
 
-def _close_events(tls):
-    tls.settimeout(1)
+def _close_events(tls, *, timeout=1):
+    tls.settimeout(timeout)
     try:
         # With ragged EOF suppression disabled, an empty read means close-notify.
         if tls.recv(1):
@@ -46,7 +47,7 @@ def _close_events(tls):
         yield "tls-close-error"
 
 
-def connection_events(context, connection, *, submission):
+def connection_events(context, connection, *, submission, withhold_greeting):
     try:
         tls = context.wrap_socket(connection, server_side=True, suppress_ragged_eofs=False)
     except (ssl.SSLEOFError, ConnectionResetError):
@@ -66,13 +67,13 @@ def connection_events(context, connection, *, submission):
     else:
         with tls:
             yield "tls-handshake-ok"
-            if submission:
+            if submission and not withhold_greeting:
                 try:
                     tls.sendall(SUBMISSION_GREETING)
                 except OSError:
                     yield "tls-close-error"
                     return
-            yield from _close_events(tls)
+            yield from _close_events(tls, timeout=20 if withhold_greeting else 1)
 
 
 def _record(directory, counts, event):
@@ -92,7 +93,9 @@ def serve(port, observations, counts):
             with connection:
                 _record(observations, counts, "tcp-accepted")
                 connection.settimeout(3)
-                for event in connection_events(context, connection, submission=port == SUBMISSION_PORT):
+                submission = port == SUBMISSION_PORT
+                withhold = submission and (observations / "withhold-greeting").is_file()
+                for event in connection_events(context, connection, submission=submission, withhold_greeting=withhold):
                     _record(observations, counts, event)
 
 
@@ -126,16 +129,29 @@ def probe(ca, endpoints):
     return 0
 
 
-if __name__ == "__main__":
-    if sys.argv[1] == "probe":
-        raise SystemExit(probe(sys.argv[2], sys.argv[3:]))
-    observations = Path("/observations")
+def serve_peer(port, observations):
     counts = Counter()
     try:
-        serve(int(sys.argv[1]), observations, counts)
+        serve(port, observations, counts)
     except (OSError, ValueError):
         try:
             _record(observations, counts, "peer-unavailable")
         except OSError:
             pass
+        return False
+    return True
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "probe":
+        raise SystemExit(probe(sys.argv[2], sys.argv[3:]))
+    observations = Path("/observations")
+    port = int(sys.argv[1])
+    if sys.argv[2:] == ["gateway-submission"] and port == 443:
+        gateway_observations = observations / "gateway-submission"
+        # Keep this peer available while the separate saved DNS alias is absent.
+        Thread(target=serve_peer, args=(SUBMISSION_PORT, gateway_observations), daemon=True).start()
+    elif sys.argv[2:]:
+        raise SystemExit(1)
+    if not serve_peer(port, observations):
         raise SystemExit(1) from None

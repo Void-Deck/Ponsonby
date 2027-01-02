@@ -51,8 +51,13 @@ SOCKETS = {
 }
 
 
+def direct_session_root(root):
+    return root / "direct-session"
+
+
 def direct_installation(root):
-    return f"ponsonby-direct-{root.name.rsplit('-', 1)[-1].lower()}", root / "home" / "direct-install"
+    project = f"ponsonby-direct-{root.name.rsplit('-', 1)[-1].lower()}"
+    return project, direct_session_root(root) / "home" / "direct-install"
 
 
 def compose_names(directory):
@@ -150,8 +155,8 @@ def configure_direct(login, fixture, directory, project):
     env = {
         "COMPOSE_PROJECT_NAME": project,
         "PONSONBY_IMAGE_DIGEST": fixture.image,
-        "PONSONBY_MAILCOW_IMAPS_HOST": "imap.example.org",
-        "PONSONBY_MAILCOW_HTTPS_HOST": "webmail.example.org",
+        "PONSONBY_MAILCOW_IMAPS_HOST": fixture.mail_gateway,
+        "PONSONBY_MAILCOW_HTTPS_HOST": fixture.mail_gateway,
         "PONSONBY_TRAEFIK_NETWORK": fixture.proxy_network,
         "PONSONBY_MAILCOW_NETWORK": fixture.mail_network,
         "PONSONBY_MCP_NETWORK": fixture.direct_network,
@@ -665,6 +670,7 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
                                compose_inputs=compose_inputs)
         failed_hash = archive_hash(failed)
 
+        print("Starting the approved direct adoption upgrade.", flush=True)
         approval = adoption_plan(login, upgrade_binary, directory, project, fixture.image, fixture.upgrade_image,
                                  backup, description, private_values)
         receipt = apply_upgrade(login, upgrade_binary, directory, approval, backup, private_values,
@@ -698,6 +704,7 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
                                      verify_public, clients, "after direct adoption") == grants,
                 "preserve both original client grants across direct adoption")
 
+        print("Direct adoption verified. Starting the ordinary direct upgrade.", flush=True)
         next_backup = new_encrypted_recovery(login, root, "direct-ordinary-upgrade")
         approval = adoption_plan(login, binary, directory, project, fixture.upgrade_image, fixture.image,
                                  next_backup, description, private_values, first=False)
@@ -723,14 +730,17 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
                                    enrollment, compose_inputs={name: snapshot.files[name][-1]
                                                                for name in (OVERRIDE, EVENTS, ENV)})
 
+        print("Ordinary direct upgrade verified. Starting approved sending checks.", flush=True)
         sending_disabled = new_encrypted_recovery(login, root, "direct-sending-disable")
         check_retained_approvals = exercise_sending_switch(
-            login, fixture, binary, directory, project, fixture.image, SERVICES,
+            login, fixture, binary, upgrade_binary, directory, project, fixture.image, SERVICES,
             new_encrypted_recovery(login, root, "direct-sending-enable"),
+            new_encrypted_recovery(login, root, "direct-sending-repair"),
             sending_disabled, private_values,
             compose=lambda: effective_direct(login, directory, project), check_backup=check_sending_backup,
         )
 
+        print("Starting the offline restore checks for the direct project.", flush=True)
         run(direct_compose(login, directory, project, "down"),
             "stop direct services before restoring the original adoption archive", timeout=90)
         no_containers = login.command("docker", "ps", "--all", "--quiet",

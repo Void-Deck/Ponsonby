@@ -10,7 +10,7 @@ sys.path[:0] = [str(ROOT / "setup" / "bundle"), str(ROOT / "deploy")]
 
 from first_install.stack import Sending
 from sending import configure_sending, configured_sending, requested_sending
-from submission import suggested_host
+from submission import private_gateway, suggested_host
 
 MAIL_NETWORK_ID = "a" * 64
 FOREIGN_NETWORK_ID = "a" * 63 + "b"
@@ -18,6 +18,8 @@ SUBMISSION_ALIAS = "postfix-mailcow"
 ISSUER = "login.example.test"
 STORE_ID = "c" * 64
 APPROVED_SENDING = "x-ponsonby-approved-sending"
+PRIVATE_GATEWAY = "172.21.94.1"
+PRIVATE_SUBNET = "172.21.94.0/24"
 
 
 def container(identity="1", *, running=True, network_id=MAIL_NETWORK_ID, **names):
@@ -28,6 +30,76 @@ def container(identity="1", *, running=True, network_id=MAIL_NETWORK_ID, **names
             "Networks": {"mail-client": {"NetworkID": network_id, **names}},
         },
     }
+
+
+
+def bridge(*ipam_config):
+    return {
+        "Id": MAIL_NETWORK_ID,
+        "Driver": "bridge",
+        "Scope": "local",
+        "IPAM": {"Config": list(ipam_config)},
+    }
+
+
+class PrivateGatewayTests(unittest.TestCase):
+    def test_accepts_the_shared_canonical_rfc1918_gateway_on_the_observed_bridge(self):
+        for subnet, gateway in (
+            ("10.79.0.0/24", "10.79.0.1"),
+            ("172.21.94.0/24", PRIVATE_GATEWAY),
+            ("192.168.43.0/24", "192.168.43.1"),
+        ):
+            with self.subTest(subnet=subnet):
+                network = bridge(
+                    {"Subnet": "fd12:ab34::/64", "Gateway": "fd12:ab34::1"},
+                    {"Subnet": subnet, "Gateway": gateway},
+                )
+                original = json.dumps(network)
+                self.assertEqual(private_gateway(gateway, gateway, MAIL_NETWORK_ID, network), gateway)
+                self.assertEqual(json.dumps(network), original)
+
+    def test_requires_both_existing_connections_to_use_the_gateway(self):
+        network = bridge({"Subnet": PRIVATE_SUBNET, "Gateway": PRIVATE_GATEWAY})
+        for imaps, https in (
+            (PRIVATE_GATEWAY, "webmail.example.invalid"),
+            ("imap.example.invalid", PRIVATE_GATEWAY),
+            (PRIVATE_GATEWAY, "172.21.94.2"),
+            ("172.21.94.2", "172.21.94.2"),
+            ("172.021.94.1", "172.021.94.1"),
+            ("", ""),
+        ):
+            with self.subTest(imaps=imaps, https=https):
+                self.assertEqual(private_gateway(imaps, https, MAIL_NETWORK_ID, network), "")
+
+    def test_requires_the_exact_local_bridge_and_unambiguous_ipam_evidence(self):
+        entry = {"Subnet": PRIVATE_SUBNET, "Gateway": PRIVATE_GATEWAY}
+        network = bridge(entry)
+        for network_id, evidence in (
+            ("", network | {"Id": ""}),
+            (MAIL_NETWORK_ID, network | {"Id": FOREIGN_NETWORK_ID}),
+            (MAIL_NETWORK_ID, network | {"Id": MAIL_NETWORK_ID[:-1]}),
+            (MAIL_NETWORK_ID, network | {"Driver": "macvlan"}),
+            (MAIL_NETWORK_ID, network | {"Scope": "swarm"}),
+            (MAIL_NETWORK_ID, network | {"IPAM": {"Config": entry}}),
+            (MAIL_NETWORK_ID, bridge()),
+            (MAIL_NETWORK_ID, bridge({"Gateway": PRIVATE_GATEWAY})),
+            (MAIL_NETWORK_ID, bridge({"Subnet": "172.21.95.0/24", "Gateway": PRIVATE_GATEWAY})),
+            (MAIL_NETWORK_ID, bridge(entry, {"Subnet": "10.79.0.0/24", "Gateway": "10.79.0.1"})),
+        ):
+            with self.subTest(network_id=network_id, evidence=evidence):
+                self.assertEqual(private_gateway(PRIVATE_GATEWAY, PRIVATE_GATEWAY, network_id, evidence), "")
+
+    def test_refuses_other_address_ranges_even_with_matching_bridge_metadata(self):
+        for subnet, gateway in (
+            ("127.0.0.0/8", "127.0.0.1"),
+            ("100.64.0.0/24", "100.64.0.1"),
+            ("169.254.0.0/24", "169.254.0.1"),
+            ("192.0.2.0/24", "192.0.2.1"),
+            ("fd12:ab34::/64", "fd12:ab34::1"),
+        ):
+            with self.subTest(subnet=subnet):
+                network = bridge({"Subnet": subnet, "Gateway": gateway})
+                self.assertEqual(private_gateway(gateway, gateway, MAIL_NETWORK_ID, network), "")
 
 
 class SubmissionSuggestionTests(unittest.TestCase):
@@ -120,6 +192,17 @@ class SubmissionChoiceTests(unittest.TestCase):
         self.assertEqual(installed, Sending(store_id=STORE_ID))
         self.assertIs(installed.review()["enabled"], False)
         self.assertEqual(requested_sending(installed, {}, {"volumes": {}}), installed)
+
+    def test_a_gateway_choice_preserves_store_identity_and_keeps_sent_explicit(self):
+        installed = Sending(store_id=STORE_ID, host=SUBMISSION_ALIAS, file_sent=True)
+        observed = {"engine": "fixture-engine", "compose": "e" * 64, "volumes": {}}
+        for options, filing in (
+            ({"--submission-host": PRIVATE_GATEWAY}, False),
+            ({"--submission-host": PRIVATE_GATEWAY, "--provider-does-not-file-sent": "yes"}, True),
+        ):
+            with self.subTest(filing=filing):
+                replacement = requested_sending(installed, options, observed)
+                self.assertEqual(replacement, Sending(store_id=STORE_ID, host=PRIVATE_GATEWAY, file_sent=filing))
 
     def test_preserves_the_store_when_an_existing_route_is_disabled(self):
         model = {

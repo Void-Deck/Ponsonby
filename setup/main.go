@@ -47,7 +47,8 @@ const usage = `Ponsonby setup · Install, upgrade or recover on a Docker host
 
 Management defaults to $HOME/ponsonby. Status compares images with this
 installer. A different image may be older or newer. Doctor also checks
-the public sign-in endpoints anonymously. Check-updates reads public release
+the public sign-in endpoints and any enabled submission route without
+signing in. Check-updates reads public release
 metadata anonymously. These commands leave the installation unchanged.
 
 Use - for a JSON configuration on stdin. Inspect and plan make no changes
@@ -71,7 +72,8 @@ still required and the test cannot send mail or grant permission to send.
 To change this setting, use --chat-passkeys on or --chat-passkeys off in
 both upgrade plan and apply. Omit it to keep the installed setting.
 To change approved sending, use --submission-host with a private lower-case
-Mailcow DNS name on TCP port 465. Confirm it requires SMTP authentication
+Mailcow DNS name or the private IPv4 gateway suggested for both IMAP and
+HTTPS. Setup checks port 465. Confirm it requires SMTP authentication
 and gives the Mailcow network no implicit relay access. Use off to disable
 approved sending and keep its history. The guided upgrade asks once if no
 choice is saved. Agent upgrades keep the installed setting when you omit it.

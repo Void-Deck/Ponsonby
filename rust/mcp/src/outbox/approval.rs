@@ -14,6 +14,9 @@ pub(crate) use smtp::{ClaimedMail, ReviewedCopy};
 pub use smtp::{SmtpAccess, SmtpCredential, SmtpEndpoint};
 pub use storage::ApprovalStorage;
 
+pub use smtp::SubmissionFailure;
+pub(crate) use smtp::SubmissionProbe;
+
 use std::fmt;
 
 use ring::hmac;

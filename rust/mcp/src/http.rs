@@ -12,9 +12,9 @@ mod installed;
 pub mod passkey_enrollment;
 pub mod trial_callback;
 pub use installed::{
-    InstalledReader, InstalledRoute, MailcowCheck, activate_mailbox_owners, enable_multi_mailbox,
-    inspect_installed, mailbox_owners_active, revoke_installed, submission_identity,
-    verify_mailcow, verify_submission, verify_upgrade,
+    InstalledReader, InstalledRoute, MailcowCheck, SubmissionDiagnostic, SubmissionFailure,
+    activate_mailbox_owners, enable_multi_mailbox, inspect_installed, mailbox_owners_active,
+    revoke_installed, submission_identity, verify_mailcow, verify_submission, verify_upgrade,
 };
 mod transport;
 

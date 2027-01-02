@@ -288,6 +288,32 @@ checks that no recipient addresses follow withdrawal.
 Neither test qualifies a physical authenticator, hosted chat, real Mailcow
 submission or recovery on a replacement host.
 
+The isolated SSH installation rehearsal separately checks greeting-only
+submission diagnostics in the packaged image. Its internal Docker bridge
+supplies a working peer reached by DNS and private IPv4, a missing DNS alias,
+a refused port, a wrong certificate name and a peer that holds TLS open
+without a greeting. Local status keeps working while a saved alias is
+broken, doctor reports the failure through the installed relay, and an
+upgrade refuses to stop services when that route is still selected.
+
+The candidate SSH rehearsal runs two isolated clients in sequence, each
+with its own 15-minute deadline. The first covers the wizard, legacy
+browser, remote installation, and offline restore. The second starts
+only after the first passes. It checks that the wizard projects remain
+offline and that the edge still uses only its original proxy bridge.
+Both clients use the same disposable fixture. The direct client uses a
+separate SSH key directory and operator home within that fixture.
+The released-image rehearsal still runs as one isolated client.
+
+The direct client repairs the managed route while the saved alias is
+absent. Only during this client, a disposable runner helper binds to the
+exact private mail bridge gateway and forwards ports 443, 465 and 993
+to fixed fixture peers. After approving a fresh encrypted backup, the
+installer stores the gateway as the submission destination and checks
+the live relay. The rehearsal verifies the exact destination in the
+settings and relay command, the private socket, and unchanged approval
+stores and Sent filing choice.
+
 ## Use Your connections with a keyboard
 
 Use the absolute path of the current native stage. Run as a non-root

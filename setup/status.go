@@ -24,6 +24,7 @@ type installationProblem struct {
 	Status  string `json:"status"`
 	Check   string `json:"check"`
 	Role    string `json:"role,omitempty"`
+	Stage   string `json:"stage,omitempty"`
 	Message string `json:"message"`
 }
 
@@ -92,6 +93,7 @@ type installationObservation struct {
 	Layout          string
 	CalendarStorage *bool
 	Check           string
+	Stage           string
 	Service         string
 }
 
@@ -125,6 +127,19 @@ func observeInstallation(command, directory string) (installationObservation, er
 				problem.Role = result.Service
 				problem.Message = "Check the health and configuration of the " + result.Service + " service."
 			}
+		case "submission":
+			advice := map[string]string{
+				"dns":      "The relay could not resolve the submission server name. Check the private route under Approved sending.",
+				"tcp":      "The relay could not reach the submission server. Check the route to port 465.",
+				"tls":      "The secure connection failed. Check the certificate for the enrolled Mailcow name.",
+				"greeting": "Check that Mailcow gives an SMTP greeting over TLS on port 465.",
+				"unknown":  "Could not verify approved sending. Check the relay, destination and installed version.",
+			}
+			message, known := advice[result.Stage]
+			if !known || command != "doctor" {
+				return empty, unverified
+			}
+			problem.Stage, problem.Message = result.Stage, message
 		case "route":
 			problem.Message = "Public HTTPS checks failed. Check DNS, certificates and proxy routing."
 		default:
@@ -136,7 +151,7 @@ func observeInstallation(command, directory string) (installationObservation, er
 	if command == "doctor" {
 		route = "verified"
 	}
-	if result.Status != "healthy" || result.Route != route || result.Check != "" || result.Service != "" ||
+	if result.Status != "healthy" || result.Route != route || result.Check != "" || result.Stage != "" || result.Service != "" ||
 		!imagePin.MatchString(result.CurrentImage) || !imagePin.MatchString(result.InstallerImage) ||
 		result.MatchesInstaller != (result.CurrentImage == result.InstallerImage) ||
 		(!slices.Equal(result.Services, roles) && !slices.Equal(result.Services, roles[1:])) {

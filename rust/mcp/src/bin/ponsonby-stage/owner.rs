@@ -231,20 +231,6 @@ pub(super) async fn verify_upgrade(args: Vec<OsString>) -> Result<(), &'static s
     write_reply(output.to_vec()).map_err(|_| UPGRADE_REFUSED)
 }
 
-pub(super) async fn verify_submission() -> Result<(), &'static str> {
-    use std::io::Read;
-
-    let uid = settings::current_uid().ok_or(SERVER_INSTALL_REFUSED)?;
-    let pem = settings::trust(Path::new("/etc/ssl/certs/ca-certificates.crt"), uid)
-        .ok_or(SERVER_INSTALL_REFUSED)?;
-    let [destination, server_name]: [String; 2] =
-        serde_json::from_reader(io::stdin().take(1024)).map_err(|_| SERVER_INSTALL_REFUSED)?;
-    http::verify_submission(&destination, &server_name, &pem)
-        .await
-        .ok_or(SERVER_INSTALL_REFUSED)?;
-    write_reply(br#"{"status":"submission-verified"}"#.to_vec()).map_err(|_| SERVER_INSTALL_REFUSED)
-}
-
 pub(super) async fn verify_server_install(args: Vec<OsString>) -> Result<(), &'static str> {
     let [root, dir, ca] = args.as_slice() else {
         return Err(SERVER_INSTALL_REFUSED);
@@ -274,7 +260,7 @@ async fn verify_mailcow(
     http::verify_mailcow(root, uid, dir, &pem, check).await
 }
 
-fn write_reply(mut output: Vec<u8>) -> Result<(), &'static str> {
+pub(super) fn write_reply(mut output: Vec<u8>) -> Result<(), &'static str> {
     output.push(b'\n');
     // Stdout treats a bad descriptor as a discarded successful write. An
     // operator must only see success after the complete record was written.
