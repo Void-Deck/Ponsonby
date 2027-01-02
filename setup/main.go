@@ -73,11 +73,12 @@ both upgrade plan and apply. Omit it to keep the installed setting.
 To change approved sending, use --submission-host with a private lower-case
 Mailcow DNS name on TCP port 465. Confirm it requires SMTP authentication
 and gives the Mailcow network no implicit relay access. Use off to disable
-approved sending and keep its history. Omit it to keep the installed setting.
+approved sending and keep its history. The guided upgrade asks once if no
+choice is saved. Agent upgrades keep the installed setting when you omit it.
 With an explicit host, add --provider-does-not-file-sent only if Mailcow
 never files a Sent copy for this route. Review approvedSending and
 connectionsUrl. Use the same sending options in upgrade plan and apply,
-and use an encrypted backup when changing the setting. Protect the approval
+and use an encrypted backup when changing the route. Protect the approval
 volumes separately. Installer backups exclude them. Never snapshot or roll
 back the anchor. Owners approve access and use a passkey to approve each send.
 Anyone with an unused review link can read the draft and its recipients.

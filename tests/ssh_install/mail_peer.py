@@ -16,6 +16,8 @@ PEER_EVENTS = (
     "tls-close-timeout", "tls-close-unexpected-data", "tls-close-error", "peer-unavailable",
 )
 PEER_COUNTS = struct.Struct("!" + "I" * len(PEER_EVENTS))
+SUBMISSION_PORT = 465
+SUBMISSION_GREETING = b"220 submission.example.org fixture ready\r\n"
 
 
 def server_context(certificate, key):
@@ -44,7 +46,7 @@ def _close_events(tls):
         yield "tls-close-error"
 
 
-def connection_events(context, connection):
+def connection_events(context, connection, *, submission):
     try:
         tls = context.wrap_socket(connection, server_side=True, suppress_ragged_eofs=False)
     except (ssl.SSLEOFError, ConnectionResetError):
@@ -64,6 +66,12 @@ def connection_events(context, connection):
     else:
         with tls:
             yield "tls-handshake-ok"
+            if submission:
+                try:
+                    tls.sendall(SUBMISSION_GREETING)
+                except OSError:
+                    yield "tls-close-error"
+                    return
             yield from _close_events(tls)
 
 
@@ -84,7 +92,7 @@ def serve(port, observations, counts):
             with connection:
                 _record(observations, counts, "tcp-accepted")
                 connection.settimeout(3)
-                for event in connection_events(context, connection):
+                for event in connection_events(context, connection, submission=port == SUBMISSION_PORT):
                     _record(observations, counts, event)
 
 
@@ -105,6 +113,10 @@ def probe(ca, endpoints):
                     return 1
                 with socket.create_connection((address, int(port)), timeout=2) as connection:
                     with context.wrap_socket(connection, server_hostname="mail.example.org") as tls:
+                        if int(port) == SUBMISSION_PORT:
+                            with tls.makefile("rb") as response:
+                                if response.readline(128) != SUBMISSION_GREETING:
+                                    return 1
                         with tls.unwrap():
                             break
             except OSError:

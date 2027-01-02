@@ -1,7 +1,9 @@
 # Enable approved sending
 
 Sending is off by default. For an installation managed by the development
-installer, use [Manage Ponsonby → Approved sending](../../setup/README.md#approved-sending).
+installer, choose during the next guided image upgrade or use
+[Manage Ponsonby → Approved sending](../../setup/README.md#approved-sending).
+The installer remembers the choice and checks a new route before downtime.
 Setup manages the service commands, volumes and routes. Leave the manual
 overlay out of that project. The same [mailbox holder steps](permissions.md#review-a-send-request)
 and [recovery rules](#stop-back-up-and-recover) apply.

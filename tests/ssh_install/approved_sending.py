@@ -8,12 +8,16 @@ import sys
 from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fixtures import require_submission_handshakes
 from public_probe import (
     CONNECTIONS_ROOT, CONNECTIONS_SIGN_IN, HOLDER_PASSKEYS, SEND_REVIEW_LANDING,
     ProbeFailure, https_response, probe_context, probe_worker, run_https_probe,
 )
-from ssh_session import require, run
-from upgrade import APPROVAL, project_snapshot, reviewed_plan, upgrade_command
+from ssh_session import require, run, terminal
+from upgrade import (
+    APPROVAL, SENDING_QUESTION, SIGN_IN_QUESTION, check_submission_discovery, error_outcome,
+    project_snapshot, reviewed_plan, upgrade_command,
+)
 
 
 ISSUER = "login.example.org"
@@ -38,6 +42,10 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
     connection.settimeout(5)
     connection.connect(sys.argv[1])
     with context.wrap_socket(connection, server_hostname=sys.argv[2]) as tls:
+        with tls.makefile("rb") as response:
+            greeting = response.readline(128)
+            if not greeting.startswith(b"220 ") or not greeting.endswith(b"\\r\\n"):
+                raise SystemExit(1)
         with tls.unwrap():
             pass
 print("submission TLS verified")
@@ -200,6 +208,28 @@ def approval_store_contents(login, roots):
                "read fingerprints of the retained approval ledger and anchor key")
 
 
+def decline_submission_safety(login, binary, directory, options, recovery, private_values):
+    forbidden = recovery.private_output() + (SENDING_QUESTION, SIGN_IN_QUESTION, "Apply this upgrade?")
+    forbidden += tuple(value.decode("ascii") for value in private_values)
+    with terminal(login, binary, "upgrade", "--directory", directory, *options, forbidden_output=forbidden) as session:
+        backup = session.expect(
+            r"(?s)Choose a backup.*?([0-9]+)[.)][^\n]*Encrypted age archive.*?Choose a number[^\n]*:\s*$",
+            "offer an encrypted archive for explicitly enabled sending",
+        )
+        session.answer(backup[1])
+        session.expect(r"(?s)Encrypted backup file.*?[>:]\s*$", "request the encrypted archive destination")
+        session.answer(str(recovery.backup))
+        session.expect(r"(?s)Recovery identity file.*?[>:]\s*$", "request the separate recovery identity")
+        session.answer(str(recovery.identity))
+        session.expect(
+            r"(?s)Confirm Mailcow submission safety\?.*?1[.)][^\n]*\bNo\b"
+            r".*?2[.)][^\n]*I verified both requirements.*?Choose a number[^\n]*:\s*$",
+            "require a separate explicit submission safety confirmation with No first",
+        )
+        session.answer("")
+        session.finish(successful=False)
+
+
 def exercise_sending_switch(login, fixture, binary, directory, project, image, services, enable_backup, disable_backup,
                             private_values, *, compose, check_backup):
     def command(operation, *options, expected, stage, recovery=None):
@@ -249,6 +279,18 @@ def exercise_sending_switch(login, fixture, binary, directory, project, image, s
                     ("--submission-host", "127.0.0.1")):
         command("plan", *invalid, expected="error", stage="refuse an invalid approved-sending choice")
 
+    missing_route = ("--submission-host", "missing-submission.invalid")
+    missing_plan = plan_change(missing_route, enable_backup, stage="review a proposed private route that will not resolve")
+    missing_result = command("apply", "--approve", missing_plan["approval"], *missing_route, recovery=enable_backup,
+                             expected="error", stage="refuse to enable sending without a reachable submission route")
+    outcome = missing_result[-1]
+    require(outcome.get("preflight") == "submission",
+            f"classify the unavailable submission route as a submission preflight failure ({error_outcome(outcome)})")
+    require(not any(record["status"] in ("stopping", "backedUp", "installed") for record in missing_result)
+            and project_snapshot(login, directory, project) == before and not enable_backup.backup.exists()
+            and not existing_approval_volumes(project, docker),
+            "refuse a missing route before stopping services, writing a backup or provisioning approval stores")
+
     plan = plan_change(enable, enable_backup, stage="review the sending opt-in for the adopted direct project")
     check_plan(plan, enabled=True, provider_does_not_file_sent=True)
     verify_encrypted_review(plan, enable_backup)
@@ -261,7 +303,13 @@ def exercise_sending_switch(login, fixture, binary, directory, project, image, s
             and not existing_approval_volumes(project, docker),
             "refuse mismatched and unencrypted changes before downtime, file writes or approval provisioning")
 
+    decline_submission_safety(login, binary, directory, enable, enable_backup, private_values)
+    require(project_snapshot(login, directory, project) == before and not enable_backup.backup.exists()
+            and not existing_approval_volumes(project, docker),
+            "keep the project unchanged when the operator declines the separate submission safety question")
+    require_submission_handshakes(Path(fixture.observations), 2)
     apply(plan, enable, enable_backup, before, stage="enable approved sending on the same direct image")
+    require_submission_handshakes(Path(fixture.observations), 3)
     active = project_snapshot(login, directory, project)
     check_enabled_services(login, fixture, active, compose(), project)
     verify_connections(login, sending=True, phase="with approved sending enabled")
@@ -269,6 +317,7 @@ def exercise_sending_switch(login, fixture, binary, directory, project, image, s
     approval_store_contents(login, roots)
     current, = command("plan", expected="current", stage="retain the installed sending choice when options are omitted")
     check_plan(current, enabled=True, provider_does_not_file_sent=True)
+    check_submission_discovery(current, choice_required=False, suggested_host="")
 
     off = plan_change(disable, disable_backup, stage="review disabling approved sending without changing the image")
     check_plan(off, enabled=False)
@@ -286,6 +335,9 @@ def exercise_sending_switch(login, fixture, binary, directory, project, image, s
     inactive = project_snapshot(login, directory, project)
     check_mounts(inactive, project, enabled=False)
     verify_connections(login, sending=False, phase="after disabling approved sending")
+    disabled, = command("plan", expected="current", stage="retain the saved disabling decision when options are omitted")
+    check_plan(disabled, enabled=False)
+    check_submission_discovery(disabled, choice_required=False, suggested_host="")
     require(approval_store_roots(login, project) == (roots, root_identities),
             "keep both original store identities when disabling approved sending")
     retained = approval_store_contents(login, roots)

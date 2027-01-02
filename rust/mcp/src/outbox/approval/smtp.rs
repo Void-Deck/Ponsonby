@@ -43,6 +43,7 @@ pub struct SmtpEndpoint {
 enum SmtpRoute {
     Loopback(u16),
     MailcowLink(SubmissionSocket),
+    SetupProbe(String),
 }
 
 impl SmtpEndpoint {
@@ -97,6 +98,35 @@ impl SmtpEndpoint {
         })
     }
 
+    /// The networked setup process has no enrollment volumes. It can only
+    /// read the greeting. Never expose a direct delivery route to the reader.
+    pub(crate) async fn probe_submission(
+        destination: &str,
+        server_name: &str,
+        roots: &RootCertStore,
+    ) -> Option<()> {
+        DnsName::try_from(destination).ok()?;
+        let route = SmtpRoute::SetupProbe(destination.to_owned());
+        Self::for_route(server_name, route, roots, Duration::from_secs(10))?
+            .check_greeting()
+            .await
+            .then_some(())
+    }
+
+    /// Verify implicit TLS and read the SMTP greeting without sending a command.
+    pub async fn check_greeting(&self) -> bool {
+        timeout(self.timeout, async {
+            let mut connection = self.connect().await?;
+            let greeting = connection.reply().await?;
+            let _ = connection.0.shutdown().await;
+            Some(greeting.code == 220)
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+    }
+
     /// Check a holder-authorized credential without starting a mail transaction.
     /// A server outage must not prompt the holder to replace a working password.
     pub async fn check_access(&self, credential: &SmtpCredential<'_>) -> SmtpAccess {
@@ -120,6 +150,9 @@ impl SmtpEndpoint {
                     .ok()?,
             ),
             SmtpRoute::MailcowLink(relay) => Box::new(relay.connect().await?),
+            SmtpRoute::SetupProbe(host) => {
+                Box::new(TcpStream::connect((host.as_str(), 465)).await.ok()?)
+            }
         };
         let tls = self
             .tls

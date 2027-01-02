@@ -20,6 +20,17 @@ type approvedSendingPreview struct {
 	ProviderDoesNotFileSent bool   `json:"providerDoesNotFileSent"`
 }
 
+type submissionDiscovery struct {
+	ChoiceRequired bool   `json:"choiceRequired"`
+	SuggestedHost  string `json:"suggestedHost"`
+}
+
+func (initial submissionDiscovery) stillApplies(plan upgradePreview, request approvedSendingRequest) bool {
+	// Losing a suggestion must never prevent an upgrade with sending off.
+	return plan.Status == "ready" && plan.SubmissionDiscovery.ChoiceRequired &&
+		(!request.enablesSending() || plan.SubmissionDiscovery == initial)
+}
+
 var (
 	dnsLabel        = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 	numericDNSLabel = regexp.MustCompile(`^[0-9]+$`)
@@ -105,7 +116,15 @@ func guidedApprovedSending(directory string, prompt setupPrompt) error {
 	}
 	request := approvedSendingRequest{host: submissionOff}
 	if choice == "enable" {
-		request, err = menu.readApprovedSendingRequest()
+		preview, planErr := readUpgradePreview(directory, nil, upgradeSettings{})
+		if planErr != nil {
+			return planErr
+		}
+		host := preview.SubmissionDiscovery.SuggestedHost
+		if current := preview.ApprovedSending; current != nil && current.Enabled {
+			host = current.Host
+		}
+		request, err = menu.readApprovedSendingRequest(host)
 		if errors.Is(err, errSetupCanceled) {
 			return errUpgradeCanceled
 		}
@@ -116,8 +135,34 @@ func guidedApprovedSending(directory string, prompt setupPrompt) error {
 	return guidedUpgrade(directory, prompt, upgradeSettings{approvedSending: request})
 }
 
-func (p setupPrompt) readApprovedSendingRequest() (approvedSendingRequest, error) {
-	host := "postfix-mailcow"
+func (p setupPrompt) chooseApprovedSending(host string) (approvedSendingRequest, error) {
+	description := "Each mailbox owner decides whether to allow requests and must approve each message with a passkey. You can change this later in Manage Ponsonby."
+	choices := []setupChoice{{"Keep sending off", "off"}, {"Enable approved sending", "enable"}}
+	if host == "" {
+		description += " Setup couldn’t identify a single Mailcow server. To enable sending, enter the private server name next."
+	} else {
+		description += " Setup found " + host + " on your Mailcow network and will check its certificate and mail greeting before stopping services."
+		choices = append(choices, setupChoice{"Enter a different server name", "manual"})
+	}
+	choice, err := p.choose("Enable sending emails with passkey approval?", description, "off", choices)
+	if err != nil {
+		return approvedSendingRequest{}, err
+	}
+	switch choice {
+	case "off":
+		return approvedSendingRequest{host: submissionOff}, nil
+	case "enable":
+		if host != "" {
+			return p.chooseSentFiling(host)
+		}
+	case "manual":
+	default:
+		return approvedSendingRequest{}, errUpgradeCanceled
+	}
+	return p.readApprovedSendingRequest("")
+}
+
+func (p setupPrompt) readApprovedSendingRequest(host string) (approvedSendingRequest, error) {
 	for {
 		if err := p.fields(setupInput{
 			label:       "Private Mailcow submission host",
@@ -131,6 +176,10 @@ func (p setupPrompt) readApprovedSendingRequest() (approvedSendingRequest, error
 		}
 		p.line("Enter a lower-case DNS name without a port, scheme or trailing dot. To disable sending, use the menu’s off choice.")
 	}
+	return p.chooseSentFiling(host)
+}
+
+func (p setupPrompt) chooseSentFiling(host string) (approvedSendingRequest, error) {
 	choice, err := p.choose("Allow optional private Sent filing?",
 		"Choose this only if you verified that Mailcow never files a Sent copy for this submission route. Each mailbox owner must still approve filing.", "no",
 		[]setupChoice{{"Leave private Sent filing off", "no"}, {"Mailcow never files a Sent copy. Allow optional filing", "yes"}})

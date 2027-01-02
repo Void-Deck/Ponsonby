@@ -27,15 +27,26 @@ async function exchange(method, body) {
     method,
     headers: {"Content-Type": "application/json", "X-Ponsonby-Passkey-View": view},
     mode: "same-origin",
+    // Inheriting the page's no-referrer policy can make Origin null on writes.
+    // Keep the issuer Origin for the server check without sending a Referer.
+    referrerPolicy: "same-origin",
+    referrer: "",
     credentials: "same-origin",
     redirect: "error",
     cache: "no-store",
     body: body === undefined ? undefined : JSON.stringify(body)
   });
-  if (!response.ok) throw new Error();
+  if (!response.ok) throw new RequestFailed(response.status);
   const step = await response.json();
   view = step.view;
   return step;
+}
+
+class RequestFailed extends Error {
+  constructor(status) {
+    super();
+    this.status = status;
+  }
 }
 
 function show(text) {
@@ -145,8 +156,9 @@ async function choose(event) {
   try {
     const step = await exchange("POST", {action});
     prompt(step.options);
-  } catch {
-    unknown();
+  } catch (error) {
+    const detail = error instanceof RequestFailed ? ` (HTTP ${error.status})` : "";
+    finish(`Passkey verification couldn’t start${detail}. No change was made. Sign in again and retry from Your connections.`);
   }
 }
 

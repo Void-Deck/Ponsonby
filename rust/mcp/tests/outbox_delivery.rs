@@ -9,6 +9,8 @@ mod chat;
 mod chat_journey;
 #[path = "outbox_delivery/entry.rs"]
 mod entry;
+#[path = "outbox_delivery/greeting_probe.rs"]
+mod greeting_probe;
 #[path = "imap/tls.rs"]
 mod imap_tls;
 #[path = "outbox_delivery/mailcow_link.rs"]

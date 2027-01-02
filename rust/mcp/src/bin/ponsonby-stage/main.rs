@@ -236,6 +236,7 @@ async fn serve(launch: Launch) -> Result<(), &'static str> {
 enum Service {
     Upgrade(Vec<OsString>),
     VerifyServerInstall(Vec<OsString>),
+    VerifySubmission,
     Reader(Launch),
     Provider(mail_link::RelayLaunch),
     EventTrial(PathBuf),
@@ -262,6 +263,7 @@ async fn run_service(service: Service) -> Result<(), &'static str> {
     match service {
         Service::Upgrade(args) => owner::verify_upgrade(args).await,
         Service::VerifyServerInstall(args) => owner::verify_server_install(args).await,
+        Service::VerifySubmission => owner::verify_submission().await,
         Service::Reader(launch) => serve(launch).await,
         Service::WatchOAuth { root, duration } => {
             let uid = settings::current_uid().ok_or("Reader identity is unavailable.")?;
@@ -326,6 +328,9 @@ fn run() -> Result<(), &'static str> {
         Some(mode) if mode == "verify-installed" => return owner::verify_installed(args),
         Some(mode) if mode == "revoke-installed" => return owner::revoke_installed(args),
         Some(mode) if mode == "verify-upgrade" => Some(Service::Upgrade(args.collect())),
+        Some(mode) if mode == "verify-submission" && args.next().is_none() => {
+            Some(Service::VerifySubmission)
+        }
         Some(mode) if mode == "verify-server-install" => {
             Some(Service::VerifyServerInstall(args.collect()))
         }
@@ -373,7 +378,9 @@ fn run() -> Result<(), &'static str> {
         .build()
         .map_err(|_| match &launch {
             Service::Upgrade(_) => owner::UPGRADE_REFUSED,
-            Service::VerifyServerInstall(_) => owner::SERVER_INSTALL_REFUSED,
+            Service::VerifyServerInstall(_) | Service::VerifySubmission => {
+                owner::SERVER_INSTALL_REFUSED
+            }
             Service::WatchOAuth { .. } => "The private OAuth watch could not start.",
             Service::Reader(_)
             | Service::Provider(_)
