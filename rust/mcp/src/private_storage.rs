@@ -25,6 +25,16 @@ pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(1);
 
 pub(crate) struct Unavailable;
 
+/// Release the reservation at the end of the critical section. Relying on
+/// the last descriptor closing can leave it held during a concurrent spawn.
+pub(crate) struct RecordLock(fs::File);
+
+impl Drop for RecordLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 impl From<std::io::Error> for Unavailable {
     fn from(_: std::io::Error) -> Self {
         Self
@@ -327,11 +337,11 @@ impl PrivateDirectory {
     }
 
     /// Serialize all changes to a single private record across reader processes.
-    pub(crate) fn lock_records(&self) -> Result<std::fs::File, Unavailable> {
+    pub(crate) fn lock_records(&self) -> Result<RecordLock, Unavailable> {
         self.lock_records_for(Duration::ZERO)
     }
 
-    pub(crate) fn lock_records_for(&self, wait: Duration) -> Result<fs::File, Unavailable> {
+    pub(crate) fn lock_records_for(&self, wait: Duration) -> Result<RecordLock, Unavailable> {
         self.verify()?;
         let dir = std::fs::File::open(&self.canonical)?;
         if Identity::from(&dir.metadata()?) != self.identity {
@@ -340,7 +350,7 @@ impl PrivateDirectory {
         let start = Instant::now();
         loop {
             match dir.try_lock() {
-                Ok(()) => return Ok(dir),
+                Ok(()) => return Ok(RecordLock(dir)),
                 Err(fs::TryLockError::WouldBlock) => {
                     let remaining = wait.saturating_sub(start.elapsed());
                     if remaining.is_zero() {

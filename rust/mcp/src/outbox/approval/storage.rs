@@ -3,7 +3,7 @@
 //! Service lifecycle for offline recovery. The operator must keep the anchor
 //! outside the restored files and must never roll back both together.
 
-use std::{fs::File, path::Path};
+use std::path::Path;
 
 use ring::{
     hmac,
@@ -14,7 +14,9 @@ use subtle::ConstantTimeEq;
 use super::{ApprovalError, ApprovalLedger, fingerprint};
 use crate::{
     http::passkey_enrollment::PasskeyStore,
-    private_storage::{CheckedFile, Database, DatabaseFile, PrivateDirectory, Unavailable},
+    private_storage::{
+        CheckedFile, Database, DatabaseFile, PrivateDirectory, RecordLock, Unavailable,
+    },
 };
 
 const KEY: &str = "approval.key";
@@ -39,7 +41,7 @@ pub struct ApprovalStorage {
 struct Roots {
     state: PrivateDirectory,
     anchor: PrivateDirectory,
-    _reservation: File,
+    _reservation: RecordLock,
 }
 
 fn storage<T>(result: Result<T, Unavailable>) -> Result<T, ApprovalError> {
