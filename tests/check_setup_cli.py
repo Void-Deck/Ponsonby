@@ -1,7 +1,7 @@
 """Exercise ponsonby-setup with disposable Docker and local filesystem fixtures."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
 import errno
@@ -234,9 +234,15 @@ if arguments[:2] == ["-I", "-B"] and len(arguments) >= 4 and arguments[3].starts
     expected = ["upgrade-plan", "--directory", str(root / "backups" / "fixture")]
     plan = json.loads((root / "upgrade.json").read_text(encoding="utf-8"))
     if command == expected:
+        refusal_file = root / "upgrade-refusal.json"
+        baseline_refusal = json.loads(refusal_file.read_text(encoding="utf-8")) if refusal_file.exists() else None
+        if baseline_refusal is not None and submission is None:
+            print(json.dumps(baseline_refusal))
+            sys.exit(1)
         discovery = plan.get("submissionDiscovery", {})
         if submission is not None and (discovery.get("choiceRequired") is True
-                                       or submission == discovery.get("suggestedHost")):
+                                       or submission == discovery.get("suggestedHost")
+                                       or baseline_refusal is not None):
             enabled = submission != "off"
             plan["connectionsUrl"] = "https://login.example.invalid/authorize?view=connections"
             plan["approvedSending"] = {
@@ -1443,6 +1449,55 @@ class SetupCLI(unittest.TestCase):
                         self.assertNotIn("--provider-does-not-file-sent", call)
                 self.assertEqual(list(self.installation.parent.iterdir()), [self.installation])
                 self.assertEqual(list((self.root / "home").iterdir()), [])
+
+    def test_manage_offers_an_explicit_dns_repair_only_for_a_stale_saved_gateway(self):
+        for reason in ("submissionGateway", "installationChanged"):
+            with self.subTest(reason=reason):
+                self.simulated_upgrade(
+                    sign_in_required=False, submission_discovery={"choiceRequired": False, "suggestedHost": ""},
+                    approvedSending={"enabled": True, "host": "172.21.94.1", "providerDoesNotFileSent": True},
+                )
+                refusal = {"status": "error", "reason": reason, "message": "Could not review the existing installation."}
+                (self.root / "upgrade-refusal.json").write_text(json.dumps(refusal), encoding="utf-8")
+                compose = self.installation / "compose.yaml"
+                original = compose.read_bytes()
+                with self.start_interactive("manage", "--directory", str(self.installation), "--plain") as (
+                    terminal, process,
+                ):
+                    menu = plain_setup_prompt(terminal, "Approved sending", option="Cancel")
+                    choose_setup_option(terminal, menu, "Approved sending")
+                    action = "Review enabling or changing approved sending"
+                    settings = plain_setup_prompt(terminal, "Choose a setting to review", option=action)
+                    choose_setup_option(terminal, settings, action)
+                    if reason == "submissionGateway":
+                        retry = plain_setup_prompt(terminal, "Private Mailcow submission host")
+                        self.assertIn("The saved gateway could not be verified.", retry)
+                        self.assert_upgrade_has_only_planned()
+                        os.write(terminal, b"smtp.fixture.invalid\r")
+                        sent = plain_setup_prompt(terminal, "Allow optional private Sent filing?",
+                                                  option="Leave private Sent filing off")
+                        choose_setup_option(terminal, sent, "Mailcow never files a Sent copy. Allow optional filing")
+                        backup = plain_setup_prompt(terminal, "Choose a backup", option="Cancel")
+                        self.assertIn("Encrypted backup", backup)
+                        self.assertNotIn("Unencrypted backup folder", backup)
+                        os.write(terminal, b"\x03")
+                    remaining = terminal_text(read_terminal(terminal))
+                    self.assertNotEqual(process.wait(timeout=5), 0)
+                    if reason != "submissionGateway":
+                        self.assertRegex(remaining, r"(?i)refus|unable|could not|cannot|failed|changed")
+                        self.assertNotIn("Private Mailcow submission host", remaining)
+                        self.assertNotIn("The saved gateway could not be verified.", remaining)
+                calls = self.upgrade_host_calls()
+                initial = ["upgrade-plan", "--directory", str(self.installation)]
+                if reason == "submissionGateway":
+                    expected_repair = [*initial, "--submission-host", "smtp.fixture.invalid",
+                                       "--provider-does-not-file-sent", "yes"]
+                    self.assertEqual(calls, [initial, expected_repair])
+                else:
+                    self.assertEqual(calls, [initial])
+                self.assertEqual(compose.read_bytes(), original)
+                self.assertEqual(list((self.root / "home").iterdir()), [])
+                self.assert_docker_calls_read_only()
 
     def test_interrupting_the_guided_sending_question_does_not_record_a_choice(self):
         self.simulated_upgrade(sign_in_required=False, submission_discovery={
@@ -3294,7 +3349,7 @@ class RestartSimulation:
             }
         host = SimpleNamespace(
             directory=self.directory, project="restart-fixture", image=DIRECT_IMAGE,
-            mcp="mcp.example.invalid", issuer="login.example.invalid", sending=self.stack.Sending(),
+            mcp="mcp.example.invalid", issuer="login.example.invalid",
         )
         self.project = SimpleNamespace(
             host=host, observe=self.observe, _compose_bytes=self.compose_bytes,
@@ -3478,6 +3533,9 @@ class UpgradeSafetyTests(unittest.TestCase):
         with patch.object(sys, "path", module_paths + sys.path):
             self.installed = import_module("installed")
             self.upgrade = import_module("upgrade")
+            self.encrypted_backup = import_module("encrypted_backup")
+            self.submission = import_module("submission")
+            self.sending_model = import_module("sending")
             stack = import_module("first_install.stack")
             self.host = stack.Host
             self.sending = stack.Sending
@@ -3711,6 +3769,50 @@ class UpgradeSafetyTests(unittest.TestCase):
         })
         return installed, target, observed
 
+    def test_adopted_direct_model_keeps_the_gateway_and_separate_approval_stores(self):
+        gateway = "172.21.94.1"
+        bridge_id = "a" * 64
+        issuer = "login.example.invalid"
+        recipe = direct_compose_fixture()
+        adoption = {"project": DIRECT_PROJECT, "engine": "fixture-engine"}
+        recipe["x-ponsonby-guided"] = adoption
+        relay = recipe["services"]["mail-link"]
+        endpoints = relay["environment"]
+        endpoints["PONSONBY_MAILCOW_IMAPS_HOST"] = gateway
+        endpoints["PONSONBY_MAILCOW_HTTPS_HOST"] = gateway
+        bridge = {
+            "Id": bridge_id, "Driver": "bridge", "Scope": "local",
+            "IPAM": {"Config": [{"Subnet": "172.21.94.0/24", "Gateway": gateway}]},
+        }
+        selected = self.submission.private_gateway(
+            endpoints["PONSONBY_MAILCOW_IMAPS_HOST"], endpoints["PONSONBY_MAILCOW_HTTPS_HOST"], bridge_id, bridge,
+        )
+        self.assertEqual(selected, gateway)
+
+        saved = self.sending(host="saved-mailcow", store_id="b" * 64, file_sent=True)
+        self.sending_model.configure_sending(recipe, issuer, saved)
+        volumes = deepcopy(recipe["volumes"])
+        attachments = deepcopy(relay["networks"])
+        reader_mounts = deepcopy(recipe["services"]["ponsonby"]["volumes"])
+        replacement = replace(saved, host=selected)
+        self.sending_model.configure_sending(recipe, issuer, replacement)
+        rendered = json.loads(json.dumps(recipe))
+
+        self.assertEqual(rendered["services"]["mail-link"]["command"],
+                         ["mail-link", "/run/ponsonby-mail-link", "--submission", gateway, "465"])
+        self.assertEqual(rendered["services"]["mail-link"]["networks"], attachments)
+        self.assertEqual(rendered["x-ponsonby-guided"], adoption)
+        self.assertEqual(rendered["x-ponsonby-approved-sending"], {
+            "store": "b" * 64, "host": gateway, "providerDoesNotFileSent": True,
+        })
+        self.assertIn("--provider-does-not-file-sent", rendered["services"]["ponsonby"]["command"])
+        self.assertEqual(rendered["volumes"], volumes)
+        expected_stores = {f"ponsonby-approval-{role}-{DIRECT_PROJECT}" for role in ("state", "anchor")}
+        self.assertEqual({volume["name"] for volume in rendered["volumes"].values()
+                          if volume["name"] in expected_stores and volume.get("external") is True}, expected_stores)
+        self.assertEqual(rendered["services"]["ponsonby"]["volumes"], reader_mounts)
+        self.assertEqual(self.sending_model.configured_sending(rendered), replacement)
+
     def test_upgrade_review_offers_the_verified_gateway_without_replacing_a_saved_choice(self):
         with tempfile.TemporaryDirectory(prefix="ponsonby-gateway-review-") as folder:
             installed, target, observed = self.submission_upgrade(Path(folder).resolve())
@@ -3747,6 +3849,24 @@ class UpgradeSafetyTests(unittest.TestCase):
                 self.assertEqual(saved_plan["approvedSending"], {
                     "host": "saved-mailcow", "enabled": True, "providerDoesNotFileSent": True,
                 })
+
+    def test_upgrade_review_accepts_an_explicit_dns_correction_for_a_stale_gateway(self):
+        with tempfile.TemporaryDirectory(prefix="ponsonby-gateway-dns-correction-") as folder:
+            installed, target, observed = self.submission_upgrade(Path(folder).resolve(), bridge_identity="c" * 64)
+            saved = replace(installed.host.sending, host="172.21.94.1")
+            installed.host = replace(installed.host, sending=saved)
+            target.host = replace(target.host, sending=saved)
+            with patch.object(subprocess, "run", side_effect=AssertionError("unexpected external command")):
+                with self.assertRaises(self.setup_error):
+                    self.upgrade.review(installed, target, observed)
+                target.host = replace(target.host, sending=replace(saved, host="replacement-mailcow"))
+                corrected = self.upgrade.review(installed, target, observed)
+            self.assertEqual(corrected["submissionDiscovery"], {"choiceRequired": False, "suggestedHost": ""})
+            self.assertEqual(corrected["approvedSending"], {
+                "host": "replacement-mailcow", "enabled": True, "providerDoesNotFileSent": True,
+            })
+            self.assertIs(corrected["requiresEncryptedBackup"], True)
+            installed.stop_reviewed.assert_not_called()
 
     def test_review_binds_sign_in_decision_to_observed_profile(self):
         with tempfile.TemporaryDirectory(prefix="ponsonby-upgrade-profile-") as folder:
@@ -3832,6 +3952,128 @@ class UpgradeSafetyTests(unittest.TestCase):
         finally:
             for kind, handler in handlers.items():
                 signal.signal(kind, handler)
+
+    def test_gateway_apply_binds_bridge_and_requires_the_started_submission_socket(self):
+        for outcome in ("verified", "socket failed", "bridge replaced"):
+            with (
+                self.subTest(outcome=outcome),
+                tempfile.TemporaryDirectory(prefix="ponsonby-gateway-apply-") as folder,
+            ):
+                root = Path(folder).resolve()
+                directory = root / "installation"
+                directory.mkdir(mode=0o700)
+                compose = directory / "compose.yaml"
+                installed, target, observed = self.submission_upgrade(directory)
+                target.mailbox_owners_active.return_value = True
+                gateway = "172.21.94.1"
+                selected = replace(installed.host.sending, host=gateway)
+                target.host = replace(target.host, sending=selected)
+                services = ("mcp", "sign-in", "event-delivery", "ponsonby", "mail-link")
+                observed["containers"] = {role: f"{index:064x}" for index, role in enumerate(services, 1)}
+                store_names = ("ponsonby-approval-state-wizard-stack", "ponsonby-approval-anchor-wizard-stack")
+                stores = {name: ("a" * 32, f"2026-06-02T03:04:0{index}Z")
+                          for index, name in enumerate(store_names)}
+                observed["approvals"] = stores
+                started = observed | {
+                    "imageId": "sha256:" + "f" * 64,
+                    "containers": {role: f"{index:064x}" for index, role in enumerate(services, 6)},
+                }
+                target.observe.return_value = started
+                parent = root.stat()
+                backup_path = root / "original.age"
+                key_path = root / "recovery-identity"
+                key_path.write_bytes(b"fixture recovery identity")
+                key_path.chmod(0o600)
+                key = self.encrypted_backup.RecoveryIdentity("age1fixture", b"fixture recovery identity", "/bin/false")
+                backup = self.encrypted_backup.EncryptedBackup(backup_path, key, (parent.st_dev, parent.st_ino))
+                archive = SimpleNamespace(backup=backup)
+                saved_backup = b"fixture encrypted archive"
+                checkpoints = []
+
+                def verify_submission(project, observation, *, active=False):
+                    self.assertIs(project, target)
+                    self.assertEqual(project.host.sending, selected)
+                    self.assertEqual(project.host.mailcow, "mail.example.invalid")
+                    self.assertEqual(observation, started if active else observed)
+                    if active:
+                        target._installed_compose.assert_called_once()
+                        self.assertEqual(compose.read_bytes(), target._compose_bytes)
+                        self.assertEqual(backup_path.read_bytes(), saved_backup)
+                        checkpoints.append("installed")
+                        if outcome == "socket failed":
+                            raise self.submission.SubmissionFailure("greeting")
+                    else:
+                        installed.stop_reviewed.assert_not_called()
+                        self.assertEqual(compose.read_bytes(), installed._compose_bytes)
+                        self.assertFalse(backup_path.exists())
+                        checkpoints.append("preflight")
+
+                def save_backup(project, staged_archive):
+                    self.assertIs(project, installed)
+                    self.assertIs(staged_archive, archive)
+                    self.assertEqual(checkpoints, ["preflight"])
+                    installed.stop_reviewed.assert_called_once_with(observed)
+                    self.assertEqual(compose.read_bytes(), installed._compose_bytes)
+                    backup_path.write_bytes(saved_backup)
+                    return "e" * 64
+
+                with (
+                    self.installed_upgrade_host(directory, installed),
+                    patch.object(subprocess, "run", side_effect=AssertionError("unexpected external command")),
+                    patch.object(self.upgrade, "inspect_stores", return_value=stores),
+                    patch.object(self.upgrade, "review_encrypted_backup", return_value=backup),
+                    patch.object(self.upgrade, "stage_encrypted_backup", return_value=nullcontext(archive)),
+                    patch.object(self.upgrade, "save_encrypted_backup", side_effect=save_backup) as save,
+                    patch.object(self.upgrade, "verify_submission", side_effect=verify_submission) as verify,
+                    patch.object(self.upgrade, "report_status") as report,
+                ):
+                    plan = self.upgrade.review(installed, target, observed, encrypted=backup)
+                    self.assertEqual(plan["status"], "ready")
+                    self.assertEqual(plan["approvedSending"], {
+                        "enabled": True, "host": gateway, "providerDoesNotFileSent": True,
+                    })
+                    self.assertEqual(plan["submissionDiscovery"], {"choiceRequired": False, "suggestedHost": gateway})
+                    self.assertEqual(plan["encryptedBackup"], backup.review())
+                    arguments = {
+                        "--directory": str(directory), "--approve": plan["approval"], "--submission-host": gateway,
+                        "--provider-does-not-file-sent": "yes", "--backup-file": str(backup_path),
+                        "--recovery-identity": str(key_path),
+                    }
+                    if outcome == "bridge replaced":
+                        bridge = installed._inspect_bridge.return_value | {"Id": "c" * 64}
+                        installed._inspect_bridge.return_value = bridge
+                        installed.observe.return_value = observed | {"networks": {installed.host.mail_network: bridge["Id"]}}
+                    route = Mock(return_value=True)
+                    if outcome == "verified":
+                        self.assertEqual(self.upgrade.run_upgrade("upgrade-apply", arguments, target.host.image, route), 0)
+                    else:
+                        with self.assertRaises(self.setup_error) as refusal:
+                            self.upgrade.run_upgrade("upgrade-apply", arguments, target.host.image, route)
+
+                statuses = [call.args[0] for call in report.call_args_list]
+                if outcome == "bridge replaced":
+                    verify.assert_not_called()
+                    save.assert_not_called()
+                    installed.stop_reviewed.assert_not_called()
+                    self.assertNotIn("verified", statuses)
+                    self.assertFalse(backup_path.exists())
+                    self.assertEqual(compose.read_bytes(), installed._compose_bytes)
+                    continue
+
+                self.assertEqual(installed.candidate.call_args.kwargs["sending"], selected)
+                self.assertEqual(checkpoints, ["preflight", "installed"])
+                self.assertEqual(backup_path.read_bytes(), saved_backup)
+                self.assertEqual(compose.read_bytes(), target._compose_bytes)
+                if outcome == "socket failed":
+                    failure = refusal.exception.outcome
+                    self.assertEqual((failure["stage"], failure["submission"], failure["recovery"]),
+                                     ("submission", "greeting", "isolated"))
+                    self.assertEqual(failure["backup"], str(backup_path))
+                    self.assertNotIn("verified", statuses)
+                    target._stop_connections.assert_called_once_with({"mcp", "sign-in", "event-delivery"})
+                else:
+                    self.assertEqual(statuses[-1], "verified")
+                    target._stop_connections.assert_not_called()
 
     def test_host_verifies_active_and_explicitly_approved_first_activation_upgrades(self):
         for active, legacy in ((True, False), (False, False), (False, True)):

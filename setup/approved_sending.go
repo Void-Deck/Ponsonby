@@ -33,8 +33,9 @@ func (initial submissionDiscovery) stillApplies(plan upgradePreview, request app
 }
 
 var (
-	dnsLabel        = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
-	numericDNSLabel = regexp.MustCompile(`^[0-9]+$`)
+	errSubmissionGateway = errors.New("Setup could not verify the submission address as the private Docker gateway used by IMAP and HTTPS.")
+	dnsLabel             = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+	numericDNSLabel      = regexp.MustCompile(`^[0-9]+$`)
 )
 
 func validLowerCaseDNSName(host string) bool {
@@ -52,13 +53,13 @@ func validLowerCaseDNSName(host string) bool {
 
 // The host checks this address against the installation and the exact
 // Docker network on plan, apply and verification. Only submission can use it.
-func privateGateway(host string) bool {
+func isPrivateIPv4Literal(host string) bool {
 	ip, err := netip.ParseAddr(host)
 	return err == nil && ip.Is4() && ip.IsPrivate() && ip.String() == host
 }
 
-func submissionDestination(host string) bool {
-	return host != submissionOff && (validLowerCaseDNSName(host) || privateGateway(host))
+func validSubmissionDestination(host string) bool {
+	return host != submissionOff && (validLowerCaseDNSName(host) || isPrivateIPv4Literal(host))
 }
 
 func validConnectionsURL(address string) bool {
@@ -129,7 +130,9 @@ func guidedApprovedSending(directory string, prompt setupPrompt) error {
 	request := approvedSendingRequest{host: submissionOff}
 	if choice == "enable" {
 		preview, planErr := readUpgradePreview(directory, nil, upgradeSettings{})
-		if planErr != nil {
+		if errors.Is(planErr, errSubmissionGateway) {
+			menu.line("The saved gateway could not be verified. Enter a reachable private Mailcow server name and review the Sent copy choice again.")
+		} else if planErr != nil {
 			return planErr
 		}
 		host := preview.SubmissionDiscovery.SuggestedHost
@@ -137,7 +140,7 @@ func guidedApprovedSending(directory string, prompt setupPrompt) error {
 			if current.ProviderDoesNotFileSent {
 				menu.line("Optional Sent copies are currently available. Keep this choice only if Mailcow still does not file its own copy.")
 			}
-			if privateGateway(host) && host != current.Host {
+			if isPrivateIPv4Literal(host) && host != current.Host {
 				route, err := menu.choose("Which route should setup check?",
 					"IMAP and HTTPS already use this private Docker gateway. Setup will verify the Mailcow certificate and greeting on port 465 before stopping services.",
 					"cancel", []setupChoice{{"Cancel", "cancel"}, {"Use the private gateway " + host, "gateway"}, {"Review the saved server name or enter another", "manual"}})
@@ -168,7 +171,7 @@ func (p setupPrompt) chooseApprovedSending(host string) (approvedSendingRequest,
 	if host == "" {
 		description += " Setup couldn’t identify a single Mailcow server. To enable sending, enter the private server name next."
 	} else {
-		if privateGateway(host) {
+		if isPrivateIPv4Literal(host) {
 			description += " IMAP and HTTPS use the private Docker gateway " + host + ". Setup will check the Mailcow certificate and greeting on port 465 before stopping services."
 		} else {
 			description += " Setup found " + host + " on your Mailcow network and will check its certificate and mail greeting before stopping services."
@@ -202,7 +205,7 @@ func (p setupPrompt) readApprovedSendingRequest(host string) (approvedSendingReq
 		}); err != nil {
 			return approvedSendingRequest{}, err
 		}
-		if submissionDestination(host) {
+		if validSubmissionDestination(host) {
 			break
 		}
 		p.line("Enter a lower-case DNS name or the verified private gateway without a port. To disable sending, use the menu’s off choice.")

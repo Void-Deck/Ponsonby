@@ -114,7 +114,7 @@ func runUpgrade(args []string, machine bool) error {
 			}
 			settings.chatPasskeys, args = args[0], args[1:]
 		case "--submission-host":
-			if command == "verify-backup" || settings.approvedSending.host != "" || len(args) == 0 || (args[0] != submissionOff && !submissionDestination(args[0])) {
+			if command == "verify-backup" || settings.approvedSending.host != "" || len(args) == 0 || (args[0] != submissionOff && !validSubmissionDestination(args[0])) {
 				return errors.New("Use --submission-host once with a private DNS name, the verified Docker gateway or off.")
 			}
 			settings.approvedSending.host, args = args[0], args[1:]
@@ -197,12 +197,16 @@ func readUpgradePreview(directory string, backup *encryptedBackupPaths, settings
 		args = append(args, backup.hostOptions()...)
 	}
 	if err := runHost(args, nil, &preview); err != nil {
+		var problem *hostProblem
+		if errors.As(err, &problem) && problem.Reason == "submissionGateway" {
+			return upgradePreview{}, errSubmissionGateway
+		}
 		return upgradePreview{}, errors.New(safeTerminalText(err.Error()))
 	}
-	if host := preview.SubmissionDiscovery.SuggestedHost; host != "" && host != "postfix-mailcow" && !privateGateway(host) {
+	if host := preview.SubmissionDiscovery.SuggestedHost; host != "" && host != "postfix-mailcow" && !isPrivateIPv4Literal(host) {
 		return upgradePreview{}, errors.New("Setup could not confirm the suggested Mailcow server name.")
 	}
-	if privateGateway(settings.approvedSending.host) && preview.SubmissionDiscovery.SuggestedHost != settings.approvedSending.host {
+	if isPrivateIPv4Literal(settings.approvedSending.host) && preview.SubmissionDiscovery.SuggestedHost != settings.approvedSending.host {
 		return upgradePreview{}, errors.New("Setup could not confirm the reviewed private Docker gateway.")
 	}
 	if settings.chatPasskeys != "" && (preview.ChatPasskeys.Origin == "" || preview.ChatPasskeys.Issuer == "" ||

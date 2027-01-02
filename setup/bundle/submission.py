@@ -58,8 +58,10 @@ def gateway_choice(project, observed):
 
 def require_gateway(destination, gateway):
     if private_ipv4(destination) and destination != gateway:
-        raise SetupError("The submission address must match the private Docker gateway already used "
-                         "for both IMAP and HTTPS. Choose a private server name or turn sending off.")
+        error = SetupError("The submission address must match the private Docker gateway already used "
+                           "for both IMAP and HTTPS. Choose a private server name or turn sending off.")
+        error.outcome = {"reason": "submissionGateway"}
+        raise error
 
 
 def suggested_host(network_id, containers):

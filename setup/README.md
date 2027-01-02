@@ -206,13 +206,18 @@ and does not let clients on that network relay mail without signing in.
 Setup connects through the mail relay’s network before stopping services
 for an upgrade with sending enabled. It verifies the certificate against the
 enrolled Mailcow name and reads the SMTP greeting over TLS on port 465.
-After startup it checks the running relay’s private submission socket.
+After an upgrade starts the services, setup checks the running relay’s
+private submission socket. Run `doctor` to repeat this check. Older
+images without the submission checker can report an unknown result.
 Neither check sends a password or email. Neither can verify a mailbox’s
 SMTP permission or the server’s relay policy.
 
 To repair a saved route, choose **Manage Ponsonby → Approved sending**.
 Review the current server and the suggested gateway, or enter another
-private server name. Review the Sent copy choice again. The installer
+private server name. If the saved gateway no longer matches the bridge,
+setup asks for a replacement. A plan that cannot confirm the requested
+gateway stops with `reason` set to `submissionGateway`.
+Review the Sent copy choice again. The installer
 keeps the existing approval volumes. An upgrade without an explicit
 route choice never changes the destination automatically.
 
