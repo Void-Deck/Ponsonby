@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::{SUBMISSION, WATCHDOG, assert_no_connection, idle_listener, link};
+use super::{LOOPBACK, SUBMISSION, WATCHDOG, assert_no_connection, idle_listener, link};
 use std::fs;
 use std::io;
 use std::net::TcpListener;
