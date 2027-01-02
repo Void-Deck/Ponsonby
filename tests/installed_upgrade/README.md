@@ -292,10 +292,18 @@ The isolated SSH installation rehearsal separately checks greeting-only
 submission diagnostics in the packaged image. Its internal Docker bridge
 supplies a working peer reached by DNS and private IPv4, a missing DNS alias,
 a refused port, a wrong certificate name and a peer that holds TLS open
-without a greeting. It also checks that
-local status keeps working while a saved alias is broken, doctor reports
-the failure through the installed relay, and an upgrade leaves the running
-installation and both approval stores in place.
+without a greeting. Local status keeps working while a saved alias is
+broken, doctor reports the failure through the installed relay, and an
+upgrade refuses to stop services when that route is still selected.
+
+The candidate direct-install leg checks the managed repair while the
+saved alias is absent. A disposable runner helper binds only to the
+exact private mail bridge gateway and forwards ports 443, 465 and 993
+to fixed fixture peers. After a fresh encrypted-backup approval, the
+installer stores the gateway as the submission destination and checks
+the live relay. The rehearsal verifies the exact destination in the
+settings and relay command, the private socket, and unchanged approval
+stores and Sent filing choice.
 
 ## Use Your connections with a keyboard
 

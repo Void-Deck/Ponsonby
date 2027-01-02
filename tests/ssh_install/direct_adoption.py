@@ -150,8 +150,8 @@ def configure_direct(login, fixture, directory, project):
     env = {
         "COMPOSE_PROJECT_NAME": project,
         "PONSONBY_IMAGE_DIGEST": fixture.image,
-        "PONSONBY_MAILCOW_IMAPS_HOST": "imap.example.org",
-        "PONSONBY_MAILCOW_HTTPS_HOST": "webmail.example.org",
+        "PONSONBY_MAILCOW_IMAPS_HOST": fixture.mail_gateway,
+        "PONSONBY_MAILCOW_HTTPS_HOST": fixture.mail_gateway,
         "PONSONBY_TRAEFIK_NETWORK": fixture.proxy_network,
         "PONSONBY_MAILCOW_NETWORK": fixture.mail_network,
         "PONSONBY_MCP_NETWORK": fixture.direct_network,
@@ -727,6 +727,7 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
         check_retained_approvals = exercise_sending_switch(
             login, fixture, binary, upgrade_binary, directory, project, fixture.image, SERVICES,
             new_encrypted_recovery(login, root, "direct-sending-enable"),
+            new_encrypted_recovery(login, root, "direct-sending-repair"),
             sending_disabled, private_values,
             compose=lambda: effective_direct(login, directory, project), check_backup=check_sending_backup,
         )

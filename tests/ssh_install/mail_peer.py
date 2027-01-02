@@ -6,6 +6,7 @@ import socket
 import ssl
 import struct
 import sys
+from threading import Thread
 import time
 
 
@@ -128,16 +129,29 @@ def probe(ca, endpoints):
     return 0
 
 
-if __name__ == "__main__":
-    if sys.argv[1] == "probe":
-        raise SystemExit(probe(sys.argv[2], sys.argv[3:]))
-    observations = Path("/observations")
+def serve_peer(port, observations):
     counts = Counter()
     try:
-        serve(int(sys.argv[1]), observations, counts)
+        serve(port, observations, counts)
     except (OSError, ValueError):
         try:
             _record(observations, counts, "peer-unavailable")
         except OSError:
             pass
+        return False
+    return True
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "probe":
+        raise SystemExit(probe(sys.argv[2], sys.argv[3:]))
+    observations = Path("/observations")
+    port = int(sys.argv[1])
+    if sys.argv[2:] == ["gateway-submission"] and port == 443:
+        gateway_observations = observations / "gateway-submission"
+        # Keep this peer available while the separate saved DNS alias is absent.
+        Thread(target=serve_peer, args=(SUBMISSION_PORT, gateway_observations), daemon=True).start()
+    elif sys.argv[2:]:
+        raise SystemExit(1)
+    if not serve_peer(port, observations):
         raise SystemExit(1) from None

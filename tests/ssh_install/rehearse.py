@@ -1,7 +1,7 @@
 """Rehearse packaged Linux installation and upgrade over SSH with private peers."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from hashlib import file_digest
 import json
@@ -1347,7 +1347,7 @@ def isolated():
         exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_binary, root, verify_direct_route,
                                 check_operator=verify_direct_operator)
         print("Direct adoption, ordinary upgrade and offline restore preserved both fictional mailbox grants. "
-              "Same-image approved-sending changes verified the managed routes and protected approval stores.",
+              "Same-image approved-sending changes verified the DNS and gateway routes and protected approval stores.",
               flush=True)
 
 
@@ -1406,7 +1406,7 @@ def run_isolated_client(command, inputs):
 
 
 def rehearse_source_host(args, recovery_root):
-    from fixtures import environment
+    from fixtures import environment, mail_gateway_forwarding
 
     require(IMAGE_ID.fullmatch(args.image), "require an immutable local candidate image ID")
     if args.previous_source is not None:
@@ -1452,7 +1452,10 @@ def rehearse_source_host(args, recovery_root):
                 'mount --bind "$hosts" /etc/hosts; '
                 'exec unshare --net --pid --mount-proc --kill-child=SIGKILL "$@"'
             )
-            with private_hosts_file(root) as hosts, admitted_projects(root):
+            forwarding = (mail_gateway_forwarding(fixture, duration=CLIENT_TIMEOUT + CLEANUP_TIMEOUT + 30)
+                          if fixture.failure_image else nullcontext(None))
+            with forwarding as gateway, private_hosts_file(root) as hosts, admitted_projects(root):
+                input_values["mail_gateway"] = gateway
                 command = [
                     "sudo", "-n", "unshare", "--mount", "--propagation", "private",
                     "/bin/sh", "-eu", "-c", isolate, "rehearsal-namespaces",

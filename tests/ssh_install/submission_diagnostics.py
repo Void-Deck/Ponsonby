@@ -126,13 +126,13 @@ def missing_submission_alias(login, fixture):
             "restore the disposable submission peer and both original aliases")
 
 
-def operator_submission_report(login, binary, directory, command, *, failure=None):
+def operator_submission_report(login, binary, directory, command, *, failure=None, private_host=SUBMISSION_HOST):
     try:
         result = subprocess.run(login.command(binary, command, "--directory", directory),
                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=40)
     except (OSError, subprocess.TimeoutExpired):
         raise RehearsalError(f"read the {command} report with approved sending enabled") from None
-    private = (MAILCOW_TLS_NAME, SUBMISSION_HOST, "submission.example.org")
+    private = (MAILCOW_TLS_NAME, SUBMISSION_HOST, "submission.example.org", private_host)
     require(len(result.stdout) < 4096 and not result.stderr
             and not any(value.encode("ascii") in result.stdout for value in private),
             f"keep {command} output bounded and omit private submission values")
