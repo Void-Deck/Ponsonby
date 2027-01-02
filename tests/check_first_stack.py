@@ -379,6 +379,17 @@ class DockerStackTests(unittest.TestCase):
             if key.startswith("traefik.http.routers.") and key.endswith(".rule") and webauthn_path in rule
         ]
         self.assertEqual(webauthn_services, ["sign-in"] if self.host.chat_passkeys else [])
+        connections_router = f"traefik.http.routers.{self.host.project}-connections"
+        http_routers = [
+            (name, key, rule) for name, service in services.items()
+            for key, rule in service.get("labels", {}).items()
+            if key.startswith("traefik.http.routers.") and key.endswith(".rule")
+        ]
+        self.assertEqual({name for name, _, _ in http_routers}, {"mcp", "sign-in"})
+        root_routers = [router for router in http_routers if re.search(r"\bPath\(\s*`/`\s*\)", router[2])]
+        self.assertEqual(root_routers, [(
+            "sign-in", f"{connections_router}.rule", f"Host(`{self.host.issuer}`) && Method(`GET`) && Path(`/`)",
+        )])
         if self.host.event_network:
             self.assert_event_compose(compose, self.host.event_network)
         else:
@@ -401,7 +412,7 @@ class DockerStackTests(unittest.TestCase):
                 "/mcp", "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp",
             }),
             ("sign-in", self.host.issuer, {
-                "/.well-known/oauth-authorization-server", "/authorize", "/callback", "/token", "/revoke",
+                "/", "/.well-known/oauth-authorization-server", "/authorize", "/callback", "/token", "/revoke",
             }),
         ):
             labels = services[service_name]["labels"]

@@ -103,6 +103,27 @@ def configured_chat_passkey_origin(model: dict) -> str | None:
     return origin
 
 
+def configure_issuer_route(model: dict, name: str, issuer: str, condition: str | None) -> None:
+    """Expose only the selected paths on the existing private-log sign-in router."""
+    labels = model["services"]["sign-in"]["labels"]
+    prefix = f"traefik.http.routers.{model['name']}-"
+    for option in ("rule", "entrypoints", "tls", "tls.certresolver",
+                   "observability.accesslogs", "observability.tracing", "service"):
+        key = prefix + name + "." + option
+        source = prefix + "sign-in." + option
+        if condition is None:
+            labels.pop(key, None)
+        elif option == "rule":
+            labels[key] = f"Host(`{issuer}`) && {condition}"
+        elif source in labels:
+            labels[key] = labels[source]
+
+
+def configure_connections(model: dict, issuer: str, enabled: bool) -> None:
+    condition = "Method(`GET`) && Path(`/`)" if enabled else None
+    configure_issuer_route(model, "connections", issuer, condition)
+
+
 def configure_chat_passkeys(model: dict, origin: str | None) -> None:
     """Update the reader and sign-in route in a trusted Compose model."""
     previous = configured_chat_passkey_origin(model)
@@ -124,6 +145,26 @@ def configure_chat_passkeys(model: dict, origin: str | None) -> None:
 
 
 @dataclass(frozen=True)
+class Sending:
+    # A disabled installation still owns its existing history. Only an
+    # installation with no store can ever provision a new pair.
+    store_id: str = ""
+    host: str = ""
+    file_sent: bool = False
+
+    def __post_init__(self):
+        if (type(self.file_sent) is not bool or not isinstance(self.host, str)
+                or (self.host and (not _is_dns_name(self.host) or self.host == "off"))
+                or (not self.host and self.file_sent)):
+            raise SetupError("Choose a lower-case Mailcow submission host. Only offer Sent copies with a host.")
+        if not isinstance(self.store_id, str) or ((self.store_id or self.host) and not re.fullmatch("[0-9a-f]{64}", self.store_id)):
+            raise SetupError("Check the original approval storage identity.")
+
+    def review(self):
+        return dict(enabled=bool(self.host), host=self.host, providerDoesNotFileSent=self.file_sent)
+
+
+@dataclass(frozen=True)
 class Host:
     directory: Path
     project: str
@@ -141,6 +182,8 @@ class Host:
     event_network: str = ""
     installation_key_file: Path | None = field(default=None, repr=False)
     chat_passkeys: bool = False
+    connections: bool = True
+    sending: Sending = Sending()
 
     @property
     def chat_passkey_origin(self) -> str:
@@ -389,6 +432,7 @@ class Stack:
                 " || ((Method(`GET`) || Method(`POST`)) && Path(`/authorize`))"
                 " || (Method(`POST`) && (Path(`/token`) || Path(`/revoke`)))",
             )
+            configure_connections(model, host.issuer, host.connections)
             if host.chat_passkeys:
                 configure_chat_passkeys(model, host.chat_passkey_origin)
         except (KeyError, TypeError, AttributeError):

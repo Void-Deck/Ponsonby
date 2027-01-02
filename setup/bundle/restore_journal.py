@@ -123,6 +123,8 @@ def read_journal(fd):
     except (OSError, ValueError, SetupError):
         raise SetupError(RECOVERY) from None
     fields = {"approval", "scope", "archive", "before", "after", "baseline"}
+    if isinstance(value, dict) and "approvalStore" in value:
+        fields.add("approvalStore")
     if not isinstance(value, dict) or value.keys() != fields:
         raise SetupError(RECOVERY)
     baseline = value["baseline"]

@@ -66,6 +66,9 @@ def review_archive(source, recovery_key, directory, installer_image):
     def check_compose(compose):
         nonlocal project
         project = wizard_project(directory, compose)
+        if project.host.sending.store_id:
+            raise SetupError("This installation has independent approval storage. Preserve both original volumes "
+                             "and use the manual recovery guide.")
         # Upgrade-created archives pin the release being replaced. The trusted
         # backup digest admits its image, and the daemon must already have it.
         require_compatible_image(project.host.image, installer_image)

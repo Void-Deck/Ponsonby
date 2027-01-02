@@ -2,7 +2,7 @@
 """Restore an authenticated archive to the stopped original volumes."""
 
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import fcntl
 from hashlib import sha256
 import json
@@ -18,7 +18,8 @@ from backup import _BACKUP_ERROR, _STATE_OWNER, _private_file
 from discovery import docker_engine_id, prerequisites
 from encrypted_backup import _BACKUP_OPTIONS, _absolute_file, _decrypt, _read_identity, _same_file
 from first_install.handoff import report_status
-from first_install.stack import SetupError, _DIRECTORY_FLAGS, _STATE, _docker, _json_object, _trusted_parent
+from first_install.stack import Sending, SetupError, _DIRECTORY_FLAGS, _STATE, _docker, _json_object, _trusted_parent
+from approval_storage import inspect_stores
 from direct import DirectProject, installed_project
 from direct_files import (
     BASE, LIMITS, PREVIOUS, UnexpectedProjectFiles, check_exchange, exchange_project, file_digest, project_file_names,
@@ -147,11 +148,33 @@ def _ciphertext(path, owner):
 class StoppedStorage:
     engine_id: str
     volume_creation_times: dict[str, str]
+    approval_stores: dict[str, tuple[str, str]]
     image_id: str
     paths: dict[str, Path]
 
 
-def _inspect_stopped_storage(project):
+def _restore_store_id(host, pending):
+    return pending.receipt.get("approvalStore", "") if pending else host.sending.store_id
+
+
+def _storage_scope(storage, approval_store_id):
+    # Preserve the scope of legacy receipts that predate approval storage.
+    identity = [storage.engine_id, storage.volume_creation_times]
+    if approval_store_id:
+        identity.extend([approval_store_id, storage.approval_stores])
+    return identity
+
+
+def _inspect_stopped_storage(project, approval_store_id):
+    # A wizard restore can stop after replacing Compose but before removing
+    # its progress journal. The older recipe may not name the two stores.
+    # Retain their identity for checks only. Never restore either volume.
+    host = project.host
+    if host.sending.store_id != approval_store_id:
+        if host.sending.store_id or not approval_store_id:
+            raise SetupError(journal.RECOVERY)
+        host = replace(host, sending=Sending(approval_store_id))
+
     info = _json_object(_docker("info", "--format", "{{json .}}", error=_LAYOUT), _LAYOUT)
     security = info.get("SecurityOptions")
     if not isinstance(security, list) or any(
@@ -161,9 +184,10 @@ def _inspect_stopped_storage(project):
         raise SetupError("Use the original rootful Docker daemon without user namespace remapping.")
     root = _absolute_file(info["DockerRootDir"], _LAYOUT)
     volumes = project.storage()
+    stores = inspect_stores(host)
     if project._containers():
         raise SetupError("Remove the stopped project's containers with docker compose down. Keep its named volumes.")
-    for volume in volumes:
+    for volume in (*volumes, *stores):
         result = _docker("container", "ls", "--all", "--quiet", "--filter", "volume=" + volume, error=_LAYOUT)
         if result.strip():
             raise SetupError("A container still uses a project volume. Leave the installation offline.")
@@ -175,7 +199,7 @@ def _inspect_stopped_storage(project):
         if raw != os.fsencode(expected) + b"\n":
             raise SetupError(_LAYOUT)
         paths[role] = expected
-    return StoppedStorage(docker_engine_id(), volumes, project._image_id, paths)
+    return StoppedStorage(docker_engine_id(), volumes, stores, project._image_id, paths)
 
 
 def _mount_id(fd):
@@ -534,7 +558,8 @@ def _restore(command, options, checks):
         checks.stage = "images"
         project.check_image()
         checks.stage = "storage"
-        storage = _inspect_stopped_storage(project)
+        approval_store_id = _restore_store_id(project.host, pending)
+        storage = _inspect_stopped_storage(project, approval_store_id)
         checks.stage = "volumes"
         paths = storage.paths
         roots = {}
@@ -550,7 +575,7 @@ def _restore(command, options, checks):
         project.check_chat_passkey_route(*route)
         checks.stage = "ciphertext"
         source, backup_digest = resources.enter_context(_ciphertext(backup, owner))
-        scope = _fingerprint([_identity(os.fstat(fd)), [storage.engine_id, storage.volume_creation_times],
+        scope = _fingerprint([_identity(os.fstat(fd)), _storage_scope(storage, approval_store_id),
                               {name: entry.layout_identity for name, entry in entries.items()}, key.recipient])
         archived_compose = None
         target = None
@@ -559,13 +584,22 @@ def _restore(command, options, checks):
             nonlocal archived_compose, target
             checks.stage = "archivedSettings"
             target = installed_project(directory, compose)
+            # A rollback may turn sending off but cannot move, replace, or
+            # reactivate approval authority. Never write to either store.
+            current_sending = project.host.sending
+            archived_sending = target.host.sending
+            if ((archived_sending.store_id and archived_sending.store_id != current_sending.store_id)
+                    or (archived_sending.host and archived_sending != current_sending)):
+                raise SetupError(_LAYOUT)
             if isinstance(project, DirectProject):
                 if (not isinstance(target, DirectProject)
                         or project.restore_settings_digest() != target.restore_settings_digest()):
                     raise SetupError(_LAYOUT)
             elif isinstance(target, DirectProject):
                 raise SetupError(_LAYOUT)
-            elif project.candidate(target.host.image, target.host.chat_passkeys)._compose_bytes != compose[BASE]:
+            elif project.candidate(target.host.image, target.host.chat_passkeys,
+                                   sending=archived_sending,
+                                   connections=target.host.connections)._compose_bytes != compose[BASE]:
                 raise SetupError(_LAYOUT)
             target.check_chat_passkey_route(*route)
             checks.stage = "archivedImage"
@@ -589,9 +623,15 @@ def _restore(command, options, checks):
         for name, entry in entries.items():
             if entry.digest != archived[name]:
                 counts[name.split("/", 1)[0]] += 1
+        warnings = target.recovery_warnings(_WARNINGS)
+        if project.host.sending.host and not target.host.sending.host:
+            warnings = [*warnings, "Restoring this backup turns off approved sending."]
+        if approval_store_id and not target.host.sending.store_id:
+            warnings = [*warnings, "Keep both approval volumes. The older settings cannot reattach them. "
+                        "Leave sending off and preserve the current approval history and anchor."]
         plan = dict(directory=str(directory), project=project.host.project, backupDigest=backup_digest,
                     currentImage=project.host.image, image=target.host.image, changes=counts,
-                    warnings=target.recovery_warnings(_WARNINGS))
+                    warnings=warnings)
         approval = _fingerprint([plan, scope, storage.image_id, target._image_id, before, after,
                                  compose_identity, {name: entry.digest for name, entry in entries.items()}])
         if plan_only:
@@ -604,12 +644,14 @@ def _restore(command, options, checks):
             receipt = dict(approval=approved, scope=scope, archive=backup_digest, before=before, after=after,
                            baseline={journal.path_digest(name): entry.digest for name, entry in entries.items()
                                      if not entry.directory})
+            if approval_store_id:
+                receipt["approvalStore"] = approval_store_id
         else:
             pending.check_resume(scope, backup_digest, before, after, entries, archived,
                                  compose_staged=_COMPOSE_STAGE in os.listdir(fd))
         _check_roots(paths, roots)
         if (_read_compose(directory, fd, owner, preparation) != (current, compose_identity)
-                or _inspect_stopped_storage(project) != storage
+                or _inspect_stopped_storage(project, approval_store_id) != storage
                 or _inventory(roots, resuming=pending is not None) != entries):
             raise SetupError(_CHANGED)
         if direct:
@@ -627,7 +669,7 @@ def _restore(command, options, checks):
             if (restored.keys() != entries.keys() or any(
                 entry.layout_identity != entries[name].layout_identity or entry.digest != archived[name]
                 for name, entry in restored.items()
-            ) or _inspect_stopped_storage(project) != storage
+            ) or _inspect_stopped_storage(project, approval_store_id) != storage
                     or _read_compose(directory, fd, owner) != (current, compose_identity)):
                 raise SetupError(_CHANGED)
             if direct:

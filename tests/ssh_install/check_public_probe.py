@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import public_probe
 import rehearse
+from approved_sending import public_connections
 from ssh_session import RehearsalError
 
 
@@ -66,12 +67,14 @@ def worker_command(case, *details):
     return [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--worker", case, *details]
 
 
-def offline_response(status, *, body=b"", content_type=None, challenge=None, read_error=None):
+def offline_response(status, *, body=b"", content_type=None, challenge=None, locations=(), read_error=None):
     headers = f"HTTP/1.1 {status} Fixture\r\nContent-Length: {len(body)}\r\n"
     if content_type is not None:
         headers += f"Content-Type: {content_type}\r\n"
     if challenge is not None:
         headers += f"WWW-Authenticate: {challenge}\r\n"
+    for location in locations:
+        headers += f"Location: {location}\r\n"
     wire = (headers + "\r\n").encode("ascii") + body
     stream = io.BytesIO(wire)
     if read_error is not None:
@@ -210,6 +213,74 @@ class WorkerChecks(unittest.TestCase):
             with self.subTest(check=check, cause=cause, status=status):
                 command = worker_command("inconsistent", check, cause, str(status))
                 self.assertRegex(self.worker_reply(command, 1), rb"\Aprobe [a-z0-9-]+ unknown 0\n\Z")
+
+
+class ConnectionsProbeChecks(unittest.TestCase):
+    def check_requests(self, *, sending, first, second, sign_in, passkeys, review, allow=False):
+        connection = Mock()
+        connection.getresponse.side_effect = [first, second, sign_in, passkeys, review]
+        with (
+            patch.dict(os.environ, {"SSH_CONNECTION": "192.0.2.1 51000 192.0.2.2 22"}),
+            patch("approved_sending.probe_context", return_value=object()),
+            patch.object(public_probe, "HTTPSConnection", return_value=connection),
+        ):
+            if allow:
+                public_connections(sending=sending)
+            else:
+                with self.assertRaises(public_probe.ProbeFailure) as failure:
+                    public_connections(sending=sending)
+                error = failure.exception
+                return error.check, error.outcome, error.status
+        calls = [call.args for call in connection.request.call_args_list]
+        self.assertEqual(calls[0], ("GET", "/"))
+        self.assertEqual(calls[1][0], "GET")
+        self.assertIn("return_to=", calls[1][1])
+        self.assertEqual(calls[2], ("GET", "/authorize?view=connections"))
+        self.assertEqual(calls[3], ("GET", "/passkeys"))
+        self.assertEqual(calls[4], ("GET", "/send-review"))
+
+    def test_connections_redirect_and_anonymous_passkeys_with_sending_off_and_on(self):
+        for sending, passkeys, review in ((False, 404, 404), (True, 403, 200)):
+            with self.subTest(sending=sending, passkeys=passkeys, review=review):
+                self.check_requests(sending=sending, first=self.root_redirect(), second=self.root_redirect(),
+                                    sign_in=self.mailcow_redirect(), passkeys=offline_response(passkeys),
+                                    review=offline_response(review), allow=True)
+
+    def test_reports_redirect_passkey_and_review_failures_without_raw_headers(self):
+        cases = (
+            (offline_response(302, locations=("/authorize?view=connections&return_to=fixture",)),
+             self.mailcow_redirect(), 403, 200,
+             ("connections-root", "invalid-redirect", 302)),
+            (offline_response(302, locations=("/authorize?view=connections", "https://example.invalid")),
+             self.mailcow_redirect(), 403, 200,
+             ("connections-root", "invalid-redirect", 302)),
+            (self.root_redirect(), self.mailcow_redirect(host="foreign.example.invalid"), 403, 200,
+             ("connections-sign-in", "invalid-redirect", 302)),
+            (self.root_redirect(), self.mailcow_redirect(), 200, 200, ("holder-passkeys", "http-status", 200)),
+            (self.root_redirect(), self.mailcow_redirect(), 403, 404, ("send-review", "http-status", 404)),
+        )
+        for second, sign_in, passkeys, review, expected in cases:
+            with self.subTest(expected=expected):
+                failure = self.check_requests(sending=True, first=self.root_redirect(), second=second,
+                                              sign_in=sign_in, passkeys=offline_response(passkeys),
+                                              review=offline_response(review))
+                self.assertEqual(failure, expected)
+                check, outcome, http_status = failure
+                reply = f"probe {check} {outcome} {http_status}\n".encode("ascii")
+                with self.assertRaisesRegex(RehearsalError, f"{check}: {outcome}, HTTP {http_status}"):
+                    public_probe.run_https_probe(pipe_reply(reply, exit_code=1), STAGE,
+                                                 timeout=DEADLINE, connections=True)
+
+    @staticmethod
+    def root_redirect():
+        return offline_response(302, locations=("/authorize?view=connections",))
+
+    @staticmethod
+    def mailcow_redirect(host="mail.example.org"):
+        return offline_response(302, locations=(
+            f"https://{host}/oauth/authorize?scope=profile&redirect_uri=https%3A%2F%2Flogin.example.org%2Fcallback"
+            "&code_challenge_method=S256&state=fictional-fixture-state",
+        ))
 
 
 class DoctorPasskeyChecks(unittest.TestCase):

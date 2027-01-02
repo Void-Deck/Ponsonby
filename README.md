@@ -95,14 +95,19 @@ upgrade and verify with the existing key first.
 
 ## Connect a mailbox
 
+Open the Ponsonby sign-in address in a browser to manage your mailbox.
+On managed development builds the home page opens **Your connections**.
+On earlier versions, append `/authorize?view=connections` to the same address.
+Keep the separate `/mcp` address for your assistant.
+
 One installation serves several Mailcow accounts. Sign in with Mailcow and
 enter a dedicated app password on Ponsonby’s HTTPS page. On **Allow access**,
 choose [permissions for this mailbox](deploy/first_install/permissions.md).
 Search mail, update read status, save drafts,
 manage tasks and appointments, or [subscribe to notifications](#receive-notifications).
 Sending mail is off by default. The development build supports
-[an opt-in direct installation](deploy/first_install/approved-sending.md)
-with manual upgrades. The assistant can ask for review. Only the mailbox
+[approved sending on managed installations](setup/README.md#approved-sending)
+and [manual direct installations](deploy/first_install/approved-sending.md). The assistant can ask for review. Only the mailbox
 holder can [approve the exact message](deploy/first_install/permissions.md#review-a-send-request)
 with a passkey in the browser.
 

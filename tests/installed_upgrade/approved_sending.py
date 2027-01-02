@@ -107,9 +107,27 @@ def require_private(raw, markers, boundary):
             f"{boundary} disclosed private rehearsal material")
 
 
-def sign_in(reader, mailbox, private):
+def connections_from_root(reader):
+    status, headers, _ = request(reader.issuer, "GET", "/", headers={"Host": HOST})
+    require(status == 302 and headers.get_all("Location") == [CONNECTIONS],
+            "issuer root did not redirect to the exact relative connections URL")
+    query = urlencode({"view": "fixture-other-view", "redirect_uri": "https://foreign.example.test/callback",
+                       "state": "fictional-untrusted-query"})
+    status, headers, body = request(reader.issuer, "GET", "/?" + query, headers={"Host": HOST})
+    require(status == 302 and headers.get_all("Location") == [CONNECTIONS]
+            and b"fictional-untrusted-query" not in body,
+            "issuer root used request-supplied redirect or state values")
+    location = headers["Location"]
+    status, headers, _ = request(reader.issuer, "GET", "/?" + query, headers={"Host": "foreign.example.test"})
+    require(not 300 <= status < 400 and headers.get_all("Location") is None,
+            "issuer root redirected a request for a foreign host")
+    return location
+
+
+def sign_in(reader, mailbox, private, *, from_issuer_root=False):
     start = len(reader.peers.events)
-    status, headers, _ = request(reader.issuer, "GET", CONNECTIONS, headers={"Host": HOST})
+    path = connections_from_root(reader) if from_issuer_root else CONNECTIONS
+    status, headers, _ = request(reader.issuer, "GET", path, headers={"Host": HOST})
     upstream = redirect(status, headers, MAILCOW + "/oauth/authorize")
     require(form_query(upstream, "scope") == "profile" and
             form_query(upstream, "redirect_uri") == ISSUER + "/callback" and
@@ -658,6 +676,7 @@ def exercise_accepted(stage, work, *, packaged):
         bob_key = ApprovalPasskey(work / "bob-passkey.pem")
         if packaged:
             with listening(enabled=False):
+                connections_from_root(reader)
                 old = connect(reader, ALICE, private, first=True, allow_requests=True, sending_enabled=False)
                 saved = save(reader, old, ALICE, private)
                 require_hidden_tools(reader, old, saved, private)
@@ -667,7 +686,7 @@ def exercise_accepted(stage, work, *, packaged):
             if not packaged:
                 saved = save(reader, unpaired, ALICE, private)
             require_hidden_tools(reader, unpaired, saved, private)
-            alice_handle = enroll(reader, sign_in(reader, ALICE, private), alice_key, private)
+            alice_handle = enroll(reader, sign_in(reader, ALICE, private, from_issuer_root=packaged), alice_key, private)
             if packaged:
                 require_hidden_tools(reader, old, saved, private)
                 request_only = connect(reader, ALICE, private, allow_requests=True, allow_submission=False)

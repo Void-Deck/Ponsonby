@@ -15,12 +15,13 @@ from direct_files import (
     BASE, ENV, EVENTS, OVERRIDE, PREVIOUS, UnexpectedProjectFiles, compose_model, file_digest, read_project,
 )
 from first_install.stack import (
-    Host, SetupError, _DIRECTORY_FLAGS, _DOCKER_NAME, _EVENT_RECIPE, _EVENT_SERVICE, _IMAGE_ID,
+    Host, Sending, SetupError, _DIRECTORY_FLAGS, _DOCKER_NAME, _EVENT_RECIPE, _EVENT_SERVICE, _IMAGE_ID,
     _MAILBOX_ONLY_DIGEST, _PROJECT_LABEL, _PUBLIC_PACKAGE, _RECIPE, _RUN_LABEL, _VOLUME_LABEL,
     _docker, _is_dns_name, _json_object, configure_chat_passkeys,
-    configured_chat_passkey_origin,
+    configure_connections, configured_chat_passkey_origin,
 )
 from installed import InstalledProject, wizard_project
+from sending import SETTING, configure_sending, configured_sending, has_connections
 from mcp_address_override import parse_mcp_address_override
 
 _LAYOUT = "The direct Compose settings differ from the published recipe. Use the manual upgrade guide."
@@ -165,7 +166,7 @@ def _direct_project(directory, files, model):
             or image == _PUBLIC_PACKAGE + _MAILBOX_ONLY_DIGEST
             or any(service["image"] != image for service in services.values())):
         raise SetupError("Use one verified Ponsonby digest on all direct services, including owner.")
-    if (model.keys() - {"name", "services", "volumes", "networks", "x-application", "x-volume", _ADOPTION, _RECEIPT}
+    if (model.keys() - {"name", "services", "volumes", "networks", "x-application", "x-volume", _ADOPTION, _RECEIPT, SETTING}
             or any(mount.get("type") != "volume" for service in services.values() for mount in service["volumes"])):
         raise SetupError(_LAYOUT)
     settings = _LAYOUT_RULES["_settings"](model)
@@ -193,7 +194,11 @@ def _direct_project(directory, files, model):
     origin = configured_chat_passkey_origin(model)
     # The file can establish the exact variant now. The MCP identity must
     # confirm the origin before a running project is accepted.
+    issuer = settings["PONSONBY_SIGN_IN_HOST"]
+    sending = configured_sending(model)
+    configure_connections(recipe, issuer, has_connections(model))
     configure_chat_passkeys(recipe, origin)
+    configure_sending(recipe, issuer, sending)
     _validate_extensions(model, recipe, address)
     if "ipv4_address" in services["mcp"]["networks"]["mcp-clients"]:
         recipe["services"]["mcp"]["networks"]["mcp-clients"]["ipv4_address"] = address
@@ -202,7 +207,8 @@ def _direct_project(directory, files, model):
                 mailcow="", proxy_network=ingress, mail_network=mail, event_network=event,
                 imaps=settings["PONSONBY_MAILCOW_IMAPS_HOST"], https=settings["PONSONBY_MAILCOW_HTTPS_HOST"],
                 entrypoint=settings["PONSONBY_TRAEFIK_ENTRYPOINT"], resolver=settings["PONSONBY_TRAEFIK_CERT_RESOLVER"],
-                calendar_storage=tasks, chat_passkeys=origin is not None)
+                calendar_storage=tasks, chat_passkeys=origin is not None,
+                connections=has_connections(model), sending=sending)
     return DirectProject(host, files, model, address, events, adoption_fingerprint)
 
 
@@ -283,6 +289,9 @@ class DirectProject(InstalledProject):
         # Restore may roll back an approved opt-in along with the image.
         # Each exact route and the recorded sandbox origin are checked separately.
         model = deepcopy(self.model)
+        # Restore separately verifies the archived submission settings.
+        configure_sending(model, self.host.issuer, Sending())
+        configure_connections(model, self.host.issuer, False)
         configure_chat_passkeys(model, None)
         return _settings_digest(self.files, model)
 
@@ -305,11 +314,13 @@ class DirectProject(InstalledProject):
                     networks=self.networks, volumes=self.volumes, mcp=f"https://{self.host.mcp}/mcp",
                     issuer=f"https://{self.host.issuer}")
 
-    def candidate(self, image, chat_passkeys=None):
+    def candidate(self, image, chat_passkeys=None, *, sending=None):
         enabled = self.host.chat_passkeys if chat_passkeys is None else chat_passkeys
         origin = self.host.chat_passkey_origin if enabled else None
         model = deepcopy(self.model)
+        configure_connections(model, self.host.issuer, True)
         configure_chat_passkeys(model, origin)
+        configure_sending(model, self.host.issuer, sending or self.host.sending)
         model[_ADOPTION] = self._settings_fingerprint(model)
         files = _set_pin(self.files, model, image)
         target = installed_project(self.host.directory, files)

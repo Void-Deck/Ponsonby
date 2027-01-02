@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package main
+
+import (
+	"errors"
+	"regexp"
+	"strings"
+)
+
+const submissionOff = "off"
+
+type approvedSendingRequest struct {
+	host                    string
+	providerDoesNotFileSent bool
+}
+
+type approvedSendingPreview struct {
+	Enabled                 bool   `json:"enabled"`
+	Host                    string `json:"host"`
+	ProviderDoesNotFileSent bool   `json:"providerDoesNotFileSent"`
+}
+
+var (
+	dnsLabel        = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+	numericDNSLabel = regexp.MustCompile(`^[0-9]+$`)
+)
+
+func validLowerCaseDNSName(host string) bool {
+	if len(host) > 253 {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if !dnsLabel.MatchString(label) {
+			return false
+		}
+	}
+	return !numericDNSLabel.MatchString(labels[len(labels)-1])
+}
+
+func validConnectionsURL(address string) bool {
+	issuer, https := strings.CutPrefix(address, "https://")
+	issuer, connections := strings.CutSuffix(issuer, "/authorize?view=connections")
+	return https && connections && validLowerCaseDNSName(issuer)
+}
+
+func (request approvedSendingRequest) enablesSending() bool {
+	return request.host != "" && request.host != submissionOff
+}
+
+func (request approvedSendingRequest) appendHostOptions(args []string) []string {
+	if request.host == "" {
+		return args
+	}
+	args = append(args, "--submission-host", request.host)
+	if request.providerDoesNotFileSent {
+		args = append(args, "--provider-does-not-file-sent", "yes")
+	}
+	return args
+}
+
+func (request approvedSendingRequest) matches(preview *approvedSendingPreview) bool {
+	if preview == nil {
+		return false
+	}
+	if request.host == submissionOff {
+		return !preview.Enabled && preview.Host == "" && !preview.ProviderDoesNotFileSent
+	}
+	return preview.Enabled && preview.Host == request.host &&
+		preview.ProviderDoesNotFileSent == request.providerDoesNotFileSent
+}
+
+func (p setupPrompt) reviewApprovedSending(preview approvedSendingPreview, connectionsURL string) {
+	if !preview.Enabled {
+		p.row("Approved sending", "Off")
+		p.line("Turning off approved sending keeps approval and draft history.")
+	} else {
+		p.row("Mailcow submission", preview.Host+":465 (implicit TLS)")
+		if preview.ProviderDoesNotFileSent {
+			p.row("Private Sent copy", "Available with mailbox owner consent")
+			p.line("Allow private Sent filing only if Mailcow never files a Sent copy for this submission route.")
+		} else {
+			p.row("Private Sent copy", "Off")
+		}
+		p.line("Each mailbox owner grants sending permission for their connection and uses a mailbox passkey to approve each message.")
+		p.line("Anyone with an unused review link can read the draft and all recipients, including Bcc. Keep the link private.")
+	}
+	p.line("Protect the separate approval state and anchor volumes. Installer backups exclude both. Keep the anchor on independent durable storage and never snapshot or roll it back.")
+	p.row("Your connections", connectionsURL)
+}
+
+func guidedApprovedSending(directory string, prompt setupPrompt) error {
+	menu := prompt.stage("Approved sending")
+	choice, err := menu.choose("Choose a setting to review",
+		"Review the Mailcow submission route and backup before applying this setting.", "cancel", []setupChoice{
+			{"Cancel", "cancel"},
+			{"Review enabling or changing approved sending", "enable"},
+			{"Review turning approved sending off", "off"},
+		})
+	if errors.Is(err, errSetupCanceled) || (err == nil && choice == "cancel") {
+		return errUpgradeCanceled
+	}
+	if err != nil {
+		return err
+	}
+	request := approvedSendingRequest{host: submissionOff}
+	if choice == "enable" {
+		request, err = menu.readApprovedSendingRequest()
+		if errors.Is(err, errSetupCanceled) {
+			return errUpgradeCanceled
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return guidedUpgrade(directory, prompt, upgradeSettings{approvedSending: request})
+}
+
+func (p setupPrompt) readApprovedSendingRequest() (approvedSendingRequest, error) {
+	host := "postfix-mailcow"
+	for {
+		if err := p.fields(setupInput{
+			label:       "Private Mailcow submission host",
+			description: "Use a private lower-case DNS name reachable from the Mailcow network. The endpoint must use implicit TLS on TCP port 465.",
+			value:       &host,
+		}); err != nil {
+			return approvedSendingRequest{}, err
+		}
+		if host != submissionOff && validLowerCaseDNSName(host) {
+			break
+		}
+		p.line("Enter a lower-case DNS name without a port, scheme or trailing dot. To disable sending, use the menu’s off choice.")
+	}
+	choice, err := p.choose("Allow optional private Sent filing?",
+		"Choose this only if you verified that Mailcow never files a Sent copy for this submission route. Each mailbox owner must still approve filing.", "no",
+		[]setupChoice{{"Leave private Sent filing off", "no"}, {"Mailcow never files a Sent copy. Allow optional filing", "yes"}})
+	return approvedSendingRequest{host: host, providerDoesNotFileSent: choice == "yes"}, err
+}

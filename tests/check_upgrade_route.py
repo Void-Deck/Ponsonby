@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "setup" / "bundle"), str(ROOT / "deploy")]
 
 import public_route
-from first_install.stack import SetupError
+from first_install.stack import Sending, SetupError
 from upgrade_route import verify_route
 
 MCP_HOST = "mcp.example.org"
@@ -29,6 +29,10 @@ MCP_CHALLENGE = ("POST", "/mcp")
 RESOURCE_METADATA = ("GET", "/.well-known/oauth-protected-resource/mcp")
 ISSUER_METADATA = ("GET", "/.well-known/oauth-authorization-server")
 PASSKEY_METADATA = ("GET", "/.well-known/webauthn")
+CONNECTIONS_ROOT = ("GET", "/")
+HOLDER_PASSKEYS = ("GET", "/passkeys")
+SEND_REVIEW = ("GET", "/send-review")
+CONNECTIONS = "/authorize?view=connections"
 CORE_REQUESTS = (MCP_CHALLENGE, RESOURCE_METADATA, ISSUER_METADATA)
 RESOURCE_URL = MCP_ORIGIN + RESOURCE_METADATA[1]
 RESOURCE_DOCUMENT = {"resource": MCP_URL, "authorization_servers": [ISSUER]}
@@ -47,8 +51,12 @@ HOST_BY_REQUEST = {
     RESOURCE_METADATA: MCP_HOST,
     ISSUER_METADATA: ISSUER_HOST,
     PASSKEY_METADATA: ISSUER_HOST,
+    CONNECTIONS_ROOT: ISSUER_HOST,
+    HOLDER_PASSKEYS: ISSUER_HOST,
+    SEND_REVIEW: ISSUER_HOST,
 }
 UNTRUSTED_DETAIL = "::error::fictional route detail"
+ACTIVE_SENDING = Sending(host="postfix-mailcow", store_id="a" * 64)
 
 
 def json_response(document):
@@ -66,6 +74,8 @@ class UpgradeRouteTests(unittest.TestCase):
             issuer=ISSUER_HOST,
             chat_passkeys=True,
             chat_passkey_origin=WIDGET_ORIGIN,
+            connections=False,
+            sending=Sending(),
         )
         self.requests = []
         self.http_request = None
@@ -75,6 +85,9 @@ class UpgradeRouteTests(unittest.TestCase):
             RESOURCE_METADATA: json_response(RESOURCE_DOCUMENT),
             ISSUER_METADATA: json_response(ISSUER_DOCUMENT),
             PASSKEY_METADATA: json_response({"origins": [WIDGET_ORIGIN]}),
+            CONNECTIONS_ROOT: (302, [CONNECTIONS], b""),
+            HOLDER_PASSKEYS: (404, [], b""),
+            SEND_REVIEW: (404, [], b""),
         }
         self.resolve = self.enterContext(patch.object(
             public_route,
@@ -105,15 +118,16 @@ class UpgradeRouteTests(unittest.TestCase):
         response.headers = Message()
         response.headers["Content-Type"] = content_type
         response.getheader.side_effect = response.headers.get
+        response.getheaders.side_effect = lambda: list(response.headers.items())
         response.__enter__.return_value = response
         connection = Mock(spec=HTTPSConnection)
         connection.getresponse.return_value = response
         self.enterContext(patch.object(public_route, "DoctorPublicConnection", return_value=connection))
         return connection, response
 
-    def assert_route_failure(self, check, outcome, *, status=None, check_passkeys=False):
+    def assert_route_failure(self, check, outcome, *, status=None, check_passkeys=False, check_connections=True):
         with self.assertRaises(SetupError) as error:
-            verify_route(self.host, check_passkeys=check_passkeys)
+            verify_route(self.host, check_passkeys=check_passkeys, check_connections=check_connections)
         evidence = error.exception.outcome
         self.assertEqual(evidence["routeCheck"], check)
         self.assertEqual(evidence["routeOutcome"], outcome)
@@ -149,6 +163,91 @@ class UpgradeRouteTests(unittest.TestCase):
         self.responses[PASSKEY_METADATA] = (404, [], UNTRUSTED_DETAIL.encode())
         self.assertIs(verify_route(self.host, check_passkeys=True), True)
         self.assertEqual(self.requests, [*CORE_REQUESTS, PASSKEY_METADATA])
+
+    def test_managed_issuer_verifies_sending_routes_on_same_public_target(self):
+        self.host.connections = True
+        for sending, passkeys, review in ((Sending(), 404, 404), (ACTIVE_SENDING, 403, 200)):
+            with self.subTest(passkeys=passkeys, review=review):
+                self.requests.clear()
+                self.host.sending = sending
+                self.responses[HOLDER_PASSKEYS] = (passkeys, [], b"")
+                self.responses[SEND_REVIEW] = (review, [], b"")
+                self.assertIs(verify_route(self.host), True)
+                self.assertEqual(self.requests, [*CORE_REQUESTS, CONNECTIONS_ROOT, HOLDER_PASSKEYS, SEND_REVIEW])
+
+    def test_source_with_broken_sending_routes_can_be_replaced_with_sending_disabled(self):
+        self.host.connections = True
+        self.host.sending = ACTIVE_SENDING
+        self.responses[CONNECTIONS_ROOT] = (503, [], UNTRUSTED_DETAIL.encode())
+        self.responses[HOLDER_PASSKEYS] = (502, [], UNTRUSTED_DETAIL.encode())
+        self.responses[SEND_REVIEW] = (502, [], UNTRUSTED_DETAIL.encode())
+
+        self.assertIs(verify_route(self.host, check_connections=False), True)
+        self.assertEqual(self.requests, list(CORE_REQUESTS))
+        self.requests.clear()
+        self.assert_route_failure("connections", "http-status", status=503)
+        self.assertEqual(self.requests, [*CORE_REQUESTS, CONNECTIONS_ROOT])
+
+        self.requests.clear()
+        with patch.dict(self.responses, {ISSUER_METADATA: (503, [], UNTRUSTED_DETAIL.encode())}):
+            self.assert_route_failure("issuer-metadata", "http-status", status=503, check_connections=False)
+        self.assertEqual(self.requests, list(CORE_REQUESTS))
+
+        self.requests.clear()
+        replacement = SimpleNamespace(**(vars(self.host) | {"sending": Sending()}))
+        self.responses[CONNECTIONS_ROOT] = (302, [CONNECTIONS], b"")
+        self.responses[HOLDER_PASSKEYS] = (404, [], b"")
+        self.responses[SEND_REVIEW] = (404, [], b"")
+        self.assertIs(verify_route(replacement, check_connections=True), True)
+        self.assertEqual(self.requests, [*CORE_REQUESTS, CONNECTIONS_ROOT, HOLDER_PASSKEYS, SEND_REVIEW])
+
+    def test_managed_root_refuses_missing_route_or_noncanonical_redirect(self):
+        self.host.connections = True
+        for status, locations, outcome in (
+            (404, [], "http-status"),
+            (301, [CONNECTIONS], "http-status"),
+            (302, [], "invalid-redirect"),
+            (302, [CONNECTIONS, CONNECTIONS], "invalid-redirect"),
+            (302, [ISSUER + CONNECTIONS], "invalid-redirect"),
+            (302, [CONNECTIONS + "&state=" + UNTRUSTED_DETAIL], "invalid-redirect"),
+        ):
+            with self.subTest(status=status, outcome=outcome, locations=len(locations)):
+                self.requests.clear()
+                self.responses[CONNECTIONS_ROOT] = (status, locations, UNTRUSTED_DETAIL.encode())
+                self.assert_route_failure("connections", outcome, status=status)
+                self.assertEqual(self.requests, [*CORE_REQUESTS, CONNECTIONS_ROOT])
+
+    def test_real_http_response_keeps_duplicate_location_headers_for_route_rejection(self):
+        self.host.connections = True
+        _, response = self.use_http_response(CONNECTIONS_ROOT, "text/html")
+        response.status = 302
+        response.headers["Location"] = CONNECTIONS
+        response.headers["Location"] = CONNECTIONS
+        response.read.return_value = b""
+        self.assert_route_failure("connections", "invalid-redirect", status=302)
+        self.assertEqual(self.requests, [*CORE_REQUESTS, CONNECTIONS_ROOT])
+
+    def test_managed_passkey_route_requires_exact_enabled_or_disabled_anonymous_status(self):
+        self.host.connections = True
+        for sending, status in ((Sending(), 403), (ACTIVE_SENDING, 404), (ACTIVE_SENDING, 200), (Sending(), 302)):
+            with self.subTest(status=status):
+                self.requests.clear()
+                self.host.sending = sending
+                self.responses[HOLDER_PASSKEYS] = (status, [], UNTRUSTED_DETAIL.encode())
+                self.assert_route_failure("holder-passkeys", "http-status", status=status)
+                self.assertEqual(self.requests, [*CORE_REQUESTS, CONNECTIONS_ROOT, HOLDER_PASSKEYS])
+
+    def test_managed_send_review_requires_exact_inert_landing_status(self):
+        self.host.connections = True
+        for sending, passkeys, status in ((Sending(), 404, 200), (ACTIVE_SENDING, 403, 404),
+                                         (ACTIVE_SENDING, 403, 403), (Sending(), 404, 302)):
+            with self.subTest(status=status):
+                self.requests.clear()
+                self.host.sending = sending
+                self.responses[HOLDER_PASSKEYS] = (passkeys, [], b"")
+                self.responses[SEND_REVIEW] = (status, [], UNTRUSTED_DETAIL.encode())
+                self.assert_route_failure("send-review", "http-status", status=status)
+                self.assertEqual(self.requests, [*CORE_REQUESTS, CONNECTIONS_ROOT, HOLDER_PASSKEYS, SEND_REVIEW])
 
     def test_first_unexpected_http_status_stops_requests(self):
         cases = (

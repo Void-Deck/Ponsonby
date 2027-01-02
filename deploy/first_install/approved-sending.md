@@ -1,10 +1,15 @@
-# Enable approved sending on a direct installation
+# Enable approved sending
 
-This development feature is off in the standard image command and Compose recipe.
-It requires a custom project with manual maintenance and recovery. Leave it off
-on projects managed by the upgrade wizard. Keep a separate test installation
-until you have verified the submission route and recovery with disposable data.
-Use this procedure on an enrolled direct Compose installation that uses the
+Sending is off by default. For an installation managed by the development
+installer, use [Manage Ponsonby → Approved sending](../../setup/README.md#approved-sending).
+Setup manages the service commands, volumes and routes. Leave the manual
+overlay out of that project. The same [mailbox holder steps](permissions.md#review-a-send-request)
+and [recovery rules](#stop-back-up-and-recover) apply.
+
+## Manual direct installation
+
+Use this procedure only for a custom Compose project with manual upgrades
+and recovery. Verify the route with disposable data first. Use the
 verified Linux AMD64 image with the installed approved-sending commands.
 The [approval design](outbox-approval-design.md) describes which actions an
 approval authorizes.

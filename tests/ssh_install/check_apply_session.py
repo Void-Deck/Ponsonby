@@ -14,6 +14,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import rehearse
+from approved_sending import approval_volumes
 from ssh_session import RehearsalError
 
 
@@ -60,6 +61,14 @@ class ApplySessionTests(unittest.TestCase):
         self.control = self.root / "control"
         self.control.mkdir(mode=0o700)
         (self.control / "lease").touch(mode=0o600)
+        self.existing_volume_names = ()
+        self.enterContext(patch("approved_sending.run", side_effect=self.list_approval_volumes))
+
+    def list_approval_volumes(self, command, _stage):
+        self.assertEqual(command[:-1], ["docker", "volume", "ls", "--format", "{{.Name}}", "--filter"])
+        self.assertTrue(command[-1].startswith("name=^("))
+        # Return even similarly named volumes to exercise exact matching after Docker name filtering.
+        return "".join(name + "\n" for name in self.existing_volume_names).encode("ascii")
 
     def guard(self, verb, *arguments):
         return (*PYTHON, GUARD, verb, self.control, *arguments)
@@ -86,6 +95,20 @@ class ApplySessionTests(unittest.TestCase):
         (self.control / "started").touch(mode=0o600)
         self.assertNotEqual(subprocess.run(self.guard("settle"), timeout=4).returncode, 0)
         self.assertFalse((self.control / "settled").exists())
+
+    def test_admission_refuses_an_existing_external_approval_volume_without_cleanup(self):
+        project, directory = rehearse.direct_installation(self.root)
+        names = approval_volumes(project)
+        self.existing_volume_names = (names["approval-state"] + "-unrelated", names["approval-anchor"])
+        with (
+            patch.object(rehearse, "project_objects", return_value={}),
+            patch.object(rehearse, "remove_project") as remove,
+            self.assertRaisesRegex(RehearsalError, "keep project and directory untouched"),
+        ):
+            with rehearse.admitted_projects(self.root):
+                self.fail("admitted a project with an occupied approval volume name")
+        remove.assert_not_called()
+        self.assertFalse(directory.exists())
 
     def test_cleanup_keeps_started_projects_without_a_validated_receipt(self):
         for journey in ("guided", "agent", "legacy"):
@@ -124,6 +147,7 @@ class ApplySessionTests(unittest.TestCase):
     def test_cleanup_releases_a_canceled_launch_and_a_verified_install(self):
         guided, agent = rehearse.rehearsal_projects(self.root)
         legacy = rehearse.legacy_installation(self.root)
+        self.existing_volume_names = (approval_volumes(guided[0])["approval-state"] + "-unrelated",)
         with (
             patch.object(rehearse, "project_objects", return_value={}),
             patch.object(rehearse, "remove_project") as remove,

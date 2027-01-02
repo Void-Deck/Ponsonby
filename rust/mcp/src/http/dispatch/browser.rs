@@ -206,6 +206,14 @@ impl Endpoint {
                     return Err(Invalid);
                 }
                 match path {
+                    "/" => {
+                        if Some(one(headers, header::HOST)?)
+                            != self.config.issuer.strip_prefix("https://")
+                        {
+                            return Err(Invalid);
+                        }
+                        redirect("/authorize?view=connections", None)?
+                    }
                     "/.well-known/oauth-authorization-server" if uri.query().is_none() => {
                         json_bytes(client.metadata().to_string().into_bytes())
                     }

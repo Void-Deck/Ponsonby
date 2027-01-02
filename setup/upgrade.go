@@ -26,6 +26,9 @@ type upgradePreview struct {
 	Direct                     *directPreview
 	EncryptedBackup            *encryptedBackupPreview `json:"encryptedBackup"`
 	ChatPasskeys               chatPasskeysReview      `json:"chatPasskeys"`
+	ApprovedSending            *approvedSendingPreview `json:"approvedSending"`
+	ConnectionsURL             string                  `json:"connectionsUrl"`
+	RequiresEncryptedBackup    bool                    `json:"requiresEncryptedBackup"`
 	Status                     string                  `json:"status"`
 	Project                    string                  `json:"project"`
 	Directory                  string                  `json:"directory"`
@@ -36,6 +39,18 @@ type upgradePreview struct {
 	Approval                   string                  `json:"approval"`
 	Warnings                   []string                `json:"warnings"`
 	RequiresSignInConfirmation *bool                   `json:"requiresServerWideSignInConfirmation"`
+}
+
+type upgradeSettings struct {
+	chatPasskeys    string
+	approvedSending approvedSendingRequest
+}
+
+func (settings upgradeSettings) appendHostOptions(args []string) []string {
+	if settings.chatPasskeys != "" {
+		args = append(args, "--chat-passkeys", settings.chatPasskeys)
+	}
+	return settings.approvedSending.appendHostOptions(args)
 }
 
 func defaultInstallDirectory() string {
@@ -74,7 +89,8 @@ func runUpgrade(args []string, machine bool) error {
 		return errors.New("Use a private terminal for a guided upgrade, or run ponsonby-setup upgrade plan --directory ABS.")
 	}
 
-	var directory, approval, backupFile, recoveryIdentity, chatPasskeys string
+	var directory, approval, backupFile, recoveryIdentity string
+	var settings upgradeSettings
 	var plain, adopt, confirmSignIn bool
 	for len(args) > 0 {
 		option := args[0]
@@ -91,11 +107,21 @@ func runUpgrade(args []string, machine bool) error {
 			}
 			confirmSignIn = true
 		case "--chat-passkeys":
-			if command == "verify-backup" || chatPasskeys != "" || len(args) == 0 ||
+			if command == "verify-backup" || settings.chatPasskeys != "" || len(args) == 0 ||
 				(args[0] != "on" && args[0] != "off") {
 				return errors.New("Use --chat-passkeys once with on or off when planning or applying an upgrade.")
 			}
-			chatPasskeys, args = args[0], args[1:]
+			settings.chatPasskeys, args = args[0], args[1:]
+		case "--submission-host":
+			if command == "verify-backup" || settings.approvedSending.host != "" || len(args) == 0 || !validLowerCaseDNSName(args[0]) {
+				return errors.New("Use --submission-host once with a private lower-case DNS name or off for an upgrade.")
+			}
+			settings.approvedSending.host, args = args[0], args[1:]
+		case "--provider-does-not-file-sent":
+			if command == "verify-backup" || settings.approvedSending.providerDoesNotFileSent {
+				return errors.New("Use --provider-does-not-file-sent once for an upgrade with an explicit submission host.")
+			}
+			settings.approvedSending.providerDoesNotFileSent = true
 		case "--plain":
 			if machine || plain {
 				return errors.New("Use --plain once for a guided upgrade. See --help.")
@@ -124,6 +150,9 @@ func runUpgrade(args []string, machine bool) error {
 			return errors.New("Check the upgrade options with --help.")
 		}
 	}
+	if settings.approvedSending.providerDoesNotFileSent && !settings.approvedSending.enablesSending() {
+		return errors.New("Supply an explicit --submission-host DNS name with --provider-does-not-file-sent.")
+	}
 	if machine {
 		if (backupFile == "") != (recoveryIdentity == "") || (command == "verify-backup" && backupFile == "") {
 			return errors.New("Supply both --backup-file and --recovery-identity for an encrypted backup.")
@@ -139,9 +168,7 @@ func runUpgrade(args []string, machine bool) error {
 			return errors.New("Supply --directory with an absolute path, and supply --approve when applying an upgrade.")
 		}
 		hostArgs = append(hostArgs, "--directory", directory)
-		if chatPasskeys != "" {
-			hostArgs = append(hostArgs, "--chat-passkeys", chatPasskeys)
-		}
+		hostArgs = settings.appendHostOptions(hostArgs)
 		if command == "apply" {
 			hostArgs = append(hostArgs, "--approve", approval)
 			if confirmSignIn {
@@ -159,24 +186,25 @@ func runUpgrade(args []string, machine bool) error {
 			return errors.New("Use --directory to give the absolute path to your Ponsonby installation.")
 		}
 	}
-	return guidedUpgrade(directory, newSetupPrompt(plain || os.Getenv("TERM") == "dumb"), chatPasskeys)
+	return guidedUpgrade(directory, newSetupPrompt(plain || os.Getenv("TERM") == "dumb"), settings)
 }
 
-func readUpgradePreview(directory string, backup *encryptedBackupPaths, chatPasskeys string) (upgradePreview, error) {
+func readUpgradePreview(directory string, backup *encryptedBackupPaths, settings upgradeSettings) (upgradePreview, error) {
 	var preview upgradePreview
-	args := []string{"upgrade-plan", "--directory", directory}
-	if chatPasskeys != "" {
-		args = append(args, "--chat-passkeys", chatPasskeys)
-	}
+	args := settings.appendHostOptions([]string{"upgrade-plan", "--directory", directory})
 	if backup != nil {
 		args = append(args, backup.hostOptions()...)
 	}
 	if err := runHost(args, nil, &preview); err != nil {
 		return upgradePreview{}, errors.New(safeTerminalText(err.Error()))
 	}
-	if chatPasskeys != "" && (preview.ChatPasskeys.Origin == "" || preview.ChatPasskeys.Issuer == "" ||
-		preview.ChatPasskeys.Enabled != (chatPasskeys == "on")) {
+	if settings.chatPasskeys != "" && (preview.ChatPasskeys.Origin == "" || preview.ChatPasskeys.Issuer == "" ||
+		preview.ChatPasskeys.Enabled != (settings.chatPasskeys == "on")) {
 		return upgradePreview{}, errors.New("Setup could not read the planned ChatGPT card address and passkey setting.")
+	}
+	if settings.approvedSending.host != "" && (!settings.approvedSending.matches(preview.ApprovedSending) ||
+		!validConnectionsURL(preview.ConnectionsURL)) {
+		return upgradePreview{}, errors.New("Setup could not read the planned approved sending setting and Your connections address.")
 	}
 	if preview.Status == "current" {
 		return preview, nil
@@ -193,11 +221,15 @@ func readUpgradePreview(directory string, backup *encryptedBackupPaths, chatPass
 
 const currentImageNotice = "This installation already uses the image in this installer."
 
-func (p setupPrompt) reportCurrentUpgrade(preview upgradePreview, chatPasskeys string) {
+func (p setupPrompt) reportCurrentUpgrade(preview upgradePreview, settings upgradeSettings) {
 	p.line(currentImageNotice)
-	if chatPasskeys != "" {
+	if settings.chatPasskeys != "" {
 		p.line("ChatGPT passkey tests already have the requested setting.")
 		p.reviewChatPasskeys(preview.ChatPasskeys)
+	}
+	if settings.approvedSending.host != "" {
+		p.line("Approved sending already has the requested setting.")
+		p.reviewApprovedSending(*preview.ApprovedSending, preview.ConnectionsURL)
 	}
 }
 
@@ -210,18 +242,18 @@ func directResources(roles map[string]string) string {
 	return strings.Join(names, ", ")
 }
 
-func guidedUpgrade(directory string, prompt setupPrompt, chatPasskeys string) error {
+func guidedUpgrade(directory string, prompt setupPrompt, settings upgradeSettings) error {
 	tools := localPackages()
 	if err := tools.checkSetupTools(prompt); err != nil {
 		return err
 	}
 	prompt.line("Checking the installation and the upgrade image…")
-	preview, err := readUpgradePreview(directory, nil, chatPasskeys)
+	preview, err := readUpgradePreview(directory, nil, settings)
 	if err != nil {
 		return err
 	}
 	if preview.Status == "current" {
-		prompt.reportCurrentUpgrade(preview, chatPasskeys)
+		prompt.reportCurrentUpgrade(preview, settings)
 		return nil
 	}
 
@@ -230,13 +262,17 @@ func guidedUpgrade(directory string, prompt setupPrompt, chatPasskeys string) er
 		description = "Missing for encrypted backups: " + strings.Join(missing, ", ") +
 			". Choose encryption for setup help. An unencrypted folder leaves keys readable."
 	}
-	choice, err := prompt.choose("Choose a backup for this upgrade", description,
-		"cancel", []setupChoice{
-			{"Cancel", "cancel"},
-			{"Encrypted backup (recommended)", "automatic"},
-			{"Encrypted age archive (use my key)", "encrypted"},
-			{"Unencrypted backup folder", "unencrypted"},
-		})
+	choices := []setupChoice{
+		{"Cancel", "cancel"},
+		{"Encrypted backup (recommended)", "automatic"},
+		{"Encrypted age archive (use my key)", "encrypted"},
+	}
+	if preview.RequiresEncryptedBackup {
+		description = "Changing approved sending requires an encrypted backup. Setup can help install the encryption tools if needed."
+	} else {
+		choices = append(choices, setupChoice{"Unencrypted backup folder", "unencrypted"})
+	}
+	choice, err := prompt.choose("Choose a backup for this upgrade", description, "cancel", choices)
 	if errors.Is(err, errSetupCanceled) {
 		return errUpgradeCanceled
 	}
@@ -288,12 +324,12 @@ func guidedUpgrade(directory string, prompt setupPrompt, chatPasskeys string) er
 		return errUpgradeCanceled
 	}
 	if backup != nil {
-		preview, err = readUpgradePreview(directory, backup, chatPasskeys)
+		preview, err = readUpgradePreview(directory, backup, settings)
 		if err != nil {
 			return err
 		}
 		if preview.Status == "current" {
-			prompt.reportCurrentUpgrade(preview, chatPasskeys)
+			prompt.reportCurrentUpgrade(preview, settings)
 			return nil
 		}
 	}
@@ -312,13 +348,17 @@ func guidedUpgrade(directory string, prompt setupPrompt, chatPasskeys string) er
 	}
 	prompt.row("Current image", preview.CurrentImage)
 	prompt.row("Upgrade image", preview.Image)
-	if chatPasskeys != "" {
+	if settings.chatPasskeys != "" {
 		prompt.heading("ChatGPT passkey tests")
 		prompt.reviewChatPasskeys(preview.ChatPasskeys)
 	}
+	if settings.approvedSending.host != "" {
+		prompt.heading("Approved sending")
+		prompt.reviewApprovedSending(*preview.ApprovedSending, preview.ConnectionsURL)
+	}
 	beforeChange := "before changing the image"
 	if preview.CurrentImage == preview.Image {
-		beforeChange = "before applying the passkey setting"
+		beforeChange = "before applying the settings"
 	}
 	if encrypted := preview.EncryptedBackup; encrypted != nil {
 		prompt.row("Encrypted backup file", encrypted.Destination)
@@ -335,6 +375,17 @@ func guidedUpgrade(directory string, prompt setupPrompt, chatPasskeys string) er
 	prompt.line("Ponsonby will be temporarily unavailable during the upgrade.")
 	for _, warning := range preview.Warnings {
 		prompt.line(safeTerminalText(warning))
+	}
+	if preview.RequiresEncryptedBackup && settings.approvedSending.enablesSending() {
+		choice, err = prompt.choose("Confirm Mailcow submission safety?",
+			"Check that the reviewed Mailcow endpoint requires SMTP authentication and grants no implicit relay access.", "no",
+			[]setupChoice{{"No", "no"}, {"I verified both requirements", "yes"}})
+		if errors.Is(err, errSetupCanceled) || (err == nil && choice != "yes") {
+			return errUpgradeCanceled
+		}
+		if err != nil {
+			return err
+		}
 	}
 	if *preview.RequiresSignInConfirmation {
 		choice, err = prompt.choose("Confirm server-wide sign-in?", "", "no",
@@ -361,10 +412,10 @@ func guidedUpgrade(directory string, prompt setupPrompt, chatPasskeys string) er
 		if err != nil {
 			return err
 		}
-	} else if chatPasskeys != "" {
+	} else if settings.chatPasskeys != "" || settings.approvedSending.host != "" {
 		prompt.line("Setup will keep your other Compose settings.")
 	} else {
-		prompt.line("The Compose file will retain your existing settings and change only the Ponsonby image.")
+		prompt.line("Setup will keep your settings. Your sign-in site will open Your connections from its home page.")
 	}
 	choice, err = prompt.choose("Apply this upgrade?", "", "no", []setupChoice{{"No", "no"}, {"Upgrade now", "yes"}})
 	if errors.Is(err, errSetupCanceled) {
@@ -380,9 +431,7 @@ func guidedUpgrade(directory string, prompt setupPrompt, chatPasskeys string) er
 	if *preview.RequiresSignInConfirmation {
 		args = append(args, "--confirm-server-wide-sign-in", "yes")
 	}
-	if chatPasskeys != "" {
-		args = append(args, "--chat-passkeys", chatPasskeys)
-	}
+	args = settings.appendHostOptions(args)
 	if adopt {
 		args = append(args, "--adopt", "yes")
 	}

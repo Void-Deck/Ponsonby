@@ -22,7 +22,12 @@ GRANT_CHECKS = {"mailbox-1-tools", "mailbox-2-tools"}
 PASSKEY_ASSOCIATED = "passkey-associated"
 PASSKEY_WITHDRAWN = "passkey-withdrawn"
 PASSKEY_CHECKS = {PASSKEY_ASSOCIATED, PASSKEY_WITHDRAWN}
-REQUEST_CHECKS = ROUTE_CHECKS | GRANT_CHECKS | PASSKEY_CHECKS
+CONNECTIONS_ROOT = "connections-root"
+CONNECTIONS_SIGN_IN = "connections-sign-in"
+HOLDER_PASSKEYS = "holder-passkeys"
+SEND_REVIEW_LANDING = "send-review"
+CONNECTIONS_CHECKS = {CONNECTIONS_ROOT, CONNECTIONS_SIGN_IN, HOLDER_PASSKEYS, SEND_REVIEW_LANDING}
+REQUEST_CHECKS = ROUTE_CHECKS | GRANT_CHECKS | PASSKEY_CHECKS | CONNECTIONS_CHECKS
 MAILBOX_TOOLS = ["check_client_capabilities", "get_message", "list_messages"]
 DIRECT_GRANT_PROOF = (json.dumps([MAILBOX_TOOLS, MAILBOX_TOOLS]) + "\n").encode("ascii")
 ROUTE_RECEIPT = b"probe ok\n"
@@ -64,10 +69,15 @@ def _is_failure(check, outcome, status, request_checks):
     if check not in request_checks:
         return False
 
-    expected = {CHALLENGE_CHECK: 401, PASSKEY_WITHDRAWN: 404}.get(check, 200)
+    expected = {CHALLENGE_CHECK: 401, PASSKEY_WITHDRAWN: 404,
+                CONNECTIONS_ROOT: 302, CONNECTIONS_SIGN_IN: 302}.get(check, 200)
     match outcome:
         case "http-status":
+            if check in {HOLDER_PASSKEYS, SEND_REVIEW_LANDING}:
+                return 100 <= status <= 599
             return 100 <= status <= 599 and status != expected
+        case "invalid-redirect":
+            return check in {CONNECTIONS_ROOT, CONNECTIONS_SIGN_IN} and status == expected
         case "oversized-body":
             return status == expected
         case "invalid-challenge":
@@ -81,6 +91,10 @@ def _is_failure(check, outcome, status, request_checks):
         case "certificate":
             return status == 0
         case "connection" | "tls-handshake" | "timeout":
+            if check in {HOLDER_PASSKEYS, SEND_REVIEW_LANDING}:
+                if check == SEND_REVIEW_LANDING and status == 200:
+                    return True
+                return status == 0 or 400 <= status <= 499
             return status in (0, expected)
         case "unknown":
             return status == 0 or 100 <= status <= 599
@@ -225,13 +239,16 @@ def _read_probe_reply(process, data, deadline):
     return bytes(reply)
 
 
-def run_https_probe(command, stage, *, timeout, data=b"", expected_proof=b"", passkey_check=None):
-    if passkey_check is None:
+def run_https_probe(command, stage, *, timeout, data=b"", expected_proof=b"", passkey_check=None,
+                    connections=False):
+    if connections and passkey_check is None and not expected_proof:
+        request_checks = CONNECTIONS_CHECKS
+    elif passkey_check is None and not connections:
         request_checks = GRANT_CHECKS if expected_proof else ROUTE_CHECKS
-    elif passkey_check in PASSKEY_CHECKS and not expected_proof:
+    elif passkey_check in PASSKEY_CHECKS and not expected_proof and not connections:
         request_checks = {passkey_check}
     else:
-        raise RehearsalError(f"{stage} (invalid expected passkey probe)")
+        raise RehearsalError(f"{stage} (invalid expected HTTPS probe)")
     if expected_proof not in (b"", DIRECT_GRANT_PROOF):
         raise RehearsalError(f"{stage} (invalid expected HTTPS probe proof)")
 

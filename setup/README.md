@@ -173,6 +173,69 @@ Add `--plain` for numbered prompts. Choose **Done** to exit after a check.
 | Create an encrypted backup | `backup plan`, then `backup apply` | [Back up the existing installation without upgrading](#back-up-without-upgrading). |
 | Server settings | `./ponsonby-setup settings show` | [Inspect the running installation](#view-server-settings) without making changes. |
 | ChatGPT passkey tests | `upgrade plan` and `upgrade apply` with `--chat-passkeys on` or `off` | [Review the exact card address](#chatgpt-passkey-tests) and change the setting. |
+| Approved sending | `upgrade plan` and `upgrade apply` with `--submission-host HOST` or `off` | [Review the private Mailcow route](#approved-sending) and allow mailbox owners to opt in. |
+
+### Approved sending
+
+The development installer opens **Your connections** at the root of the
+HTTPS sign-in site on new installations and upgrades. The direct link
+is `/authorize?view=connections`. Each mailbox owner signs in with Mailcow.
+Sending stays **off** until you enable it for this installation and each
+owner [enrolls a passkey and grants access](../deploy/first_install/permissions.md#review-a-send-request).
+The ChatGPT passkey test setting is independent.
+
+On a wizard or supported direct installation, choose **Manage Ponsonby →
+Approved sending**. You can also configure it during an upgrade. Check the
+private submission host with your Mailcow administrator. The example assumes
+`postfix-mailcow` on the Mailcow network, implicit TLS on port 465, a certificate
+for the enrolled Mailcow name and required SMTP authentication. Do not proceed
+if that network allows unauthenticated relay. A healthy service does not
+confirm SMTP credentials or delivery.
+
+```sh
+./ponsonby-setup upgrade --directory /srv/ponsonby --submission-host postfix-mailcow
+```
+
+Only add `--provider-does-not-file-sent` if Mailcow never files a copy on
+this route. This offers owners a separate choice to save a private copy,
+including Bcc. With an explicit host, omitting that flag turns off the offer.
+Omit both options to preserve existing settings. Use `--submission-host off`
+to stop new approvals and retain both stores. A message already submitted
+may still arrive.
+
+An agent passes the same options to [upgrade plan and apply](#upgrade-with-an-agent).
+Check `connectionsUrl`, `approvedSending.host`, `approvedSending.enabled` and
+`approvedSending.providerDoesNotFileSent`. Changes require an encrypted
+backup. Review a fresh plan with both backup options before applying it.
+A changed host or filing choice invalidates the previous approval.
+
+**Protect both approval volumes separately.** On first activation, setup
+creates `ponsonby-approval-state-PROJECT` and `ponsonby-approval-anchor-PROJECT`
+as separate external Docker volumes. Only the reader mounts them. They
+remain on the host when sending is off. Avoid volume pruning. Docker keeps
+both on the same host by default. If you cannot protect the anchor outside
+state snapshots and rollback, leave sending off.
+
+Installer backups exclude both volumes. Follow the
+[stopped backup and recovery steps](../deploy/first_install/approved-sending.md#stop-back-up-and-recover)
+for the approval history. Preserve the current anchor independently.
+An offline restore can turn sending off. It cannot turn it back on or
+change the submission destination of an active installation. A backup
+from before setup created the volumes does not record their identity.
+After restoring such a backup, leave sending off. Keep both named
+volumes, their Docker creation records and labels, the last verified
+Compose file and your separate encrypted approval history backup.
+The installer cannot reattach an unrecorded pair or replace a missing
+volume. Do not delete the volumes to get past this check.
+
+For a managed project, the two named volumes serve the same roles as
+the state and anchor directories in the manual guide. With all services
+stopped, verify the volume names, matching store and claim labels,
+creation records and reader ownership against the known installation.
+Back up the state volume separately and preserve the current anchor
+outside the backup. If a host is lost or the pair cannot be verified,
+keep sending disabled. Automatic recovery on a replacement host does
+not support this layout.
 
 ### ChatGPT passkey tests
 
@@ -821,7 +884,13 @@ leaves the original failure in `stage`.
 - `routeCheck` identifies the assistant challenge (`mcp-challenge`), protected
   resource (`resource-metadata`) or sign-in server (`issuer-metadata`).
   A check of the website passkey setting can report `passkey-associated`
-  or `passkey-withdrawn`.
+  or `passkey-withdrawn`. After installing the new home page,
+  `connections` checks the exact redirect to **Your connections**.
+  `holder-passkeys` checks whether the passkey page requires a signed-in
+  owner or is absent as configured. `send-review` checks the public
+  review page without using a message link or opening any draft.
+  The original services must pass OAuth discovery before an upgrade.
+  A broken optional page cannot prevent its own removal.
 - `routeOutcome` describes what failed. For example, `http-status` with
   `routeHttpStatus=502` means the server returned HTTP 502. Check the proxy
   and upstream service. `invalid-metadata` with HTTP 200 means the response
