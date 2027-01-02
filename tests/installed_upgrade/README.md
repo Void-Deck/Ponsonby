@@ -296,10 +296,19 @@ without a greeting. Local status keeps working while a saved alias is
 broken, doctor reports the failure through the installed relay, and an
 upgrade refuses to stop services when that route is still selected.
 
-The candidate direct-install leg checks the managed repair while the
-saved alias is absent. A disposable runner helper binds only to the
+The candidate SSH rehearsal runs two isolated clients in sequence, each
+with its own 15-minute deadline. The first covers the wizard, legacy
+browser, remote installation, and offline restore. The second starts
+only after the first passes. It checks that the wizard projects remain
+offline and that the edge still uses only its original proxy bridge.
+Both clients use the same disposable fixture. The direct client uses a
+separate SSH key directory and operator home within that fixture.
+The released-image rehearsal still runs as one isolated client.
+
+The direct client repairs the managed route while the saved alias is
+absent. Only during this client, a disposable runner helper binds to the
 exact private mail bridge gateway and forwards ports 443, 465 and 993
-to fixed fixture peers. After a fresh encrypted-backup approval, the
+to fixed fixture peers. After approving a fresh encrypted backup, the
 installer stores the gateway as the submission destination and checks
 the live relay. The rehearsal verifies the exact destination in the
 settings and relay command, the private socket, and unchanged approval

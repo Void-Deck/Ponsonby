@@ -1,7 +1,7 @@
 """Rehearse packaged Linux installation and upgrade over SSH with private peers."""
 
 import argparse
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import replace
 from hashlib import file_digest
 import json
@@ -21,7 +21,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from approved_sending import existing_approval_volumes, verify_connections
-from direct_adoption import direct_installation, exercise_direct_adoption
+from direct_adoption import direct_installation, direct_session_root, exercise_direct_adoption
 from enrollment import OAUTH_CALLBACK, enroll_http, registration, wait_for_setup
 from host_loss import capture_backup, replacement_host, save_matching_images
 from public_probe import (
@@ -1252,14 +1252,96 @@ def rehearse_release_upgrade(login, fixture, release_setup, candidate_setup, roo
           flush=True)
 
 
+def require_wizard_offline(login, fixture, root):
+    wizard_projects = (*rehearsal_projects(root), legacy_installation(root))
+    require(not any(project_objects(project)["container"] for project, _ in wizard_projects),
+            "leave the three enrollment projects offline before activating the direct proxy route")
+    require(edge_networks(login, fixture.edge_container) == {fixture.proxy_network},
+            "keep a single attached proxy network until direct verification starts")
+
+
+def rehearse_wizard(login, fixture, binary, upgrade_binary, failure_binary, root, recovery_root):
+    from fixtures import require_mail_handshakes
+    from recovery_accounts import seed_recovery_accounts
+
+    guided, remote = rehearsal_projects(root)
+    require(edge_networks(login, fixture.edge_container) == {fixture.proxy_network},
+            "offer the wizard a Traefik proxy attached to exactly its original network")
+    doctor = exercise_guided(login, fixture, binary, root)
+    verify_connections(login, sending=False, phase="after the guided wizard installation")
+    require_mail_handshakes(Path(fixture.observations), expected=3)
+    check_operator_reports(login, binary, guided, fixture.image, fixture.image,
+                           phase="guided", layout="wizard", with_events=False, menu=True)
+    check_guided_restart(login, binary, guided, fixture.image)
+    check_guided_standalone_backup(login, binary, guided, fixture.image)
+    require_mail_handshakes(Path(fixture.observations), expected=3)
+    upgrade_installed(login, fixture, upgrade_binary, guided, doctor, with_events=False,
+                      failure_binary=failure_binary)
+    guided_project, guided_directory = guided
+    account_proof = None if recovery_root is None else Path(recovery_root) / "mailbox-clients.json"
+    seed_recovery_accounts(login, guided_directory, guided_project, fixture.upgrade_image, account_proof,
+                           expect_calendar_discovery=False)
+    guided_backup = exercise_guided_encrypted_upgrade(login, fixture, binary, guided_directory, guided_project)
+    if recovery_root is not None:
+        capture_backup(Path(recovery_root), "clean", guided_backup, upgrade_binary,
+                       fixture.upgrade_image, guided_directory, guided_project)
+    assert_closed_listener(login)
+    require(check_installation(login, guided_directory, guided_project, fixture.image, with_events=False) == doctor,
+            "retain the installed grant settings after the guided encrypted upgrade")
+    exercise_automatic_encrypted_upgrade(login, fixture, upgrade_binary, guided_directory, guided_project)
+    require(check_installation(login, guided_directory, guided_project, fixture.upgrade_image, with_events=False)
+            == doctor, "retain healthy services, HTTPS discovery and grants after the automatic encrypted upgrade")
+    # The wizard and direct projects share the fixture's public HTTPS names.
+    stop_fixture_services(login, guided_directory, guided_project, operator_binary=upgrade_binary)
+    remove_project(guided_project)
+    print("Guided terminal installation and upgrades passed over SSH.", flush=True)
+    exercise_legacy_browser(login, fixture, binary, root)
+    print("Explicit legacy browser install and both public checks passed over SSH.", flush=True)
+    doctor = exercise_remote(login, fixture, binary, root)
+    check_operator_reports(login, upgrade_binary, remote, fixture.image, fixture.upgrade_image,
+                           phase="remote", layout="wizard", with_events=True)
+    seed_recovery_accounts(login, remote[1], remote[0], fixture.image, expect_calendar_discovery=True)
+    remote_backup = upgrade_installed(login, fixture, upgrade_binary, remote, doctor, with_events=True,
+                                      failure_binary=failure_binary)
+    print("Machine terminal installation, encrypted backup and upgrade passed over SSH with event delivery enabled.",
+          flush=True)
+    exercise_restore(login, fixture, upgrade_binary, remote[1], remote[0])
+    if recovery_root is not None:
+        capture_backup(Path(recovery_root), "drafts", remote_backup, binary, fixture.image, remote[1], remote[0])
+    assert_closed_listener(login)
+    print("Offline restore kept both fictional mailbox draft ledgers and left all services down.", flush=True)
+    require_wizard_offline(login, fixture, root)
+
+
+def rehearse_direct(login, fixture, binary, upgrade_binary, failure_binary, root):
+    require_wizard_offline(login, fixture, root)
+    print("Verified the offline wizard boundary before starting the direct rehearsal.", flush=True)
+    run(login.command("docker", "network", "connect", fixture.direct_network, fixture.edge_container),
+        "attach only the fixture edge to the direct project's private MCP bridge")
+    require(edge_networks(login, fixture.edge_container) == {fixture.proxy_network, fixture.direct_network},
+            "route the direct project's private MCP address through the fixture edge")
+
+    def verify_direct_route(phase):
+        settle_public_route(login, f"{phase}: verify direct HTTPS challenge and OAuth discovery")
+
+    def verify_direct_operator(installation, private_values):
+        check_operator_reports(login, binary, installation, fixture.image, fixture.image,
+                               phase="direct", layout="direct", with_events=True, private_values=private_values)
+
+    exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_binary, root, verify_direct_route,
+                            check_operator=verify_direct_operator)
+    print("Direct adoption, ordinary upgrade and offline restore preserved both fictional mailbox grants. "
+          "Same-image approved-sending changes verified the DNS and gateway routes and protected approval stores.",
+          flush=True)
+
+
 def isolated():
     disposable_runner()
     require({name for _, name in socket.if_nameindex()} == {"lo"},
             "isolate the SSH client and browser from external interfaces")
-    from fixtures import require_mail_handshakes
-    from recovery_accounts import seed_recovery_accounts
 
     inputs = json.load(sys.stdin)
+    phase = inputs.pop("phase")
     root = Path(inputs.pop("root"))
     binary = Path(inputs.pop("binary"))
     upgrade_binary = Path(inputs.pop("upgrade_binary"))
@@ -1277,78 +1359,19 @@ def isolated():
             and stat.S_IMODE(root.stat().st_mode) == 0o700
             and len(set(images)) == len(images) and all(IMAGE_ID.fullmatch(image) for image in images),
             "use a private fixture directory and distinct immutable images")
-    guided, remote = rehearsal_projects(root)
-    with operator(root, root / "ssh-holder-net", fixture.edge, Path(fixture.ca)) as login:
-        if failure_binary is None:
+    require(phase in {"release", "wizard", "direct"} and (phase == "release") == (failure_binary is None),
+            "keep the released and candidate rehearsal phases separate")
+    require((phase == "direct") == bool(getattr(fixture, "mail_gateway", None)),
+            "limit the gateway listener to the direct candidate phase")
+    session_root = direct_session_root(root) if phase == "direct" else root
+    with operator(session_root, session_root / "ssh-holder-net", fixture.edge, Path(fixture.ca)) as login:
+        if phase == "release":
             require(recovery_root is None, "use the release upgrade only on the original fixture host")
             rehearse_release_upgrade(login, fixture, binary, upgrade_binary, root)
-            return
-        require(edge_networks(login, fixture.edge_container) == {fixture.proxy_network},
-                "offer the wizard a Traefik proxy attached to exactly its original network")
-        doctor = exercise_guided(login, fixture, binary, root)
-        verify_connections(login, sending=False, phase="after the guided wizard installation")
-        require_mail_handshakes(Path(fixture.observations), expected=3)
-        check_operator_reports(login, binary, guided, fixture.image, fixture.image,
-                               phase="guided", layout="wizard", with_events=False, menu=True)
-        check_guided_restart(login, binary, guided, fixture.image)
-        check_guided_standalone_backup(login, binary, guided, fixture.image)
-        require_mail_handshakes(Path(fixture.observations), expected=3)
-        upgrade_installed(login, fixture, upgrade_binary, guided, doctor, with_events=False,
-                          failure_binary=failure_binary)
-        guided_project, guided_directory = guided
-        account_proof = None if recovery_root is None else Path(recovery_root) / "mailbox-clients.json"
-        seed_recovery_accounts(login, guided_directory, guided_project, fixture.upgrade_image, account_proof,
-                               expect_calendar_discovery=False)
-        guided_backup = exercise_guided_encrypted_upgrade(login, fixture, binary, guided_directory, guided_project)
-        if recovery_root is not None:
-            capture_backup(Path(recovery_root), "clean", guided_backup, upgrade_binary,
-                           fixture.upgrade_image, guided_directory, guided_project)
-        assert_closed_listener(login)
-        require(check_installation(login, guided_directory, guided_project, fixture.image, with_events=False) == doctor,
-                "retain the installed grant settings after the guided encrypted upgrade")
-        exercise_automatic_encrypted_upgrade(login, fixture, upgrade_binary, guided_directory, guided_project)
-        require(check_installation(login, guided_directory, guided_project, fixture.upgrade_image, with_events=False)
-                == doctor, "retain healthy services, HTTPS discovery and grants after the automatic encrypted upgrade")
-        # The wizard and direct projects share the fixture's public HTTPS names.
-        stop_fixture_services(login, guided_directory, guided_project, operator_binary=upgrade_binary)
-        remove_project(guided_project)
-        print("Guided terminal installation and upgrades passed over SSH.", flush=True)
-        exercise_legacy_browser(login, fixture, binary, root)
-        print("Explicit legacy browser install and both public checks passed over SSH.", flush=True)
-        doctor = exercise_remote(login, fixture, binary, root)
-        check_operator_reports(login, upgrade_binary, remote, fixture.image, fixture.upgrade_image,
-                               phase="remote", layout="wizard", with_events=True)
-        seed_recovery_accounts(login, remote[1], remote[0], fixture.image, expect_calendar_discovery=True)
-        remote_backup = upgrade_installed(login, fixture, upgrade_binary, remote, doctor, with_events=True,
-                                          failure_binary=failure_binary)
-        print("Machine terminal installation, encrypted backup and upgrade passed over SSH with event delivery enabled.",
-              flush=True)
-        exercise_restore(login, fixture, upgrade_binary, remote[1], remote[0])
-        if recovery_root is not None:
-            capture_backup(Path(recovery_root), "drafts", remote_backup, binary, fixture.image, remote[1], remote[0])
-        assert_closed_listener(login)
-        print("Offline restore kept both fictional mailbox draft ledgers and left all services down.", flush=True)
-        require(not any(project_objects(project)["container"]
-                        for project, _ in (guided, remote, legacy_installation(root))),
-                "leave the three enrollment projects offline before activating the direct proxy route")
-        require(edge_networks(login, fixture.edge_container) == {fixture.proxy_network},
-                "keep a single attached proxy network through the end of wizard verification")
-        run(login.command("docker", "network", "connect", fixture.direct_network, fixture.edge_container),
-            "attach only the fixture edge to the direct project's private MCP bridge")
-        require(edge_networks(login, fixture.edge_container) == {fixture.proxy_network, fixture.direct_network},
-                "route the direct project's private MCP address through the fixture edge")
-        def verify_direct_route(phase):
-            settle_public_route(login, f"{phase}: verify direct HTTPS challenge and OAuth discovery")
-
-        def verify_direct_operator(installation, private_values):
-            check_operator_reports(login, binary, installation, fixture.image, fixture.image,
-                                   phase="direct", layout="direct", with_events=True, private_values=private_values)
-
-        exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_binary, root, verify_direct_route,
-                                check_operator=verify_direct_operator)
-        print("Direct adoption, ordinary upgrade and offline restore preserved both fictional mailbox grants. "
-              "Same-image approved-sending changes verified the DNS and gateway routes and protected approval stores.",
-              flush=True)
+        elif phase == "wizard":
+            rehearse_wizard(login, fixture, binary, upgrade_binary, failure_binary, root, recovery_root)
+        else:
+            rehearse_direct(login, fixture, binary, upgrade_binary, failure_binary, root)
 
 
 def supervise_client():
@@ -1405,6 +1428,29 @@ def run_isolated_client(command, inputs):
                     raise RehearsalError("isolated client supervisor did not stop") from None
 
 
+def isolated_client_command(fixture, hosts, session_root):
+    clean_env = [
+        f"PATH={os.environ['PATH']}", f"HOME={session_root}", "TERM=xterm",
+        *[f"{key}={os.environ[key]}" for key in
+          ("GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "RUNNER_OS", "RUNNER_ARCH")],
+    ]
+    # Preserve only the fixture network handle while replacing /proc with a private PID view.
+    isolate = (
+        'holder="$1"; network="$2"; hosts="$3"; shift 3; '
+        ': > "$network"; mount --bind "/proc/$holder/ns/net" "$network"; '
+        'mount --bind "$hosts" /etc/hosts; '
+        'exec unshare --net --pid --mount-proc --kill-child=SIGKILL "$@"'
+    )
+    return [
+        "sudo", "-n", "unshare", "--mount", "--propagation", "private",
+        "/bin/sh", "-eu", "-c", isolate, "rehearsal-namespaces",
+        str(fixture.pid), str(session_root / "ssh-holder-net"), str(hosts),
+        "/bin/sh", "-eu", "-c", 'ip link set lo up && exec "$@"', "rehearsal-client",
+        "setpriv", "--reuid", str(os.getuid()), "--regid", str(os.getgid()), "--init-groups",
+        "env", "-i", *clean_env, sys.executable, "-I", "-B", str(Path(__file__)), "--supervise-client",
+    ]
+
+
 def rehearse_source_host(args, recovery_root):
     from fixtures import environment, mail_gateway_forwarding
 
@@ -1440,31 +1486,21 @@ def rehearse_source_host(args, recovery_root):
             input_values.update(root=str(root), ca=str(fixture.ca), observations=str(fixture.observations),
                                 edge_configuration=str(fixture.edge_configuration))
             input_values["recovery_root"] = str(recovery_root) if recovery_root is not None else None
-            clean_env = [
-                f"PATH={os.environ['PATH']}", f"HOME={root}", "TERM=xterm",
-                *[f"{key}={os.environ[key]}" for key in
-                  ("GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "RUNNER_OS", "RUNNER_ARCH")],
-            ]
-            # Preserve only the fixture network handle while replacing /proc with a private PID view.
-            isolate = (
-                'holder="$1"; network="$2"; hosts="$3"; shift 3; '
-                ': > "$network"; mount --bind "/proc/$holder/ns/net" "$network"; '
-                'mount --bind "$hosts" /etc/hosts; '
-                'exec unshare --net --pid --mount-proc --kill-child=SIGKILL "$@"'
-            )
-            forwarding = (mail_gateway_forwarding(fixture, duration=CLIENT_TIMEOUT + CLEANUP_TIMEOUT + 30)
-                          if fixture.failure_image else nullcontext(None))
-            with forwarding as gateway, private_hosts_file(root) as hosts, admitted_projects(root):
-                input_values["mail_gateway"] = gateway
-                command = [
-                    "sudo", "-n", "unshare", "--mount", "--propagation", "private",
-                    "/bin/sh", "-eu", "-c", isolate, "rehearsal-namespaces",
-                    str(fixture.pid), str(root / "ssh-holder-net"), str(hosts),
-                    "/bin/sh", "-eu", "-c", 'ip link set lo up && exec "$@"', "rehearsal-client",
-                    "setpriv", "--reuid", str(os.getuid()), "--regid", str(os.getgid()), "--init-groups",
-                    "env", "-i", *clean_env, sys.executable, "-I", "-B", str(Path(__file__)), "--supervise-client",
-                ]
-                require(run_isolated_client(command, input_values) == 0, "complete the isolated SSH installation, upgrade and adoption rehearsals")
+            with private_hosts_file(root) as hosts, admitted_projects(root):
+                command = isolated_client_command(fixture, hosts, root)
+                if fixture.failure_image is None:
+                    require(run_isolated_client(command, input_values | {"phase": "release"}) == 0,
+                            "complete the isolated released-image SSH rehearsal")
+                else:
+                    require(run_isolated_client(command, input_values | {"phase": "wizard"}) == 0,
+                            "complete the isolated wizard SSH installation, upgrade and restore rehearsal")
+                    session_root = direct_session_root(root)
+                    session_root.mkdir(mode=0o700)
+                    command = isolated_client_command(fixture, hosts, session_root)
+                    with mail_gateway_forwarding(fixture, duration=CLIENT_TIMEOUT + CLEANUP_TIMEOUT + 30) as gateway:
+                        direct_inputs = input_values | {"phase": "direct", "mail_gateway": gateway}
+                        require(run_isolated_client(command, direct_inputs) == 0,
+                                "complete the isolated direct SSH adoption, sending and restore rehearsal")
             if recovery_root is not None:
                 save_matching_images(recovery_root, fixture.image, fixture.upgrade_image)
 

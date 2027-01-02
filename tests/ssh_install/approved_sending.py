@@ -347,6 +347,7 @@ def exercise_sending_switch(login, fixture, binary, upgrade_binary, directory, p
     original_sending = json.loads(b"\n".join(
         line for line in active.files["compose.yaml"][-1].splitlines() if not line.startswith(b"#")
     ))["x-ponsonby-approved-sending"]
+    print("Checking the unavailable saved submission alias.", flush=True)
     with missing_submission_alias(login, fixture):
         operator_submission_report(login, binary, directory, "status")
         operator_submission_report(login, binary, directory, "doctor", failure="dns")
@@ -373,6 +374,7 @@ def exercise_sending_switch(login, fixture, binary, upgrade_binary, directory, p
         require(repaired["approval"] not in {plan["approval"], upgrade["approval"]},
                 "require explicit approval of the repaired route")
 
+        print("Starting the approved private gateway repair.", flush=True)
         apply(repaired, repair, repair_backup, active, stage="repair approved sending while the saved alias is absent")
         require_submission_handshakes(Path(fixture.observations), 2, gateway=True)
         active = project_snapshot(login, directory, project)
@@ -396,6 +398,7 @@ def exercise_sending_switch(login, fixture, binary, upgrade_binary, directory, p
         require_submission_handshakes(Path(fixture.observations), 3, gateway=True)
         operator_submission_report(login, binary, directory, "doctor", private_host=gateway)
         require_submission_handshakes(Path(fixture.observations), 4, gateway=True)
+        print("Private gateway repair verified through the installed relay.", flush=True)
 
     off = plan_change(disable, disable_backup, stage="review disabling approved sending without changing the image")
     check_plan(off, enabled=False)
