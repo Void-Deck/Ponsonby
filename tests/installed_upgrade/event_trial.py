@@ -184,8 +184,8 @@ def negotiate(client, workers, listener, session, parameters, *, verify=True):
                 and response.get("truncated") is False, "verified subscription changed its result identity or cursor")
         refresh_before = response.get("refreshBefore")
         require(isinstance(refresh_before, str) and re.fullmatch(
-            r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)", refresh_before),
-            "subscription refreshBefore was not RFC3339")
+            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z", refresh_before, flags=re.ASCII) is not None,
+            "subscription refreshBefore must be UTC with three fractional digits and suffix Z")
         try:
             refresh_time = datetime.fromisoformat(refresh_before).timestamp()
         except ValueError:

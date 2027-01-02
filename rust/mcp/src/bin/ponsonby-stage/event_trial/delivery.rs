@@ -2,8 +2,9 @@
 
 use std::{sync::Arc, time::Duration};
 
-use chrono::{DateTime, SecondsFormat};
-use ponsonby_mcp::http::trial_callback::notification::{Dispatch, Kind, MAX_FRAME, Notice};
+use ponsonby_mcp::http::trial_callback::notification::{
+    Dispatch, Kind, MAX_FRAME, Notice, format_timestamp,
+};
 use rustls::RootCertStore;
 use serde_json::json;
 use tokio::{
@@ -44,8 +45,7 @@ pub(super) fn notification_body(notice: &Notice) -> Option<serde_json::Value> {
     if !opaque(&notice.reference) || !opaque(&notice.event_id) || !notice.has_valid_change() {
         return None;
     }
-    let timestamp = DateTime::from_timestamp_millis(notice.occurred_ms)?
-        .to_rfc3339_opts(SecondsFormat::Millis, true);
+    let timestamp = format_timestamp(notice.occurred_ms)?;
     let mut data = json!({"reference":notice.reference});
     if let Some(change) = notice.change {
         data["change"] = json!(change);

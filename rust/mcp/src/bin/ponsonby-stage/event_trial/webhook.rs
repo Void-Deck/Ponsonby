@@ -7,11 +7,12 @@ use std::{
 };
 
 use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD, Engine as _};
-use chrono::{DateTime, SecondsFormat, Utc};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, Uri, body::Bytes, client::conn::http1, header};
 use hyper_util::rt::TokioIo;
-use ponsonby_mcp::http::trial_callback::{callback_target, signing_key};
+use ponsonby_mcp::http::trial_callback::{
+    callback_target, notification::format_timestamp, signing_key,
+};
 use ring::{
     hmac,
     rand::{SecureRandom, SystemRandom},
@@ -118,14 +119,11 @@ impl Webhook {
             }
             let event_id = format!("evt_{}", random_token()?);
             let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
-            let occurred_at = DateTime::<Utc>::from_timestamp(
-                now.as_secs().try_into().ok()?,
-                now.subsec_nanos(),
-            )?;
+            let occurred_at = format_timestamp(now.as_millis().try_into().ok()?)?;
             let body = json!({
                 "eventId": event_id,
                 "name": "ponsonby.test",
-                "timestamp": occurred_at.to_rfc3339_opts(SecondsFormat::Millis, true),
+                "timestamp": occurred_at,
                 "data": {"receipt": receipt},
                 "cursor": null,
             });

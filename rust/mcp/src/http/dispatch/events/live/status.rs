@@ -3,7 +3,6 @@
 //! Durable delivery evidence. MCP callers see only their conversation.
 //! The signed-in mailbox holder gets aggregate counts per session.
 
-use chrono::{DateTime, SecondsFormat};
 use serde_json::{Value, json};
 
 use super::{
@@ -12,7 +11,9 @@ use super::{
     origin::{Pairing, conversation},
     storage::{Subscription, Subscriptions},
 };
-use crate::{mail_page::PageCall, protocol::Revision};
+use crate::{
+    http::trial_callback::notification::format_timestamp, mail_page::PageCall, protocol::Revision,
+};
 
 impl Endpoint {
     pub(in crate::http::dispatch) fn notification_status(
@@ -149,11 +150,11 @@ impl Subscription {
         } else {
             "unverified"
         };
-        let deadline = DateTime::from_timestamp_millis(self.expires.try_into().ok()?)?;
+        let refresh_before = format_timestamp(self.expires.try_into().ok()?)?;
         let mut summary = json!({
             "monitoring":monitoring,
             "delivery":delivery,
-            "refreshBefore":deadline.to_rfc3339_opts(SecondsFormat::Millis, true)
+            "refreshBefore":refresh_before
         });
         if let Some(minutes) = minutes {
             summary["minutesBefore"] = json!(minutes);

@@ -13,7 +13,7 @@ TOOL = "get_notification_status"
 PAIRING_TOOL = "get_notification_origin"
 OMITTED = object()
 REGISTRATIONS = ("registered", "unknown", "missing")
-RFC3339_UTC = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|\+00:00)"
+RFC3339_UTC = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z"
 
 
 def tool_request(hint=OMITTED, *, arguments=OMITTED):
@@ -75,8 +75,8 @@ def require_refused(client, session, hint, *, arguments=OMITTED, private=(), una
 
 
 def utc_deadline(value):
-    require(isinstance(value, str) and re.fullmatch(RFC3339_UTC, value) is not None,
-            "notification status deadline was not a UTC RFC3339 timestamp")
+    require(isinstance(value, str) and re.fullmatch(RFC3339_UTC, value, flags=re.ASCII) is not None,
+            "notification status refreshBefore must be UTC with three fractional digits and suffix Z")
     try:
         return datetime.fromisoformat(value)
     except ValueError:

@@ -14,14 +14,13 @@ use std::{
 };
 
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
-use chrono::{DateTime, SecondsFormat};
 use ring::{digest, hmac};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc::Sender, oneshot};
 
 use super::{Endpoint, Failure, Reply, json_bytes, reply_open};
 use crate::{
-    http::trial_callback::{callback_target, signing_key},
+    http::trial_callback::{callback_target, notification::format_timestamp, signing_key},
     protocol::{Revision, request_id, valid_envelope},
     stored_session::{Principal, StoredSession, VerifiedAccess},
 };
@@ -122,12 +121,9 @@ impl Deadline {
     }
 
     fn confirmed(self, id: &str) -> Result<Value, Failure> {
-        let time =
-            DateTime::from_timestamp_millis(self.utc_ms as i64).ok_or(Failure::Unavailable)?;
-        Ok(
-            json!({"id":id,"refreshBefore":time.to_rfc3339_opts(SecondsFormat::Millis, true),
-            "cursor":null,"truncated":false}),
-        )
+        let refresh_before = format_timestamp(self.utc_ms as i64).ok_or(Failure::Unavailable)?;
+        Ok(json!({"id":id,"refreshBefore":refresh_before,
+            "cursor":null,"truncated":false}))
     }
 }
 
