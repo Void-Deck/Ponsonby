@@ -49,9 +49,13 @@ sets a secure, same-site browser cookie for these controls. A server-only
 secret binds each view to that sign-in. A new view invalidates the earlier
 one in the same browser session. Each successful stage replaces its
 single-use proof. Requests cannot supply the mailbox or reuse a test
-ceremony’s challenge or assertion. The browser sends the issuer Origin on
-same-origin writes without sending a Referer. The server rejects missing,
-null or different origins.
+ceremony’s challenge or assertion.
+
+The page posts only to its own issuer and path. It uses Fetch’s CORS mode
+because WebKit can otherwise send a null Origin under the page’s
+`no-referrer` policy. This keeps the issuer Origin without a Referer.
+The page refuses redirects and its content security policy limits connections
+to the issuer. The server rejects missing, null or different origins.
 
 The controls expire by the original Mailcow sign-in deadline and at most
 five minutes after verification. Signing out of Ponsonby and starting a

@@ -23,14 +23,15 @@ function decode(encoded) {
 }
 
 async function exchange(method, body) {
-  const response = await fetch(main.dataset.path, {
+  const endpoint = new URL(main.dataset.path, location.origin);
+  if (endpoint.origin !== location.origin || endpoint.pathname !== location.pathname) throw new Error();
+  const response = await fetch(endpoint, {
     method,
     headers: {"Content-Type": "application/json", "X-Ponsonby-Passkey-View": view},
-    mode: "same-origin",
-    // Inheriting the page's no-referrer policy can make Origin null on writes.
-    // Keep the issuer Origin for the server check without sending a Referer.
-    referrerPolicy: "same-origin",
-    referrer: "",
+    // WebKit can send a null Origin for same-origin mode under no-referrer.
+    // Use Fetch's CORS mode for the exact local endpoint. Never follow redirects.
+    mode: "cors",
+    referrerPolicy: "no-referrer",
     credentials: "same-origin",
     redirect: "error",
     cache: "no-store",

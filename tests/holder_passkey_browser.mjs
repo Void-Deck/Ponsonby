@@ -129,6 +129,9 @@ async function bridge(directory, port) {
             requireCheck(origin?.length === 1 && origin[0] === issuer,
                 `${method} /passkeys did not carry the exact issuer Origin`);
             requireCheck(referer === undefined, `${method} /passkeys carried a Referer header`);
+            const fetchMode = request.headersDistinct["sec-fetch-mode"];
+            requireCheck(fetchMode?.length === 1 && fetchMode[0] === "cors",
+                `${method} /passkeys did not use Fetch's CORS mode`);
             const browserCookies = (request.headers.cookie ?? "").split(";")
                 .map(pair => pair.trim()).filter(pair => pair.startsWith(`${sessionName}=`));
             requireCheck(Boolean(cookie) && browserCookies.length === 1 && browserCookies[0] === cookie,
