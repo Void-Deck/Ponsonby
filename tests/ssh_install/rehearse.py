@@ -370,6 +370,80 @@ def guarded_operator_apply(login, binary, control, command, directory, approval,
     return report
 
 
+RESTART_FAILURE_PHASES = {
+    "The restart plan no longer matches. No services stopped. Review a new plan.": "approval",
+    "Public HTTPS checks failed before downtime. Check the routes with doctor.": "route",
+    ("Could not verify this installation. Check the folder and service health with status "
+     "before planning a restart."): "installation",
+    ("Some services may be stopped. Inspect the original containers before starting any services. "
+     "Do not repeat the restart."): "stop-or-start",
+    ("The original containers started, but verification failed. Check local status and public HTTPS "
+     "with doctor."): "verification",
+}
+
+
+def guarded_restart_apply(login, binary, control, directory, approval, private_values, *, phase,
+                          expected=None, timeout=45):
+    stage = f"check the guarded restart {phase} receipt over SSH without a terminal"
+    healthy = expected is not None
+    primary_failure = None
+    receipt_checked = False
+    try:
+        with guarded_apply(login, control, binary, "restart", "apply", "--directory", directory,
+                           "--approve", approval, stderr=subprocess.PIPE, successful=healthy) as process:
+            try:
+                stdout, stderr = process.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                primary_failure = RehearsalError(f"{stage} (SSH command timed out after {timeout}s)")
+                raise primary_failure from None
+            except (OSError, ValueError):
+                primary_failure = RehearsalError(f"{stage} (could not read SSH command output)")
+                raise primary_failure from None
+            status = process.returncode
+            completion = f"SSH exit {status}" if status >= 0 else f"SSH signal {-status}"
+            failures = []
+            if status < 0:
+                failures.append("SSH command terminated by signal")
+            elif status == 255:
+                failures.append("SSH transport or remote command failure")
+            elif status >= 126 or (status == 0) != healthy:
+                failures.append("unexpected command exit")
+            if stderr:
+                failures.append(stderr_summary(stderr))
+            report = read_operator_receipt(stdout, (*private_values, approval), failures)
+            if report is not None:
+                failures.extend(operator_field_failures(report, expected))
+                if not healthy and report.keys() - {"status", "message", "check"}:
+                    failures.append("unexpected receipt fields")
+                if failures and report.get("status") == "error":
+                    check = report.get("check")
+                    if check in ("installation", "docker", "services", "route"):
+                        failures.append(f"check={check}")
+                    else:
+                        message = report.get("message")
+                        failure_phase = "unknown"
+                        if "check" not in report and isinstance(message, str):
+                            failure_phase = RESTART_FAILURE_PHASES.get(message, "unknown")
+                        failures.append(f"failurePhase={failure_phase}")
+            if failures:
+                primary_failure = RehearsalError(f"{stage} ({completion}, {', '.join(failures)})")
+                raise primary_failure
+            receipt_checked = True
+    except (OSError, ValueError, subprocess.TimeoutExpired, RehearsalError) as error:
+        # A settlement exception can replace the error raised inside the guard.
+        if primary_failure is not None and error is not primary_failure:
+            raise primary_failure from None
+        if receipt_checked:
+            detail = ("I/O error during guard settlement" if isinstance(error, OSError)
+                      else "guard did not confirm settlement")
+            raise RehearsalError(f"{stage} ({completion}, {detail})") from None
+        if isinstance(error, subprocess.TimeoutExpired):
+            raise RehearsalError(f"{stage} (SSH command timed out after {timeout}s)") from None
+        if isinstance(error, (OSError, ValueError)):
+            raise RehearsalError(f"{stage} (could not start SSH command)") from None
+        raise
+
+
 def check_operator_reports(login, binary, installation, current_image, installer_image,
                            *, phase, layout, with_events, menu=False, private_values=()):
     project, directory = installation
@@ -568,28 +642,22 @@ def check_guided_restart(login, binary, installation, image):
             "keep services, files, volumes and networks unchanged after Ctrl+C")
 
     unrelated = ("0" if approval[0] != "0" else "1") + approval[1:]
-    refused = guarded_operator_apply(login, binary, controls["unrelated"], "restart", directory, unrelated, private,
-                                    healthy=False)
-    require(refused.get("status") == "error" and isinstance(refused.get("message"), str)
-            and refused["message"].strip() and set(refused) <= {"status", "message", "check"},
-            "refuse an unrelated approval with one safe actionable error")
+    guarded_restart_apply(login, binary, controls["unrelated"], directory, unrelated, private,
+                          phase="unrelated approval refusal")
     require(project_snapshot(login, directory, project) == before, "keep every service untouched after refusal")
     (controls["unrelated"] / "verified").touch(mode=0o600, exist_ok=False)
 
     start = time_ns()
-    receipt = guarded_operator_apply(login, binary, controls["approved"], "restart", directory, approval, private,
-                                    healthy=True, timeout=100)
+    guarded_restart_apply(login, binary, controls["approved"], directory, approval, private,
+                          phase="approved apply", timeout=100,
+                          expected={"status": "restarted", "services": services,
+                                    "currentImage": image, "route": "verified"})
     end = time_ns()
-    require(receipt == {"status": "restarted", "services": services, "currentImage": image, "route": "verified"},
-            "verify successful restart of exactly the approved roles and image over SSH")
     after = check_restarted_installation(login, directory, project, before, networks, start, end)
     (controls["approved"] / "verified").touch(mode=0o600, exist_ok=False)
 
-    replay = guarded_operator_apply(login, binary, controls["stale"], "restart", directory, approval, private,
-                                   healthy=False)
-    require(replay.get("status") == "error" and isinstance(replay.get("message"), str)
-            and replay["message"].strip() and set(replay) <= {"status", "message", "check"},
-            "refuse a stale approval after the original containers have restarted")
+    guarded_restart_apply(login, binary, controls["stale"], directory, approval, private,
+                          phase="stale approval replay")
     require(project_snapshot(login, directory, project) == after, "never apply the stale plan a second time")
     (controls["stale"] / "verified").touch(mode=0o600, exist_ok=False)
 

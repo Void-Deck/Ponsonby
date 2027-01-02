@@ -399,6 +399,22 @@ pub fn enable_multi_mailbox(root: &Path, uid: u32) -> Option<()> {
     current.verify()
 }
 
+/// Return only the enrolled TLS name to the local installer. The offline
+/// identity check and the networked greeting check run in separate processes.
+pub fn submission_identity(root: &Path, uid: u32) -> Option<String> {
+    let (settings, files) = reader(root, uid, RootCertStore::empty())?;
+    let current = installed::Current::pin(root, uid, &files)?;
+    open_grants(&settings)?.with_current(|_| ()).ok()?;
+    current.verify()?;
+    Some(settings.imap.server_name)
+}
+
+/// Match the installed reader's certificate roots and SMTP greeting parser.
+pub async fn verify_submission(destination: &str, server_name: &str, pem: &[u8]) -> Option<()> {
+    crate::outbox::approval::SmtpEndpoint::probe_submission(destination, server_name, &trust(pem)?)
+        .await
+}
+
 /// Check the live ledger rather than inferring the sign-in mode from the image.
 /// Only expose the mode after verifying the enrolled stores and consent records.
 pub fn mailbox_owners_active(root: &Path, uid: u32) -> Option<bool> {

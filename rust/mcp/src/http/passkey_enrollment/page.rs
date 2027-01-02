@@ -213,7 +213,7 @@ fn document(view: &str, mailbox: &str, paired: bool) -> Result<Response<String>,
 <title>Mailbox passkey · Ponsonby</title><style>{STYLE}</style></head>
 <body><main data-view="{view}" data-path="{PASSKEY_PATH}"><header>Ponsonby</header>
 <h1>Mailbox passkey</h1><p>Signed in as <bdi>{mailbox}</bdi>.</p>
-<p>Set up a passkey for future draft reviews. Sending is currently unavailable.</p>
+<p>Use your passkey to approve or decline each message. Pairing a passkey won’t send mail or give an assistant permission to send.</p>
 <div id="choices">{choices}</div>
 <p id="status" role="status" tabindex="-1">Open this page in a browser with JavaScript and passkeys enabled.</p>
 <div id="options" hidden>

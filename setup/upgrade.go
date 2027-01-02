@@ -27,6 +27,7 @@ type upgradePreview struct {
 	EncryptedBackup            *encryptedBackupPreview `json:"encryptedBackup"`
 	ChatPasskeys               chatPasskeysReview      `json:"chatPasskeys"`
 	ApprovedSending            *approvedSendingPreview `json:"approvedSending"`
+	SubmissionDiscovery        submissionDiscovery     `json:"submissionDiscovery"`
 	ConnectionsURL             string                  `json:"connectionsUrl"`
 	RequiresEncryptedBackup    bool                    `json:"requiresEncryptedBackup"`
 	Status                     string                  `json:"status"`
@@ -198,6 +199,9 @@ func readUpgradePreview(directory string, backup *encryptedBackupPaths, settings
 	if err := runHost(args, nil, &preview); err != nil {
 		return upgradePreview{}, errors.New(safeTerminalText(err.Error()))
 	}
+	if host := preview.SubmissionDiscovery.SuggestedHost; host != "" && host != "postfix-mailcow" {
+		return upgradePreview{}, errors.New("Setup could not confirm the suggested Mailcow server name.")
+	}
 	if settings.chatPasskeys != "" && (preview.ChatPasskeys.Origin == "" || preview.ChatPasskeys.Issuer == "" ||
 		preview.ChatPasskeys.Enabled != (settings.chatPasskeys == "on")) {
 		return upgradePreview{}, errors.New("Setup could not read the planned ChatGPT card address and passkey setting.")
@@ -255,6 +259,25 @@ func guidedUpgrade(directory string, prompt setupPrompt, settings upgradeSetting
 	if preview.Status == "current" {
 		prompt.reportCurrentUpgrade(preview, settings)
 		return nil
+	}
+
+	discovery := preview.SubmissionDiscovery
+	askSending := discovery.ChoiceRequired && settings.approvedSending.host == ""
+	if askSending {
+		settings.approvedSending, err = prompt.chooseApprovedSending(discovery.SuggestedHost)
+		if errors.Is(err, errSetupCanceled) {
+			return errUpgradeCanceled
+		}
+		if err != nil {
+			return err
+		}
+		preview, err = readUpgradePreview(directory, nil, settings)
+		if err != nil {
+			return err
+		}
+		if !discovery.stillApplies(preview, settings.approvedSending) {
+			return errors.New("The installation changed. Review a new upgrade plan.")
+		}
 	}
 
 	description := "Let setup create a recovery key, supply your own age key, or keep a folder with readable private data."
@@ -334,6 +357,9 @@ func guidedUpgrade(directory string, prompt setupPrompt, settings upgradeSetting
 		}
 	}
 
+	if askSending && !discovery.stillApplies(preview, settings.approvedSending) {
+		return errors.New("The installation changed. Review a new upgrade plan.")
+	}
 	prompt.heading("Review upgrade")
 	prompt.row("Compose project", preview.Project)
 	prompt.row("Install directory", preview.Directory)
@@ -352,9 +378,15 @@ func guidedUpgrade(directory string, prompt setupPrompt, settings upgradeSetting
 		prompt.heading("ChatGPT passkey tests")
 		prompt.reviewChatPasskeys(preview.ChatPasskeys)
 	}
-	if settings.approvedSending.host != "" {
+	if askSending && !settings.approvedSending.enablesSending() {
+		prompt.row("Approved sending", "Off. Setup will remember this choice.")
+	} else if settings.approvedSending.host != "" {
 		prompt.heading("Approved sending")
 		prompt.reviewApprovedSending(*preview.ApprovedSending, preview.ConnectionsURL)
+	} else if saved := preview.ApprovedSending; saved != nil && saved.Enabled {
+		prompt.row("Approved sending", "Keep "+safeTerminalText(saved.Host)+":465 and the current Sent setting")
+	} else if saved != nil {
+		prompt.row("Approved sending", "Keep off")
 	}
 	beforeChange := "before changing the image"
 	if preview.CurrentImage == preview.Image {

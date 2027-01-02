@@ -184,13 +184,22 @@ Sending stays **off** until you enable it for this installation and each
 owner [enrolls a passkey and grants access](../deploy/first_install/permissions.md#review-a-send-request).
 The ChatGPT passkey test setting is independent.
 
-On a wizard or supported direct installation, choose **Manage Ponsonby →
-Approved sending**. You can also configure it during an upgrade. Check the
-private submission host with your Mailcow administrator. The example assumes
-`postfix-mailcow` on the Mailcow network, implicit TLS on port 465, a certificate
-for the enrolled Mailcow name and required SMTP authentication. Do not proceed
-if that network allows unauthenticated relay. A healthy service does not
-confirm SMTP credentials or delivery.
+The next guided image upgrade asks **Enable sending emails with passkey
+approval?** if you have never chosen. **Keep sending off** is the default.
+The installer remembers your choice after a successful upgrade. To change it
+later, even on the same image, choose **Manage Ponsonby → Approved sending**.
+
+Setup suggests `postfix-mailcow` only when exactly one running service has
+that name on this installation’s Mailcow network. If you use another service,
+enter its private DNS name. Confirm that Mailcow requires SMTP authentication
+and does not let clients on that network relay mail without signing in.
+
+Before stopping services to enable or change sending, setup connects through
+the mail relay’s network. It checks the certificate for the enrolled Mailcow
+name and the SMTP greeting over TLS on port 465. This check sends no password
+or mail. It cannot confirm a mailbox’s SMTP access or the relay policy.
+If it fails, correct the route or keep sending off. You can also specify
+the route directly.
 
 ```sh
 ./ponsonby-setup upgrade --directory /srv/ponsonby --submission-host postfix-mailcow
@@ -199,14 +208,21 @@ confirm SMTP credentials or delivery.
 Only add `--provider-does-not-file-sent` if Mailcow never files a copy on
 this route. This offers owners a separate choice to save a private copy,
 including Bcc. With an explicit host, omitting that flag turns off the offer.
-Omit both options to preserve existing settings. Use `--submission-host off`
+Use `--submission-host off` to save a decision to keep sending off or
 to stop new approvals and retain both stores. A message already submitted
 may still arrive.
 
 An agent passes the same options to [upgrade plan and apply](#upgrade-with-an-agent).
-Check `connectionsUrl`, `approvedSending.host`, `approvedSending.enabled` and
-`approvedSending.providerDoesNotFileSent`. Changes require an encrypted
-backup. Review a fresh plan with both backup options before applying it.
+Omit both options in agent mode to preserve the installed setting.
+`submissionDiscovery.choiceRequired` says whether the wizard would ask
+without explicit options. This flag describes the current installation
+even when you specify a host. Agent upgrades never require an answer.
+`submissionDiscovery.suggestedHost` is empty when no suggestion is
+available. A suggestion never enables sending. Check `connectionsUrl`,
+`approvedSending.host`, `approvedSending.enabled` and
+`approvedSending.providerDoesNotFileSent`. Enabling, changing or disabling a
+route requires an encrypted backup. Review a fresh plan with both backup
+options before applying it.
 A changed host or filing choice invalidates the previous approval.
 
 **Protect both approval volumes separately.** On first activation, setup
@@ -844,15 +860,21 @@ or a lost SSH connection, inspect the service state before taking further action
 If a running service differs from the approved settings, an error can identify the
 `service` and the failed `check`. It omits the service's settings.
 Between `preparing` and `stopping`, a failed check includes `preflight` with
-one of `image`, `existingRoute`, `installation`, `backupDirectory` or
+one of `image`, `existingRoute`, `submission`, `installation`, `backupDirectory` or
 `encryptedBackup`. Check the image, public addresses, running installation,
 or space and permissions beside it. For `encryptedBackup`, check the
 recovery identity, age tools and destination. The upgrade has not stopped
-services at this point.
+services at this point. A `submission` failure leaves the original settings
+in place and writes no backup. Check the private server name, the certificate
+and the greeting on port 465. Review a fresh plan with the corrected route
+or choose to leave sending off.
 
 After downtime begins, an error includes the failed `stage`, the private
 `backup` path and a `recovery` result. A path alone does not prove the backup
-is complete.
+is complete. The sending choice is part of the installed Compose files.
+If startup or public verification fails after replacement, the new files
+can already contain the approved choice. Restoring the previous files
+restores their previous choice subject to the recovery restrictions above.
 
 | Recovery result | Next step |
 | --- | --- |

@@ -293,8 +293,7 @@ class UpgradeBackupCLI(unittest.TestCase):
         self.assertEqual(set(self.host.root.rglob("*")), entries, "Verification left extra files")
 
     def upgrade_modules(self):
-        encrypted, upgrade, stack = bundle_modules("encrypted_backup", "upgrade", "first_install.stack")
-        return encrypted, upgrade, stack.SetupError
+        return bundle_modules("encrypted_backup", "upgrade", "first_install.stack")
 
     def reviewed_destination(self, encrypted, directory, directory_fd):
         return encrypted.review_encrypted_backup(
@@ -304,7 +303,8 @@ class UpgradeBackupCLI(unittest.TestCase):
         )
 
     def test_refuses_distinct_destination_path_with_installation_directory_identity(self):
-        encrypted, _, setup_error = self.upgrade_modules()
+        encrypted, _, stack = self.upgrade_modules()
+        setup_error = stack.SetupError
         directory = self.host.installation
         directory.mkdir(mode=0o700)
         before = set(self.host.root.rglob("*"))
@@ -336,7 +336,8 @@ class UpgradeBackupCLI(unittest.TestCase):
                 self.assert_original_recovery_after_backup_failure(scenario, check)
 
     def assert_original_recovery_after_backup_failure(self, scenario, check):
-        encrypted, upgrade, setup_error = self.upgrade_modules()
+        encrypted, upgrade, stack = self.upgrade_modules()
+        setup_error = stack.SetupError
         directory = self.host.root / scenario.replace(" ", "-")
         directory.mkdir(mode=0o700)
         compose = directory / "compose.yaml"
@@ -350,6 +351,7 @@ class UpgradeBackupCLI(unittest.TestCase):
         host = {
             "directory": directory, "project": "recovery-fixture",
             "mcp": "mcp.example.invalid", "issuer": "login.example.invalid",
+            "sending": stack.Sending(),
         }
         observed = {
             "engine": "fixture-engine", "networks": {}, "volumes": {},

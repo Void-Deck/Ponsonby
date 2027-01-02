@@ -11,6 +11,7 @@ import tempfile
 
 from approval_storage import inspect_stores, provision, require_unused_names
 from sending import requested_sending
+from submission import discover_submission, verify_submission
 from backup import save_backup
 from discovery import prerequisites
 from encrypted_backup import (
@@ -91,14 +92,20 @@ def review(installed, target, observed, encrypted=None):
                 backupParent=str(host.directory.parent), services=sorted(observed["containers"]),
                 currentImage=host.image, image=target.host.image, downtime=True, warnings=[])
     sending_change = host.sending != target.host.sending
+    change_route = sending_change and bool(host.sending.store_id or target.host.sending.store_id)
     plan.update(connectionsUrl=f"https://{host.issuer}/authorize?view=connections",
-                approvedSending=target.host.sending.review(), requiresEncryptedBackup=sending_change)
+                approvedSending=target.host.sending.review(), requiresEncryptedBackup=change_route)
     chat_passkeys = target.host.chat_passkey_review()
     if isinstance(installed, DirectProject):
         plan["direct"] = installed.preview()
     if encrypted is not None:
         plan.update(backupParent=str(encrypted.path.parent), encryptedBackup=encrypted.review())
     same_image = host.image == target.host.image
+    network_id = observed.get("networks", {}).get(host.mail_network)
+    discovery = {
+        "choiceRequired": not same_image and not host.sending.decided,
+        "suggestedHost": "" if host.sending.decided else discover_submission(network_id),
+    }
     with preflight("installation"):
         requires_activation = host.image in _PRE_ACTIVATION_IMAGES or requires_owner_activation(installed)
     if same_image and requires_activation:
@@ -116,13 +123,18 @@ def review(installed, target, observed, encrypted=None):
         if sending_change and target.host.sending.host:
             plan["warnings"].append("Verify authenticated Mailcow submission over TLS on port 465 with no "
                                     "implicit relay. Anyone with an unused review link can read the draft.")
-        facts = [plan, observed]
+        # The discovery hint is optional when keeping sending off. Bind the
+        # operator's explicit decline even though sending remains disabled.
+        facts = [plan, observed, target.host.sending.declined]
+        if target.host.sending.host:
+            facts.append(discovery)
         if host.chat_passkeys or target.host.chat_passkeys:
             facts.append(chat_passkeys)
         if encrypted is not None:
             facts.append(encrypted.parent_identity)
         reviewed = json.dumps(facts, sort_keys=True, separators=(",", ":"))
         plan["approval"] = sha256(reviewed.encode()).hexdigest()
+    plan["submissionDiscovery"] = discovery
     plan["chatPasskeys"] = chat_passkeys
     return plan
 
@@ -192,6 +204,10 @@ def perform(fd, installed, target, observed, notify, route, encrypted=None, *, r
     with preflight("existingRoute"):
         if not route(installed.host):
             raise SetupError("The existing public addresses failed verification. Check DNS, certificates and Traefik.")
+    checking_submission = bool(target.host.sending.host) and target.host.sending != installed.host.sending
+    if checking_submission:
+        with preflight("submission"):
+            verify_submission(target, observed)
     with preflight("installation"):
         if installed.observe() != observed:
             raise SetupError("The running project changed. Review a fresh upgrade plan.")
@@ -211,6 +227,8 @@ def perform(fd, installed, target, observed, notify, route, encrypted=None, *, r
                 backup = encrypted.path
                 backup_kind = "encrypted backup file"
                 stopping = f"Stopping services. The encrypted backup file is {backup}"
+            if checking_submission:
+                stopping = "Verified the Mailcow certificate and SMTP greeting. " + stopping
             notify("stopping", stopping, backup=str(backup))
             # Finish or recover even if the SSH session disconnects during downtime.
             # A caught signal resets on exec, so Docker retains normal signal handling.

@@ -27,7 +27,7 @@ from ssh_session import OUTPUT_LIMIT, RehearsalError, require, run, terminal
 from upgrade import (
     APPROVAL, APPLY_CHOICE, BACKUP_CHOICE, CHAT_PASSKEY_ISSUER, CHAT_PASSKEY_ORIGIN, SIGN_IN_QUESTION,
     check_active_sign_in_review, check_chat_passkey_plan, check_encrypted_backup,
-    durable_roles, enrollment_hashes, error_outcome, managed_connections_recipe, new_encrypted_recovery,
+    durable_roles, enrollment_hashes, error_outcome, keep_sending_off, managed_connections_recipe, new_encrypted_recovery,
     project_snapshot, review_same_image_chat_passkey_opt_in, reviewed_automatic_recovery, reviewed_plan,
     upgrade_command,
 )
@@ -572,6 +572,7 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
         guided_private = ("Apply this upgrade?", SIGN_IN_QUESTION, *(value.decode("ascii") for value in private_values))
         with terminal(login, upgrade_binary, "upgrade", "--directory", directory,
                       forbidden_output=guided_private) as session:
+            keep_sending_off(session)
             session.expect(BACKUP_CHOICE, "offer a backup before reviewing the direct installation")
             session.answer("4")
             preview = session.expect(adoption_choice, "show a separate, default-No adoption choice")[1]
@@ -594,6 +595,7 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
                     forbidden += ("Apply this upgrade?",)
                 with terminal(login, upgrade_binary, "upgrade", "--directory", directory,
                               forbidden_output=forbidden) as session:
+                    keep_sending_off(session)
                     session.expect(BACKUP_CHOICE, "offer automatic encryption for a direct installation")
                     session.answer("2")
                     preview = session.expect(adoption_choice, "offer adoption independently of sign-in")[1]

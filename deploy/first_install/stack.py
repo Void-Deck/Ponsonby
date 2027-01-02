@@ -65,6 +65,7 @@ class OwnerOperation(Enum):
     # The mailbox-owner commands in v0.3.1 and later check enrollment and
     # consent using the core state volumes.
     MAILBOX_OWNERS_STATUS = ("mailbox-owners-status", _STATE_VOLUMES)
+    SUBMISSION_IDENTITY = ("submission-identity", _STATE_VOLUMES)
     ACTIVATE_MAILBOX_OWNERS = ("activate-mailbox-owners", _STATE_VOLUMES, "sessions")
     VERIFY_UPGRADE = ("verify-upgrade", _INSPECTION_VOLUMES)
     INBOX_ACCESS_STATUS = ("inbox-access --status", _INSPECTION_VOLUMES)
@@ -151,8 +152,11 @@ class Sending:
     store_id: str = ""
     host: str = ""
     file_sent: bool = False
+    declined: bool = False
 
     def __post_init__(self):
+        if type(self.declined) is not bool or (self.declined and self.store_id):
+            raise SetupError("Check the saved approved sending choice.")
         if (type(self.file_sent) is not bool or not isinstance(self.host, str)
                 or (self.host and (not _is_dns_name(self.host) or self.host == "off"))
                 or (not self.host and self.file_sent)):
@@ -162,6 +166,10 @@ class Sending:
 
     def review(self):
         return dict(enabled=bool(self.host), host=self.host, providerDoesNotFileSent=self.file_sent)
+
+    @property
+    def decided(self) -> bool:
+        return self.declined or bool(self.store_id)
 
 
 @dataclass(frozen=True)

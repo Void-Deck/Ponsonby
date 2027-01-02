@@ -28,6 +28,8 @@ def configured_sending(model):
     if SETTING not in model:
         return Sending()
     record = model[SETTING]
+    if record == {"choice": "off"}:
+        return Sending(declined=True)
     if (not isinstance(record, dict) or set(record) != {"store", "host", "providerDoesNotFileSent"}
             or not record["store"]):
         raise SetupError("Check the saved approved sending settings.")
@@ -42,7 +44,7 @@ def requested_sending(current, options, observed):
     if destination is None:
         return current
     if destination == "off":
-        return Sending(current.store_id)
+        return Sending(current.store_id, declined=not current.store_id)
     if not destination:
         raise SetupError("Enter the Mailcow submission host or choose off.")
     # The same pre-upgrade observations must produce the same plan on apply.
@@ -56,6 +58,13 @@ def configure_sending(model, issuer, target):
     current = configured_sending(model)
     if current == target:
         return
+    if not current.store_id and not target.store_id:
+        # An explicit decline owns no volumes, routes or reader options.
+        if target.declined:
+            model[SETTING] = {"choice": "off"}
+        else:
+            model.pop(SETTING, None)
+        return
     reader = model["services"]["ponsonby"]
     relay = model["services"]["mail-link"]
     if current.host:
@@ -67,6 +76,8 @@ def configure_sending(model, issuer, target):
         relay["healthcheck"]["test"][1] = relay["healthcheck"]["test"][1].removesuffix(_SOCKET_CHECK)
     if target.store_id:
         model[SETTING] = dict(store=target.store_id, host=target.host, providerDoesNotFileSent=target.file_sent)
+    elif target.declined:
+        model[SETTING] = {"choice": "off"}
     else:
         model.pop(SETTING, None)
     configure_issuer_route(model, "approved-sending", issuer, _PATHS if target.host else None)

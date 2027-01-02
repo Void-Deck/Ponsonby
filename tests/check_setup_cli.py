@@ -215,24 +215,36 @@ if arguments[:2] == ["-I", "-B"] and len(arguments) >= 4 and arguments[3].starts
         if choice not in (["--chat-passkeys", "on"], ["--chat-passkeys", "off"]):
             sys.exit("Upgrade passkey choice outside the fixture contract")
         del command[index:index + 2]
+    submission = None
     if "--submission-host" in command:
         index = command.index("--submission-host")
-        if command[index:index + 2] not in (["--submission-host", "postfix-mailcow"], ["--submission-host", "off"]):
+        if command[index + 1:index + 2] not in (["postfix-mailcow"], ["smtp.fixture.invalid"], ["off"]):
             sys.exit("Submission host outside the fixture contract")
+        submission = command[index + 1]
         del command[index:index + 2]
-    if "--provider-does-not-file-sent" in command:
+    separate_sent = "--provider-does-not-file-sent" in command
+    if separate_sent:
         index = command.index("--provider-does-not-file-sent")
         if command[index:index + 2] != ["--provider-does-not-file-sent", "yes"]:
             sys.exit("Sent filing choice outside the fixture contract")
         del command[index:index + 2]
     expected = ["upgrade-plan", "--directory", str(root / "backups" / "fixture")]
+    plan = json.loads((root / "upgrade.json").read_text(encoding="utf-8"))
     if command == expected:
-        print((root / "upgrade.json").read_text(encoding="utf-8"))
-    elif command[:5] == ["upgrade-apply", *expected[1:], "--approve", "c" * 64]:
+        if submission is not None and plan.get("submissionDiscovery", {}).get("choiceRequired") is True:
+            enabled = submission != "off"
+            plan["connectionsUrl"] = "https://login.example.invalid/authorize?view=connections"
+            plan["approvedSending"] = {
+                "enabled": enabled, "host": submission if enabled else "", "providerDoesNotFileSent": separate_sent,
+            }
+            plan["requiresEncryptedBackup"] = enabled
+        print(json.dumps(plan))
+    elif command[0] in ("upgrade-apply", "upgrade-interactive") and command[1:5] == [
+        *expected[1:], "--approve", "c" * 64,
+    ]:
         confirmation = command[5:]
         if confirmation not in ([], ["--confirm-server-wide-sign-in", "yes"]):
             sys.exit("Upgrade confirmation argument outside the fixture contract")
-        plan = json.loads((root / "upgrade.json").read_text(encoding="utf-8"))
         # Simulate the host's refusal only to check the CLI forwarding and exit.
         if plan.get("requiresServerWideSignInConfirmation") is True and not confirmation:
             print(json.dumps({"status": "error", "error": "Host requires --confirm-server-wide-sign-in"}))
@@ -1070,7 +1082,7 @@ class SetupCLI(unittest.TestCase):
         self.assertNotEqual(default_result.returncode, 0)
         self.assertTrue((default_result.stdout + default_result.stderr).strip())
 
-    def simulated_upgrade(self, *, status="ready", sign_in_required=True):
+    def simulated_upgrade(self, *, status="ready", sign_in_required=True, submission_discovery=None, **plan_fields):
         tools = self.root / "bin"
         fixture = tools / "upgrade_plan.py"
         fixture.write_text(UPGRADE_PLAN_FIXTURE, encoding="utf-8")
@@ -1097,6 +1109,9 @@ class SetupCLI(unittest.TestCase):
                 plan["warnings"] = ["Mailcow sign-in will be available server-wide. All mailboxes must reconnect."]
             else:
                 plan["warnings"] = ["Server-wide sign-in stays active."]
+        if submission_discovery is not None:
+            plan["submissionDiscovery"] = submission_discovery
+        plan.update(plan_fields)
         (self.root / "upgrade.json").write_text(json.dumps(plan), encoding="utf-8")
         (self.root / "upgrade.calls").write_text("", encoding="utf-8")
 
@@ -1251,14 +1266,23 @@ class SetupCLI(unittest.TestCase):
                         self.assertEqual(call[call.index("--chat-passkeys") + 1], choice)
 
     def test_upgrade_cli_forwards_approved_sending_choices_to_plan_and_apply(self):
+        discovery = {"choiceRequired": True, "suggestedHost": "postfix-mailcow"}
         for choice, separate_sent in ((None, False), ("off", False), ("postfix-mailcow", False),
                                       ("postfix-mailcow", True)):
             with self.subTest(host=choice, separate_sent=separate_sent):
-                self.simulated_upgrade(sign_in_required=False)
+                self.simulated_upgrade(sign_in_required=False, submission_discovery=discovery, approvedSending={
+                    "enabled": False, "host": "", "providerDoesNotFileSent": False,
+                })
                 directory = ("--directory", str(self.installation))
                 host = () if choice is None else ("--submission-host", choice)
                 filing = ("--provider-does-not-file-sent",) if separate_sent else ()
                 reviewed = self.machine_response(self.command("upgrade", "plan", *directory, *host, *filing))
+                self.assertEqual(reviewed["submissionDiscovery"], discovery)
+                expected_host = choice if choice not in (None, "off") else ""
+                self.assertEqual(reviewed["approvedSending"], {
+                    "enabled": bool(expected_host), "host": expected_host,
+                    "providerDoesNotFileSent": separate_sent,
+                })
                 applied = self.machine_response(self.command(
                     "upgrade", "apply", *directory, "--approve", reviewed["approval"], *host, *filing,
                 ))
@@ -1286,6 +1310,7 @@ class SetupCLI(unittest.TestCase):
                 "enabled": True, "host": "postfix-mailcow", "providerDoesNotFileSent": True,
             },
             "requiresEncryptedBackup": True,
+            "submissionDiscovery": {"choiceRequired": True, "suggestedHost": "postfix-mailcow"},
         }
         plan_file.write_text(json.dumps(plan), encoding="utf-8")
         with self.start_interactive(
@@ -1293,6 +1318,8 @@ class SetupCLI(unittest.TestCase):
             "--submission-host", "postfix-mailcow", "--provider-does-not-file-sent",
         ) as (terminal, process):
             screen = plain_setup_prompt(terminal, "Choose a backup", option="Cancel")
+            self.assertNotIn("Enable sending emails with passkey approval?", screen)
+            self.assertNotIn("Unencrypted backup folder", screen)
             choose_setup_option(terminal, screen, "Cancel")
             read_terminal(terminal)
             self.assertNotEqual(process.wait(timeout=5), 0)
@@ -1301,6 +1328,126 @@ class SetupCLI(unittest.TestCase):
         self.assertEqual(call[call.index("--submission-host") + 1], "postfix-mailcow")
         self.assertEqual(call[call.index("--provider-does-not-file-sent") + 1], "yes")
         self.assertEqual((self.installation / "compose.yaml").read_text(encoding="utf-8"), "name: fixture\n")
+
+    def test_guided_upgrade_remembers_default_off_without_requiring_encryption(self):
+        self.simulated_upgrade(sign_in_required=False, submission_discovery={
+            "choiceRequired": True, "suggestedHost": "postfix-mailcow",
+        })
+        with self.start_interactive("upgrade", "--directory", str(self.installation), "--plain") as (terminal, process):
+            sending = plain_setup_prompt(terminal, "Enable sending emails with passkey approval?",
+                                         option="Enable approved sending")
+            self.assertRegex(sending, r"(?m)^\s*1[.)]\s+Keep sending off\s*$")
+            self.assertRegex(sending, r"(?m)^\s*2[.)]\s+Enable approved sending\b")
+            self.assertNotIn("Choose a backup", sending)
+            self.assert_upgrade_has_only_planned()
+            os.write(terminal, b"\r")
+            backup = self.upgrade_backup_prompt(terminal)
+            choose_setup_option(terminal, backup, "Unencrypted backup folder")
+            review = plain_setup_prompt(terminal, "Apply this upgrade?", option="Upgrade now")
+            self.assertNotIn("Confirm Mailcow submission safety?", backup + review)
+            self.assertTrue(all(call[0] == "upgrade-plan" for call in self.upgrade_host_calls()))
+            choose_setup_option(terminal, review, "Upgrade now")
+            read_terminal(terminal)
+            self.assertEqual(process.wait(timeout=5), 0)
+        initial, *reviewed, applied = self.upgrade_host_calls()
+        self.assertEqual(initial, ["upgrade-plan", "--directory", str(self.installation)])
+        self.assertTrue(reviewed)
+        self.assertEqual(applied[0], "upgrade-interactive")
+        for call in [*reviewed, applied]:
+            self.assertEqual(call.count("--submission-host"), 1)
+            self.assertEqual(call[call.index("--submission-host") + 1], "off")
+            self.assertNotIn("--provider-does-not-file-sent", call)
+
+    def test_guided_upgrade_enables_only_an_explicit_selection_and_keeps_sent_separate(self):
+        for suggestion, option, manual, separate_sent in (
+            ("postfix-mailcow", 2, False, True),
+            ("", 2, True, False),
+            ("postfix-mailcow", 3, True, False),
+        ):
+            with self.subTest(suggestion=suggestion, option=option):
+                self.simulated_upgrade(sign_in_required=False, submission_discovery={
+                    "choiceRequired": True, "suggestedHost": suggestion,
+                })
+                with self.start_interactive("upgrade", "--directory", str(self.installation), "--plain") as (
+                    terminal, process,
+                ):
+                    sending = plain_setup_prompt(terminal, "Enable sending emails with passkey approval?",
+                                                 option="Enable approved sending")
+                    self.assertEqual("postfix-mailcow" in sending, bool(suggestion))
+                    self.assertEqual(bool(re.search(r"(?m)^\s*3[.)]", sending)), bool(suggestion))
+                    self.assert_upgrade_has_only_planned()
+                    os.write(terminal, f"{option}\r".encode())
+                    if manual:
+                        plain_setup_prompt(terminal, "Private Mailcow submission host")
+                        os.write(terminal, b"smtp.fixture.invalid\r")
+                    sent = plain_setup_prompt(terminal, "Allow optional private Sent filing?",
+                                              option="Leave private Sent filing off")
+                    self.assertNotIn("Private Mailcow submission host", sent)
+                    if separate_sent:
+                        choose_setup_option(terminal, sent, "Mailcow never files a Sent copy. Allow optional filing")
+                    else:
+                        os.write(terminal, b"\r")
+                    backup = plain_setup_prompt(terminal, "Choose a backup", option="Cancel")
+                    self.assertIn("Encrypted backup (recommended)", backup)
+                    self.assertNotIn("Unencrypted backup folder", backup)
+                    choose_setup_option(terminal, backup, "Cancel")
+                    read_terminal(terminal)
+                    self.assertNotEqual(process.wait(timeout=5), 0)
+                initial, *reviewed = self.upgrade_host_calls()
+                self.assertEqual(initial, ["upgrade-plan", "--directory", str(self.installation)])
+                self.assertTrue(reviewed)
+                expected_host = "smtp.fixture.invalid" if manual else "postfix-mailcow"
+                for call in reviewed:
+                    self.assertEqual(call[0], "upgrade-plan")
+                    self.assertEqual(call.count("--submission-host"), 1)
+                    self.assertEqual(call[call.index("--submission-host") + 1], expected_host)
+                    if separate_sent:
+                        self.assertEqual(call[call.index("--provider-does-not-file-sent") + 1], "yes")
+                    else:
+                        self.assertNotIn("--provider-does-not-file-sent", call)
+                self.assertEqual(list(self.installation.parent.iterdir()), [self.installation])
+                self.assertEqual(list((self.root / "home").iterdir()), [])
+
+    def test_interrupting_the_guided_sending_question_does_not_record_a_choice(self):
+        self.simulated_upgrade(sign_in_required=False, submission_discovery={
+            "choiceRequired": True, "suggestedHost": "postfix-mailcow",
+        })
+        with self.start_interactive("upgrade", "--directory", str(self.installation), "--plain") as (terminal, process):
+            plain_setup_prompt(terminal, "Enable sending emails with passkey approval?", option="Keep sending off")
+            os.write(terminal, b"\x03")
+            outcome = terminal_text(read_terminal(terminal))
+            self.assertNotEqual(process.wait(timeout=5), 0)
+        self.assertNotIn("Choose a backup", outcome)
+        self.assert_upgrade_has_only_planned()
+
+    def test_guided_upgrade_skips_sending_question_for_saved_choices_and_current_image(self):
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                self.simulated_upgrade(sign_in_required=False, submission_discovery={
+                    "choiceRequired": False, "suggestedHost": "",
+                }, approvedSending={
+                    "enabled": enabled, "host": "postfix-mailcow" if enabled else "",
+                    "providerDoesNotFileSent": False,
+                })
+                with self.start_interactive("upgrade", "--directory", str(self.installation), "--plain") as (
+                    terminal, process,
+                ):
+                    backup = self.upgrade_backup_prompt(terminal)
+                    self.assertNotIn("Enable sending emails with passkey approval?", backup)
+                    choose_setup_option(terminal, backup, "Cancel")
+                    read_terminal(terminal)
+                    self.assertNotEqual(process.wait(timeout=5), 0)
+                self.assert_upgrade_has_only_planned()
+
+        self.simulated_upgrade(status="current", submission_discovery={
+            "choiceRequired": False, "suggestedHost": "postfix-mailcow",
+        })
+        with self.start_interactive("upgrade", "--directory", str(self.installation), "--plain") as (terminal, process):
+            outcome = terminal_text(read_terminal(terminal))
+            self.assertEqual(process.wait(timeout=5), 0)
+        self.assertNotIn("Enable sending emails with passkey approval?", outcome)
+        self.assertNotIn("Choose a backup", outcome)
+        self.assert_upgrade_has_only_planned()
 
     def test_guided_first_activation_requires_sign_in_and_separate_upgrade_confirmation(self):
         for confirm_sign_in in (False, True):

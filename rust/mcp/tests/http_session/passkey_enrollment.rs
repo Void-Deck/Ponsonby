@@ -852,3 +852,69 @@ fn assert_finished(reply: Response) {
     assert_eq!(reply.status, 200, "complete verified passkey change");
     assert_eq!(reply.json(), json!({"done": true}));
 }
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "run through tests/holder_passkey_browser.mjs with Chromium"]
+async fn browser_passkey_setup_and_cancel() {
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+
+    fn publish(directory: &Path, name: &str, bytes: &[u8]) {
+        let staging = directory.join("fixture-staging");
+        fs::write(&staging, bytes).expect("write browser fixture message");
+        fs::rename(staging, directory.join(name)).expect("publish browser fixture message");
+    }
+
+    async fn receive_file(directory: &Path, name: &str) -> Vec<u8> {
+        timeout(Duration::from_secs(25), async {
+            loop {
+                match fs::read(directory.join(name)) {
+                    Ok(bytes) => return bytes,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        sleep(Duration::from_millis(25)).await;
+                    }
+                    Err(_) => panic!("read browser fixture message"),
+                }
+            }
+        })
+        .await
+        .expect("browser fixture message deadline")
+    }
+
+    LocalSet::new()
+        .run_until(async {
+            let exchange = PathBuf::from(
+                std::env::var_os("PONSONBY_HOLDER_BROWSER_DIR")
+                    .expect("private browser fixture directory"),
+            );
+            let directory = StoreDirectory::new();
+            let fixture = launch(&directory, || Some(EPOCH)).await;
+            publish(
+                &exchange,
+                "issuer-port",
+                fixture.issuer.to_string().as_bytes(),
+            );
+
+            let challenge = receive_file(&exchange, "profile-challenge").await;
+            assert!(
+                challenge.len() == 43
+                    && challenge.iter().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_')
+                    }),
+                "invalid synthetic PKCE challenge"
+            );
+            let peer = serve_provider_profile(
+                &fixture,
+                std::str::from_utf8(&challenge).expect("ASCII challenge"),
+                CODE,
+                TOKEN,
+                || provider_json(&active_profile(MAILBOX)),
+            );
+            publish(&exchange, "profile-ready", b"ready");
+            assert!(receive_file(&exchange, "journey-complete").await == b"done");
+            fixture.mailcow.finish(peer).await;
+            fixture.assert_no_imap();
+            fixture.mailcow.assert_no_connection();
+        })
+        .await;
+}

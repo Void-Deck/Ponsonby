@@ -16,7 +16,14 @@ Confirm the mailbox shown on the page. Choose **Set up passkey**, create
 a passkey, then verify it with your browser. The site records it only
 after verification. The credential uses a randomly
 assigned account handle. The handle and the passkey’s display name omit
-the mailbox address.
+the mailbox address. Pairing gives an assistant no authority to send.
+Each [send request](permissions.md#review-a-send-request) needs its own
+passkey approval for the exact draft.
+
+If verification cannot start, no pairing has changed. Return to **Your
+connections** and sign in again. For support, share only the failed step
+and the HTTP status if shown. If a later step cannot confirm the change,
+check which passkey is paired before trying again.
 
 Replacing a passkey requires both the current passkey and the new one.
 Removing a pairing requires the current passkey. Keep access to the
@@ -43,6 +50,12 @@ secret binds each view to that sign-in. A new view invalidates the earlier
 one in the same browser session. Each successful stage replaces its
 single-use proof. Requests cannot supply the mailbox or reuse a test
 ceremony’s challenge or assertion.
+
+The page posts only to its own issuer and path. It uses Fetch’s CORS mode
+because WebKit can otherwise send a null Origin under the page’s
+`no-referrer` policy. This keeps the issuer Origin without a Referer.
+The page refuses redirects and its content security policy limits connections
+to the issuer. The server rejects missing, null or different origins.
 
 The controls expire by the original Mailcow sign-in deadline and at most
 five minutes after verification. Signing out of Ponsonby and starting a
@@ -84,5 +97,18 @@ The suite exercises the store, WebAuthn verification and HTTP component
 with synthetic sign-ins and credentials. Qualification of the listener
 also requires a Mailcow authorization callback, browser requests with the
 issuer cookie, and independent checks of account isolation and expiry.
+
+For the setup and cancellation journey, use Node 24, Chromium, OpenSSL
+and jq. Run these commands from the repository root.
+
+```sh
+session_test=$(cd rust && cargo test --frozen --release --all-features \
+  --test http_session --no-run --message-format=json | \
+  jq -r 'select(.target.name=="http_session" and .executable!=null).executable')
+node tests/holder_passkey_browser.mjs "$session_test"
+```
+
+This exercises the rendered issuer page and request headers with a fictional
+sign-in. It cancels before creating a credential.
 
 [webauthn]: https://www.w3.org/TR/webauthn-3/#sctn-rp-operations

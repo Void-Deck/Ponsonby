@@ -23,19 +23,31 @@ function decode(encoded) {
 }
 
 async function exchange(method, body) {
-  const response = await fetch(main.dataset.path, {
+  const endpoint = new URL(main.dataset.path, location.origin);
+  if (endpoint.origin !== location.origin || endpoint.pathname !== location.pathname) throw new Error();
+  const response = await fetch(endpoint, {
     method,
     headers: {"Content-Type": "application/json", "X-Ponsonby-Passkey-View": view},
-    mode: "same-origin",
+    // WebKit can send a null Origin for same-origin mode under no-referrer.
+    // Use Fetch's CORS mode for the exact local endpoint. Never follow redirects.
+    mode: "cors",
+    referrerPolicy: "no-referrer",
     credentials: "same-origin",
     redirect: "error",
     cache: "no-store",
     body: body === undefined ? undefined : JSON.stringify(body)
   });
-  if (!response.ok) throw new Error();
+  if (!response.ok) throw new RequestFailed(response.status);
   const step = await response.json();
   view = step.view;
   return step;
+}
+
+class RequestFailed extends Error {
+  constructor(status) {
+    super();
+    this.status = status;
+  }
 }
 
 function show(text) {
@@ -145,8 +157,9 @@ async function choose(event) {
   try {
     const step = await exchange("POST", {action});
     prompt(step.options);
-  } catch {
-    unknown();
+  } catch (error) {
+    const detail = error instanceof RequestFailed ? ` (HTTP ${error.status})` : "";
+    finish(`Passkey verification couldn’t start${detail}. No change was made. Sign in again and retry from Your connections.`);
   }
 }
 
