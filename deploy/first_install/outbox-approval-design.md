@@ -330,14 +330,20 @@ The installed application does not use this component yet.
    pending reviews and unfinished passkey ceremonies. Existing pairings
    and claims survive. The ledger has a 64 MiB limit and the pairing
    record a 4 MiB limit. A full store cannot accept new records.
-3. Drain requests and call `shutdown` before backup. Only a successful
-   shutdown publishes a new checkpoint. Include the two stopped state
-   files together in an encrypted backup. Keep the current anchor in
-   independently protected storage. Never restore it from that backup.
+3. Drain requests and call `shutdown` before backup. After closing the
+   ledger and validating both stores, the service replaces the active
+   marker with the checkpoint for those exact files. The rename publishes
+   the checkpoint. Shutdown then syncs the directory and checks it again.
+   If shutdown fails or its reply is lost, **do not take a backup**. A
+   restart can use a surviving checkpoint only after verifying it against
+   both files. An active marker or incomplete publication blocks startup.
+   After confirmed shutdown, include the two stopped state files together
+   in an encrypted backup. Keep the current anchor in independently
+   protected storage. Never restore it from that backup.
 4. Restore only while stopped. Both the original and a replacement host
    require the latest state and exclusive access to the current anchor.
    Fence the old host first. An older snapshot, missing anchor, unexpected
-   files or unclean stop leaves all approvals unavailable. Keep the files
+   files or absent checkpoint leaves all approvals unavailable. Keep the files
    for investigation. Never initialize fresh stores to clear a failure.
 
 A simultaneous rollback of both directories cannot be detected from their

@@ -102,9 +102,14 @@ pub enum EnrollmentStart {
     Prove(Confirmation, Value),
 }
 
+struct PairingVersion {
+    ceremony_epoch: String,
+    generation: Option<String>,
+}
+
 struct CeremonyBinding {
     authority: Authority,
-    store_id: String,
+    ceremony_epoch: String,
     expected_pairing_generation: Option<String>,
 }
 
@@ -166,11 +171,25 @@ impl PasskeyStore {
         login: EnrollmentLogin<'_>,
         action: EnrollmentAction,
     ) -> Result<EnrollmentStart, ApprovalError> {
+        self.begin_change(login, action, None)
+    }
+
+    fn begin_change(
+        &self,
+        login: EnrollmentLogin<'_>,
+        action: EnrollmentAction,
+        viewed_pairing: Option<&PairingVersion>,
+    ) -> Result<EnrollmentStart, ApprovalError> {
         let rp = login.rp_id()?;
-        let (store_id, expected_pairing_generation, previous) = self.current(login)?;
+        let (ceremony_epoch, expected_pairing_generation, previous) = self.current(login)?;
+        if viewed_pairing.is_some_and(|view| {
+            view.ceremony_epoch != ceremony_epoch || view.generation != expected_pairing_generation
+        }) {
+            return Err(ApprovalError::Changed);
+        }
         let binding = CeremonyBinding {
             authority: Authority::new(login),
-            store_id,
+            ceremony_epoch,
             expected_pairing_generation,
         };
         match (action, previous) {

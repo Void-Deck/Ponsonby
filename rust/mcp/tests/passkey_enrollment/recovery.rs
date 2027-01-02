@@ -106,10 +106,8 @@ fn restored_state_cannot_revive_a_removed_or_replaced_passkey() {
 
         let mixed = private_directory(&paths.root, "mixed");
         copy_contents(&paths.state, &mixed);
-        let pairings = mixed.join("holder-passkeys");
-        fs::remove_dir_all(&pairings).expect("remove the current pairings from the mixed snapshot");
-        let pairings = private_directory(&mixed, "holder-passkeys");
-        copy_contents(&stale.join("holder-passkeys"), &pairings);
+        fs::copy(stale.join("holder-passkeys"), mixed.join("holder-passkeys"))
+            .expect("restore only the stale 0600 pairing file");
         assert_unavailable(
             ApprovalStorage::open(&mixed, &paths.anchor, paths.owner),
             "mixing old pairings with the current ledger",

@@ -30,7 +30,7 @@ pub struct ApprovalStorage {
     ledger: ApprovalLedger,
     database: DatabaseFile,
     passkeys: PasskeyStore,
-    run_id: String,
+    ceremony_epoch: String,
     active: CheckedFile,
     secret: [u8; 32],
     roots: Roots,
@@ -136,12 +136,12 @@ impl ApprovalStorage {
         )?;
         ledger.start_service(MAX_LEDGER_BYTES)?;
         let passkeys = PasskeyStore::open(state, owner_uid, &fingerprint(&key, b"pairings", &[]))?;
-        let run_id = passkeys.restart()?;
+        let ceremony_epoch = passkeys.rotate_ceremony_epoch()?;
         Ok(Self {
             ledger,
             database,
             passkeys,
-            run_id,
+            ceremony_epoch,
             active,
             secret,
             roots,
@@ -156,11 +156,13 @@ impl ApprovalStorage {
         &self.passkeys
     }
 
-    /// Call after draining all users and before making an offline backup.
+    /// Call after draining all users. The atomic checkpoint replacement
+    /// publishes the stopped state before directory sync confirms durability.
+    /// An error forbids backup even if a later open verifies a surviving proof.
     pub fn shutdown(self) -> Result<(), ApprovalError> {
         let _writer = storage(self.roots.state.lock_records())?;
         self.ledger.close(&self.database)?;
-        self.passkeys.require_run(&self.run_id)?;
+        self.passkeys.require_ceremony_epoch(&self.ceremony_epoch)?;
         storage(self.roots.verify_layout())?;
         let current = storage(self.roots.anchor.read_record::<32>(KEY))?;
         if !bool::from(self.secret.ct_eq(&current)) {

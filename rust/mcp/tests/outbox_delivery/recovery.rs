@@ -2,14 +2,17 @@
 
 #[path = "recovery/encrypted.rs"]
 mod encrypted;
+#[allow(dead_code)]
+#[path = "../passkey_enrollment/fixture.rs"]
+mod passkey_fixture;
 
 use super::recovery_fixture::{
     RecoveryDirectories, assert_unavailable, copy_contents, private_directory,
 };
 use super::{
-    ApprovalError, ApprovalState, EXPIRES, MAIL_FROM_ACCEPTED, NOW, SMTP_BUDGET, Snapshot, Step,
-    SubmissionOutcome, TemporaryDirectory, assert_replay_closed, assert_state, endpoint, peer,
-    through_data,
+    ApprovalError, ApprovalState, EXPIRES, HOLDER, MAIL_FROM_ACCEPTED, NOW, SMTP_BUDGET, Snapshot,
+    Step, SubmissionOutcome, TemporaryDirectory, assert_replay_closed, assert_state, endpoint,
+    peer, through_data,
 };
 use ponsonby_mcp::outbox::approval::ApprovalStorage;
 use std::fs;
@@ -86,6 +89,8 @@ async fn assert_delivery_cannot_be_replayed(
     );
     peer::finish(peer).await;
     assert_state(storage.ledger(), &id, expected_state);
+    let holder_key = passkey_fixture::Credential::new([153, 154, 155, 156]);
+    passkey_fixture::enroll(storage.passkeys(), passkey_fixture::owner_a, &holder_key);
     storage
         .shutdown()
         .expect("checkpoint the claim after SMTP settles");
@@ -105,6 +110,23 @@ async fn assert_delivery_cannot_be_replayed(
     assert_unavailable(
         ApprovalStorage::open(&stale_state, &paths.anchor, paths.owner),
         "restoring the preclaim state on a replacement host",
+    );
+
+    assert!(
+        fs::read(stale.join("holder-passkeys")).expect("read preclaim pairings")
+            != fs::read(latest.join("holder-passkeys")).expect("read current pairings"),
+        "the mixed fixture must contain a pairing record newer than its ledger"
+    );
+    let mixed = private_directory(&replacement_host, "mixed");
+    copy_contents(&latest, &mixed);
+    fs::copy(
+        stale.join("approvals.sqlite"),
+        mixed.join("approvals.sqlite"),
+    )
+    .expect("restore only the private preclaim ledger");
+    assert_unavailable(
+        ApprovalStorage::open(&mixed, &paths.anchor, paths.owner),
+        "mixing the preclaim ledger with current pairings",
     );
 
     let recovered = private_directory(&replacement_host, "state");
@@ -144,6 +166,93 @@ async fn assert_delivery_cannot_be_replayed(
     recovered
         .shutdown()
         .expect("checkpoint the recovered service");
+}
+
+#[tokio::test]
+async fn an_unsettled_claim_survives_stopped_recovery_and_a_new_grant() {
+    let directory = TemporaryDirectory::new();
+    let paths = RecoveryDirectories::new(&directory.0);
+    paths.initialize();
+
+    let mut storage = paths.open();
+    let draft_key = "unsettled-before-shutdown";
+    let draft = Snapshot::new(draft_key, "Fictional unsettled submission");
+    let id = draft
+        .request(storage.ledger())
+        .expect("request approval for the draft");
+    let review = draft.review(storage.ledger(), &id);
+    let saved = draft.saved();
+    {
+        let _submission = storage
+            .ledger()
+            .begin_submission(&id, HOLDER, &review, || Some(draft.fresh(&saved)))
+            .expect("commit the claim before a submission result is known");
+    }
+    assert_state(storage.ledger(), &id, ApprovalState::OutcomeUnknown);
+    storage.shutdown().expect("checkpoint the unsettled claim");
+
+    let restored = private_directory(&paths.root, "restored-state");
+    copy_contents(&paths.state, &restored);
+    let mut recovered = ApprovalStorage::open(&restored, &paths.anchor, paths.owner)
+        .expect("open the exact stopped snapshot against the live anchor");
+    assert_state(recovered.ledger(), &id, ApprovalState::OutcomeUnknown);
+
+    let edited = Snapshot::new(draft_key, "Fictional edit after renewed grant");
+    assert_eq!(edited.reference.request_id, draft.reference.request_id);
+    assert_ne!(edited.reference.revision, draft.reference.revision);
+    let edited_saved = edited.saved();
+    assert_eq!(
+        recovered
+            .ledger()
+            .request(&edited.reference.revision, EXPIRES, || {
+                let mut fresh = edited.fresh(&edited_saved);
+                fresh.session_id = "fictional-replacement-session";
+                fresh.grant_revision = REGRANTED;
+                Some(fresh)
+            }),
+        Err(ApprovalError::AlreadyRequested),
+        "regrant cannot reopen a root whose submission outcome is unknown"
+    );
+    assert!(matches!(
+        recovered
+            .ledger()
+            .begin_submission(&id, HOLDER, &review, || {
+                let mut fresh = draft.fresh(&saved);
+                fresh.session_id = "fictional-replacement-session";
+                fresh.grant_revision = REGRANTED;
+                Some(fresh)
+            }),
+        Err(ApprovalError::Closed)
+    ));
+    assert_replay_closed(&draft, recovered.ledger(), &id, &review).await;
+    assert_state(recovered.ledger(), &id, ApprovalState::OutcomeUnknown);
+    recovered.shutdown().expect("stop the recovered service");
+}
+
+#[test]
+fn failed_shutdown_cannot_be_recovered_by_returning_a_missing_state_file() {
+    let directory = TemporaryDirectory::new();
+    let paths = RecoveryDirectories::new(&directory.0);
+    paths.initialize();
+
+    let storage = paths.open();
+    let pairing_file = paths.state.join("holder-passkeys");
+    let displaced = paths.root.join("displaced-pairings");
+    fs::rename(&pairing_file, &displaced).expect("simulate a missing state file at shutdown");
+    assert!(
+        storage.shutdown().is_err(),
+        "an incomplete state cannot produce a stopped checkpoint"
+    );
+    assert!(
+        !pairing_file.exists(),
+        "the failed shutdown must not recreate the missing pairing record"
+    );
+
+    fs::rename(&displaced, &pairing_file).expect("return the original pairing file offline");
+    assert_unavailable(
+        ApprovalStorage::open(&paths.state, &paths.anchor, paths.owner),
+        "restoring the missing file after a failed shutdown",
+    );
 }
 
 #[test]

@@ -11,7 +11,7 @@ use subtle::ConstantTimeEq;
 
 use super::{
     ApprovalError, Authority, Confirmation, EnrollmentAction, EnrollmentLogin, EnrollmentStart,
-    PasskeyStore, Registration, object, random,
+    PairingVersion, PasskeyStore, Registration, object, random,
 };
 
 pub const PASSKEY_PATH: &str = "/passkeys";
@@ -33,7 +33,7 @@ pub enum EnrollmentPageStep {
 }
 
 enum Stage {
-    Choose,
+    Choose(PairingVersion),
     Register(Registration),
     Confirm(Confirmation),
 }
@@ -68,13 +68,17 @@ impl EnrollmentPage {
         {
             return Err(ApprovalError::Denied);
         }
-        let paired = store.pairing(login)?.is_some();
+        login.rp_id()?;
+        let (ceremony_epoch, generation, credential) = store.current(login)?;
         let page = Self {
             authority: Authority::new(login),
             view: URL64.encode(random()?),
-            stage: Box::new(Stage::Choose),
+            stage: Box::new(Stage::Choose(PairingVersion {
+                ceremony_epoch,
+                generation,
+            })),
         };
-        let response = document(&page.view, display_mailbox, paired)?;
+        let response = document(&page.view, display_mailbox, credential.is_some())?;
         Ok((page, response))
     }
 
@@ -102,14 +106,14 @@ impl EnrollmentPage {
             )?));
         }
         let (stage, options) = match *self.stage {
-            Stage::Choose => {
+            Stage::Choose(pairing) => {
                 let choice: Choice = object(request.body(), 256)?;
                 let action = match choice.action {
                     Action::Enroll => EnrollmentAction::Enroll,
                     Action::Replace => EnrollmentAction::Replace,
                     Action::Remove => EnrollmentAction::Remove,
                 };
-                match store.begin(login, action)? {
+                match store.begin_change(login, action, Some(&pairing))? {
                     EnrollmentStart::Create(registration, options) => {
                         (Stage::Register(registration), json!({"create": options}))
                     }
@@ -119,6 +123,12 @@ impl EnrollmentPage {
                 }
             }
             Stage::Register(registration) => {
+                let (epoch, generation, _) = store.current(login)?;
+                if epoch != registration.binding.ceremony_epoch
+                    || generation != registration.binding.expected_pairing_generation
+                {
+                    return Err(ApprovalError::Changed);
+                }
                 let (confirmation, options) = registration.register(login, request.body())?;
                 (Stage::Confirm(confirmation), json!({"prove": options}))
             }

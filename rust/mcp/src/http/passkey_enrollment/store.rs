@@ -29,7 +29,8 @@ pub struct PasskeyStore {
 #[serde(deny_unknown_fields)]
 struct State {
     schema: u32,
-    id: String,
+    #[serde(rename = "id")]
+    ceremony_epoch: String,
     holders: BTreeMap<String, Entry>,
 }
 
@@ -74,7 +75,7 @@ impl PasskeyStore {
         }
         let state = State {
             schema: SCHEMA,
-            id: URL64.encode(random()?),
+            ceremony_epoch: URL64.encode(random()?),
             holders: BTreeMap::new(),
         };
         let bytes = store.encode(&state)?;
@@ -111,19 +112,19 @@ impl PasskeyStore {
 
     /// Invalidate unfinished ceremonies across a service restart. The caller
     /// holds the state directory lock. Pairing generations remain unchanged.
-    pub(crate) fn restart(&self) -> Result<String, ApprovalError> {
+    pub(crate) fn rotate_ceremony_epoch(&self) -> Result<String, ApprovalError> {
         let (mut state, previous) = self.read()?;
-        state.id = URL64.encode(random()?);
+        state.ceremony_epoch = URL64.encode(random()?);
         let updated = self.encode(&state)?;
         storage(
             self.directory
                 .replace_record(NAME, PENDING, &previous, &updated),
         )?;
-        Ok(state.id)
+        Ok(state.ceremony_epoch)
     }
 
-    pub(crate) fn require_run(&self, id: &str) -> Result<(), ApprovalError> {
-        if self.read()?.0.id != id {
+    pub(crate) fn require_ceremony_epoch(&self, epoch: &str) -> Result<(), ApprovalError> {
+        if self.read()?.0.ceremony_epoch != epoch {
             return Err(ApprovalError::Unavailable);
         }
         Ok(())
@@ -156,7 +157,7 @@ impl PasskeyStore {
         {
             return Err(ApprovalError::Denied);
         }
-        Ok((state.id, generation, credential))
+        Ok((state.ceremony_epoch, generation, credential))
     }
 
     pub(super) fn commit(
@@ -169,7 +170,7 @@ impl PasskeyStore {
         let (mut state, previous) = self.read()?;
         let holder = self.holder(login.holder_id);
         let generation = state.holders.get(&holder).map(|entry| &entry.generation);
-        if state.id != binding.store_id
+        if state.ceremony_epoch != binding.ceremony_epoch
             || generation != binding.expected_pairing_generation.as_ref()
         {
             return Err(ApprovalError::Changed);

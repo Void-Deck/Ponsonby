@@ -1,4 +1,5 @@
 use super::fixture::*;
+use super::recovery_fixture::RecoveryDirectories;
 use hyper::{
     Method, Request, Response, Uri,
     header::{
@@ -74,14 +75,19 @@ fn finished(step: EnrollmentPageStep) {
     }
 }
 
-fn post(store: &PasskeyStore, page: EnrollmentPage, body: &Value) -> EnrollmentPageStep {
-    let old_view = page.view().to_owned();
-    let mut request = request(&old_view, Method::POST, wire(body));
+fn post_request(page: &EnrollmentPage, body: &Value) -> Request<Vec<u8>> {
+    let mut request = request(page.view(), Method::POST, wire(body));
     let length = HeaderValue::from_str(&request.body().len().to_string()).expect("fixture length");
     request.headers_mut().insert(CONTENT_LENGTH, length);
     request
         .headers_mut()
         .insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+    request
+}
+
+fn post(store: &PasskeyStore, page: EnrollmentPage, body: &Value) -> EnrollmentPageStep {
+    let old_view = page.view().to_owned();
+    let request = post_request(&page, body);
     let step = page
         .advance(store, owner_a(), &request)
         .expect("accept valid passkey request");
@@ -247,6 +253,81 @@ fn rendered_flow_enrolls_replaces_and_removes_only_after_expected_signed_proofs(
             .expect("lookup withdrawn pairing")
             .is_none()
     );
+}
+
+#[derive(Debug)]
+enum EnrollmentStage {
+    Choice,
+    Registration,
+    Confirmation,
+}
+
+#[test]
+fn reopening_approval_storage_revokes_every_pending_browser_enrollment_stage() {
+    for stage in [
+        EnrollmentStage::Choice,
+        EnrollmentStage::Registration,
+        EnrollmentStage::Confirmation,
+    ] {
+        let directory = StoreDirectory::new();
+        let paths = RecoveryDirectories::new(&directory.path);
+        paths.initialize();
+        let storage = paths.open();
+        let store = storage.passkeys();
+        let credential = Credential::new([149, 150, 151, 152]);
+        let (page, body) = match stage {
+            EnrollmentStage::Choice => (open(store), json!({ "action": "enroll" })),
+            EnrollmentStage::Registration => {
+                let (page, options) = start(store, "enroll");
+                (page, credential.registration(&options["create"]))
+            }
+            EnrollmentStage::Confirmation => {
+                let (page, options) = start(store, "enroll");
+                let (page, options) = awaiting(post(
+                    store,
+                    page,
+                    &credential.registration(&options["create"]),
+                ));
+                let proof = credential.assertion(&options["prove"]["newCredential"]);
+                (page, json!({ "newCredential": proof }))
+            }
+        };
+        let request = post_request(&page, &body);
+        storage
+            .shutdown()
+            .expect("stop with the enrollment view open");
+
+        let reopened = paths.open();
+        let store = reopened.passkeys();
+        assert!(
+            page.advance(store, owner_a(), &request).is_err(),
+            "the pre-restart {stage:?} POST must not advance or return a challenge"
+        );
+        assert!(
+            store.pairing(owner_a()).expect("look up holder").is_none(),
+            "a stale view must not enroll the holder"
+        );
+
+        let (page, options) = start(store, "enroll");
+        let (page, options) = awaiting(post(
+            store,
+            page,
+            &credential.registration(&options["create"]),
+        ));
+        let proof = credential.assertion(&options["prove"]["newCredential"]);
+        finished(post(store, page, &json!({ "newCredential": proof })));
+        assert_eq!(
+            store
+                .pairing(owner_a())
+                .expect("look up holder")
+                .expect("a fresh browser flow can enroll after restart")
+                .public_key(),
+            credential.public_key()
+        );
+        reopened
+            .shutdown()
+            .expect("stop after the fresh enrollment");
+    }
 }
 
 #[test]
