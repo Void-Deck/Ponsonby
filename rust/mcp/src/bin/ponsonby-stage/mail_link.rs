@@ -1,21 +1,88 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Use the same two loopback endpoints as the installed reader. The
-//! operator's relay owns both upstream sockets. TLS remains end to end.
+//! Use the two fixed loopback endpoints for reader access to the operator's
+//! Mailcow relay. Approved submission uses a separate authenticated socket.
+//! TLS remains end to end on each route.
 
 use std::{
+    env,
+    ffi::OsString,
     fs, io,
     net::Ipv4Addr,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
-use ponsonby_mcp::socket_proxy::serve;
+use ponsonby_mcp::socket_proxy::{MailcowLink, serve};
 use serde::Deserialize;
 use tokio::{net::TcpListener, task::JoinSet};
 
+use super::approved_sending::rehearsal_settings;
+
 const IMAPS: u16 = 1993;
 const HTTPS: u16 = 1443;
+
+struct SubmissionDestination {
+    host: String,
+    port: String,
+}
+
+pub(super) struct RelayLaunch {
+    directory: PathBuf,
+    submission: Option<SubmissionDestination>,
+}
+
+impl RelayLaunch {
+    pub(super) fn read(mut args: impl Iterator<Item = OsString>) -> Option<Self> {
+        let directory = PathBuf::from(args.next()?);
+        if !directory.is_absolute() {
+            return None;
+        }
+        let submission = match args.next() {
+            None => None,
+            Some(flag) if flag == "--submission" => {
+                let host = args.next()?.into_string().ok()?;
+                let port = args.next()?.into_string().ok()?;
+                if args.next().is_some() || rehearsal_settings().iter().any(Option::is_some) {
+                    return None;
+                }
+                Some(SubmissionDestination { host, port })
+            }
+            Some(_) => return None,
+        };
+        Some(Self {
+            directory,
+            submission,
+        })
+    }
+
+    fn targets(&self, uid: u32) -> Option<MailcowLink> {
+        let relay = MailcowLink::new(
+            &env::var("PONSONBY_MAILCOW_IMAPS_HOST").ok()?,
+            &env::var("PONSONBY_MAILCOW_IMAPS_PORT").ok()?,
+            &env::var("PONSONBY_MAILCOW_HTTPS_HOST").ok()?,
+            &env::var("PONSONBY_MAILCOW_HTTPS_PORT").ok()?,
+        )?;
+        match &self.submission {
+            Some(route) => {
+                relay.with_installed_submission(&self.directory, uid, &route.host, &route.port)
+            }
+            None => Some(relay),
+        }
+    }
+
+    pub(super) async fn serve(
+        self,
+        uid: u32,
+        shutdown: impl Future<Output = ()>,
+    ) -> Result<(), &'static str> {
+        self.targets(uid)
+            .ok_or("Mailcow link settings were refused.")?
+            .serve(&self.directory, uid, shutdown)
+            .await
+            .map_err(|_| "The private Mailcow link failed.")
+    }
+}
 
 #[derive(Deserialize)]
 struct ProviderPorts {

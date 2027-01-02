@@ -155,7 +155,6 @@ impl ChatReview {
         ))
     }
 
-    #[cfg(feature = "approval-rehearsal")]
     pub(crate) fn locator(&self) -> &str {
         &self.nonce
     }
@@ -169,7 +168,7 @@ impl ChatReview {
     }
 
     /// The browser adapter must check the original holder and live pairing.
-    /// The rehearsal exchanges the private locator for a single preview.
+    /// The browser exchanges the private locator for a single preview.
     pub(crate) fn resolve_browser_request(
         &self,
         locator: &str,

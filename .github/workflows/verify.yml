@@ -178,8 +178,9 @@ jobs:
           scratch="$(mktemp -d)"
           trap 'rm -rf -- "$scratch"' EXIT
           bash Scripts/download-test-compose "$scratch/compose"
-          PONSONBY_COMPOSE="$scratch/compose/docker-compose" \
-            python3 -I -B tests/check_direct_image.py "$CANDIDATE_IMAGE"
+          export PONSONBY_COMPOSE="$scratch/compose/docker-compose"
+          python3 -I -B tests/check_direct_image.py "$CANDIDATE_IMAGE"
+          python3 -I -B tests/installed_upgrade/approval_compose.py
       - name: Rehearse the mailbox upgrade with the packaged executable
         run: bash Scripts/check-image-upgrade "$CANDIDATE_IMAGE"
 

@@ -100,7 +100,11 @@ enter a dedicated app password on Ponsonby’s HTTPS page. On **Allow access**,
 choose [permissions for this mailbox](deploy/first_install/permissions.md).
 Search mail, update read status, save drafts,
 manage tasks and appointments, or [subscribe to notifications](#receive-notifications).
-Sending mail stays disabled.
+Sending mail is off by default. The development build supports
+[an opt-in direct installation](deploy/first_install/approved-sending.md)
+with manual upgrades. The assistant can ask for review. Only the mailbox
+holder can [approve the exact message](deploy/first_install/permissions.md#review-a-send-request)
+with a passkey in the browser.
 
 [Check your existing connections](deploy/first_install/permissions.md#check-your-existing-connections)
 to see how many sessions your mailbox has and how many can renew.

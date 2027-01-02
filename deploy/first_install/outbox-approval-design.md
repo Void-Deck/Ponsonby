@@ -2,18 +2,21 @@
 
 This design covers approval and the guarded SMTP component for
 [issue #135](https://github.com/Void-Deck/Ponsonby/issues/135).
-Saving a draft still never sends mail. The installed service accepts consent to
-request a review. The published image has no active send tools, approval
-route or SMTP transport. A [disposable installed rehearsal](../../tests/installed_upgrade/README.md#rehearse-approval-of-one-fictional-draft)
-exercises the complete request and browser decision with a local mail sink.
+Saving a draft never sends mail. The default installation leaves sending off.
+The [optional direct setup](approved-sending.md) supports requesting a
+review in chat and signing the decision in a browser. The
+[installed tests](../../tests/installed_upgrade/README.md#rehearse-approval-of-one-fictional-draft)
+use fictional mailboxes and a local mail sink.
 
 ## Approval boundary
 
-A future assistant request can name only a saved managed draft and its expected
+An assistant request can name only a saved managed draft and its expected
 revision. **Allow send requests** starts unchecked for each connection.
 The mailbox owner must choose a verified draft destination and grant
 both save and open access. Checking folders again clears the request choice.
-The signed-in connections view shows the choice. It authorizes no submission.
+The signed-in connections view shows the choice. On an enabled installation,
+the holder must also select **Allow approved sends** and enroll a passkey
+before the app can request review. Neither choice approves a message.
 
 Prefer a review card inside the conversation. The mailbox holder makes the
 decision. The assistant may request review and report the result. A chat
@@ -29,7 +32,7 @@ must claim the same pending request so only one can submit it.
 
 A mailbox holder can review the exact saved message in an embedded
 card. The offline rehearsal uses a simulated passkey and a local mail
-server. The published image keeps both send tools disabled.
+server. Installed readers never expose the inline decision tool.
 
 The Rust adapter describes two tools for a future host.
 
@@ -58,7 +61,7 @@ from the configured sign-in site and MCP endpoint. Review starts in the
 card. Use the website by default. The browser link opens a new tab for the
 same request. It carries only the private review nonce in the URL fragment.
 The holder signs in through Mailcow to enroll the passkey. In the
-installed rehearsal, the private link opens one preview without another
+installed service, the private link opens one preview without another
 Mailcow sign-in. **Anyone who gets the unused link can read the full
 draft, including Bcc.** Keep it out of chat text, logs and email.
 Only the enrolled passkey can confirm a decision.
@@ -72,7 +75,7 @@ available. Switching to the browser during a prompt discards its result.
 Once the card submits a decision, hide all approval controls. If the
 receipt is missing, check the outcome before taking further action.
 
-Both paths use one server-side `PendingReview`. The installed rehearsal
+Both paths use one server-side `PendingReview`. The installed service
 offers the browser path only. The page removes the fragment from browser
 history before the user chooses **Review the draft**. A same-origin POST
 exchanges the random 256-bit locator for that preview and a short-lived,
@@ -93,7 +96,7 @@ A new request also checks for a replaced pairing. An unavailable store
 or missing live draft blocks the review. Without conclusive evidence
 the reservation can remain until its deadline.
 
-The rehearsal checks the session, pairing and draft again when the local
+The reader checks the session, pairing and draft again when the
 mail server asks for the message body. Ponsonby hands the first bytes to
 the TLS writer under those local checks. It waits for the result after
 releasing them. If a check fails, Ponsonby closes the connection before
@@ -159,10 +162,9 @@ action. Never resubmit automatically.
 
 The [catalog](../../CONTRIBUTING.md#adding-an-mcp-tool) includes
 `check_client_capabilities` and both send tool names in one change.
-Previous sessions must review the additions together. Only the check
-is discoverable and callable in the published image. The installed
-rehearsal also offers the request tool to eligible connections. The
-assistant cannot call a decision tool there.
+Previous sessions must review the additions together. An opted-in service exposes the request tool only with a paired passkey,
+open and save access, the request grant and the separate submission grant.
+The assistant cannot call a decision tool.
 
 The [compatibility check](permissions.md#check-chat-compatibility) loads
 a static MCP App resource under the same authentication rules as the tool.
@@ -335,15 +337,14 @@ schema and draft revision would still succeed. The original installation
 must preserve the later submission record across recovery and invalidate
 pending reviews. If it cannot prove that history, keep sending off for
 the affected drafts. Neither signing in again nor an empty Sent folder
-proves a previous submission failed. The installed recovery path has
-not yet qualified for sending.
+proves a previous submission failed. The wizard does not back up the optional approval stores.
 
 ### Recovering approval history
 
 The development component `ApprovalStorage` owns the ledger and the
 [mailbox passkey store](passkey-enrollment.md) for one service lifetime.
 It keeps a checkpoint outside the backup that an operator can restore.
-The rehearsal uses this checkpoint. The packaged application keeps it disabled.
+Both the installed rehearsal and the opt-in service use this checkpoint.
 
 1. For a new installation only, call `initialize` with two empty, separate
    service-owned directories with mode 0700. The **state** directory holds
@@ -374,16 +375,16 @@ The rehearsal uses this checkpoint. The packaged application keeps it disabled.
    for investigation. Never initialize fresh stores to clear a failure.
 
 A simultaneous rollback of both directories cannot be detected from their
-contents. Before enabling sending, qualify independent anchor custody,
-crash recovery and the installer backup and restore paths. Reopening the
+contents. Before enabling sending, qualify independent anchor custody and the
+[manual recovery procedure](approved-sending.md#stop-back-up-and-recover). Reopening the
 low-level ledger or passkey store alone does not check recovery history.
 
 ## Guarded SMTP submission
 
 The installed reader has no external network. The Mailcow link component
 can forward implicit TLS on a dedicated private `submission.sock` for an
-explicitly configured reader UID. The installed launch configuration still
-starts only the IMAPS and HTTPS forwards. In an isolated rehearsal, configure
+explicitly configured reader UID. The standard launcher starts only the IMAPS and HTTPS forwards. The
+opt-in launcher adds a separate destination with `--submission HOST PORT`. In an isolated rehearsal, configure
 the relay with the fictional SMTP sink's host and port and wait for the
 socket to bind before constructing the reader endpoint. The standalone API
 also accepts a configured IPv4 loopback port.
@@ -413,6 +414,12 @@ The optional access check authenticates over TLS and
 disconnects before the mail transaction. It distinguishes a rejected
 credential from an unavailable service. Success cannot authorize sending.
 
+- **Withdrawal during submission.** Before each write of credentials,
+  sender or recipients, the installed reader checks the current connection,
+  grant, local draft revision and passkey pairing. It drops the exchange if
+  any check fails. It reopens the provider draft after the server requests
+  message data and verifies the approved snapshot before releasing the body.
+  Withdrawing access cannot recall bytes the server has already received.
 - **Exact message.** The component derives the sender, all envelope recipients
   and the message from the immutable snapshot checked under the claim. It
   requires acceptance of every recipient before sending message data. The wire
@@ -455,16 +462,16 @@ The copy keeps Bcc, omits the private reply marker and sets only the seen
 flag. Only a matching APPENDUID confirms the copy. A refusal or withdrawal
 before releasing the message leaves no copy. After release, a lost or
 invalid receipt leaves the copy uncertain. Report filing separately from
-acceptance. The card keeps listening for the result after its waiting
-notice, with both actions disabled. After restart the ledger
-remembers acceptance but cannot confirm the copy. Never repeat SMTP or
-automatically retry filing. The installed service still needs provider
-qualification, opt-in and a worker that supplies this authority.
+acceptance. The installed website reports both outcomes to the holder.
+The card opens the website and receives no decision. Only the offline
+inline-review component listens for a result in the card. After restart
+the ledger remembers acceptance but cannot confirm the copy. Never repeat
+SMTP or automatically retry filing.
 
-Before enabling delivery, update the [permissions guide](permissions.md) and
-exercise two fictional mailboxes with a captured mail sink. Verify the explicit
-holder action, exact content and recipients, withdrawal and stale draft races,
-an interrupted submission, restart behavior, and private-data handling.
+Use the [permissions guide](permissions.md#review-a-send-request) and the
+[two-mailbox test](../../tests/installed_upgrade/README.md#rehearse-approval-of-one-fictional-draft)
+before enabling delivery. Qualify the actual provider and its copy behavior
+separately.
 
 ## Browser review component
 
@@ -473,7 +480,7 @@ requires the same passkey verification as the chat card. The caller
 supplies the holder, a private server-side secret, the configured HTTPS
 origin and the paired credential to `http::send_review::SendReview`.
 The standalone component accepts a Mailcow browser login. The installed
-rehearsal resolves the holder from the original request and binds a fresh
+reader resolves the holder from the original request and binds a fresh
 secret to the redeemed preview. It omits credential identifiers and user
 handles from the page. The browser asks for a discoverable passkey and
 the server accepts only the credential paired with that mailbox.
@@ -507,15 +514,15 @@ proofs from another page, action or the chat card. Check the live grant
 and snapshot again inside the shared ledger transaction for both actions.
 An open page cannot extend the original five-minute deadline.
 
-The packaged service keeps the route disabled. Before activation, enroll the key
-through the verified holder account using the [mailbox passkey enrollment
-component](passkey-enrollment.md). Bind send review to the live pairing and
-its generation. Rotate the grant generation when pairing changes.
-Authenticate each decision, keep the review secret on the server and cap
-forms at 8 KiB before buffering. The rehearsal allows four requests per
-holder and 32 overall. It never uses a mailbox password for SMTP.
-Production routing, recovery, SMTP authorization and optional Sent filing
-still need qualification together.
+Only an opted-in reader registers the route. Mailcow verifies the
+[mailbox holder at enrollment](passkey-enrollment.md). The reader checks
+the live pairing and its generation again on each review. It caps forms at
+8 KiB before buffering and limits pending requests to four per holder and
+32 overall. The separate loopback rehearsal uses a fictional SMTP secret.
+The installed service requires the holder's specific consent before it can
+use the saved mailbox credential. Only the operator can attest that the
+provider does not already file copies. Without that setting the reader
+neither offers filing nor accepts a session that requires it.
 
 ## Run the offline checks
 

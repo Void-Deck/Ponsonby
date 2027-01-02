@@ -269,8 +269,24 @@ signed decisions must deliver only one message. In a separate test,
 withdrawing the grant during the pause must produce a refusal and no
 message body.
 
-This test does not exercise a physical authenticator, a hosted
-chat, production SMTP, Sent filing or recovery on another host.
+To test the installed opt-in without the rehearsal feature, run the
+following commands from the repository root. The real Mailcow link points
+only to local test peers. No external accounts or passwords are needed.
+
+```sh
+(cd rust && cargo build --frozen --release -p ponsonby-mcp --bin ponsonby-stage)
+python3 -I -B tests/installed_upgrade/approved_sending.py --packaged \
+  --candidate "$PWD/rust/target/release/ponsonby-stage" --scratch-root "$(cd /tmp && pwd -P)"
+```
+
+This also checks the saved credential, explicit permission to submit,
+the distinct Sent permission, Bcc handling and an interrupted copy.
+The sink holds the EHLO reply during withdrawal to check that no
+authentication follows. A pause before the authentication challenge checks
+that no password follows withdrawal. Holding the MAIL FROM reply separately
+checks that no recipient addresses follow withdrawal.
+Neither test qualifies a physical authenticator, hosted chat, real Mailcow
+submission or recovery on a replacement host.
 
 ## Use Your connections with a keyboard
 

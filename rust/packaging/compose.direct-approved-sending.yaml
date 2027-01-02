@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Append explicitly to an installed direct Compose project after provisioning approval storage.
+services:
+  ponsonby:
+    command:
+      - serve-installed
+      - /var/lib/ponsonby
+      - /etc/ssl/certs/ca-certificates.crt
+      - /run/ponsonby-ingress/mcp.sock
+      - /run/ponsonby-sign-in/oauth.sock
+      - /run/ponsonby-mail-link
+      - --approved-sending
+      - /run/ponsonby-approval-state
+      - /run/ponsonby-approval-anchor
+    volumes:
+      - type: bind
+        source: ${PONSONBY_APPROVAL_STATE:?Set the private approval state directory on the Docker host}
+        target: /run/ponsonby-approval-state
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${PONSONBY_APPROVAL_ANCHOR:?Set the independent approval anchor directory on the Docker host}
+        target: /run/ponsonby-approval-anchor
+        bind:
+          create_host_path: false
+
+  mail-link:
+    command:
+      - mail-link
+      - /run/ponsonby-mail-link
+      - --submission
+      - ${PONSONBY_MAILCOW_SUBMISSION_HOST:?Set the private Mailcow submission destination}
+      - ${PONSONBY_MAILCOW_SUBMISSION_PORT:-465}
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          test -S /run/ponsonby-mail-link/imaps.sock &&
+          test -S /run/ponsonby-mail-link/https.sock &&
+          test -S /run/ponsonby-mail-link/submission.sock
+
+  sign-in:
+    labels:
+      - >-
+        traefik.http.routers.${COMPOSE_PROJECT_NAME:?Set the installed project name}-approved-sending.rule=Host(`${PONSONBY_SIGN_IN_HOST:?Set the dedicated sign-in DNS name}`) &&
+        ((Path(`/passkeys`) && (Method(`GET`) || Method(`POST`) || Method(`DELETE`))) ||
+        (Path(`/send-review`) && (Method(`GET`) || Method(`POST`))))
+      - traefik.http.routers.${COMPOSE_PROJECT_NAME:?Set the installed project name}-approved-sending.entrypoints=${PONSONBY_TRAEFIK_ENTRYPOINT:-websecure}
+      - traefik.http.routers.${COMPOSE_PROJECT_NAME:?Set the installed project name}-approved-sending.tls=true
+      - traefik.http.routers.${COMPOSE_PROJECT_NAME:?Set the installed project name}-approved-sending.tls.certresolver=${PONSONBY_TRAEFIK_CERT_RESOLVER:-}
+      - traefik.http.routers.${COMPOSE_PROJECT_NAME:?Set the installed project name}-approved-sending.observability.accesslogs=false
+      - traefik.http.routers.${COMPOSE_PROJECT_NAME:?Set the installed project name}-approved-sending.observability.tracing=false
+      - traefik.http.routers.${COMPOSE_PROJECT_NAME:?Set the installed project name}-approved-sending.service=${COMPOSE_PROJECT_NAME:?Set the installed project name}-sign-in

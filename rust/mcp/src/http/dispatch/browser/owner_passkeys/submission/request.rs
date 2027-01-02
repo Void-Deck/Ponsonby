@@ -13,10 +13,7 @@ use crate::{
     discovery::{InventoryAccess, NotificationTools, ToolSet, client_capabilities::Metadata},
     http::{dispatch::Failure, passkey_enrollment::Pairing, send_review::ReviewSite},
     outbox::{
-        approval::{
-            SavedDraft,
-            chat::{self, CardAccess},
-        },
+        approval::chat::{self, CardAccess},
         is_lowercase_hex, valid_request_id,
     },
     protocol::{Revision, request_id, valid_envelope},
@@ -43,7 +40,7 @@ impl Endpoint {
         let passkeys = self.owner_passkeys.as_ref()?;
         let issuer = &self.config.issuer;
         let origin = &self.config.browser.as_ref()?.origin;
-        if !fictional_sender(&account.mailbox) {
+        if !approvals.mode.permits(account) {
             return None;
         }
         let holder = super::super::holder_identity(issuer, origin, &account.mailbox).ok()?;
@@ -184,7 +181,7 @@ impl RequestAccess<'_> {
         let pairing = self.pairing().ok_or(Failure::Forbidden)?;
         let generation = pairing.generation();
         search.with_send_draft(reference, generation, |live| {
-            if !fictional_draft(live.saved, &self.account.mailbox) {
+            if !self.approvals.mode.accepts(live.saved, &self.account.mailbox) {
                 return None;
             }
             if live.scope.owner_id != identity.0
@@ -235,13 +232,18 @@ impl RequestAccess<'_> {
     }
 }
 
-fn fictional_sender(address: &str) -> bool {
+#[cfg(feature = "approval-rehearsal")]
+pub(super) fn fictional_sender(address: &str) -> bool {
     address.split_once('@').is_some_and(|(local, domain)| {
         !local.is_empty() && domain.eq_ignore_ascii_case("example.test")
     })
 }
 
-pub(super) fn fictional_draft(saved: &SavedDraft<'_>, mailbox: &str) -> bool {
+#[cfg(feature = "approval-rehearsal")]
+pub(super) fn fictional_draft(
+    saved: &crate::outbox::approval::SavedDraft<'_>,
+    mailbox: &str,
+) -> bool {
     if saved.sender() != mailbox || !fictional_sender(mailbox) {
         return false;
     }

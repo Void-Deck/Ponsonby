@@ -100,8 +100,7 @@ struct Endpoint {
     sessions: SessionLedger,
     trial: dispatch::Trial,
     owner_passkeys: Option<dispatch::OwnerPasskeys>,
-    #[cfg(feature = "approval-rehearsal")]
-    approvals: Option<dispatch::rehearsal::Approvals>,
+    approvals: Option<dispatch::submission::Approvals>,
     issuer_writer: std::sync::Mutex<()>,
     challenge: HeaderValue,
     expired_challenge: HeaderValue,
@@ -253,7 +252,6 @@ impl Endpoint {
             sessions,
             trial: dispatch::Trial::default(),
             owner_passkeys,
-            #[cfg(feature = "approval-rehearsal")]
             approvals: None,
             issuer_writer: std::sync::Mutex::new(()),
             challenge,
@@ -453,7 +451,6 @@ impl Listeners {
         shutdown: impl Future<Output = std::io::Result<()>>,
     ) -> std::io::Result<()> {
         let checks = self.endpoint.calendar_checks();
-        #[cfg(feature = "approval-rehearsal")]
         let checkpoint = self.endpoint.approvals.as_ref().map(|a| a.checkpoint());
         let (drain, active) = tokio::sync::watch::channel(());
         let result = tokio::select! {
@@ -463,7 +460,6 @@ impl Listeners {
         };
         drain.closed().await;
         result?;
-        #[cfg(feature = "approval-rehearsal")]
         if let Some(checkpoint) = checkpoint {
             checkpoint()?;
         }

@@ -1,9 +1,11 @@
 # Mailbox passkey enrollment component
 
 A mailbox holder can pair one passkey with the configured HTTPS site for
-future draft reviews. The controls can run in the standalone qualification
+draft reviews. The controls can run in the standalone qualification
 listener and in the [installed rehearsal](../../tests/installed_upgrade/README.md#rehearse-approval-of-one-fictional-draft).
-The published image leaves them disabled. A private preview link cannot
+They are off by default. The [opt-in direct setup](approved-sending.md)
+opens a shared approval ledger and pairing store with an independent
+checkpoint. Only the browser can enroll a credential. A private preview link cannot
 enroll or replace a key.
 
 ## Mailbox holder flow
@@ -25,14 +27,14 @@ manager. A lost passkey recovery process is outside the component.
 
 ## Deployment boundary
 
-Qualification uses the trusted JSON input to `http::Listeners::open` or
+Standalone qualification uses the trusted JSON input to `http::Listeners::open` or
 `open_private`. Supply an optional `passkeyStore` object with an absolute
 `directory` and a separate 32-byte `key` array. Keep the key private.
 The listener requires an activated mailbox-owners ledger, configured
 Mailcow browser registration, and an existing protected store. Omitting
 `passkeyStore` leaves the route off. An invalid configured store prevents
-listener startup. The installed service and its proxy setup do not specify
-this option.
+listener startup. The installed service uses the explicit `--approved-sending` command
+and protected mounts instead of the standalone JSON setting.
 
 The issuer serves the exact `/passkeys` path on the configured top-level
 HTTPS origin. The verified Mailcow callback provides the mailbox and
@@ -50,15 +52,15 @@ active sign-ins per mailbox and 64 in total. It caps the body at 16 KiB
 before buffering. These controls do not create an assistant session or
 grant permission to send mail.
 
-The service account needs a private 0700 storage directory and a separate
+Standalone qualification needs a private 0700 storage directory and a separate
 server-only 32-byte store key. The pairing record requires mode 0600.
 Provision the store once with `PasskeyStore::initialize`. Reopen that same
 store on restart. Keep the key and pairing record within the installation’s
 private recovery boundary and out of exports and logs. Reinitializing after
 an error would lose existing pairing state. If a save reports an error, sign
 in again and read the current pairing before attempting another change.
-Each successful change updates the generation. Future send-review integration
-must use the current pairing and generation, including after a replacement
+Each successful change updates the generation. The installed service checks
+the current pairing and generation, including after a replacement
 or removal.
 A rollback to an earlier pairing store requires a separate recovery
 decision because it can restore an older key or generation.

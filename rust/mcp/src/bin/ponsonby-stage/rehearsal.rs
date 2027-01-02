@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Explicit wiring for the disposable installed test. No packaged service
-//! enables this feature or obtains a submission endpoint from the environment.
+//! Explicit wiring for the disposable installed test. The packaged submission
+//! route uses the private relay and a different startup configuration.
 
 use ponsonby_mcp::{http::InstalledReader, outbox::approval::ApprovalStorage};
-use std::{env, ffi::OsString, path::PathBuf};
+use std::{ffi::OsString, path::PathBuf};
 
-use super::owner;
+use super::{approved_sending::rehearsal_settings, owner};
 
 const REFUSED: &str = "Approval rehearsal unavailable.";
 
@@ -23,13 +23,9 @@ pub(super) fn initialize(args: impl Iterator<Item = OsString>) -> Result<(), &'s
 }
 
 pub(super) fn prepare(reader: InstalledReader) -> Result<InstalledReader, &'static str> {
-    match (
-        env::var_os("PONSONBY_REHEARSE_APPROVAL_STATE"),
-        env::var_os("PONSONBY_REHEARSE_APPROVAL_ANCHOR"),
-        env::var_os("PONSONBY_REHEARSE_SMTP_PORT"),
-    ) {
-        (None, None, None) => Ok(reader),
-        (Some(state), Some(anchor), Some(port)) => {
+    match rehearsal_settings() {
+        [None, None, None] => Ok(reader),
+        [Some(state), Some(anchor), Some(port)] => {
             let port = port
                 .to_str()
                 .and_then(|s| s.parse::<u16>().ok())

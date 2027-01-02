@@ -17,105 +17,166 @@ from protocol import require
 PASSWORD = "fictional-sink-only"
 MAX_MESSAGE = 8192
 SOCKET_TIMEOUT = 5
+EHLO_REPLY = b"250-mailcow.example.test\r\n250 AUTH PLAIN\r\n"
+AUTH_CHALLENGE = b"334 \r\n"
+SENDER_ACCEPTED = b"250 sender accepted\r\n"
+DATA_CONTINUE = b"354 enter fictional message\r\n"
 
 
-def credentials(mailbox):
-    return b"\0" + mailbox.encode("ascii") + b"\0" + PASSWORD.encode("ascii")
+def credentials(mailbox, password=PASSWORD):
+    return b"\0" + mailbox.encode("ascii") + b"\0" + password.encode("ascii")
 
 
-class DataReplyGate:
-    def __init__(self):
+class ReplyGate:
+    def __init__(self, phase):
         # Start before the HTTP decision, so this bound cannot extend the SMTP deadline.
         self.deadline = monotonic() + SOCKET_TIMEOUT
-        self.data_requested = Event()
+        self.phase = phase
+        self.reply_pending = Event()
         self.release_reply = Event()
-        self.reply_sent = None
+        self.completed = None
 
     def remaining(self):
         return max(0, self.deadline - monotonic())
 
-    def wait_for_data(self):
-        require(self.data_requested.wait(self.remaining()), "SMTP did not reach the held DATA reply")
+    def wait_until_pending(self):
+        require(self.reply_pending.wait(self.remaining()), f"SMTP did not reach the held {self.phase} reply")
 
-    def send(self, tls):
-        self.data_requested.set()
+    def send(self, tls, reply, *, may_close=False):
+        self.reply_pending.set()
         require(self.release_reply.wait(self.remaining()) and self.remaining() > 0,
-                "SMTP peer did not release 354 within the original deadline")
-        tls.sendall(b"354 enter fictional message\r\n")
-        self.reply_sent = monotonic()
+                f"SMTP peer did not release the {self.phase} reply within the original deadline")
+        try:
+            tls.sendall(reply)
+        except (BrokenPipeError, ConnectionResetError, SSLEOFError):
+            require(may_close, f"SMTP disconnected before the held {self.phase} reply")
+        self.completed = monotonic()
 
     def require_timely_reply(self):
-        require(self.reply_sent is not None and self.reply_sent < self.deadline,
-                "SMTP peer did not send 354 within the original deadline")
+        require(self.completed is not None and self.completed < self.deadline,
+                f"SMTP peer did not finish the held {self.phase} exchange within the original deadline")
 
 
 class ApprovalSmtpSink:
-    def __init__(self, listener, tls_context):
+    def __init__(self, listener, tls_context, *, passwords=None):
         self.listener = listener
         listener.bind(("127.0.0.1", 0))
         listener.listen()
         listener.settimeout(SOCKET_TIMEOUT)
         self.port = listener.getsockname()[1]
         self.tls_context = tls_context
+        self.passwords = passwords
 
     def require_idle(self, stage):
         readable, _, _ = select.select([self.listener], [], [], 0)
         require(not readable, f"SMTP was contacted {stage}")
 
     @contextmanager
-    def envelope(self, sender, draft):
+    def transaction(self):
         connection, peer = self.listener.accept()
         with connection:
             require(peer[0] == "127.0.0.1", "SMTP peer did not originate on IPv4 loopback")
             connection.settimeout(SOCKET_TIMEOUT)
             with self.tls_context.wrap_socket(connection, server_side=True) as tls, tls.makefile("rb") as stream:
-                tls.sendall(b"220 mailcow.example.test fictional SMTP sink\r\n")
-                require(smtp_line(stream).upper().startswith(b"EHLO "), "SMTP client did not use EHLO")
-                tls.sendall(b"250-mailcow.example.test\r\n250 AUTH PLAIN\r\n")
-                auth = smtp_line(stream).split(b" ", 2)
-                require(len(auth) >= 2 and [part.upper() for part in auth[:2]] == [b"AUTH", b"PLAIN"],
-                        "SMTP client did not use AUTH PLAIN")
-                if len(auth) == 2:
-                    tls.sendall(b"334 \r\n")
-                    encoded = smtp_line(stream)
-                else:
-                    encoded = auth[2]
-                observed = b64decode(encoded, validate=True)
-                require(compare_digest(observed, credentials(sender)), "SMTP submitted unexpected synthetic credentials")
-                tls.sendall(b"235 authenticated\r\n")
-                mail = smtp_line(stream)
-                require(mail[:10].upper() == b"MAIL FROM:" and mail[10:] == f"<{sender}>".encode("ascii"),
-                        "SMTP envelope used the wrong sender")
-                tls.sendall(b"250 sender accepted\r\n")
-                pending = [f"<{address}>".encode("ascii") for group in ("to", "cc", "bcc")
-                           for address in draft[group]]
-                for _ in range(len(pending)):
-                    recipient = smtp_line(stream)
-                    require(recipient[:8].upper() == b"RCPT TO:" and recipient[8:] in pending,
-                            "SMTP envelope had a missing, extra or incorrect recipient")
-                    pending.remove(recipient[8:])
-                    tls.sendall(b"250 recipient accepted\r\n")
-                require(smtp_line(stream).upper() == b"DATA", "SMTP did not start DATA after accepting all recipients")
                 yield tls, stream
 
-    def receive_message(self, sender, draft, *, final_reply=True, gate=None):
+    @staticmethod
+    def read_ehlo(tls, stream):
+        tls.sendall(b"220 mailcow.example.test fictional SMTP sink\r\n")
+        require(smtp_line(stream).upper().startswith(b"EHLO "), "SMTP client did not use EHLO")
+
+    def read_auth_request(self, tls, stream):
+        self.read_ehlo(tls, stream)
+        tls.sendall(EHLO_REPLY)
+        auth = smtp_line(stream).split(b" ", 2)
+        require(len(auth) >= 2 and [part.upper() for part in auth[:2]] == [b"AUTH", b"PLAIN"],
+                "SMTP client did not use AUTH PLAIN")
+        return auth[2] if len(auth) == 3 else None
+
+    def require_credentials(self, sender, encoded):
+        observed = b64decode(encoded, validate=True)
+        password = PASSWORD if self.passwords is None else self.passwords[sender]
+        require(compare_digest(observed, credentials(sender, password)),
+                "SMTP did not authenticate with the expected synthetic mailbox credential")
+
+    def read_sender(self, tls, stream, sender):
+        encoded = self.read_auth_request(tls, stream)
+        if encoded is None:
+            tls.sendall(AUTH_CHALLENGE)
+            encoded = smtp_line(stream)
+        self.require_credentials(sender, encoded)
+        tls.sendall(b"235 authenticated\r\n")
+        mail = smtp_line(stream)
+        require(mail[:10].upper() == b"MAIL FROM:" and mail[10:] == f"<{sender}>".encode("ascii"),
+                "SMTP envelope used the wrong sender")
+
+    @contextmanager
+    def envelope(self, sender, draft):
+        with self.transaction() as (tls, stream):
+            self.read_sender(tls, stream, sender)
+            tls.sendall(SENDER_ACCEPTED)
+            pending = [f"<{address}>".encode("ascii") for group in ("to", "cc", "bcc")
+                       for address in draft[group]]
+            for _ in range(len(pending)):
+                recipient = smtp_line(stream)
+                require(recipient[:8].upper() == b"RCPT TO:" and recipient[8:] in pending,
+                        "SMTP envelope had a missing, extra or incorrect recipient")
+                pending.remove(recipient[8:])
+                tls.sendall(b"250 recipient accepted\r\n")
+            require(smtp_line(stream).upper() == b"DATA", "SMTP did not start DATA after accepting all recipients")
+            yield tls, stream
+
+    def receive_message(self, sender, draft, *, final_reply=True, gate=None, before_acceptance=None):
         with self.envelope(sender, draft) as (tls, stream):
             if gate is None:
-                tls.sendall(b"354 enter fictional message\r\n")
+                tls.sendall(DATA_CONTINUE)
             else:
-                gate.send(tls)
+                gate.send(tls, DATA_CONTINUE)
             require_message(read_message(stream), sender, draft)
             if final_reply:
+                if before_acceptance is not None:
+                    before_acceptance()
                 tls.sendall(b"250 accepted by the local fixture\r\n")
 
     def receive_no_data(self, sender, draft, gate):
         with self.envelope(sender, draft) as (tls, stream):
-            gate.send(tls)
-            try:
-                first_byte = stream.read(1)
-            except (ConnectionResetError, SSLEOFError):
-                first_byte = b""
-            require(not first_byte, "SMTP transmitted message data after the grant was withdrawn")
+            gate.send(tls, DATA_CONTINUE)
+            require(not first_byte(stream), "SMTP transmitted message data after the grant was withdrawn")
+
+    def receive_no_auth(self, gate):
+        with self.transaction() as (tls, stream):
+            self.read_ehlo(tls, stream)
+            gate.send(tls, EHLO_REPLY, may_close=True)
+            require_closed(tls, stream, "SMTP continued after withdrawal before authentication")
+
+    def receive_no_challenge_response(self, gate):
+        with self.transaction() as (tls, stream):
+            require(self.read_auth_request(tls, stream) is None,
+                    "SMTP disclosed credentials before receiving the required empty challenge")
+            gate.send(tls, AUTH_CHALLENGE, may_close=True)
+            require_closed(tls, stream, "SMTP answered the authentication challenge after withdrawal")
+
+    def receive_no_recipients(self, sender, gate):
+        with self.transaction() as (tls, stream):
+            self.read_sender(tls, stream, sender)
+            gate.send(tls, SENDER_ACCEPTED, may_close=True)
+            require_closed(tls, stream, "SMTP continued after withdrawal before disclosing recipients")
+
+
+def first_byte(stream):
+    try:
+        return stream.read(1)
+    except (ConnectionResetError, SSLEOFError):
+        return b""
+
+
+def require_closed(tls, stream, failure):
+    first = first_byte(stream)
+    if first.upper() == b"Q":
+        require(stream.readline(6).upper() == b"UIT\r\n", failure)
+        tls.sendall(b"221 closing fictional connection\r\n")
+        first = first_byte(stream)
+    require(not first, failure)
 
 
 def smtp_line(stream):
@@ -138,16 +199,21 @@ def read_message(stream):
     require(False, "SMTP received oversized DATA")
 
 
-def require_message(raw, sender, draft):
+def require_message(raw, sender, draft, *, sent_copy=False):
     message = BytesParser(policy=policy.default).parsebytes(raw)
+    boundary = "private Sent copy" if sent_copy else "SMTP DATA"
     require(not message.defects and message.get_content_type() == "text/plain" and not message.is_multipart(),
-            "SMTP DATA did not contain one plain-text message")
-    require("Bcc" not in message and "X-Ponsonby-Reply" not in message,
-            "SMTP DATA exposed a blind recipient header or a private reply marker")
-    require(message.get("Subject") == draft["subject"], "SMTP subject differed from the reviewed draft")
-    for name, expected in (("From", [sender]), ("To", draft["to"]), ("Cc", draft["cc"])):
+            f"{boundary} did not contain one plain-text message")
+    require("X-Ponsonby-Reply" not in message, f"{boundary} exposed a private reply marker")
+    require(message.get("Subject") == draft["subject"], f"{boundary} subject differed from the reviewed draft")
+    addresses = [("From", [sender]), ("To", draft["to"]), ("Cc", draft["cc"])]
+    if sent_copy:
+        addresses.append(("Bcc", draft["bcc"]))
+    else:
+        require("Bcc" not in message, "SMTP DATA exposed a blind recipient header")
+    for name, expected in addresses:
         fields = message.get_all(name, [])
         require(len(fields) == 1 and [address.addr_spec for address in fields[0].addresses] == expected,
-                f"SMTP {name} header differed from the reviewed draft")
+                f"{boundary} {name} header differed from the reviewed draft")
     body = message.get_content().replace("\r\n", "\n")
-    require(body.removesuffix("\n") == draft["body"], "SMTP body differed from the reviewed draft")
+    require(body.removesuffix("\n") == draft["body"], f"{boundary} body differed from the reviewed draft")

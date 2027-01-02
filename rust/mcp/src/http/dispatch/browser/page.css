@@ -106,9 +106,11 @@ main a:focus-visible, .mail-choice summary:focus-visible { outline: .2rem solid 
 .send-request-needs-access { display: none; }
 @supports selector(:has(*)) {
     /* Keep a selected opt-in visible so it can be cleared when permissions change. */
-    .send-request-choice:not(:focus-within):not(:has([name=draft-request-send]:checked)) { display: none; }
+    .send-request-choice:not(:focus-within):not(:has(input:checked)) { display: none; }
     .drafts:has([data-send-requests=yes]:checked):has([name=draft-save]:checked):has([name=draft-open]:checked) .send-request-choice { display: block; }
-    .drafts:not(:has([data-send-requests=yes]:checked):has([name=draft-save]:checked):has([name=draft-open]:checked)) .send-request-choice:has([name=draft-request-send]:checked) .send-request-needs-access { display: block; color: #813a15; }
+    .drafts:not(:has([data-send-requests=yes]:checked):has([name=draft-save]:checked):has([name=draft-open]:checked)) .send-request-choice:has(input:checked) .send-request-needs-access { display: block; color: #813a15; }
+    .send-request-choice:not(:has([name=draft-request-send]:checked)) .send-submit-choice:not(:focus-within):not(:has(input:checked)),
+    .send-submit-choice:not(:has([name=send-submit]:checked)) .send-file-sent-choice:not(:focus-within):not(:has(input:checked)) { display: none; }
 }
 
 body.connections { --forest: #114c39; --mint: #e1f4e9; background: #d5ebdf; }

@@ -460,20 +460,20 @@ impl Connection<'_> {
 
                 let valid_review =
                     checked.review_hash == review_hash && offer.request.revision == self.revision;
-                let opted_into_send_requests = approval
-                    .permissions
-                    .mail
-                    .send_request_destination()
-                    .is_some();
+                let mail = &approval.permissions.mail;
+                let opted_into_send_requests = mail.send_request_destination().is_some();
                 let prepared = offer.prepared.as_ref();
-                let permits_send_requests = self.ledger.mailbox_owners()
+                let permits_sending = self.ledger.mailbox_owners()
                     && prepared
                         .and_then(|review| review.mail.as_ref())
-                        .is_some_and(|mail| mail.offers_send_requests());
+                        .is_some_and(|offered| {
+                            offered.offers_send_requests() && offered.permits_submission(mail)
+                        });
                 if !valid_review
                     || approval.permissions.is_empty()
                     || !self.accepts_account_approval(&offer.request, &approval)
-                    || (opted_into_send_requests && !permits_send_requests)
+                    || !mail.is_valid()
+                    || (opted_into_send_requests && !permits_sending)
                 {
                     return Ok(None);
                 }

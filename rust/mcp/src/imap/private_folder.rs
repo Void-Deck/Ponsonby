@@ -13,9 +13,9 @@ use imap_next::imap_types::{
     response::{Capability, Data, Response},
 };
 
-use super::{ImapAccount, Reply, Session};
+use super::{Examination, ImapAccount, Reply, Session, examine_folder_with_identity};
 use crate::{
-    account_folders::SEPARATE_DRAFTS,
+    account_folders::{AccountFolder, SEPARATE_DRAFTS},
     mail_read::{MessageUnavailable, valid_private_folder_path},
     outbox::Access,
     universal_search::Folder,
@@ -54,6 +54,93 @@ impl ImapAccount<'_> {
         deadline: Instant,
         is_current: impl Fn() -> bool,
     ) -> Result<Vec<(String, bool)>, MessageUnavailable> {
+        let mut paths = BTreeMap::new();
+        self.list_personal_folders(
+            deadline,
+            &is_current,
+            |entry, personal, excluded, prefix| {
+                let Some(path) = entry.personal_path(personal, excluded, prefix) else {
+                    return Ok(());
+                };
+                let candidate = (path.to_owned(), entry.has_role("\\Drafts"));
+                if paths.insert(path.to_ascii_lowercase(), candidate).is_some() {
+                    return Err(MessageUnavailable);
+                }
+                Ok(())
+            },
+        )?;
+        Ok(paths.into_values().collect())
+    }
+
+    /// Discover one explicit, private Sent role and bind its live mailbox identity.
+    /// LIST, ACL checks and EXAMINE do not read messages or write a copy.
+    pub(crate) fn discover_sent_folder(
+        &self,
+        deadline: Instant,
+        is_current: impl Fn() -> bool,
+    ) -> Result<AccountFolder, MessageUnavailable> {
+        let mut sent = None;
+        let mut session =
+            self.list_personal_folders(deadline, &is_current, |entry, personal, excluded, _| {
+                if !entry.has_role("\\Sent") {
+                    return Ok(());
+                }
+                let Some(bytes) = entry.personal_bytes(personal, excluded) else {
+                    return Ok(());
+                };
+                let path = str::from_utf8(bytes).map_err(|_| MessageUnavailable)?;
+                // Discovery shows the wire path. Do not offer a name whose
+                // decoded spelling the owner cannot inspect during consent.
+                if sent.is_some()
+                    || !path.is_ascii()
+                    || path.contains('&')
+                    || !crate::outbox::valid_folder(path)
+                    || !entry.flags_allow_role("\\Sent")
+                {
+                    return Err(MessageUnavailable);
+                }
+                sent = Some(path.to_owned());
+                Ok(())
+            })?;
+        let path = sent.ok_or(MessageUnavailable)?;
+        let (_, metadata) = PrivateFolder {
+            owner: self.username,
+            provider_id: None,
+        }
+        .verify_path(&mut session, &path, Use::Sent, true, &is_current)?;
+        if !metadata.uidplus || !is_current() {
+            return Err(MessageUnavailable);
+        }
+        let selected = examine_folder_with_identity(
+            &mut session,
+            &path,
+            None,
+            None,
+            metadata.object_id,
+            Examination::Initial,
+        )?;
+        session.require_no_pending_response()?;
+        let folder = AccountFolder {
+            path,
+            uid_validity: selected.uid_validity,
+            provider_id: selected.provider_id,
+        };
+        (is_current() && folder.valid_sent())
+            .then_some(folder)
+            .ok_or(MessageUnavailable)
+    }
+
+    fn list_personal_folders(
+        &self,
+        deadline: Instant,
+        is_current: &dyn Fn() -> bool,
+        mut read: impl FnMut(
+            ListedFolder<'_>,
+            &Namespace,
+            &[Namespace],
+            &str,
+        ) -> Result<(), MessageUnavailable>,
+    ) -> Result<Session, MessageUnavailable> {
         is_current().then_some(()).ok_or(MessageUnavailable)?;
         let mut session = Session::login_before(
             self.address,
@@ -81,24 +168,14 @@ impl ImapAccount<'_> {
         let prefix = str::from_utf8(&personal.prefix).map_err(|_| MessageUnavailable)?;
         let pattern = quote_path(&format!("{prefix}*"));
         let (command, use_xlist) = list_command(&capabilities, &pattern);
-        let mut paths = BTreeMap::new();
         is_current().then_some(()).ok_or(MessageUnavailable)?;
         session.folder_listing(&command, |frame| {
             is_current().then_some(()).ok_or(MessageUnavailable)?;
             read_listing(frame, use_xlist, |entry| {
-                let Some(path) = entry.personal_path(&personal, &excluded, prefix) else {
-                    return Ok(());
-                };
-                let candidate = (path.to_owned(), entry.has_role("\\Drafts"));
-                if paths.insert(path.to_ascii_lowercase(), candidate).is_some() {
-                    return Err(MessageUnavailable);
-                }
-                Ok(())
+                read(entry, &personal, &excluded, prefix)
             })
         })?;
-        is_current()
-            .then(|| paths.into_values().collect())
-            .ok_or(MessageUnavailable)
+        is_current().then_some(session).ok_or(MessageUnavailable)
     }
 }
 
@@ -399,17 +476,7 @@ impl ListedFolder<'_> {
         excluded: &[Namespace],
         prefix: &str,
     ) -> Option<&str> {
-        let Mailbox::Other(mailbox) = &self.mailbox else {
-            return None;
-        };
-        let bytes = mailbox.as_ref();
-        if !self.matches_delimiter(personal)
-            || !personal.contains(bytes)
-            || excluded.iter().any(|namespace| namespace.overlaps(bytes))
-        {
-            return None;
-        }
-        let path = str::from_utf8(bytes).ok()?;
+        let path = str::from_utf8(self.personal_bytes(personal, excluded)?).ok()?;
         let relative = path.strip_prefix(prefix)?;
         // Discovery presents the wire path directly. Previously stored draft
         // destinations can still use the existing modified UTF-7 conversion.
@@ -421,6 +488,17 @@ impl ListedFolder<'_> {
             && safe_name(relative)
             && (self.flags_allow_role("\\Archive") || self.flags_allow_role("\\Drafts")))
         .then_some(path)
+    }
+
+    fn personal_bytes(&self, personal: &Namespace, excluded: &[Namespace]) -> Option<&[u8]> {
+        let Mailbox::Other(mailbox) = &self.mailbox else {
+            return None;
+        };
+        let bytes = mailbox.as_ref();
+        (self.matches_delimiter(personal)
+            && personal.contains(bytes)
+            && !excluded.iter().any(|namespace| namespace.overlaps(bytes)))
+        .then_some(bytes)
     }
 
     fn matches_delimiter(&self, namespace: &Namespace) -> bool {

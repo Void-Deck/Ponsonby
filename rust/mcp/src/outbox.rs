@@ -230,9 +230,7 @@ enum DraftAssociation {
 struct VerifiedDraft {
     draft: Draft,
     association: DraftAssociation,
-    #[cfg(feature = "approval-rehearsal")]
     marker: String,
-    #[cfg(feature = "approval-rehearsal")]
     source: Vec<u8>,
 }
 
@@ -479,12 +477,11 @@ impl<'a> Outbox<'a> {
         ))
     }
 
-    #[cfg(feature = "approval-rehearsal")]
     pub(crate) fn with_saved_draft<T>(
         &self,
         mailbox: &mut dyn Mailbox,
         reference: &str,
-        use_draft: impl FnOnce(&Reference, &approval::SavedDraft<'_>) -> Option<T>,
+        use_draft: impl FnOnce(&Reference, approval::SavedDraft<'_>) -> Option<T>,
     ) -> Option<T> {
         if !valid_request_id(reference) {
             return None;
@@ -503,7 +500,7 @@ impl<'a> Outbox<'a> {
         )?;
         // This observation carries the source. The caller must lock and recheck
         // the same head and grant before using it as approval evidence.
-        use_draft(&head, &saved)
+        use_draft(&head, saved)
     }
 
     fn grant(&self, access: Access) -> Option<Grant> {
@@ -587,9 +584,7 @@ impl<'a> Outbox<'a> {
             .then_some(VerifiedDraft {
                 draft,
                 association,
-                #[cfg(feature = "approval-rehearsal")]
                 marker,
-                #[cfg(feature = "approval-rehearsal")]
                 source,
             })
     }

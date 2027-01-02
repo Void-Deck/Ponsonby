@@ -2,6 +2,7 @@
 
 //! Run one role of the private Rust application.
 
+mod approved_sending;
 mod event_trial;
 mod mail_link;
 mod owner;
@@ -17,9 +18,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use ponsonby_mcp::{
-    http::{CalendarStorageError, InstalledReader, Listeners, diagnostics::watch_oauth},
-    socket_proxy::MailcowLink,
+use ponsonby_mcp::http::{
+    CalendarStorageError, InstalledReader, Listeners, diagnostics::watch_oauth,
 };
 use tokio::{
     runtime::Builder,
@@ -28,6 +28,8 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
+
+use approved_sending::ApprovedSending;
 
 const DRAIN_LIMIT: Duration = Duration::from_secs(30);
 
@@ -40,6 +42,7 @@ enum Enrollment {
         root: PathBuf,
         ca: PathBuf,
         link: PathBuf,
+        approved_sending: Option<ApprovedSending>,
     },
 }
 
@@ -81,8 +84,10 @@ impl Launch {
         })
     }
 
-    fn installed(args: impl Iterator<Item = OsString>) -> Option<Self> {
+    fn installed(mut args: impl Iterator<Item = OsString>) -> Option<Self> {
         let [root, ca, mcp, sign_in, link]: [PathBuf; 5] = args
+            .by_ref()
+            .take(5)
             .map(PathBuf::from)
             .collect::<Vec<_>>()
             .try_into()
@@ -93,8 +98,18 @@ impl Launch {
         {
             return None;
         }
+        let approved_sending = match args.next() {
+            None => None,
+            Some(flag) if flag == "--approved-sending" => Some(ApprovedSending::read(args)?),
+            Some(_) => return None,
+        };
         Some(Self {
-            enrollment: Enrollment::Installed { root, ca, link },
+            enrollment: Enrollment::Installed {
+                root,
+                ca,
+                link,
+                approved_sending,
+            },
             mcp,
             sign_in,
         })
@@ -124,14 +139,24 @@ impl Launch {
                     .ok_or(START)?;
                 Ok((listeners, forward))
             }
-            Enrollment::Installed { root, ca, link } => {
+            Enrollment::Installed {
+                root,
+                ca,
+                link,
+                approved_sending,
+            } => {
                 let pem = settings::trust(&ca, uid).ok_or(START)?;
                 let reader = InstalledReader::prepare(&root, uid, &pem, now).ok_or(START)?;
                 let forward = mail_link::MailLink::installed(&root, &link, mcp, issuer)
                     .await
                     .ok_or(LINK)?;
-                #[cfg(feature = "approval-rehearsal")]
-                let reader = rehearsal::prepare(reader)?;
+                let reader = match approved_sending {
+                    Some(sending) => sending.activate(reader, &link, uid)?,
+                    #[cfg(feature = "approval-rehearsal")]
+                    None => rehearsal::prepare(reader)?,
+                    #[cfg(not(feature = "approval-rehearsal"))]
+                    None => reader,
+                };
                 let listeners = reader.bind(mcp, issuer).await.ok_or(START)?;
                 Ok((listeners, Some(forward)))
             }
@@ -212,7 +237,7 @@ enum Service {
     Upgrade(Vec<OsString>),
     VerifyServerInstall(Vec<OsString>),
     Reader(Launch),
-    Provider(PathBuf),
+    Provider(mail_link::RelayLaunch),
     EventTrial(PathBuf),
     EventDelivery { shared: PathBuf, control: PathBuf },
     TestDelivery(PathBuf),
@@ -231,15 +256,6 @@ fn watch_arguments(mut args: impl Iterator<Item = OsString>) -> Option<Service> 
         root,
         duration: Duration::from_secs(seconds.parse().ok()?),
     })
-}
-
-fn targets() -> Option<MailcowLink> {
-    MailcowLink::new(
-        &env::var("PONSONBY_MAILCOW_IMAPS_HOST").ok()?,
-        &env::var("PONSONBY_MAILCOW_IMAPS_PORT").ok()?,
-        &env::var("PONSONBY_MAILCOW_HTTPS_HOST").ok()?,
-        &env::var("PONSONBY_MAILCOW_HTTPS_PORT").ok()?,
-    )
 }
 
 async fn run_service(service: Service) -> Result<(), &'static str> {
@@ -277,13 +293,9 @@ async fn run_service(service: Service) -> Result<(), &'static str> {
                     result.map_err(|_| "The event trial timed out.")?,
             }
         }
-        Service::Provider(path) => {
+        Service::Provider(launch) => {
             let uid = settings::current_uid().ok_or("Mailcow link identity is unavailable.")?;
-            targets()
-                .ok_or("Mailcow link settings were refused.")?
-                .serve(&path, uid, shutdown()?)
-                .await
-                .map_err(|_| "The private Mailcow link failed.")
+            launch.serve(uid, shutdown()?).await
         }
     }
 }
@@ -304,6 +316,9 @@ fn run() -> Result<(), &'static str> {
     };
     std::panic::set_hook(Box::new(move |_| eprintln!("{refusal}")));
     let launch = match command {
+        Some(mode) if mode == "initialize-approved-sending" => {
+            return approved_sending::initialize(args);
+        }
         #[cfg(feature = "approval-rehearsal")]
         Some(mode) if mode == "initialize-approval-rehearsal" => {
             return rehearsal::initialize(args);
@@ -347,7 +362,7 @@ fn run() -> Result<(), &'static str> {
         }
         Some(mode) if mode == "watch-oauth" => watch_arguments(args),
         Some(mode) if mode == "mail-link" => {
-            ponsonby_mcp::socket_proxy::target_path(args).map(Service::Provider)
+            mail_link::RelayLaunch::read(args).map(Service::Provider)
         }
         _ => None,
     }

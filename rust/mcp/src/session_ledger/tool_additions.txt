@@ -2,5 +2,5 @@
 # To retire a tool, keep its name and replace its summary with a single -.
 get_notification_status | Check registration, initial monitoring and callback acknowledgment for alerts you approve on this connection. Cannot start or renew alerts.
 check_client_capabilities | Check passkey support and optionally try a test passkey on a fictional email. The card cannot open or send mail.
-request_send_draft | Ask you to review a saved message. Requires permission to request a send and a paired passkey. Sending is not available yet.
+request_send_draft | Ask you to review a saved message where sending is enabled. Requires your permission and a paired passkey. Only you can approve sending.
 decide_send_draft | Record your decision for that message after passkey verification. Approval applies to one message. A chat reply cannot approve a send.

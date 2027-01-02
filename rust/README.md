@@ -319,12 +319,13 @@ include test details, private URLs or credentials in the report.
 
 ## Review one message for submission
 
-The chat card and signed-in browser share a single pending send request.
-Both require a passkey assertion for the exact decision. A form submission
-alone cannot approve or decline. The offline components use a fictional
-mail server. The installed service keeps sending disabled. See the
-[review boundary and offline checks](../deploy/first_install/outbox-approval-design.md#in-chat-review-component)
-before integrating sign-in, pairing and the separate submission grant.
+The [opt-in installation](../deploy/first_install/approved-sending.md)
+opens a private browser review from the chat card. A one-use link
+selects the saved draft. The installed reader requires a signed passkey
+decision on the website. The assistant cannot submit a decision.
+See the [approval boundary](../deploy/first_install/outbox-approval-design.md)
+and [two-mailbox rehearsal](../tests/installed_upgrade/README.md#rehearse-approval-of-one-fictional-draft)
+for exact message checks and filing after SMTP acceptance.
 
 ## Threaded Outbox drafts in Rust
 

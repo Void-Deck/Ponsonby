@@ -79,8 +79,32 @@ impl SentCopy<'_> {
             && self.authority.current()
     }
 
+    pub(crate) fn file(&self, message: Vec<u8>) -> SentStatus {
+        Filing {
+            destination: self.destination,
+            provider_id: self.provider_id,
+            account: self.account,
+            current: &|| self.authority.current(),
+            enqueue: &|write| self.authority.enqueue(write),
+        }
+        .file(message)
+    }
+}
+
+// A blocking reader keeps its consent checks on the current request thread.
+// The standalone adapter also uses this same single-attempt IMAP path.
+type Enqueue<'a> = dyn for<'b> Fn(Box<dyn FnOnce() -> Option<()> + 'b>) -> Option<()> + 'a;
+pub(crate) struct Filing<'a> {
+    pub(crate) destination: &'a Scope,
+    pub(crate) provider_id: Option<&'a str>,
+    pub(crate) account: &'a ImapAccount<'a>,
+    pub(crate) current: &'a dyn Fn() -> bool,
+    pub(crate) enqueue: &'a Enqueue<'a>,
+}
+
+impl Filing<'_> {
     fn select(&self, path: &str) -> Result<Session, MessageUnavailable> {
-        let current = || self.authority.current();
+        let current = self.current;
         current().then_some(()).ok_or(MessageUnavailable)?;
         let account = self.account;
         let mut session = Session::login_before(
@@ -118,7 +142,7 @@ impl SentCopy<'_> {
             return SentStatus::NotSaved;
         };
         let gate = FilingGate {
-            authority: self.authority,
+            filing: self,
             phase: Cell::new(AppendPhase::Ready),
         };
         let result = session.authorized_append(command, &gate, |reply| match reply {
@@ -149,14 +173,14 @@ enum AppendPhase {
 }
 
 struct FilingGate<'a> {
-    authority: &'a dyn SentAuthority,
+    filing: &'a Filing<'a>,
     phase: Cell<AppendPhase>,
 }
 
 impl AppendAuthority for FilingGate<'_> {
     fn enqueue(&self, write: Box<dyn FnOnce() -> Option<()> + '_>) -> Option<()> {
-        self.authority.current().then_some(())?;
-        self.authority.enqueue(write)
+        (self.filing.current)().then_some(())?;
+        (self.filing.enqueue)(write)
     }
 
     fn begin_output(&self) -> super::AppendOutput {

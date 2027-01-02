@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Verify a passkey decision for a single delivery request.
-//! Only the isolated rehearsal registers this route in an installed reader.
+//! The installed reader registers this route only with explicit approval storage.
 
 mod card;
 mod document;
@@ -60,7 +60,6 @@ pub struct SendReview {
 
 enum CredentialPrompt {
     Paired,
-    #[cfg(feature = "approval-rehearsal")]
     Discoverable,
 }
 
@@ -111,7 +110,6 @@ impl SendReview {
         }
         let credential_id = match prompt {
             CredentialPrompt::Paired => Some(login.passkey.credential_id),
-            #[cfg(feature = "approval-rehearsal")]
             CredentialPrompt::Discoverable => None,
         };
         let response = document::render(saved, &proof, &stamp, credential_id)?;

@@ -5,7 +5,8 @@ The operator sets up Mailcow, OAuth, storage and service limits.
 Each holder chooses access for a single mailbox on **Allow access**.
 For the [expanded permissions](permissions.md), use the 0.3.2 image
 with its matching source checkout or build this checkout locally.
-Sending mail stays disabled.
+Sending is off in this setup. A development build supports
+[approved sending](approved-sending.md) on a separately managed direct installation.
 
 For a new installation over SSH, use the [terminal installer](../../setup/README.md).
 It bundles the matching host scripts and image address. The commands below

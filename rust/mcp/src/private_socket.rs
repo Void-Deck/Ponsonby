@@ -20,6 +20,8 @@ use tokio::{
 use crate::private_storage::Identity;
 
 const SUBMISSION_SOCKET: &str = "submission.sock";
+const INSTALLED_RELAY_UID: u32 = 62073;
+const INSTALLED_READER_UID: u32 = 62070;
 
 enum Entry {
     Vacant,
@@ -32,10 +34,28 @@ fn socket_id(entry: &Metadata, uid: u32) -> Option<Identity> {
 }
 
 fn mail_link_directory(info: &Metadata, uid: u32) -> bool {
-    let mode = info.mode() & 0o7777;
-    let private = mode == 0o700;
-    let installed = mode == 0o2750 && info.gid() == 62070 && uid == 62073;
-    uid != 0 && info.is_dir() && info.uid() == uid && (private || installed)
+    submission_peers(info).is_some_and(|(relay_uid, _)| relay_uid == uid)
+}
+
+fn submission_peers(info: &Metadata) -> Option<(u32, u32)> {
+    let uid = info.uid();
+    if uid == 0 || !info.is_dir() {
+        return None;
+    }
+    match info.mode() & 0o7777 {
+        0o700 => Some((uid, uid)),
+        0o2750 if uid == INSTALLED_RELAY_UID && info.gid() == INSTALLED_READER_UID => {
+            Some((INSTALLED_RELAY_UID, INSTALLED_READER_UID))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn mail_link_peers(directory: &Path) -> Option<(u32, u32)> {
+    if directory.canonicalize().ok()?.as_os_str() != directory.as_os_str() {
+        return None;
+    }
+    submission_peers(&fs::symlink_metadata(directory).ok()?)
 }
 
 /// Sibling sockets hold one reservation. Release it only after the last

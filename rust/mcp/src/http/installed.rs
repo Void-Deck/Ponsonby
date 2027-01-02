@@ -109,6 +109,66 @@ fn configured_reader(
 pub struct InstalledReader {
     endpoint: Endpoint,
     root: std::path::PathBuf,
+    sending: Option<SubmissionSettings>,
+}
+
+struct SubmissionSettings {
+    state: PathBuf,
+    anchor: PathBuf,
+    link: PathBuf,
+    relay_uid: u32,
+    provider_does_not_file_sent: bool,
+}
+
+impl SubmissionSettings {
+    fn isolated(&self, root: &Path, mcp: &Path, issuer: &Path) -> Option<()> {
+        let mut protected = vec![
+            root.to_owned(),
+            self.link.clone(),
+            mcp.parent()?.to_owned(),
+            issuer.parent()?.to_owned(),
+        ];
+        for name in [
+            "config",
+            "reader",
+            "key",
+            "grants",
+            "anchor",
+            "sessions",
+            "task-state",
+            "task-anchor",
+        ] {
+            let path = root.join(name);
+            if path.try_exists().ok()? {
+                protected.push(path);
+            }
+        }
+        for path in [&self.state, &self.anchor] {
+            if path.canonicalize().ok()?.as_os_str() != path.as_os_str() {
+                return None;
+            }
+            for other in &protected {
+                if overlaps(path, &other.canonicalize().ok()?)? {
+                    return None;
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+// Also reject bind mounts that alias an installation or socket directory.
+fn overlaps(left: &Path, right: &Path) -> Option<bool> {
+    for (parent, child) in [(left, right), (right, left)] {
+        let original = std::fs::metadata(parent).ok()?;
+        for path in child.ancestors() {
+            let entry = std::fs::metadata(path).ok()?;
+            if (original.dev(), original.ino()) == (entry.dev(), entry.ino()) {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
 }
 
 fn calendar_setup(root: &Path, settings: &Settings) -> Option<Option<Setup>> {
@@ -139,6 +199,33 @@ fn account_calendar_setup(
 }
 
 impl InstalledReader {
+    /// Explicit operator opt-in. The socket and stopped checkpoint are checked
+    /// after the private HTTP sockets have been reserved, before serving.
+    pub fn with_approved_sending(
+        mut self,
+        state: &Path,
+        anchor: &Path,
+        link: &Path,
+        relay_uid: u32,
+        provider_does_not_file_sent: bool,
+    ) -> Option<Self> {
+        if self.sending.is_some()
+            || self.endpoint.approvals.is_some()
+            || !self.endpoint.sessions.mailbox_owners()
+            || ![state, anchor, link].iter().all(|p| p.is_absolute())
+        {
+            return None;
+        }
+        self.sending = Some(SubmissionSettings {
+            state: state.to_owned(),
+            anchor: anchor.to_owned(),
+            link: link.to_owned(),
+            relay_uid,
+            provider_does_not_file_sent,
+        });
+        Some(self)
+    }
+
     #[cfg(feature = "approval-rehearsal")]
     pub fn with_approval_rehearsal(
         mut self,
@@ -146,6 +233,9 @@ impl InstalledReader {
         anchor: &Path,
         port: u16,
     ) -> Option<Self> {
+        if self.sending.is_some() {
+            return None;
+        }
         self.endpoint
             .enable_approval_rehearsal(state, anchor, port)?;
         Some(self)
@@ -175,6 +265,7 @@ impl InstalledReader {
         Some(Self {
             endpoint,
             root: root.to_path_buf(),
+            sending: None,
         })
     }
 
@@ -202,7 +293,18 @@ impl InstalledReader {
                 .ok()
         };
         current(&self.endpoint)?;
-        Listeners::bind_private(self.endpoint, mcp, issuer, current).await
+        let mut listeners = Listeners::bind_private(self.endpoint, mcp, issuer, current).await?;
+        if let Some(sending) = self.sending {
+            sending.isolated(&self.root, mcp, issuer)?;
+            listeners.endpoint.enable_approved_sending(
+                &sending.state,
+                &sending.anchor,
+                &sending.link,
+                sending.relay_uid,
+                sending.provider_does_not_file_sent,
+            )?;
+        }
+        Some(listeners)
     }
 }
 

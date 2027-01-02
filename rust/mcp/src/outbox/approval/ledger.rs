@@ -555,7 +555,6 @@ impl ApprovalLedger {
 
     /// Check the same durable claim again after the SMTP envelope exchange.
     /// An already claimed request is no longer eligible for a second claim.
-    #[cfg(feature = "approval-rehearsal")]
     pub(crate) fn may_release_message(
         &self,
         submission: &Submission,

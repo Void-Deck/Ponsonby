@@ -85,7 +85,6 @@ impl ReviewSite {
         self.request_with_expiry(ledger, access, arguments, None, fresh)
     }
 
-    #[cfg(feature = "approval-rehearsal")]
     pub(in crate::http) fn request_until<'a>(
         &self,
         ledger: &mut ApprovalLedger,
@@ -129,7 +128,6 @@ pub struct PendingReview {
 }
 
 impl PendingReview {
-    #[cfg(feature = "approval-rehearsal")]
     pub(in crate::http) fn locator(&self) -> &str {
         self.review.locator()
     }
@@ -150,9 +148,8 @@ impl PendingReview {
         self.open_review(ledger, locator, login, fresh, CredentialPrompt::Paired)
     }
 
-    /// For the isolated rehearsal, the locator selects the preview. The
+    /// For a private review, the locator selects the preview. The
     /// verified pairing stays on the server and still controls the decision.
-    #[cfg(feature = "approval-rehearsal")]
     pub(in crate::http) fn open_private_preview<'a>(
         &self,
         ledger: &ApprovalLedger,
