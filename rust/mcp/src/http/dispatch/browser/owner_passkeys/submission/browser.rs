@@ -435,8 +435,17 @@ fn guidance(reason: Refusal) -> &'static str {
         Refusal::Recipient => {
             "The mail server refused a recipient. Check every recipient in the draft."
         }
+        Refusal::TimedOut => {
+            "Submission timed out before the message body was sent. Ask the operator to check the mail service."
+        }
+        Refusal::Cancelled => {
+            "The request ended before the message body was sent. Check your connection."
+        }
+        Refusal::Temporary => {
+            "The mail server reported a temporary problem before receiving the message body. Ask the operator to check the service."
+        }
         Refusal::BeforeData => {
-            "The mail server refused submission before receiving the message body. Ask your mail administrator to check the server policy."
+            "The mail server refused submission before receiving the message body. Ask your mail administrator to check the rejection."
         }
         Refusal::AfterData => {
             "The mail server rejected the message after receiving it. Ask your mail administrator to check the rejection."

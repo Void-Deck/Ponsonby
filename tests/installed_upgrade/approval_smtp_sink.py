@@ -171,13 +171,13 @@ class ApprovalSmtpSink:
             tls.sendall(b"535 5.7.8 " + REFUSAL_TEXT + b"\r\n")
             require_closed(tls, stream, "SMTP continued after authentication was refused")
 
-    def refuse_sender(self, sender):
+    def refuse_sender(self, sender, status=b"550 5.1.0"):
         with self.transaction() as (tls, stream):
             self.read_sender(tls, stream, sender)
-            tls.sendall(b"550 5.1.0 " + REFUSAL_TEXT + b"\r\n")
+            tls.sendall(status + b" " + REFUSAL_TEXT + b"\r\n")
             require_closed(tls, stream, "SMTP disclosed recipients after the sender was refused")
 
-    def refuse_recipient(self, sender, draft):
+    def refuse_recipient(self, sender, draft, status=b"550 5.1.1"):
         with self.transaction() as (tls, stream):
             self.read_sender(tls, stream, sender)
             tls.sendall(SENDER_ACCEPTED)
@@ -186,25 +186,31 @@ class ApprovalSmtpSink:
             pending.remove(self.read_recipient(stream, pending))
             tls.sendall(b"250 recipient accepted\r\n")
             self.read_recipient(stream, pending)
-            tls.sendall(b"550 5.1.1 " + REFUSAL_TEXT + b"\r\n")
+            tls.sendall(status + b" " + REFUSAL_TEXT + b"\r\n")
             require_closed(tls, stream, "SMTP continued after an envelope recipient was refused")
 
-    def refuse_data_command(self, sender, draft):
+    def refuse_data_command(self, sender, draft, status=b"554 5.7.1"):
         with self.envelope(sender, draft) as (tls, stream):
-            tls.sendall(b"554 5.7.1 " + REFUSAL_TEXT + b"\r\n")
+            tls.sendall(status + b" " + REFUSAL_TEXT + b"\r\n")
             require_closed(tls, stream, "SMTP transmitted message data after the DATA command was refused")
 
-    def refuse_message(self, sender, draft):
+    def refuse_message(self, sender, draft, status=b"554 5.7.1"):
         with self.envelope(sender, draft) as (tls, stream):
             tls.sendall(DATA_CONTINUE)
             require_message(read_message(stream), sender, draft)
-            tls.sendall(b"554 5.7.1 " + REFUSAL_TEXT + b"\r\n")
+            tls.sendall(status + b" " + REFUSAL_TEXT + b"\r\n")
             require_closed(tls, stream, "SMTP continued after a definitive final rejection")
 
     def disconnect_before_data(self, sender, draft):
         with self.envelope(sender, draft):
             # Close without authorizing the message body or giving a refusal reason.
             pass
+
+    def withhold_data_reply(self, sender, draft, observation_timeout):
+        with self.envelope(sender, draft) as (tls, stream):
+            # Leave DATA unanswered until the client enforces its own deadline.
+            tls.settimeout(observation_timeout)
+            require_closed(tls, stream, "SMTP continued without a reply authorizing the body")
 
     def receive_no_data(self, sender, draft, gate):
         with self.envelope(sender, draft) as (tls, stream):

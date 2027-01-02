@@ -774,6 +774,15 @@ def exercise_smtp_refusals(stage, work, *, packaged):
         handle = enroll(reader, sign_in(reader, ALICE, private), key, private)
         session = connect(reader, ALICE, private, first=True, allow_requests=True)
         saved = save(reader, session, ALICE, private)
+        service_guidance = rb"\b(?:server|service|Mailcow|administrator|operator|support)\b"
+        temporary_guidance = rb"\b(?:temporary|temporarily|administrator|operator|support)\b"
+        smtp_deadline = 15 if packaged else 5
+        smtp_observation_timeout = smtp_deadline + 2
+        http_observation_timeout = smtp_observation_timeout + 2
+
+        def allow_deadline_receipt(connection):
+            connection.settimeout(http_observation_timeout)
+
         cases = (
             ("connection closed before TLS", (sink.close_before_tls,),
              (rb"\b(?:connect\w*|TLS|secure channel)\b", rb"\b(?:administrator|operator|support)\b",
@@ -791,13 +800,27 @@ def exercise_smtp_refusals(stage, work, *, packaged):
              (rb"\bsender\b", rb"\b(?:refused|rejected|denied)\b")),
             ("recipient refusal", (sink.refuse_recipient, ALICE.address, DRAFT),
              (rb"\brecipients?\b", rb"\b(?:refused|rejected|denied)\b")),
+            ("temporary service failure at MAIL", (sink.refuse_sender, ALICE.address, b"451 4.3.0"),
+             (service_guidance, temporary_guidance)),
+            ("service unavailable at RCPT", (sink.refuse_recipient, ALICE.address, DRAFT, b"421 4.3.2"),
+             (service_guidance, rb"\b(?:unavailable|closed|temporar\w*|administrator|operator|support)\b")),
+            ("temporary service failure at DATA", (sink.refuse_data_command, ALICE.address, DRAFT, b"452 4.3.1"),
+             (service_guidance, temporary_guidance)),
             ("DATA command refusal", (sink.refuse_data_command, ALICE.address, DRAFT),
              (rb"\b(?:refused|rejected|declined|denied)\b",
               rb"\bDATA command\b|\b(?:before|start|begin)\b[^.!?]*\b(?:body|message)\b")),
             ("final rejection", (sink.refuse_message, ALICE.address, DRAFT),
              (rb"\b(?:refused|rejected|declined)\b", rb"\b(?:server|Mailcow|SMTP)\b")),
+            ("temporary final rejection", (sink.refuse_message, ALICE.address, DRAFT, b"451 4.3.0"),
+             (rb"\b(?:refused|rejected|declined)\b", service_guidance, temporary_guidance)),
             ("connection lost before DATA", (sink.disconnect_before_data, ALICE.address, DRAFT),
-             (rb"\b(?:could not|unable to|unknown|unexpected|failed|interrupted)\b",
+             (rb"\b(?:reason|cause)\b[^.!?]*\b(?:unknown|not known|not provided|not clear)\b"
+              rb"|\b(?:no|without a|did not|didn.t)\b[^.!?]*\b(?:reason|explanation)\b"
+              rb"|\b(?:could not|unable to|couldn.t)\b[^.!?]*\b(?:why|reason|cause)\b",
+              rb"\b(?:administrator|operator|support)\b")),
+            ("timeout before DATA reply",
+             (sink.withhold_data_reply, ALICE.address, DRAFT, smtp_observation_timeout),
+             (rb"\b(?:timed out|time[ -]?out|deadline|interrupted|stopped responding|ran out of time)\b",
               rb"\b(?:administrator|operator|support)\b")),
         )
         used_locators = set()
@@ -808,10 +831,16 @@ def exercise_smtp_refusals(stage, work, *, packaged):
             review_cookie, proof, challenge = rendered_review(reader, ALICE, locator, private)
             approved = decision_fields(proof, challenge["send"], key, handle, "send", private)
             sink.require_idle(f"before the signed {case} decision")
+            observes_deadline = peer[0] == sink.withhold_data_reply
+            on_sent = allow_deadline_receipt if observes_deadline else None
             with ThreadPoolExecutor(max_workers=1) as executor:
                 smtp = executor.submit(*peer)
-                reply = post_review(reader, review_cookie, approved)
+                started = monotonic()
+                reply = post_review(reader, review_cookie, approved, on_sent=on_sent)
+                elapsed = monotonic() - started
                 smtp.result()
+            if observes_deadline:
+                require(elapsed >= smtp_deadline, "the receipt arrived before the SMTP deadline")
             require_send_refusal(reply, private, case, *guidance)
             if peer[0] in (sink.close_before_tls, sink.omit_authentication):
                 body = reply[2]
@@ -821,6 +850,17 @@ def exercise_smtp_refusals(stage, work, *, packaged):
                 )
                 require(not re.search(password_blame, body, re.IGNORECASE),
                         f"{case} receipt blamed the saved credentials before SMTP authentication")
+            if case in ("service unavailable at RCPT", "connection lost before DATA", "timeout before DATA reply"):
+                body = reply[2]
+                unsupported_cause = rb"\b(?:sender|recipients?|addresses|password|credentials|permissions?|grant)\b"
+                wrong_cause = (
+                    unsupported_cause + rb"[^.!?]*\b(?:refused|rejected|invalid|incorrect|wrong|withdrawn)\b"
+                    rb"|\b(?:check|verify|correct|replace|change|update|rejected|refused|invalid)\b[^.!?]*"
+                    + unsupported_cause
+                )
+                require(not re.search(wrong_cause, body, re.IGNORECASE),
+                        f"{case} receipt blamed addresses, saved credentials or permissions without evidence")
+            sink.require_idle(f"after the signed {case} decision")
             require_http_refusal(post_review(reader, review_cookie, approved), private, f"replayed {case} decision")
             require_draft_intact(reader, session, saved)
             sink.require_idle(f"after replaying the {case} decision")
