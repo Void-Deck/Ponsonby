@@ -20,6 +20,8 @@ mod dav;
     reason = "the independent seed includes offline revocation credentials"
 )]
 mod enrollment;
+#[path = "http_session/passkey_enrollment.rs"]
+mod passkey_enrollment;
 #[path = "http_session/passkey_test.rs"]
 mod passkey_test;
 #[path = "mailcow_sign_in/relay.rs"]

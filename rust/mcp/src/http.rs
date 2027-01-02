@@ -58,6 +58,7 @@ struct Settings {
     subject: String,
     resource: String,
     chat_passkey_origin: Option<String>,
+    passkey_store: Option<dispatch::PasskeySettings>,
     client_id: String,
     public_key_pem: String,
     #[serde(default, deserialize_with = "SigningKey::deserialize")]
@@ -98,6 +99,7 @@ struct Endpoint {
     grants: GrantStore,
     sessions: SessionLedger,
     trial: dispatch::Trial,
+    owner_passkeys: Option<dispatch::OwnerPasskeys>,
     issuer_writer: std::sync::Mutex<()>,
     challenge: HeaderValue,
     expired_challenge: HeaderValue,
@@ -229,6 +231,15 @@ impl Endpoint {
             GrantStore::open(&c.grant_dir, &c.anchor_dir, c.uid, &c.grant_key, &c.binding).ok()?;
         let sessions =
             SessionLedger::open(&c.session_dir, c.uid, &c.session_binding, &c.mailbox).ok()?;
+        let owner_passkeys = match c.passkey_store.take() {
+            Some(settings) => {
+                if c.browser.is_none() || !sessions.mailbox_owners() {
+                    return None;
+                }
+                Some(dispatch::OwnerPasskeys::open(settings, c.uid, &c.issuer)?)
+            }
+            None => None,
+        };
         let endpoint = Self {
             config: c,
             calendar,
@@ -239,6 +250,7 @@ impl Endpoint {
             grants,
             sessions,
             trial: dispatch::Trial::default(),
+            owner_passkeys,
             issuer_writer: std::sync::Mutex::new(()),
             challenge,
             expired_challenge,

@@ -75,6 +75,7 @@ fn configured_reader(
         subject: id.subject,
         resource: id.resource,
         chat_passkey_origin: std::env::var("PONSONBY_CHAT_PASSKEY_ORIGIN").ok(),
+        passkey_store: None,
         client_id: id.client_id,
         public_key_pem: str::from_utf8(&files.public_key).ok()?.to_owned(),
         signing_key_pem: Some(SigningKey::parse(str::from_utf8(&files.private_key).ok()?)?),

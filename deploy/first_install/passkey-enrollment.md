@@ -1,14 +1,16 @@
 # Mailbox passkey enrollment component
 
-This development component prepares a passkey for browser review of a
-Ponsonby draft. It gives the mailbox holder one pairing for the configured
-HTTPS site. The installed service does not expose these controls yet.
+A mailbox holder can pair one passkey with the configured HTTPS site for
+future draft reviews. The controls can run in the standalone qualification
+listener. The installed service leaves them disabled.
 
 ## Mailbox holder flow
 
-Sign in through Mailcow and confirm the mailbox shown on the page. Choose
-**Set up passkey**, create a passkey, then verify it with your browser. The
-site records it only after verification. The credential uses a randomly
+Open **Your connections** and sign in through Mailcow. **Manage mailbox
+passkey** is available even when the mailbox has no assistant sessions.
+Confirm the mailbox shown on the page. Choose **Set up passkey**, create
+a passkey, then verify it with your browser. The site records it only
+after verification. The credential uses a randomly
 assigned account handle. The handle and the passkey’s display name omit
 the mailbox address.
 
@@ -21,16 +23,30 @@ manager. A lost passkey recovery process is outside the component.
 
 ## Deployment boundary
 
-`http::passkey_enrollment::EnrollmentPage` is a component for the configured
-top-level HTTPS site. The adapter must obtain the holder and displayed
-mailbox from verified Mailcow sign-in. Keep a server-only random secret
-per sign-in. Complete each stage within five minutes of the verified sign-in
-and discard pending pages on sign-out, expiry and restart. Limit how many
-pages each holder and the server can retain. Bind the random view proof to
-the session and consume it once. The component checks the exact configured
-origin and host, the origin of the POST or DELETE, the request shape and
-the view proof. Cap the body at 16 KiB before buffering. An assistant
-connection has no access to this session or its pending pages.
+Qualification uses the trusted JSON input to `http::Listeners::open` or
+`open_private`. Supply an optional `passkeyStore` object with an absolute
+`directory` and a separate 32-byte `key` array. Keep the key private.
+The listener requires an activated mailbox-owners ledger, configured
+Mailcow browser registration, and an existing protected store. Omitting
+`passkeyStore` leaves the route off. An invalid configured store prevents
+listener startup. The installed service and its proxy setup do not specify
+this option.
+
+The issuer serves the exact `/passkeys` path on the configured top-level
+HTTPS origin. The verified Mailcow callback provides the mailbox and
+sets a secure, same-site browser cookie for these controls. A server-only
+secret binds each view to that sign-in. A new view invalidates the earlier
+one in the same browser session. Each successful stage replaces its
+single-use proof. Requests cannot supply the mailbox or reuse a test
+ceremony’s challenge or assertion.
+
+The controls expire by the original Mailcow sign-in deadline and at most
+five minutes after verification. Signing out of Ponsonby and starting a
+new connections sign-in discard that browser’s pending view. Restart
+discards all sign-ins and pending pages. The listener permits up to four
+active sign-ins per mailbox and 64 in total. It caps the body at 16 KiB
+before buffering. These controls do not create an assistant session or
+grant permission to send mail.
 
 The service account needs a private 0700 storage directory and a separate
 server-only 32-byte store key. The pairing record requires mode 0600.
@@ -61,6 +77,8 @@ See the [WebAuthn registration and assertion procedures][webauthn].
 
 From `rust/`, run `cargo test --frozen --release --test passkey_enrollment`.
 The suite exercises the store, WebAuthn verification and HTTP component
-with synthetic sign-ins and credentials.
+with synthetic sign-ins and credentials. Qualification of the listener
+also requires a Mailcow authorization callback, browser requests with the
+issuer cookie, and independent checks of account isolation and expiry.
 
 [webauthn]: https://www.w3.org/TR/webauthn-3/#sctn-rp-operations

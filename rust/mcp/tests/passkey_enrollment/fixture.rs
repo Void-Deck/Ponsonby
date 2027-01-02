@@ -174,8 +174,12 @@ impl Credential {
     }
 
     pub(super) fn registration(&self, options: &Value) -> Value {
-        let client = client_data("webauthn.create", &options["challenge"], ORIGIN);
-        let auth_data = self.attested_data(RP, UP | UV | AT, 0);
+        self.registration_for(options, ORIGIN, RP)
+    }
+
+    pub(super) fn registration_for(&self, options: &Value, origin: &str, rp: &str) -> Value {
+        let client = client_data("webauthn.create", &options["challenge"], origin);
+        let auth_data = self.attested_data(rp, UP | UV | AT, 0);
         json!({
             "credentialId": b64(&self.id),
             "clientDataJSON": b64(wire(&client)),
@@ -184,8 +188,12 @@ impl Credential {
     }
 
     pub(super) fn assertion(&self, request: &Value) -> Value {
-        let client = client_data("webauthn.get", &request["challenge"], ORIGIN);
-        self.signed_assertion(&client, &authenticator_data(RP, UP | UV, 0))
+        self.assertion_for(request, ORIGIN, RP)
+    }
+
+    pub(super) fn assertion_for(&self, request: &Value, origin: &str, rp: &str) -> Value {
+        let client = client_data("webauthn.get", &request["challenge"], origin);
+        self.signed_assertion(&client, &authenticator_data(rp, UP | UV, 0))
     }
 
     pub(super) fn signed_assertion(&self, client: &Value, auth_data: &[u8]) -> Value {

@@ -5,7 +5,7 @@
 use super::{
     Endpoint,
     Failure::{self, Invalid, Unavailable},
-    Registration, Reply, collect, cookies, one,
+    Registration, Reply, collect, cookies, one, owner_passkeys,
     page::{self, text},
     reply_open,
 };
@@ -14,7 +14,7 @@ use crate::{
         browser::{is_canonical_32_byte_base64url, login::named_cookie},
         form_fields,
     },
-    http::dispatch::events::RegistrationCounts,
+    http::{dispatch::events::RegistrationCounts, passkey_enrollment::PASSKEY_PATH},
     session_ledger::{
         SearchChoice,
         accounts::management::{Access, Action, Card, Controls, Outcome, Overview},
@@ -44,21 +44,35 @@ impl Endpoint {
         if one(headers, header::ORIGIN)? != self.config.issuer {
             return Err(Invalid);
         }
-        let token = named_cookie(COOKIE, &cookies(headers)?).ok_or(Invalid)?;
+        let cookies = cookies(headers)?;
+        if self.owner_passkeys.is_some() {
+            owner_passkeys::check_host(headers, &self.config.issuer)?;
+        }
         let bytes = collect(body)?.into_bytes();
         let mut fields = form_fields(one(headers, header::CONTENT_TYPE)?, &bytes).ok_or(Invalid)?;
+        let action = fields.remove("action");
+        let check = fields.remove("check").ok_or(Invalid)?;
+        if action.as_deref() == Some("close-passkeys") && fields.is_empty() {
+            let passkeys = self.owner_passkeys.as_ref().ok_or(Invalid)?;
+            let _writer = self.issuer_writer.lock().map_err(|_| Unavailable)?;
+            if !reply_open(send) {
+                return Err(Unavailable);
+            }
+            passkeys.sign_out(&cookies, &check, (self.now)().ok_or(Unavailable)?)?;
+            return signed_out(true);
+        }
+
+        let token = named_cookie(COOKIE, &cookies).ok_or(Invalid)?;
         let view = fields.remove("view").ok_or(Invalid)?;
         let proof = BrowserProof {
             state: &view,
             token,
         };
-        if !is_canonical_32_byte_base64url(&view)
-            || !proof.accepts_csrf(&fields.remove("check").ok_or(Invalid)?)
-        {
+        if !is_canonical_32_byte_base64url(&view) || !proof.accepts_csrf(&check) {
             return Err(Invalid);
         }
         let choice = fields.remove("choice");
-        let action = match (fields.remove("action").as_deref(), choice.as_deref()) {
+        let action = match (action.as_deref(), choice.as_deref()) {
             (Some("review"), Some(key))
                 if key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()) =>
             {
@@ -76,9 +90,15 @@ impl Endpoint {
             if !reply_open(send) {
                 return Err(Unavailable);
             }
-            self.with_consent_connection(reg, |connection| {
+            let outcome = self.with_consent_connection(reg, |connection| {
                 connection.manage_connection(&proof, action)
-            })?
+            })?;
+            if matches!(outcome, Outcome::Closed | Outcome::Disconnected)
+                && let Some(passkeys) = &self.owner_passkeys
+            {
+                passkeys.discard(&cookies)?;
+            }
+            outcome
         };
         match outcome {
             Outcome::Stale => {
@@ -92,18 +112,19 @@ impl Endpoint {
                 response.headers_mut().remove(header::SET_COOKIE);
                 Ok(response)
             }
-            Outcome::Closed => document(
-                "Signed out of Ponsonby",
-                "Your assistant connections are unchanged. On a shared device, also sign out of Mailcow.",
-                None,
-                200,
-            ),
-            Outcome::Disconnected => document(
-                "Connection disconnected",
-                "This session can no longer access your mailbox, renew or send new notifications. An alert already on its way may still arrive. Other connections are unchanged.",
-                None,
-                200,
-            ),
+            Outcome::Closed => signed_out(self.owner_passkeys.is_some()),
+            Outcome::Disconnected => {
+                let mut reply = document(
+                    "Connection disconnected",
+                    "This session can no longer access your mailbox, renew or send new notifications. An alert already on its way may still arrive. Other connections are unchanged.",
+                    None,
+                    200,
+                )?;
+                if self.owner_passkeys.is_some() {
+                    owner_passkeys::clear_cookie(&mut reply)?;
+                }
+                Ok(reply)
+            }
             Outcome::Confirm {
                 mailbox,
                 card,
@@ -142,6 +163,7 @@ impl Endpoint {
         mailbox: &str,
         overview: Overview,
         clear_login: &str,
+        passkeys: Option<&owner_passkeys::Controls>,
     ) -> Result<Reply, Failure> {
         let Overview { cards, controls } = overview;
         let mut body = format!(
@@ -172,6 +194,20 @@ impl Endpoint {
         } else {
             body.push_str("<p>There are no unexpired sessions for this mailbox. To connect, start from your assistant.</p>");
         }
+        if let Some(passkeys) = passkeys {
+            body.push_str(&format!(
+                r#"<p><a href="{PASSKEY_PATH}">Manage mailbox passkey</a></p>"#
+            ));
+            if controls.is_none() {
+                let check = &passkeys.sign_out_check;
+                body.push_str(&format!(
+                    r#"<form method="post" action="{URL}">
+<input type="hidden" name="check" value="{check}">
+<button name="action" value="close-passkeys">Sign out of Ponsonby</button></form>
+<p>These controls expire within five minutes. On a shared device, also sign out of Mailcow.</p>"#
+                ));
+            }
+        }
         body.push_str(
             r#"<p><a href="/authorize?view=passkey-test" target="_blank" rel="noopener noreferrer">Try a fictional passkey approval in a new tab</a></p>"#,
         );
@@ -184,8 +220,24 @@ impl Endpoint {
                     .map_err(|_| Unavailable)?,
             );
         }
+        if let Some(passkeys) = passkeys {
+            owner_passkeys::append_cookie(&mut response, &passkeys.cookie)?;
+        }
         Ok(response)
     }
+}
+
+fn signed_out(had_passkey_controls: bool) -> Result<Reply, Failure> {
+    let mut reply = document(
+        "Signed out of Ponsonby",
+        "Your assistant connections are unchanged. On a shared device, also sign out of Mailcow.",
+        None,
+        200,
+    )?;
+    if had_passkey_controls {
+        owner_passkeys::clear_cookie(&mut reply)?;
+    }
+    Ok(reply)
 }
 
 fn hidden(controls: &Controls) -> String {

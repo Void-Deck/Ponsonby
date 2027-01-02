@@ -6,6 +6,7 @@
 mod account;
 mod calendar;
 mod controls;
+pub(in crate::http) mod owner_passkeys;
 mod page;
 mod passkey_test;
 pub mod send_review;
@@ -26,6 +27,7 @@ use crate::{
     http::{
         Settings,
         diagnostics::{BrowserStep, Role},
+        passkey_enrollment::PASSKEY_PATH,
         trust_anchor,
     },
     inbox_reference::InboxScope,
@@ -191,6 +193,10 @@ impl Endpoint {
         if headers.contains_key(header::CONTENT_ENCODING) {
             return Err(Invalid);
         }
+        if uri.path() == PASSKEY_PATH {
+            let reply = self.owner_passkey_request(method, uri, headers, body, send)?;
+            return send.try_send(reply).map_err(|_| Unavailable);
+        }
         let issuer = self.issuer();
         let client = reg.client(&issuer);
         let target = uri.path_and_query().ok_or(Invalid)?.as_str();
@@ -235,6 +241,10 @@ impl Endpoint {
                         if !reply_open(send) {
                             return Err(Unavailable);
                         }
+                        if let Some(passkeys) = &self.owner_passkeys {
+                            owner_passkeys::check_host(headers, &self.config.issuer)?;
+                            passkeys.discard(&cookies(headers)?)?;
+                        }
                         let start = client
                             .begin_connections(&self.sessions, &reg.origin, &reg.client_id, || {
                                 (self.now)().unwrap_or(0)
@@ -249,6 +259,9 @@ impl Endpoint {
                                 .parse()
                                 .map_err(|_| Unavailable)?,
                         );
+                        if self.owner_passkeys.is_some() {
+                            owner_passkeys::clear_cookie(&mut response)?;
+                        }
                         response
                     }
                     "/authorize" => match client.authorize(target) {
@@ -268,7 +281,7 @@ impl Endpoint {
                             step.mark(redirect(&start.location, Some(&start.set_cookie))?)
                         }
                     },
-                    "/callback" => self.callback(reg, client, target, &cookies(headers)?, send)?,
+                    "/callback" => self.callback(reg, client, target, headers, send)?,
                     _ => return Err(NotFound),
                 }
             }
@@ -518,9 +531,13 @@ impl Endpoint {
         reg: &Registration,
         client: BrowserClient<'_>,
         target: &str,
-        cookies: &[&str],
+        headers: &HeaderMap,
         send: &Sender<Reply>,
     ) -> Result<Reply, Failure> {
+        if self.owner_passkeys.is_some() {
+            owner_passkeys::check_host(headers, &self.config.issuer)?;
+        }
+        let cookies = cookies(headers)?;
         let callback = {
             let _writer = self.issuer_writer.lock().map_err(|_| Unavailable)?;
             if !reply_open(send) {
@@ -530,7 +547,7 @@ impl Endpoint {
                 .browser_callback(
                     &self.sessions,
                     target,
-                    cookies,
+                    &cookies,
                     &reg.origin,
                     &reg.client_id,
                     || (self.now)().unwrap_or(0),
@@ -551,7 +568,7 @@ impl Endpoint {
         let state = &callback.state;
         let proof = BrowserProof {
             state,
-            token: matching_cookie(state, cookies).ok_or(Invalid)?,
+            token: matching_cookie(state, &cookies).ok_or(Invalid)?,
         };
         let LoginPurpose::Authorize(request) = callback.request else {
             let mailbox = match callback.outcome {
@@ -568,22 +585,39 @@ impl Endpoint {
             let Some(mailbox) = mailbox else {
                 return page::connections_error(&callback.set_cookie, 403);
             };
-            let overview = {
-                let _writer = self.issuer_writer.lock().map_err(|_| Unavailable)?;
-                if !reply_open(send) {
-                    return Err(Unavailable);
-                }
-                self.with_consent_connection(reg, |connection| {
-                    connection.connections(&proof, callback.expires_at, &mailbox)
+            let writer = self.issuer_writer.lock().map_err(|_| Unavailable)?;
+            if !reply_open(send) {
+                return Err(Unavailable);
+            }
+            let overview = self.with_consent_connection(reg, |connection| {
+                connection.connections(&proof, callback.expires_at, &mailbox)
+            });
+            let overview = match overview {
+                Ok(Some(overview)) => overview,
+                Ok(None) => return page::connections_error(&callback.set_cookie, 403),
+                Err(_) => return page::connections_error(&callback.set_cookie, 503),
+            };
+            let passkey_controls = self
+                .owner_passkeys
+                .as_ref()
+                .map(|passkeys| {
+                    passkeys.discard(&cookies)?;
+                    passkeys.start(
+                        &mailbox,
+                        &self.config.issuer,
+                        &reg.origin,
+                        (self.now)().ok_or(Unavailable)?,
+                        callback.expires_at,
+                    )
                 })
-            };
-            return match overview {
-                Ok(Some(overview)) => {
-                    self.show_connections(&mailbox, overview, &callback.set_cookie)
-                }
-                Ok(None) => page::connections_error(&callback.set_cookie, 403),
-                Err(_) => page::connections_error(&callback.set_cookie, 503),
-            };
+                .transpose()?;
+            drop(writer);
+            return self.show_connections(
+                &mailbox,
+                overview,
+                &callback.set_cookie,
+                passkey_controls.as_ref(),
+            );
         };
         let denied = |error| {
             redirect(

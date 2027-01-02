@@ -6,7 +6,10 @@ mod events;
 mod notification_access;
 pub(super) use events::Trial;
 mod token;
-pub(super) use browser::Registration;
+pub(super) use browser::{
+    Registration,
+    owner_passkeys::{OwnerPasskeys, PasskeySettings},
+};
 
 use http_body_util::Full;
 use hyper::{
@@ -20,6 +23,7 @@ use tokio::sync::mpsc::Sender;
 use super::{
     Endpoint, Site,
     diagnostics::TokenAttempt,
+    passkey_enrollment::PASSKEY_PATH,
     transport::{Reply, collect},
 };
 use crate::{
@@ -200,9 +204,9 @@ impl Endpoint {
         let reply = match (site, uri.path(), &parts.method) {
             (
                 Site::Issuer,
-                "/authorize" | "/callback" | "/.well-known/oauth-authorization-server" | "/.well-known/webauthn",
+                "/authorize" | "/callback" | "/.well-known/oauth-authorization-server" | "/.well-known/webauthn" | PASSKEY_PATH,
                 _,
-            ) => {
+            ) if uri.path() != PASSKEY_PATH || self.owner_passkeys.is_some() => {
                 let registration = self.config.browser.as_ref().ok_or(Failure::NotFound)?;
                 return self.browser_request(
                     registration,
