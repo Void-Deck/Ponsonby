@@ -269,6 +269,17 @@ signed decisions must deliver only one message. In a separate test,
 withdrawing the grant during the pause must produce a refusal and no
 message body.
 
+The sink also checks browser receipts for definite failures before the body
+and for explicit final SMTP rejections after the body. Cases cover connection
+and authentication failures, sender and recipient refusals, and temporary
+service failures. One case closes before authorizing the body without giving a
+reason. Another withholds that reply until the client enforces its deadline.
+Only that case uses longer peer and HTTP observation bounds so it can observe
+the five-second rehearsal deadline or the fifteen-second packaged deadline.
+The receipts must give safe guidance, protect private data and require fresh
+review without repeating SMTP. A missing or malformed final reply after the
+body instead leaves delivery uncertain and blocks another send.
+
 To test the installed opt-in without the rehearsal feature, run the
 following commands from the repository root. The real Mailcow link points
 only to local test peers. No external accounts or passwords are needed.

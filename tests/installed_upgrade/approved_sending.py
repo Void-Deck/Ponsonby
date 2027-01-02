@@ -28,7 +28,10 @@ sys.path[:0] = [str(SOURCE), str(SOURCE.parent)]
 
 from approval_passkey import ApprovalPasskey, b64, json_bytes
 from approval_sent_peers import ApprovalSentPeers, SENT, SentReply
-from approval_smtp_sink import ApprovalSmtpSink, PASSWORD, ReplyGate, credentials, require_message
+from approval_smtp_sink import (
+    ApprovalSmtpSink, MALFORMED_FINAL_REPLY, MESSAGE_ACCEPTED, PASSWORD, REFUSAL_DETAILS, ReplyGate,
+    credentials, require_message,
+)
 from client_capabilities import MIME, SEND_TOOLS, raw_call, rpc_response
 from mailbox_consent import binary_path, install_runtime
 from mailbox_owner_peers import ExistingOwnerDraftPeers
@@ -382,6 +385,22 @@ def require_receipt(reply, expected):
             f"browser did not report the expected private decision receipt (HTTP {status})")
 
 
+def require_send_refusal(reply, private, stage, *guidance):
+    require_http_refusal(reply, private, stage)
+    status, headers, body = reply
+    require(status == 403 and headers.get_content_type() == "text/plain" and
+            "no-store" in headers.get("Cache-Control", "") and body.startswith(b"No message was delivered."),
+            f"{stage} did not return a private, definite non-delivery receipt")
+    require(not re.search(rb"https?://|/send-review", body, re.IGNORECASE),
+            f"{stage} receipt disclosed a link")
+    require(re.search(rb"\b(?:new|fresh)\b[^.!?]*\breview\b|\breview\b[^.!?]*\bagain\b",
+                      body, re.IGNORECASE),
+            f"{stage} receipt omitted the need for fresh review")
+    for explanation in guidance:
+        require(re.search(explanation, body, re.IGNORECASE),
+                f"{stage} receipt omitted the reason or recovery guidance")
+
+
 def require_inert_landing(reader, locator, private):
     status, headers, raw = request(reader.issuer, "GET", REVIEW, headers={"Host": HOST})
     require(status == 200 and headers.get_content_type() == "text/html" and headers.get("Location") is None,
@@ -496,7 +515,8 @@ def submit_competing_decisions(reader, cookie, approved, competing, sink, privat
     sink.require_idle("after overlapping signed decisions")
 
 
-def submit_to_sink(reader, cookie, sender, approved, sink, expected, *, final_reply=True, before_acceptance=None):
+def submit_to_sink(reader, cookie, sender, approved, sink, expected, *,
+                   final_reply=MESSAGE_ACCEPTED, before_acceptance=None):
     with ThreadPoolExecutor(max_workers=1) as executor:
         smtp = executor.submit(sink.receive_message, sender.address, DRAFT, final_reply=final_reply,
                                before_acceptance=before_acceptance)
@@ -747,6 +767,113 @@ def exercise_withdrawal(reader, sink, private, key):
     sink.require_idle("after withdrawing the requesting session")
 
 
+def exercise_smtp_refusals(stage, work, *, packaged):
+    with installation(stage, work, packaged=packaged) as (reader, sink, private, listening), listening():
+        private.extend(REFUSAL_DETAILS)
+        key = ApprovalPasskey(work / "refused-passkey.pem")
+        handle = enroll(reader, sign_in(reader, ALICE, private), key, private)
+        session = connect(reader, ALICE, private, first=True, allow_requests=True)
+        saved = save(reader, session, ALICE, private)
+        service_guidance = rb"\b(?:server|service|Mailcow|administrator|operator|support)\b"
+        temporary_guidance = rb"\b(?:temporary|temporarily|administrator|operator|support)\b"
+        smtp_deadline = 15 if packaged else 5
+        smtp_observation_timeout = smtp_deadline + 2
+        http_observation_timeout = smtp_observation_timeout + 2
+
+        def allow_deadline_receipt(connection):
+            connection.settimeout(http_observation_timeout)
+
+        cases = (
+            ("connection closed before TLS", (sink.close_before_tls,),
+             (rb"\b(?:connect\w*|TLS|secure channel)\b", rb"\b(?:administrator|operator|support)\b",
+              rb"\b(?:check|verify|confirm|investigate)\b")),
+            ("SMTP authentication not advertised", (sink.omit_authentication,),
+             (rb"\bauthenticat\w*\b[^.!?]*\b(?:not|unsupported|unavailable|missing)\b"
+              rb"|\b(?:not|without|missing|no)\b[^.!?]*\bauthenticat\w*\b",
+              rb"\b(?:administrator|operator|support)\b")),
+            ("authentication refusal", (sink.refuse_authentication, ALICE.address),
+             (rb"\b(?:authenticat\w*|sign[ -]in|log[ -]in|app password)\b",
+              rb"\b(?:refused|rejected|denied|failed|did not accept)\b",
+              rb"\bapp password\b", rb"\bSMTP\b",
+              rb"\b(?:check|allow\w*|enable\w*|access|permit\w*)\b")),
+            ("sender refusal", (sink.refuse_sender, ALICE.address),
+             (rb"\bsender\b", rb"\b(?:refused|rejected|denied)\b")),
+            ("recipient refusal", (sink.refuse_recipient, ALICE.address, DRAFT),
+             (rb"\brecipients?\b", rb"\b(?:refused|rejected|denied)\b")),
+            ("temporary service failure at MAIL", (sink.refuse_sender, ALICE.address, b"451 4.3.0"),
+             (service_guidance, temporary_guidance)),
+            ("service unavailable at RCPT", (sink.refuse_recipient, ALICE.address, DRAFT, b"421 4.3.2"),
+             (service_guidance, rb"\b(?:unavailable|closed|temporar\w*|administrator|operator|support)\b")),
+            ("temporary service failure at DATA", (sink.refuse_data_command, ALICE.address, DRAFT, b"452 4.3.1"),
+             (service_guidance, temporary_guidance)),
+            ("DATA command refusal", (sink.refuse_data_command, ALICE.address, DRAFT),
+             (rb"\b(?:refused|rejected|declined|denied)\b",
+              rb"\bDATA command\b|\b(?:before|start|begin)\b[^.!?]*\b(?:body|message)\b")),
+            ("final rejection", (sink.refuse_message, ALICE.address, DRAFT),
+             (rb"\b(?:refused|rejected|declined)\b", rb"\b(?:server|Mailcow|SMTP)\b")),
+            ("temporary final rejection", (sink.refuse_message, ALICE.address, DRAFT, b"451 4.3.0"),
+             (rb"\b(?:refused|rejected|declined)\b", service_guidance, temporary_guidance)),
+            ("connection lost before DATA", (sink.disconnect_before_data, ALICE.address, DRAFT),
+             (rb"\b(?:reason|cause)\b[^.!?]*\b(?:unknown|not known|not provided|not clear)\b"
+              rb"|\b(?:no|without a|did not|didn.t)\b[^.!?]*\b(?:reason|explanation)\b"
+              rb"|\b(?:could not|unable to|couldn.t)\b[^.!?]*\b(?:why|reason|cause)\b",
+              rb"\b(?:administrator|operator|support)\b")),
+            ("timeout before DATA reply",
+             (sink.withhold_data_reply, ALICE.address, DRAFT, smtp_observation_timeout),
+             (rb"\b(?:timed out|time[ -]?out|deadline|interrupted|stopped responding|ran out of time)\b",
+              rb"\b(?:administrator|operator|support)\b")),
+        )
+        used_locators = set()
+        for case, peer, guidance in cases:
+            locator = request_review(reader, session, ALICE, saved, private)
+            require(locator not in used_locators, "a new review reused a refused locator")
+            used_locators.add(locator)
+            review_cookie, proof, challenge = rendered_review(reader, ALICE, locator, private)
+            approved = decision_fields(proof, challenge["send"], key, handle, "send", private)
+            sink.require_idle(f"before the signed {case} decision")
+            observes_deadline = peer[0] == sink.withhold_data_reply
+            on_sent = allow_deadline_receipt if observes_deadline else None
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                smtp = executor.submit(*peer)
+                started = monotonic()
+                reply = post_review(reader, review_cookie, approved, on_sent=on_sent)
+                elapsed = monotonic() - started
+                smtp.result()
+            if observes_deadline:
+                require(elapsed >= smtp_deadline, "the receipt arrived before the SMTP deadline")
+            require_send_refusal(reply, private, case, *guidance)
+            if peer[0] in (sink.close_before_tls, sink.omit_authentication):
+                body = reply[2]
+                password_blame = (
+                    rb"\b(?:check|verify|replace|change|update)\b[^.!?]*\b(?:password|credentials)\b"
+                    rb"|\b(?:password|credentials)\b[^.!?]*\b(?:refused|rejected|invalid|incorrect|wrong)\b"
+                )
+                require(not re.search(password_blame, body, re.IGNORECASE),
+                        f"{case} receipt blamed the saved credentials before SMTP authentication")
+            if case in ("service unavailable at RCPT", "connection lost before DATA", "timeout before DATA reply"):
+                body = reply[2]
+                unsupported_cause = rb"\b(?:sender|recipients?|addresses|password|credentials|permissions?|grant)\b"
+                wrong_cause = (
+                    unsupported_cause + rb"[^.!?]*\b(?:refused|rejected|invalid|incorrect|wrong|withdrawn)\b"
+                    rb"|\b(?:check|verify|correct|replace|change|update|rejected|refused|invalid)\b[^.!?]*"
+                    + unsupported_cause
+                )
+                require(not re.search(wrong_cause, body, re.IGNORECASE),
+                        f"{case} receipt blamed addresses, saved credentials or permissions without evidence")
+            sink.require_idle(f"after the signed {case} decision")
+            require_http_refusal(post_review(reader, review_cookie, approved), private, f"replayed {case} decision")
+            require_draft_intact(reader, session, saved)
+            sink.require_idle(f"after replaying the {case} decision")
+
+        locator = request_review(reader, session, ALICE, saved, private)
+        require(locator not in used_locators, "the fresh review reused a refused locator")
+        review_cookie, proof, challenge = rendered_review(reader, ALICE, locator, private)
+        declined = decision_fields(proof, challenge["decline"], key, handle, "decline", private)
+        require_receipt(post_review(reader, review_cookie, declined), DECLINED)
+        sink.require_idle("after declining the fresh review")
+    print("PASS installed signed SMTP refusals explained safe recovery and required fresh review", flush=True)
+
+
 def exercise_uncertain(stage, work, *, packaged):
     with installation(stage, work, packaged=packaged) as (reader, sink, private, listening):
         alice_key = ApprovalPasskey(work / "alice-passkey.pem")
@@ -760,7 +887,7 @@ def exercise_uncertain(stage, work, *, packaged):
             review_cookie, proof, challenge = rendered_review(reader, BOB, locator, private)
             approved = decision_fields(proof, challenge["send"], bob_key, handle, "send", private)
             sink.require_idle("before submitting the signed uncertain case")
-            submit_to_sink(reader, review_cookie, BOB, approved, sink, UNCERTAIN, final_reply=False)
+            submit_to_sink(reader, review_cookie, BOB, approved, sink, UNCERTAIN, final_reply=None)
 
             require_http_refusal(post_review(reader, review_cookie, approved), private, "replayed uncertain send")
             require_mcp_refusal(reader, session, REQUEST, saved, "request after losing the final SMTP receipt", private)
@@ -841,11 +968,9 @@ def exercise_smtp_withdrawal(reader, sink, work, private, account, phase):
         smtp.result()
         gate.require_timely_reply()
         reply = decision.result()
-        require_http_refusal(reply, private, f"SMTP submission with a grant withdrawn during {phase}")
-        status, headers, body = reply
-        require(status == 403 and headers.get_content_type() == "text/plain" and
-                body.startswith(b"No message was delivered."),
-                "withdrawal during SMTP did not return definitive non-submission")
+        require_send_refusal(reply, private, f"SMTP submission with a grant withdrawn during {phase}",
+                             rb"\b(?:permission|access|grant|approval)\b",
+                             rb"\b(?:withdrawn|revoked|removed|ended|changed|no longer)\b")
     sink.require_idle("after the in-flight withdrawal")
     require_http_refusal(post_review(reader, review_cookie, approved), private,
                          "replayed decision after in-flight withdrawal", allow_busy=True)
@@ -935,11 +1060,14 @@ def exercise_approval_storage(stage, work):
     print("PASS packaged startup refused missing approval directories and an older approval snapshot", flush=True)
 
 
-def exercise_sent_copy(stage, work, *, reply=None, lose_smtp_receipt=False, share_after_data=False):
+def exercise_sent_copy(stage, work, *, reply=None, smtp_reply=MESSAGE_ACCEPTED, share_after_data=False):
     with installation(stage, work, packaged=True, provider_does_not_file_sent=True) as fixture:
         reader, sink, private, listening = fixture
         peers = reader.peers
         key = ApprovalPasskey(work / "sent-passkey.pem")
+        smtp_uncertain = smtp_reply != MESSAGE_ACCEPTED
+        if smtp_reply == MALFORMED_FINAL_REPLY:
+            private.extend(REFUSAL_DETAILS)
         with listening():
             if reply == SentReply.CONFIRM:
                 peers.shared_sent.add(BOB.address)
@@ -948,7 +1076,7 @@ def exercise_sent_copy(stage, work, *, reply=None, lose_smtp_receipt=False, shar
                         "the operator opt-in offered filing into a shared Sent folder")
                 peers.shared_sent.remove(BOB.address)
             handle = enroll(reader, sign_in(reader, ALICE, private), key, private)
-            file_sent = reply is not None or lose_smtp_receipt or share_after_data
+            file_sent = reply is not None or smtp_uncertain or share_after_data
             session = connect(reader, ALICE, private, first=True, allow_requests=True, file_sent=file_sent)
             saved = save(reader, session, ALICE, private)
             folder = SENT if file_sent else None
@@ -959,7 +1087,7 @@ def exercise_sent_copy(stage, work, *, reply=None, lose_smtp_receipt=False, shar
             approved = decision_fields(proof, challenge["send"], key, handle, "send", private)
             sink.require_idle("before the signed decision for the optional Sent copy")
             require(not peers.sent_attempts, "IMAP attempted to file the message before the signed decision")
-            expected = UNCERTAIN if lose_smtp_receipt else PACKAGED_ACCEPTED
+            expected = UNCERTAIN if smtp_uncertain else PACKAGED_ACCEPTED
             if reply is not None:
                 expected += b" " + SENT_RECEIPTS[reply]
             elif share_after_data:
@@ -971,7 +1099,7 @@ def exercise_sent_copy(stage, work, *, reply=None, lose_smtp_receipt=False, shar
                 peers.smtp_final_reply.set()
 
             submit_to_sink(reader, review_cookie, ALICE, approved, sink, expected,
-                           final_reply=not lose_smtp_receipt, before_acceptance=accept_message)
+                           final_reply=smtp_reply, before_acceptance=accept_message)
             peers.require_healthy()
             require(peers.sent_attempts == ([ALICE.address] if reply is not None else []),
                     "the reader did not make the one authorized Sent filing attempt")
@@ -1011,6 +1139,7 @@ def main():
         with TemporaryDirectory(prefix="pn-send-", dir=options.scratch_root.resolve()) as temporary:
             work = Path(temporary)
             exercise_accepted(stage, work / "accepted", packaged=options.packaged)
+            exercise_smtp_refusals(stage, work / "refused", packaged=options.packaged)
             exercise_uncertain(stage, work / "uncertain", packaged=options.packaged)
             exercise_in_flight(stage, work / "in-flight", packaged=options.packaged)
             exercise_unredeemed_withdrawal(stage, work / "unredeemed", packaged=options.packaged)
@@ -1021,7 +1150,8 @@ def main():
                 for reply in SentReply:
                     exercise_sent_copy(stage, work / ("sent-" + reply.value), reply=reply)
                 exercise_sent_copy(stage, work / "sent-ungranted")
-                exercise_sent_copy(stage, work / "smtp-uncertain-with-sent-grant", lose_smtp_receipt=True)
+                exercise_sent_copy(stage, work / "smtp-uncertain-with-sent-grant", smtp_reply=None)
+                exercise_sent_copy(stage, work / "smtp-malformed-final", smtp_reply=MALFORMED_FINAL_REPLY)
                 exercise_sent_copy(stage, work / "sent-newly-shared", share_after_data=True)
                 print("PASS packaged Sent copy kept Bcc private and never repeated SMTP or filing", flush=True)
     except PeerRehearsalError as failure:

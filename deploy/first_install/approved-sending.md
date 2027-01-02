@@ -95,6 +95,33 @@ establish that Mailcow does not file a copy itself, you can append
 still authorize the optional filing when Ponsonby identifies and displays an
 eligible private Sent folder.
 
+## Read the result of a signed send
+
+When Ponsonby can identify the step that failed, the browser shows it.
+If the cause is unknown, the browser says so. It uses fixed descriptions
+and never prints the server reply, the addresses or the message. The
+approval history records the outcome without the reason.
+
+- If the private link or secure connection failed, ask the operator to
+  check the running relay, its submission destination and the Mailcow
+  certificate. A healthy local socket alone cannot prove that the relay
+  can reach the server.
+- If Mailcow rejected sign-in, check that the saved app password permits
+  SMTP. A connection or greeting failure does not establish a password problem.
+- A temporary server problem can interrupt submission while Mailcow
+  checks an address. Ask the operator to check the service. A timeout
+  before the message body leaves Ponsonby also stops the submission.
+- A refused sender or recipient stops the whole submission before the
+  message body. Check the sender’s permission or the addresses in the draft.
+- Ponsonby also stops before releasing the body if it loses permission
+  or cannot verify the approved draft. The server can explicitly reject
+  the message before or after receiving the body.
+
+After a definite failure, resolve the problem and request a new review.
+Ponsonby never repeats the submission automatically. If acceptance is
+uncertain, ask the mail administrator to check the outcome before taking
+any other action. Never resend a message because its Sent copy failed.
+
 ## Stop, back up and recover
 
 - Stop the reader first for planned work on the Mailcow link. Wait for a clean

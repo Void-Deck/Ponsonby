@@ -10,7 +10,7 @@ use rustls::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
-    time::timeout,
+    time::{Instant, timeout},
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
@@ -116,7 +116,7 @@ impl SmtpEndpoint {
     /// Verify implicit TLS and read the SMTP greeting without sending a command.
     pub async fn check_greeting(&self) -> bool {
         timeout(self.timeout, async {
-            let mut connection = self.connect().await?;
+            let mut connection = self.connect().await.ok()?;
             let greeting = connection.reply().await?;
             let _ = connection.0.shutdown().await;
             Some(greeting.code == 220)
@@ -130,36 +130,58 @@ impl SmtpEndpoint {
     /// Check a holder-authorized credential without starting a mail transaction.
     /// A server outage must not prompt the holder to replace a working password.
     pub async fn check_access(&self, credential: &SmtpCredential<'_>) -> SmtpAccess {
-        timeout(self.timeout, async {
+        let access = timeout(self.timeout, async {
             self.connect()
                 .await?
-                .authenticate(credential, &mut |release| release())
+                .authenticate(credential, &mut |release| {
+                    release();
+                    Ok(())
+                })
                 .await
         })
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(SmtpAccess::Unavailable)
+        .await;
+        match access {
+            Ok(Ok(())) => SmtpAccess::Authenticated,
+            Ok(Err(Refusal::Authentication)) => SmtpAccess::CredentialRejected,
+            Ok(Err(
+                Refusal::Relay
+                | Refusal::Connection
+                | Refusal::Greeting
+                | Refusal::AuthenticationUnavailable
+                | Refusal::Sender
+                | Refusal::Recipient
+                | Refusal::TimedOut
+                | Refusal::Cancelled
+                | Refusal::Temporary
+                | Refusal::BeforeData
+                | Refusal::AfterData
+                | Refusal::PermissionCheck
+                | Refusal::Interrupted,
+            ))
+            | Err(_) => SmtpAccess::Unavailable,
+        }
     }
 
-    async fn connect(&self) -> Option<SmtpConnection> {
+    async fn connect(&self) -> Result<SmtpConnection, Refusal> {
         let socket: Box<dyn SmtpStream> = match &self.route {
             SmtpRoute::Loopback(port) => Box::new(
                 TcpStream::connect((Ipv4Addr::LOCALHOST, *port))
                     .await
-                    .ok()?,
+                    .map_err(|_| Refusal::Connection)?,
             ),
-            SmtpRoute::MailcowLink(relay) => Box::new(relay.connect().await?),
-            SmtpRoute::SetupProbe(host) => {
-                Box::new(TcpStream::connect((host.as_str(), 465)).await.ok()?)
-            }
+            SmtpRoute::MailcowLink(relay) => Box::new(relay.connect().await.ok_or(Refusal::Relay)?),
+            SmtpRoute::SetupProbe(host) => Box::new(
+                TcpStream::connect((host.as_str(), 465))
+                    .await
+                    .map_err(|_| Refusal::Connection)?,
+            ),
         };
         let tls = self
             .tls
             .connect(ServerName::DnsName(self.name.clone()), socket)
             .await
-            .ok()?;
-        Some(SmtpConnection(BufReader::new(tls)))
+            .map_err(|_| Refusal::Connection)?;
+        Ok(SmtpConnection(BufReader::new(tls)))
     }
 }
 
@@ -272,6 +294,66 @@ impl ApprovalLedger {
     }
 }
 
+/// Only the holder's immediate receipt needs the reason. The durable ledger
+/// still records the same three outcomes and never stores a server reply.
+#[derive(Clone, Copy)]
+pub(crate) enum SmtpReceipt {
+    Accepted,
+    Rejected(Refusal),
+    Unknown,
+}
+
+impl SmtpReceipt {
+    fn outcome(self) -> SubmissionOutcome {
+        match self {
+            Self::Accepted => SubmissionOutcome::Accepted,
+            Self::Rejected(_) => SubmissionOutcome::Rejected,
+            Self::Unknown => SubmissionOutcome::Unknown,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Refusal {
+    Relay,
+    Connection,
+    Greeting,
+    AuthenticationUnavailable,
+    Authentication,
+    Sender,
+    Recipient,
+    TimedOut,
+    Cancelled,
+    Temporary,
+    BeforeData,
+    AfterData,
+    PermissionCheck,
+    Interrupted,
+}
+
+/// Check the budget inside the authority guard, immediately before writing.
+/// A slow approval check can exhaust the deadline even when access is valid.
+fn guarded_write<T>(
+    deadline: Instant,
+    authorize: impl FnOnce(&mut dyn FnMut()),
+    write: impl FnOnce() -> T,
+) -> Result<T, Refusal> {
+    let mut pending = Some(write);
+    let mut result = Err(Refusal::PermissionCheck);
+    authorize(&mut || {
+        if let Some(write) = pending.take() {
+            result = if Instant::now() >= deadline {
+                Err(Refusal::TimedOut)
+            } else if !crate::request_budget::may_dispatch_write() {
+                Err(Refusal::Cancelled)
+            } else {
+                Ok(write())
+            };
+        }
+    });
+    result
+}
+
 impl ApprovalLedger {
     /// Keep the same SMTP deadline across the envelope and the message.
     /// Reopen the managed draft outside the async runtime before releasing
@@ -283,54 +365,49 @@ impl ApprovalLedger {
         credential: &SmtpCredential<'_>,
         mut authorize_command: impl FnMut(&mut dyn FnMut()),
         authorize: impl FnOnce(&Self, &super::Submission, &mut dyn FnMut()),
-    ) -> Result<SubmissionOutcome, ApprovalError> {
+    ) -> Result<SmtpReceipt, ApprovalError> {
         use crate::request_budget;
-        use tokio::{
-            runtime::Handle,
-            time::{Instant, timeout_at},
-        };
+        use tokio::{runtime::Handle, time::timeout_at};
         let runtime = Handle::current();
         let deadline = Instant::now() + endpoint.timeout;
         let ready = runtime.block_on(async {
-            request_budget::cancel_read(timeout_at(
-                deadline,
-                envelope(endpoint, credential, &mail, |write| {
-                    authorize_command(&mut || {
-                        if Instant::now() < deadline && request_budget::may_dispatch_write() {
-                            write();
-                        }
-                    });
-                }),
-            ))
-            .await?
-            .ok()?
-        });
-        let mut phase = SubmissionPhase::Envelope;
-        let result = ready.and_then(|mut connection| {
-            let mut written = None;
-            authorize(self, &mail.submission, &mut || {
-                if matches!(phase, SubmissionPhase::Envelope)
-                    && Instant::now() < deadline
-                    && request_budget::may_dispatch_write()
-                {
-                    // Begin the one irreversible write while authority is
-                    // still held. Never await I/O or dispatch again here.
-                    let _runtime = runtime.enter();
-                    phase = SubmissionPhase::SendingMessage;
-                    written = connection.start_message(&mail.data);
-                }
+            let prepare = envelope(endpoint, credential, &mail, |write| {
+                guarded_write(deadline, &mut authorize_command, write)
             });
-            let remaining = mail.data.get(written?..)?;
-            runtime.block_on(async {
-                timeout_at(deadline, send_body(connection, remaining))
-                    .await
-                    .ok()
-                    .flatten()
-            })
+            match request_budget::cancel_read(timeout_at(deadline, prepare)).await {
+                None => Err(Refusal::Cancelled),
+                Some(Err(_)) => Err(Refusal::TimedOut),
+                Some(Ok(result)) => result,
+            }
         });
-        let outcome = result.unwrap_or_else(|| phase.without_final_reply());
-        self.finish(mail.submission, outcome)?;
-        Ok(outcome)
+        let receipt = match ready {
+            Err(reason) => SmtpReceipt::Rejected(reason),
+            Ok(mut connection) => {
+                let written = guarded_write(
+                    deadline,
+                    |start| authorize(self, &mail.submission, start),
+                    || {
+                        // Begin the one irreversible write while authority is
+                        // still held. Never await I/O or dispatch again here.
+                        let _runtime = runtime.enter();
+                        connection.start_message(&mail.data)
+                    },
+                );
+                // Once a write was attempted, even a missing byte count is
+                // uncertain. Only an explicit final refusal permits review again.
+                match written.map(|count| count.and_then(|n| mail.data.get(n..))) {
+                    Err(reason) => SmtpReceipt::Rejected(reason),
+                    Ok(None) => SmtpReceipt::Unknown,
+                    Ok(Some(remaining)) => runtime.block_on(async {
+                        timeout_at(deadline, send_body(connection, remaining))
+                            .await
+                            .unwrap_or(SmtpReceipt::Unknown)
+                    }),
+                }
+            }
+        };
+        self.finish(mail.submission, receipt.outcome())?;
+        Ok(receipt)
     }
 }
 
@@ -354,63 +431,75 @@ async fn submit(
     mail: &ClaimedMail,
     phase: &mut SubmissionPhase,
 ) -> Option<SubmissionOutcome> {
-    let connection = envelope(endpoint, credential, mail, |release| release()).await?;
+    let connection = envelope(endpoint, credential, mail, |release| {
+        release();
+        Ok(())
+    })
+    .await
+    .ok()?;
     *phase = SubmissionPhase::SendingMessage;
-    send_body(connection, &mail.data).await
+    Some(send_body(connection, &mail.data).await.outcome())
 }
 
 async fn envelope(
     endpoint: &SmtpEndpoint,
     credential: &SmtpCredential<'_>,
     mail: &ClaimedMail,
-    mut authorize: impl FnMut(&mut dyn FnMut()),
-) -> Option<SmtpConnection> {
+    mut authorize: impl FnMut(&mut dyn FnMut()) -> Result<(), Refusal>,
+) -> Result<SmtpConnection, Refusal> {
     if credential.mailbox != mail.sender {
-        return None;
+        return Err(Refusal::PermissionCheck);
     }
     let mut connection = endpoint.connect().await?;
-    if connection.authenticate(credential, &mut authorize).await? != SmtpAccess::Authenticated {
-        return None;
-    }
+    connection.authenticate(credential, &mut authorize).await?;
 
     let from = format!("MAIL FROM:<{}>\r\n", mail.sender);
-    if connection
+    match connection
         .envelope_command(from.as_bytes(), &mut authorize)
         .await?
         .code
-        != 250
     {
-        return None;
+        250 => (),
+        550 | 551 | 553 => return Err(Refusal::Sender),
+        code => return Err(before_data(code)),
     }
     for recipient in &mail.recipients {
         let to = format!("RCPT TO:<{recipient}>\r\n");
-        if !matches!(
-            connection
-                .envelope_command(to.as_bytes(), &mut authorize)
-                .await?
-                .code,
-            250..=252
-        ) {
-            return None;
+        match connection
+            .envelope_command(to.as_bytes(), &mut authorize)
+            .await?
+            .code
+        {
+            250..=252 => (),
+            550 | 551 | 553 => return Err(Refusal::Recipient),
+            code => return Err(before_data(code)),
         }
     }
-    if connection
+    match connection
         .envelope_command(b"DATA\r\n", &mut authorize)
         .await?
         .code
-        != 354
     {
-        return None;
+        354 => Ok(connection),
+        code => Err(before_data(code)),
     }
-
-    Some(connection)
 }
 
-async fn send_body(mut connection: SmtpConnection, data: &[u8]) -> Option<SubmissionOutcome> {
-    match connection.command(data).await?.code {
-        250 => Some(SubmissionOutcome::Accepted),
-        400..=599 => Some(SubmissionOutcome::Rejected),
-        _ => None,
+// A temporary refusal such as 421 can follow any command. It does not
+// identify a bad address, even when it follows RCPT TO.
+fn before_data(code: u16) -> Refusal {
+    match code {
+        400..=499 => Refusal::Temporary,
+        500..=599 => Refusal::BeforeData,
+        _ => Refusal::Interrupted,
+    }
+}
+
+async fn send_body(mut connection: SmtpConnection, data: &[u8]) -> SmtpReceipt {
+    match connection.command(data).await.map(|reply| reply.code) {
+        Some(250) => SmtpReceipt::Accepted,
+        Some(400..=599) => SmtpReceipt::Rejected(Refusal::AfterData),
+        _ => SmtpReceipt::Unknown,
     }
 }
 
@@ -492,21 +581,24 @@ impl SmtpConnection {
     async fn authenticate(
         &mut self,
         credential: &SmtpCredential<'_>,
-        authorize: &mut impl FnMut(&mut dyn FnMut()),
-    ) -> Option<SmtpAccess> {
-        if self.reply().await?.code != 220 {
-            return None;
+        authorize: &mut impl FnMut(&mut dyn FnMut()) -> Result<(), Refusal>,
+    ) -> Result<(), Refusal> {
+        if self.reply().await.ok_or(Refusal::Greeting)?.code != 220 {
+            return Err(Refusal::Greeting);
         }
-        let hello = self.command(b"EHLO ponsonby.invalid\r\n").await?;
+        let hello = self
+            .command(b"EHLO ponsonby.invalid\r\n")
+            .await
+            .ok_or(Refusal::Interrupted)?;
         if hello.code != 250 || !hello.auth_plain {
-            return None;
+            return Err(Refusal::AuthenticationUnavailable);
         }
         let challenge = self.envelope_command(b"AUTH PLAIN\r\n", authorize).await?;
         if challenge.code == 535 {
-            return Some(SmtpAccess::CredentialRejected);
+            return Err(Refusal::Authentication);
         }
         if challenge.code != 334 || !challenge.empty {
-            return None;
+            return Err(Refusal::AuthenticationUnavailable);
         }
         let response = credential.plain_response();
         match self
@@ -514,9 +606,9 @@ impl SmtpConnection {
             .await?
             .code
         {
-            235 => Some(SmtpAccess::Authenticated),
-            535 => Some(SmtpAccess::CredentialRejected),
-            _ => None,
+            235 => Ok(()),
+            535 => Err(Refusal::Authentication),
+            _ => Err(Refusal::AuthenticationUnavailable),
         }
     }
 
@@ -526,8 +618,8 @@ impl SmtpConnection {
     async fn envelope_command(
         &mut self,
         bytes: &[u8],
-        authorize: &mut impl FnMut(&mut dyn FnMut()),
-    ) -> Option<Reply> {
+        authorize: &mut impl FnMut(&mut dyn FnMut()) -> Result<(), Refusal>,
+    ) -> Result<Reply, Refusal> {
         use std::{future::poll_fn, pin::pin, task::Poll};
 
         {
@@ -539,15 +631,15 @@ impl SmtpConnection {
                 let mut result = None;
                 authorize(&mut || {
                     result.get_or_insert_with(|| send.as_mut().poll(context));
-                });
+                })?;
                 match result {
-                    Some(poll) => poll.map(Result::ok),
-                    None => Poll::Ready(None),
+                    Some(poll) => poll.map_err(|_| Refusal::Interrupted),
+                    None => Poll::Ready(Err(Refusal::PermissionCheck)),
                 }
             })
             .await?;
         }
-        self.reply().await
+        self.reply().await.ok_or(Refusal::Interrupted)
     }
 
     async fn command(&mut self, command: &[u8]) -> Option<Reply> {

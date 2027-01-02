@@ -21,6 +21,15 @@ EHLO_REPLY = b"250-mailcow.example.test\r\n250 AUTH PLAIN\r\n"
 AUTH_CHALLENGE = b"334 \r\n"
 SENDER_ACCEPTED = b"250 sender accepted\r\n"
 DATA_CONTINUE = b"354 enter fictional message\r\n"
+MESSAGE_ACCEPTED = b"250 accepted by the local fixture\r\n"
+REFUSAL_DETAILS = (
+    "synthetic-smtp-detail",
+    "fixture-recipient@example.test",
+    "fixture-secret-smtp-reply",
+    "https://mailcow.example.test/private-fixture-review",
+)
+REFUSAL_TEXT = " ".join(REFUSAL_DETAILS).encode("ascii")
+MALFORMED_FINAL_REPLY = b"not an SMTP status " + REFUSAL_TEXT + b"\r\n"
 
 
 def credentials(mailbox, password=PASSWORD):
@@ -99,16 +108,26 @@ class ApprovalSmtpSink:
         require(compare_digest(observed, credentials(sender, password)),
                 "SMTP did not authenticate with the expected synthetic mailbox credential")
 
-    def read_sender(self, tls, stream, sender):
+    def read_credentials(self, tls, stream, sender):
         encoded = self.read_auth_request(tls, stream)
         if encoded is None:
             tls.sendall(AUTH_CHALLENGE)
             encoded = smtp_line(stream)
         self.require_credentials(sender, encoded)
+
+    def read_sender(self, tls, stream, sender):
+        self.read_credentials(tls, stream, sender)
         tls.sendall(b"235 authenticated\r\n")
         mail = smtp_line(stream)
         require(mail[:10].upper() == b"MAIL FROM:" and mail[10:] == f"<{sender}>".encode("ascii"),
                 "SMTP envelope used the wrong sender")
+
+    @staticmethod
+    def read_recipient(stream, pending):
+        recipient = smtp_line(stream)
+        require(recipient[:8].upper() == b"RCPT TO:" and recipient[8:] in pending,
+                "SMTP envelope had a missing, extra or incorrect recipient")
+        return recipient[8:]
 
     @contextmanager
     def envelope(self, sender, draft):
@@ -118,25 +137,80 @@ class ApprovalSmtpSink:
             pending = [f"<{address}>".encode("ascii") for group in ("to", "cc", "bcc")
                        for address in draft[group]]
             for _ in range(len(pending)):
-                recipient = smtp_line(stream)
-                require(recipient[:8].upper() == b"RCPT TO:" and recipient[8:] in pending,
-                        "SMTP envelope had a missing, extra or incorrect recipient")
-                pending.remove(recipient[8:])
+                pending.remove(self.read_recipient(stream, pending))
                 tls.sendall(b"250 recipient accepted\r\n")
             require(smtp_line(stream).upper() == b"DATA", "SMTP did not start DATA after accepting all recipients")
             yield tls, stream
 
-    def receive_message(self, sender, draft, *, final_reply=True, gate=None, before_acceptance=None):
+    def receive_message(self, sender, draft, *, final_reply=MESSAGE_ACCEPTED, gate=None, before_acceptance=None):
         with self.envelope(sender, draft) as (tls, stream):
             if gate is None:
                 tls.sendall(DATA_CONTINUE)
             else:
                 gate.send(tls, DATA_CONTINUE)
             require_message(read_message(stream), sender, draft)
-            if final_reply:
-                if before_acceptance is not None:
+            if final_reply is not None:
+                if final_reply == MESSAGE_ACCEPTED and before_acceptance is not None:
                     before_acceptance()
-                tls.sendall(b"250 accepted by the local fixture\r\n")
+                tls.sendall(final_reply)
+
+    def close_before_tls(self):
+        connection, peer = self.listener.accept()
+        with connection:
+            require(peer[0] == "127.0.0.1", "SMTP transport did not originate on IPv4 loopback")
+
+    def omit_authentication(self):
+        with self.transaction() as (tls, stream):
+            self.read_ehlo(tls, stream)
+            tls.sendall(b"250 mailcow.example.test " + REFUSAL_TEXT + b"\r\n")
+            require_closed(tls, stream, "SMTP sent another command without advertised authentication")
+
+    def refuse_authentication(self, sender):
+        with self.transaction() as (tls, stream):
+            self.read_credentials(tls, stream, sender)
+            tls.sendall(b"535 5.7.8 " + REFUSAL_TEXT + b"\r\n")
+            require_closed(tls, stream, "SMTP continued after authentication was refused")
+
+    def refuse_sender(self, sender, status=b"550 5.1.0"):
+        with self.transaction() as (tls, stream):
+            self.read_sender(tls, stream, sender)
+            tls.sendall(status + b" " + REFUSAL_TEXT + b"\r\n")
+            require_closed(tls, stream, "SMTP disclosed recipients after the sender was refused")
+
+    def refuse_recipient(self, sender, draft, status=b"550 5.1.1"):
+        with self.transaction() as (tls, stream):
+            self.read_sender(tls, stream, sender)
+            tls.sendall(SENDER_ACCEPTED)
+            pending = [f"<{address}>".encode("ascii") for group in ("to", "cc", "bcc")
+                       for address in draft[group]]
+            pending.remove(self.read_recipient(stream, pending))
+            tls.sendall(b"250 recipient accepted\r\n")
+            self.read_recipient(stream, pending)
+            tls.sendall(status + b" " + REFUSAL_TEXT + b"\r\n")
+            require_closed(tls, stream, "SMTP continued after an envelope recipient was refused")
+
+    def refuse_data_command(self, sender, draft, status=b"554 5.7.1"):
+        with self.envelope(sender, draft) as (tls, stream):
+            tls.sendall(status + b" " + REFUSAL_TEXT + b"\r\n")
+            require_closed(tls, stream, "SMTP transmitted message data after the DATA command was refused")
+
+    def refuse_message(self, sender, draft, status=b"554 5.7.1"):
+        with self.envelope(sender, draft) as (tls, stream):
+            tls.sendall(DATA_CONTINUE)
+            require_message(read_message(stream), sender, draft)
+            tls.sendall(status + b" " + REFUSAL_TEXT + b"\r\n")
+            require_closed(tls, stream, "SMTP continued after a definitive final rejection")
+
+    def disconnect_before_data(self, sender, draft):
+        with self.envelope(sender, draft):
+            # Close without authorizing the message body or giving a refusal reason.
+            pass
+
+    def withhold_data_reply(self, sender, draft, observation_timeout):
+        with self.envelope(sender, draft) as (tls, stream):
+            # Leave DATA unanswered until the client enforces its own deadline.
+            tls.settimeout(observation_timeout)
+            require_closed(tls, stream, "SMTP continued without a reply authorizing the body")
 
     def receive_no_data(self, sender, draft, gate):
         with self.envelope(sender, draft) as (tls, stream):
