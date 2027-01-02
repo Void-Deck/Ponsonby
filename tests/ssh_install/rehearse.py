@@ -386,11 +386,19 @@ def guarded_restart_apply(login, binary, control, directory, approval, private_v
                           expected=None, timeout=45):
     stage = f"check the guarded restart {phase} receipt over SSH without a terminal"
     healthy = expected is not None
+    primary_failure = None
     receipt_checked = False
     try:
         with guarded_apply(login, control, binary, "restart", "apply", "--directory", directory,
                            "--approve", approval, stderr=subprocess.PIPE, successful=healthy) as process:
-            stdout, stderr = process.communicate(timeout=timeout)
+            try:
+                stdout, stderr = process.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                primary_failure = RehearsalError(f"{stage} (SSH command timed out after {timeout}s)")
+                raise primary_failure from None
+            except (OSError, ValueError):
+                primary_failure = RehearsalError(f"{stage} (could not read SSH command output)")
+                raise primary_failure from None
             status = process.returncode
             completion = f"SSH exit {status}" if status >= 0 else f"SSH signal {-status}"
             failures = []
@@ -418,15 +426,21 @@ def guarded_restart_apply(login, binary, control, directory, approval, private_v
                             failure_phase = RESTART_FAILURE_PHASES.get(message, "unknown")
                         failures.append(f"failurePhase={failure_phase}")
             if failures:
-                raise RehearsalError(f"{stage} ({completion}, {', '.join(failures)})")
+                primary_failure = RehearsalError(f"{stage} ({completion}, {', '.join(failures)})")
+                raise primary_failure
             receipt_checked = True
-    except subprocess.TimeoutExpired:
-        raise RehearsalError(f"{stage} (SSH command timed out after {timeout}s)") from None
-    except (OSError, ValueError):
-        raise RehearsalError(f"{stage} (could not start SSH command)") from None
-    except RehearsalError:
+    except (OSError, ValueError, subprocess.TimeoutExpired, RehearsalError) as error:
+        # A settlement exception can replace the error raised inside the guard.
+        if primary_failure is not None and error is not primary_failure:
+            raise primary_failure from None
         if receipt_checked:
-            raise RehearsalError(f"{stage} ({completion}, guard did not confirm settlement)") from None
+            detail = ("I/O error during guard settlement" if isinstance(error, OSError)
+                      else "guard did not confirm settlement")
+            raise RehearsalError(f"{stage} ({completion}, {detail})") from None
+        if isinstance(error, subprocess.TimeoutExpired):
+            raise RehearsalError(f"{stage} (SSH command timed out after {timeout}s)") from None
+        if isinstance(error, (OSError, ValueError)):
+            raise RehearsalError(f"{stage} (could not start SSH command)") from None
         raise
 
 

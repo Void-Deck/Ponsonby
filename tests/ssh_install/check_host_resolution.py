@@ -231,9 +231,11 @@ class GuardedRestartReceiptTests(unittest.TestCase):
         def guard(*_arguments, **_options):
             if launch_error is not None:
                 raise launch_error
-            yield process
-            if settlement_error is not None:
-                raise settlement_error
+            try:
+                yield process
+            finally:
+                if settlement_error is not None:
+                    raise settlement_error
 
         with patch.object(rehearse, "guarded_apply", side_effect=guard) as guarded:
             try:
@@ -350,6 +352,29 @@ class GuardedRestartReceiptTests(unittest.TestCase):
         settlement = self.failure("stale approval replay", status=1, stdout=self.error_receipt,
                                   settlement_error=RehearsalError(self.private))
         self.assertIn("SSH exit 1, guard did not confirm settlement", settlement)
+
+    def test_output_and_settlement_io_failures_are_distinct_from_launch(self):
+        output = self.failure("approved apply", expected=self.expected, communication_error=OSError(self.private))
+        self.assertIn("could not read SSH command output", output)
+        self.assertNotIn("could not start SSH command", output)
+        settled = self.failure("stale approval replay", status=1, stdout=self.error_receipt,
+                               settlement_error=OSError(self.private))
+        self.assertIn("SSH exit 1, I/O error during guard settlement", settled)
+        self.assertNotIn("could not start SSH command", settled)
+
+    def test_settlement_io_failure_does_not_replace_the_primary_error(self):
+        for options, cause in (
+            ({"communication_error": OSError(self.private)}, "could not read SSH command output"),
+            ({"communication_error": subprocess.TimeoutExpired(self.private, 100), "timeout": 100},
+             "SSH command timed out after 100s"),
+            ({"status": 1, "stdout": self.error_receipt}, "SSH exit 1, unexpected command exit"),
+        ):
+            with self.subTest(cause=cause):
+                message = self.failure("approved apply", expected=self.expected,
+                                       settlement_error=OSError(self.private), **options)
+                self.assertIn(cause, message)
+                self.assertNotIn("I/O error during guard settlement", message)
+                self.assertNotIn("could not start SSH command", message)
 
 
 if __name__ == "__main__":
