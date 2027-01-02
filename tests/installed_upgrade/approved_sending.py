@@ -854,21 +854,94 @@ def exercise_smtp_withdrawal(reader, sink, work, private, account, phase):
     sink.require_idle("after attempting to replay the withdrawn submission")
 
 
-def exercise_unredeemed_withdrawal(stage, work, *, packaged):
-    with installation(stage, work, packaged=packaged) as (reader, sink, private, listening), listening():
-        key = ApprovalPasskey(work / "unredeemed-passkey.pem")
+def require_preview_refusal(reply, private, stage, *, expected_status=None, allow_busy=False):
+    status, headers, raw = reply
+    markers = (*private, ALICE.address, BOB.address, urlsplit(MAILCOW).hostname)
+    require_http_refusal(reply, markers, stage, allow_busy=allow_busy)
+    if expected_status is not None:
+        require(status == expected_status, f"{stage} changed the refusal status to HTTP {status}")
+    cache_directives = {directive.strip().lower() for value in headers.get_all("Cache-Control", [])
+                        for directive in value.split(",")}
+    require(headers.get_content_type() == "text/html" and "no-store" in cache_directives,
+            f"{stage} did not return non-cacheable HTML")
+    require(not headers.get_all("Set-Cookie") and headers.get("Refresh") is None,
+            f"{stage} set a cookie or directed the browser to refresh")
+    require_private(str(headers).encode("utf-8"), markers, stage)
+    page = BrowserPage(raw)
+    active_tags = {"a", "area", "form", "input", "button", "script", "iframe", "object", "embed"}
+    require(all(tag not in active_tags and (attributes.get("http-equiv") or "").lower() != "refresh" and
+                not any(attribute.startswith("on") for attribute in attributes)
+                for tag, attributes in page.tags),
+            f"{stage} exposed a link, control or automatic action")
+    visible = " ".join(" ".join(page.text).lower().split())
+    require(any(
+        re.search(r"\b(?:opening|preview|opening this page)\b", sentence) and
+        re.search(r"\b(?:no (?:email|mail|message)\b.*\bsent|sent (?:no |nothing)|"
+                  r"(?:did|does) not send|(?:didn|doesn)[’']t send|nothing\b.*\bsent)", sentence)
+        for sentence in re.split(r"[.!?]+", visible)
+    ), f"{stage} did not explain that opening this preview sent nothing")
+    require(re.search(r"\b(?:ask|request)\b", visible) and
+            re.search(r"\b(?:fresh|new|another) review\b", visible) and
+            re.search(r"\b(?:same|this|that|original|existing) saved draft\b", visible),
+            f"{stage} did not explain how to request a fresh review of the saved draft")
+    return raw
+
+
+def exercise_preview_refusals(stage, work, *, packaged):
+    with installation(stage, work / "preview", packaged=packaged) as (reader, sink, private, listening), listening():
+        key = ApprovalPasskey(work / "preview-passkey.pem")
         enroll(reader, sign_in(reader, ALICE, private), key, private)
         session = connect(reader, ALICE, private, first=True, allow_requests=True)
         saved = save(reader, session, ALICE, private)
         locator = request_review(reader, session, ALICE, saved, private)
 
-        reader.revoke(session)
+        unknown = "0" * 64 if locator != "0" * 64 else "1" * 64
+        generic_page = require_preview_refusal(post_review(reader, None, {"locator": unknown}),
+                                               (*private, unknown), "unknown preview locator")
+        renewed = reader.refresh(session)
+        private.extend((renewed.access, renewed.refresh))
         refused = post_review(reader, None, {"locator": locator})
-        require_http_refusal(refused, private, "first redemption after request-session revocation", allow_busy=True)
-        require(not any(header.startswith(REVIEW_COOKIE + "=") for header in refused[1].get_all("Set-Cookie", [])),
-                "revoked locator issued a review cookie")
+        require(require_preview_refusal(refused, private, "first preview after renewal", expected_status=403)
+                == generic_page, "renewal refusal disclosed whether the preview locator existed")
+        sink.require_idle("after refusing the unredeemed locator from before renewal")
+
+        require_draft_intact(reader, renewed, saved)
+        fresh_locator = request_review(reader, renewed, ALICE, saved, private)
+        require(fresh_locator != locator, "fresh review reused the retired locator")
+        rendered_review(reader, ALICE, fresh_locator, private)
+        sink.require_idle("after opening a fresh preview without a cookie or decision")
+        replay = post_review(reader, None, {"locator": fresh_locator})
+        require(require_preview_refusal(replay, private, "reused preview locator", expected_status=403)
+                == generic_page, "replay refusal disclosed whether the preview locator existed")
+        require_draft_intact(reader, renewed, saved)
+        sink.require_idle("after preview replay")
+
+        bob_key = ApprovalPasskey(work / "revoked-passkey.pem")
+        enroll(reader, sign_in(reader, BOB, private), bob_key, private)
+        withdrawing = connect(reader, BOB, private, first=True, allow_requests=True)
+        other_saved = save(reader, withdrawing, BOB, private)
+        other_locator = request_review(reader, withdrawing, BOB, other_saved, private)
+        reader.revoke(withdrawing)
+        revoked = post_review(reader, None, {"locator": other_locator})
+        require(require_preview_refusal(revoked, private, "first preview after revocation", allow_busy=True)
+                == generic_page, "revocation refusal disclosed whether the preview locator existed")
         sink.require_idle("after revoking an unredeemed locator")
-    print("PASS installed revocation prevented first use of an unredeemed locator", flush=True)
+
+    with installation(stage, work / "preview-edit", packaged=packaged) as (reader, sink, private, listening), listening():
+        key = ApprovalPasskey(work / "edit-preview-passkey.pem")
+        enroll(reader, sign_in(reader, ALICE, private), key, private)
+        session = connect(reader, ALICE, private, first=True, allow_requests=True)
+        saved = save(reader, session, ALICE, private)
+        locator = request_review(reader, session, ALICE, saved, private)
+        changed = "Fictional survey draft edited before opening the preview."
+        original = reader.peers.drafts[ALICE.address]
+        reader.peers.drafts[ALICE.address] = amend_draft_subject(original, changed)
+        refused = post_review(reader, None, {"locator": locator})
+        require(require_preview_refusal(refused, (*private, changed), "first preview after a draft edit")
+                == generic_page, "draft-edit refusal disclosed whether the preview locator existed")
+        sink.require_idle("after refusing the preview of the edited draft")
+
+    print("PASS installed refused previews offered private recovery without contacting SMTP", flush=True)
 
 
 def exercise_in_flight(stage, work, *, packaged):
@@ -1013,7 +1086,7 @@ def main():
             exercise_accepted(stage, work / "accepted", packaged=options.packaged)
             exercise_uncertain(stage, work / "uncertain", packaged=options.packaged)
             exercise_in_flight(stage, work / "in-flight", packaged=options.packaged)
-            exercise_unredeemed_withdrawal(stage, work / "unredeemed", packaged=options.packaged)
+            exercise_preview_refusals(stage, work, packaged=options.packaged)
             if options.packaged:
                 exercise_early_smtp_withdrawal(stage, work / "early-smtp")
                 exercise_smtp_challenge_withdrawal(stage, work / "smtp-challenge")

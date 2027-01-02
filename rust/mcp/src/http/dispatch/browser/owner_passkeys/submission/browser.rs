@@ -85,19 +85,49 @@ impl Endpoint {
         if fields.len() != size {
             return Err(Invalid);
         }
-        let ticket = if let Some(raw) = fields.strip_prefix(b"locator=") {
+        // Only the locator form can promise that this action did not send mail.
+        let preview_ticket = fields.strip_prefix(b"locator=").map(|raw| {
             let locator = std::str::from_utf8(raw).map_err(|_| Invalid)?;
             if locator.len() != 64 || !locator.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(Invalid);
             }
-            Ticket::Link(locator.to_owned())
-        } else {
-            Ticket::Browser(
+            Ok(Ticket::Link(locator.to_owned()))
+        });
+        let opening_preview = preview_ticket.is_some();
+        let ticket = match preview_ticket {
+            Some(ticket) => ticket,
+            None => Ok(Ticket::Browser(
                 named_cookie(COOKIE, &cookies(&headers)?)
                     .ok_or(Forbidden)?
                     .to_owned(),
-            )
+            )),
         };
+        let result = ticket.and_then(|ticket| {
+            let mut form = Request::builder()
+                .method(method)
+                .uri("/send-review")
+                .body(fields)
+                .map_err(|_| Invalid)?;
+            *form.headers_mut() = headers;
+            self.review_post(approvals, keys, ticket, form, send)
+        });
+        match result {
+            Err(problem) if opening_preview => send
+                .try_send(landing::preview_refused(problem.wire().0)?)
+                .map_err(|_| Unavailable),
+            result => result,
+        }
+    }
+
+    fn review_post(
+        &self,
+        approvals: &Approvals,
+        keys: &OwnerPasskeys,
+        ticket: Ticket,
+        form: Request<Vec<u8>>,
+        send: &Sender<Reply>,
+    ) -> Result<(), Failure> {
+        let origin = self.config.issuer.as_str();
         let now = (self.now)().ok_or(Unavailable)?;
         let pending = approvals
             .state
@@ -117,12 +147,6 @@ impl Endpoint {
             approvals.retire(&ticket, &pending, now);
             return Err(Forbidden);
         }
-        let mut form = Request::builder()
-            .method(method)
-            .uri("/send-review")
-            .body(fields)
-            .map_err(|_| Invalid)?;
-        *form.headers_mut() = headers;
         let deadline = pending.deadline;
         let valid = pending.starts_at..pending.expires_at;
         let post = ReviewPost {
