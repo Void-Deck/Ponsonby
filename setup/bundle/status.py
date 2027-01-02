@@ -16,6 +16,7 @@ from first_install.stack import (
     SetupError, _docker, _EVENT_SERVICE, _IMAGE_ID, _json_object, _PUBLIC_PACKAGE, _SERVICES, _trusted_parent,
 )
 from installed import lock_installation, ServiceMismatch, WizardProject
+from submission import SubmissionFailure, verify_submission
 
 
 _ROLES = (_SERVICES - {"owner"}) | {_EVENT_SERVICE}
@@ -107,6 +108,12 @@ def inspect_installation(path, installer_image, probe_route=None, *, include_set
                     with _check("route"):
                         if not probe_route(project.host):
                             raise SetupError()
+                    try:
+                        verify_submission(project, observed, active=True)
+                    except SubmissionFailure as failure:
+                        return dict(status="error", check="submission", stage=failure.stage)
+                    except (SetupError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                        return dict(status="error", check="submission", stage="unknown")
                     if _observe_services(project, engine) != observed:
                         raise FailedCheck("services")
                     _verify_files(directory, descriptor, files)

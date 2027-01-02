@@ -288,6 +288,15 @@ checks that no recipient addresses follow withdrawal.
 Neither test qualifies a physical authenticator, hosted chat, real Mailcow
 submission or recovery on a replacement host.
 
+The isolated SSH installation rehearsal separately checks greeting-only
+submission diagnostics in the packaged image. Its internal Docker bridge
+supplies a working peer reached by DNS and private IPv4, a missing DNS alias,
+a refused port, a wrong certificate name and a peer that holds TLS open
+without a greeting. It also checks that
+local status keeps working while a saved alias is broken, doctor reports
+the failure through the installed relay, and an upgrade leaves the running
+installation and both approval stores in place.
+
 ## Use Your connections with a keyboard
 
 Use the absolute path of the current native stage. Run as a non-root

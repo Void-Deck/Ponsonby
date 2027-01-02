@@ -92,7 +92,7 @@ func restartInstallation(directory, approval string, stop <-chan os.Signal) (res
 		case "stop", "start":
 			return empty, errors.New("Some services may be stopped. Inspect the original containers before starting any services. Do not repeat the restart.")
 		case "verification":
-			return empty, errors.New("The original containers started, but verification failed. Check local status and public HTTPS with doctor.")
+			return empty, errors.New("The original containers started, but verification failed. Run doctor to check local status, public HTTPS and any enabled submission route.")
 		}
 		return empty, fallback
 	}

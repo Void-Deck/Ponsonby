@@ -11,7 +11,9 @@ import tempfile
 
 from approval_storage import inspect_stores, provision, require_unused_names
 from sending import requested_sending
-from submission import discover_submission, verify_submission
+from submission import (
+    SubmissionFailure, discover_submission, gateway_choice, require_gateway, verify_submission,
+)
 from backup import save_backup
 from discovery import prerequisites
 from encrypted_backup import (
@@ -102,9 +104,11 @@ def review(installed, target, observed, encrypted=None):
         plan.update(backupParent=str(encrypted.path.parent), encryptedBackup=encrypted.review())
     same_image = host.image == target.host.image
     network_id = observed.get("networks", {}).get(host.mail_network)
+    gateway = gateway_choice(installed, observed)
+    require_gateway(target.host.sending.host, gateway)
     discovery = {
         "choiceRequired": not same_image and not host.sending.decided,
-        "suggestedHost": "" if host.sending.decided else discover_submission(network_id),
+        "suggestedHost": gateway or ("" if host.sending.decided else discover_submission(network_id)),
     }
     with preflight("installation"):
         requires_activation = host.image in _PRE_ACTIVATION_IMAGES or requires_owner_activation(installed)
@@ -204,7 +208,7 @@ def perform(fd, installed, target, observed, notify, route, encrypted=None, *, r
     with preflight("existingRoute"):
         if not route(installed.host):
             raise SetupError("The existing public addresses failed verification. Check DNS, certificates and Traefik.")
-    checking_submission = bool(target.host.sending.host) and target.host.sending != installed.host.sending
+    checking_submission = bool(target.host.sending.host)
     if checking_submission:
         with preflight("submission"):
             verify_submission(target, observed)
@@ -322,6 +326,12 @@ def perform(fd, installed, target, observed, notify, route, encrypted=None, *, r
         if (live.get("approvals", {}) != approvals
                 or any(live[key] != observed[key] for key in ("engine", "networks", "volumes"))):
             raise SetupError("The installation changed during startup.")
+        if checking_submission:
+            stage = "submission"
+            verify_submission(target, live, active=True)
+            if target.observe() != live:
+                raise SetupError("The installation changed during the submission check.")
+            unchanged(target)
         stage = "discovery"
         if not route(target.host):
             raise SetupError("The upgraded public sign-in checks failed.")
@@ -349,7 +359,7 @@ def perform(fd, installed, target, observed, notify, route, encrypted=None, *, r
             f"{reason} {state} Check the installation and review recovery from {backup}.",
             stage, recovery, backup,
         )
-        if isinstance(failure, RouteCheckFailed):
+        if isinstance(failure, (RouteCheckFailed, SubmissionFailure)):
             error.outcome.update(failure.outcome)
         raise error from None
     warnings = sign_in_warnings(requires_activation)

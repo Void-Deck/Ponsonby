@@ -27,6 +27,12 @@ sends the mailbox password to the proxy in plaintext.
 
 ## Prepare the private route and stores
 
+For a managed installation, use the [approved sending menu or CLI](../../setup/README.md#approved-sending)
+to review the route and preserve the existing stores. The installer can
+also use a private Docker gateway already serving both IMAP and HTTPS.
+Use `ponsonby-setup doctor` to check the active route without signing in.
+The following steps describe the standalone Compose overlay.
+
 1. Set `PONSONBY_MAILCOW_SUBMISSION_HOST` to the private Mailcow submission
    host reachable from `mail-link`. Set `PONSONBY_MAILCOW_SUBMISSION_PORT` if
    it differs from 465. Check that the listener presents a valid certificate

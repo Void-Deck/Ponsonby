@@ -725,7 +725,7 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
 
         sending_disabled = new_encrypted_recovery(login, root, "direct-sending-disable")
         check_retained_approvals = exercise_sending_switch(
-            login, fixture, binary, directory, project, fixture.image, SERVICES,
+            login, fixture, binary, upgrade_binary, directory, project, fixture.image, SERVICES,
             new_encrypted_recovery(login, root, "direct-sending-enable"),
             sending_disabled, private_values,
             compose=lambda: effective_direct(login, directory, project), check_backup=check_sending_backup,

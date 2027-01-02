@@ -164,7 +164,7 @@ Add `--plain` for numbered prompts. Choose **Done** to exit after a check.
 | Menu choice | Agent command | What it does |
 | --- | --- | --- |
 | System status | `./ponsonby-setup status` | Checks local services and compares the running image with this installer’s image. |
-| Run diagnostics | `./ponsonby-setup doctor` | Also checks the public MCP challenge and sign-in discovery over HTTPS, then checks the installation again. |
+| Run diagnostics | `./ponsonby-setup doctor` | Checks public HTTPS and, when enabled, the private submission route. Then checks the installation again. |
 | Check for updates | `./ponsonby-setup check-updates` | Checks the installation and looks up Ponsonby’s current stable release on GitHub. |
 | Backup verification and recovery | `upgrade verify-backup`, `restore plan` and `restore apply`, or `recover plan` and `recover apply` | [Verify the backup or review the exact offline recovery plan](#use-the-recovery-menu). |
 | Restart services | `restart plan`, then `restart apply` | [Restart the reviewed containers in place](#restart-the-installed-services). |
@@ -189,21 +189,44 @@ approval?** if you have never chosen. **Keep sending off** is the default.
 The installer remembers your choice after a successful upgrade. To change it
 later, even on the same image, choose **Manage Ponsonby → Approved sending**.
 
-Setup suggests `postfix-mailcow` only when exactly one running service has
-that name on this installation’s Mailcow network. If you use another service,
-enter its private DNS name. Confirm that Mailcow requires SMTP authentication
-and does not let clients on that network relay mail without signing in.
+Use a private route that the mail relay can reach. The reader stays off the
+network. Setup does not attach any service to a new network.
 
-Before stopping services to enable or change sending, setup connects through
-the mail relay’s network. It checks the certificate for the enrolled Mailcow
-name and the SMTP greeting over TLS on port 465. This check sends no password
-or mail. It cannot confirm a mailbox’s SMTP access or the relay policy.
-If it fails, correct the route or keep sending off. You can also specify
-the route directly.
+- If both IMAP and HTTPS already use the same private IPv4 address, setup
+  checks it against the gateway of the exact Docker mail bridge. When the
+  gateway matches, setup offers it for submission. This works with a
+  host proxy that passes encrypted connections to Mailcow on port 465.
+  Other numeric addresses are refused.
+- Otherwise, setup can suggest `postfix-mailcow` when exactly one running
+  service has that alias on the installation’s mail network. You can also
+  specify another private DNS name.
+
+Before approving a route, confirm that Mailcow requires SMTP authentication
+and does not let clients on that network relay mail without signing in.
+Setup connects through the mail relay’s network before stopping services
+for an upgrade with sending enabled. It verifies the certificate against the
+enrolled Mailcow name and reads the SMTP greeting over TLS on port 465.
+After startup it checks the running relay’s private submission socket.
+Neither check sends a password or email. Neither can verify a mailbox’s
+SMTP permission or the server’s relay policy.
+
+To repair a saved route, choose **Manage Ponsonby → Approved sending**.
+Review the current server and the suggested gateway, or enter another
+private server name. Review the Sent copy choice again. The installer
+keeps the existing approval volumes. An upgrade without an explicit
+route choice never changes the destination automatically.
+
+For example, to review a private DNS route, run
 
 ```sh
 ./ponsonby-setup upgrade --directory /srv/ponsonby --submission-host postfix-mailcow
 ```
+
+For a gateway, pass the exact IPv4 address from
+`submissionDiscovery.suggestedHost` instead of the example name. If the
+preflight fails, correct the route or choose to disable sending. If the
+new relay fails after startup, follow the recovery instructions in the
+error and keep the backup. Do not submit a message to check a route.
 
 Only add `--provider-does-not-file-sent` if Mailcow never files a copy on
 this route. This offers owners a separate choice to save a private copy,
@@ -319,8 +342,13 @@ Read the exit code and the single JSON object on standard output.
   up a release, pulls an image or starts an upgrade.
 - On failure, expect a nonzero exit and `status` set to `error` with a
   `message`. When known, `check` identifies `installation`, `docker`,
-  `services` or `route`, and `role` names the affected service. Stop and
-  review the cause before making any changes.
+  `services`, `submission` or `route`. When present, `role` names the
+  affected service. Stop and review the cause before making changes.
+- For `submission`, check `stage` for `dns`, `tcp`, `tls`, `greeting` or
+  `unknown`. If the socket closed without a clear reason, a separate
+  check in the relay’s network can help identify the failed step. It
+  cannot turn a failed socket check into a pass. Older images without
+  the diagnostic command cannot confirm the active route.
 
 ### View server settings
 
@@ -864,9 +892,10 @@ one of `image`, `existingRoute`, `submission`, `installation`, `backupDirectory`
 `encryptedBackup`. Check the image, public addresses, running installation,
 or space and permissions beside it. For `encryptedBackup`, check the
 recovery identity, age tools and destination. The upgrade has not stopped
-services at this point. A `submission` failure leaves the original settings
-in place and writes no backup. Check the private server name, the certificate
-and the greeting on port 465. Review a fresh plan with the corrected route
+services at this point. A `submission` preflight failure leaves the original
+settings in place and writes no backup. Check the private server name, the
+certificate and the greeting on port 465. When available, the `submission`
+field reports `dns`, `tcp`, `tls`, `greeting` or `unknown`. Review a fresh plan with the corrected route
 or choose to leave sending off.
 
 After downtime begins, an error includes the failed `stage`, the private

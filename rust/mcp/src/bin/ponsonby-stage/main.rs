@@ -9,6 +9,7 @@ mod owner;
 #[cfg(feature = "approval-rehearsal")]
 mod rehearsal;
 mod settings;
+mod submission;
 
 use std::{
     env,
@@ -236,7 +237,7 @@ async fn serve(launch: Launch) -> Result<(), &'static str> {
 enum Service {
     Upgrade(Vec<OsString>),
     VerifyServerInstall(Vec<OsString>),
-    VerifySubmission,
+    Submission(submission::Command),
     Reader(Launch),
     Provider(mail_link::RelayLaunch),
     EventTrial(PathBuf),
@@ -263,7 +264,7 @@ async fn run_service(service: Service) -> Result<(), &'static str> {
     match service {
         Service::Upgrade(args) => owner::verify_upgrade(args).await,
         Service::VerifyServerInstall(args) => owner::verify_server_install(args).await,
-        Service::VerifySubmission => owner::verify_submission().await,
+        Service::Submission(command) => submission::run(command).await,
         Service::Reader(launch) => serve(launch).await,
         Service::WatchOAuth { root, duration } => {
             let uid = settings::current_uid().ok_or("Reader identity is unavailable.")?;
@@ -329,7 +330,10 @@ fn run() -> Result<(), &'static str> {
         Some(mode) if mode == "revoke-installed" => return owner::revoke_installed(args),
         Some(mode) if mode == "verify-upgrade" => Some(Service::Upgrade(args.collect())),
         Some(mode) if mode == "verify-submission" && args.next().is_none() => {
-            Some(Service::VerifySubmission)
+            Some(Service::Submission(submission::Command::Verify))
+        }
+        Some(mode) if mode == "diagnose-submission" && args.next().is_none() => {
+            Some(Service::Submission(submission::Command::Diagnose))
         }
         Some(mode) if mode == "verify-server-install" => {
             Some(Service::VerifyServerInstall(args.collect()))
@@ -378,7 +382,7 @@ fn run() -> Result<(), &'static str> {
         .build()
         .map_err(|_| match &launch {
             Service::Upgrade(_) => owner::UPGRADE_REFUSED,
-            Service::VerifyServerInstall(_) | Service::VerifySubmission => {
+            Service::VerifyServerInstall(_) | Service::Submission(_) => {
                 owner::SERVER_INSTALL_REFUSED
             }
             Service::WatchOAuth { .. } => "The private OAuth watch could not start.",

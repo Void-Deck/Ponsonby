@@ -17,6 +17,7 @@ from encrypted_backup import verify_published_backup
 from first_install.stack import SetupError, _docker, _json_object
 from installed import lock_installation, verify_service_shutdown
 from status import FailedCheck, _observe_services, _verify_files
+from submission import verify_submission
 
 
 def _settings(containers):
@@ -148,6 +149,8 @@ def restart(command, args, probe_route):
                     phase = "verification"
                     after = _observe(project, engine)
                     _verify_restarted(before, after)
+                    if not make_backup:
+                        verify_submission(project, after, active=True)
                     if not probe_route(project.host) or _observe(project, engine) != after:
                         raise SetupError()
                     _verify_files(directory, fd, files)

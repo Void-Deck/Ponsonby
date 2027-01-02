@@ -293,6 +293,10 @@ pub(crate) struct SubmissionSocket {
 }
 
 impl SubmissionSocket {
+    pub(crate) fn installed() -> Option<Self> {
+        Self::new(Path::new("/run/ponsonby-mail-link"), INSTALLED_RELAY_UID)
+    }
+
     pub(crate) fn new(directory: &Path, relay_uid: u32) -> Option<Self> {
         let directory_id = Self::directory_id(directory, relay_uid)?;
         let path = directory.join(SUBMISSION_SOCKET);

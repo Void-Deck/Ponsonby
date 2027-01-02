@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from hashlib import sha256
+from ipaddress import IPv4Address, IPv4Network
 import json
 import os
 from pathlib import Path
@@ -89,6 +90,19 @@ def _is_dns_name(value: object) -> bool:
     return all(_DNS_LABEL.fullmatch(label) for label in labels) and not labels[-1].isdigit()
 
 
+def private_ipv4(value: object) -> bool:
+    """Only canonical RFC 1918 literals can describe a private bridge gateway."""
+    if not isinstance(value, str):
+        return False
+    try:
+        address = IPv4Address(value)
+    except ValueError:
+        return False
+    return str(address) == value and any(
+        address in IPv4Network(block) for block in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+    )
+
+
 def chat_passkey_origin(resource: str) -> str:
     digest = sha256(resource.encode("ascii")).hexdigest()[:32]
     return f"https://mcp-endpoint-{digest}{_CHAT_PASSKEY_SUFFIX}"
@@ -158,9 +172,9 @@ class Sending:
         if type(self.declined) is not bool or (self.declined and self.store_id):
             raise SetupError("Check the saved approved sending choice.")
         if (type(self.file_sent) is not bool or not isinstance(self.host, str)
-                or (self.host and (not _is_dns_name(self.host) or self.host == "off"))
+                or self.host == "off" or (self.host and not (_is_dns_name(self.host) or private_ipv4(self.host)))
                 or (not self.host and self.file_sent)):
-            raise SetupError("Choose a lower-case Mailcow submission host. Only offer Sent copies with a host.")
+            raise SetupError("Choose a Mailcow server name or the verified private gateway. Only offer Sent copies with a host.")
         if not isinstance(self.store_id, str) or ((self.store_id or self.host) and not re.fullmatch("[0-9a-f]{64}", self.store_id)):
             raise SetupError("Check the original approval storage identity.")
 

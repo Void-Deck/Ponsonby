@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import replace
 import errno
 import fcntl
 from html.parser import HTMLParser
@@ -218,7 +219,9 @@ if arguments[:2] == ["-I", "-B"] and len(arguments) >= 4 and arguments[3].starts
     submission = None
     if "--submission-host" in command:
         index = command.index("--submission-host")
-        if command[index + 1:index + 2] not in (["postfix-mailcow"], ["smtp.fixture.invalid"], ["off"]):
+        if command[index + 1:index + 2] not in (
+            ["postfix-mailcow"], ["smtp.fixture.invalid"], ["172.21.94.1"], ["off"],
+        ):
             sys.exit("Submission host outside the fixture contract")
         submission = command[index + 1]
         del command[index:index + 2]
@@ -231,7 +234,9 @@ if arguments[:2] == ["-I", "-B"] and len(arguments) >= 4 and arguments[3].starts
     expected = ["upgrade-plan", "--directory", str(root / "backups" / "fixture")]
     plan = json.loads((root / "upgrade.json").read_text(encoding="utf-8"))
     if command == expected:
-        if submission is not None and plan.get("submissionDiscovery", {}).get("choiceRequired") is True:
+        discovery = plan.get("submissionDiscovery", {})
+        if submission is not None and (discovery.get("choiceRequired") is True
+                                       or submission == discovery.get("suggestedHost")):
             enabled = submission != "off"
             plan["connectionsUrl"] = "https://login.example.invalid/authorize?view=connections"
             plan["approvedSending"] = {
@@ -1266,10 +1271,11 @@ class SetupCLI(unittest.TestCase):
                         self.assertEqual(call[call.index("--chat-passkeys") + 1], choice)
 
     def test_upgrade_cli_forwards_approved_sending_choices_to_plan_and_apply(self):
-        discovery = {"choiceRequired": True, "suggestedHost": "postfix-mailcow"}
         for choice, separate_sent in ((None, False), ("off", False), ("postfix-mailcow", False),
-                                      ("postfix-mailcow", True)):
+                                      ("postfix-mailcow", True), ("172.21.94.1", True)):
             with self.subTest(host=choice, separate_sent=separate_sent):
+                suggestion = "172.21.94.1" if choice == "172.21.94.1" else "postfix-mailcow"
+                discovery = {"choiceRequired": True, "suggestedHost": suggestion}
                 self.simulated_upgrade(sign_in_required=False, submission_discovery=discovery, approvedSending={
                     "enabled": False, "host": "", "providerDoesNotFileSent": False,
                 })
@@ -1299,6 +1305,31 @@ class SetupCLI(unittest.TestCase):
                         self.assertEqual(call[call.index("--provider-does-not-file-sent") + 1], "yes")
                     else:
                         self.assertNotIn("--provider-does-not-file-sent", call)
+
+    def test_upgrade_cli_can_explicitly_repair_a_saved_submission_host(self):
+        gateway = "172.21.94.1"
+        discovery = {"choiceRequired": False, "suggestedHost": gateway}
+        saved = {"enabled": True, "host": "postfix-mailcow", "providerDoesNotFileSent": True}
+        self.simulated_upgrade(sign_in_required=False, submission_discovery=discovery, approvedSending=saved)
+        directory = ("--directory", str(self.installation))
+        saved_plan = self.machine_response(self.command("upgrade", "plan", *directory))
+        self.assertEqual(saved_plan["approvedSending"], saved)
+        self.assertEqual(saved_plan["submissionDiscovery"], discovery)
+
+        repair = ("--submission-host", gateway, "--provider-does-not-file-sent")
+        repaired = self.machine_response(self.command("upgrade", "plan", *directory, *repair))
+        self.assertEqual(repaired["approvedSending"], saved | {"host": gateway})
+        applied = self.machine_response(self.command(
+            "upgrade", "apply", *directory, "--approve", repaired["approval"], *repair,
+        ))
+        self.assertEqual(applied["status"], "verified")
+        untouched, plan_call, apply_call = self.upgrade_host_calls()
+        self.assertNotIn("--submission-host", untouched)
+        for call in (plan_call, apply_call):
+            index = call.index("--submission-host")
+            self.assertEqual(call[index:index + 2], ["--submission-host", gateway])
+            filing = call.index("--provider-does-not-file-sent")
+            self.assertEqual(call[filing:filing + 2], ["--provider-does-not-file-sent", "yes"])
 
     def test_guided_upgrade_plans_explicit_sending_choice_and_can_cancel_before_backup(self):
         self.simulated_upgrade(sign_in_required=False)
@@ -1359,10 +1390,12 @@ class SetupCLI(unittest.TestCase):
             self.assertNotIn("--provider-does-not-file-sent", call)
 
     def test_guided_upgrade_enables_only_an_explicit_selection_and_keeps_sent_separate(self):
-        for suggestion, option, manual, separate_sent in (
-            ("postfix-mailcow", 2, False, True),
-            ("", 2, True, False),
-            ("postfix-mailcow", 3, True, False),
+        for suggestion, option, entered_host, separate_sent in (
+            ("postfix-mailcow", 2, "", True),
+            ("", 2, "smtp.fixture.invalid", False),
+            ("postfix-mailcow", 3, "smtp.fixture.invalid", False),
+            ("172.21.94.1", 2, "", True),
+            ("172.21.94.1", 3, "172.21.94.1", False),
         ):
             with self.subTest(suggestion=suggestion, option=option):
                 self.simulated_upgrade(sign_in_required=False, submission_discovery={
@@ -1373,13 +1406,16 @@ class SetupCLI(unittest.TestCase):
                 ):
                     sending = plain_setup_prompt(terminal, "Enable sending emails with passkey approval?",
                                                  option="Enable approved sending")
-                    self.assertEqual("postfix-mailcow" in sending, bool(suggestion))
+                    if suggestion:
+                        self.assertIn(suggestion, sending)
+                    else:
+                        self.assertNotIn("postfix-mailcow", sending)
                     self.assertEqual(bool(re.search(r"(?m)^\s*3[.)]", sending)), bool(suggestion))
                     self.assert_upgrade_has_only_planned()
                     os.write(terminal, f"{option}\r".encode())
-                    if manual:
+                    if entered_host:
                         plain_setup_prompt(terminal, "Private Mailcow submission host")
-                        os.write(terminal, b"smtp.fixture.invalid\r")
+                        os.write(terminal, (entered_host + "\r").encode("ascii"))
                     sent = plain_setup_prompt(terminal, "Allow optional private Sent filing?",
                                               option="Leave private Sent filing off")
                     self.assertNotIn("Private Mailcow submission host", sent)
@@ -1396,7 +1432,7 @@ class SetupCLI(unittest.TestCase):
                 initial, *reviewed = self.upgrade_host_calls()
                 self.assertEqual(initial, ["upgrade-plan", "--directory", str(self.installation)])
                 self.assertTrue(reviewed)
-                expected_host = "smtp.fixture.invalid" if manual else "postfix-mailcow"
+                expected_host = entered_host or suggestion
                 for call in reviewed:
                     self.assertEqual(call[0], "upgrade-plan")
                     self.assertEqual(call.count("--submission-host"), 1)
@@ -1424,7 +1460,7 @@ class SetupCLI(unittest.TestCase):
         for enabled in (True, False):
             with self.subTest(enabled=enabled):
                 self.simulated_upgrade(sign_in_required=False, submission_discovery={
-                    "choiceRequired": False, "suggestedHost": "",
+                    "choiceRequired": False, "suggestedHost": "172.21.94.1" if enabled else "",
                 }, approvedSending={
                     "enabled": enabled, "host": "postfix-mailcow" if enabled else "",
                     "providerDoesNotFileSent": False,
@@ -3099,6 +3135,7 @@ class OperatorReportTests(unittest.TestCase):
         module_paths = [str(checkout / "setup" / "bundle"), str(checkout / "deploy")]
         with patch.object(sys, "path", module_paths + sys.path):
             self.status = import_module("status")
+            stack = import_module("first_install.stack")
 
         workspace = tempfile.TemporaryDirectory(prefix="ponsonby-operator-report-")
         self.addCleanup(workspace.cleanup)
@@ -3118,7 +3155,9 @@ class OperatorReportTests(unittest.TestCase):
             }
             for container in self.containers.values()
         }
-        host = SimpleNamespace(image=DIRECT_IMAGE, mcp="mcp.example.invalid", issuer="login.example.invalid")
+        host = SimpleNamespace(
+            image=DIRECT_IMAGE, mcp="mcp.example.invalid", issuer="login.example.invalid", sending=stack.Sending(),
+        )
         self.project = SimpleNamespace(host=host, observe=lambda: {
             "engine": "fixture-engine", "containers": self.containers.copy(), "networks": {}, "volumes": {},
             "imageId": "sha256:" + "e" * 64, "compose": "f" * 64,
@@ -3255,7 +3294,7 @@ class RestartSimulation:
             }
         host = SimpleNamespace(
             directory=self.directory, project="restart-fixture", image=DIRECT_IMAGE,
-            mcp="mcp.example.invalid", issuer="login.example.invalid",
+            mcp="mcp.example.invalid", issuer="login.example.invalid", sending=self.stack.Sending(),
         )
         self.project = SimpleNamespace(
             host=host, observe=self.observe, _compose_bytes=self.compose_bytes,
@@ -3527,6 +3566,7 @@ class UpgradeSafetyTests(unittest.TestCase):
                 host_fields = {
                     "directory": directory, "project": "wizard-stack",
                     "mcp": "mcp.example.invalid", "issuer": "login.example.invalid",
+                    "sending": self.sending(),
                 }
                 original_host = SimpleNamespace(**host_fields, image="fixture@sha256:" + "a" * 64)
                 target_host = SimpleNamespace(**host_fields, image="fixture@sha256:" + "b" * 64)
@@ -3656,6 +3696,57 @@ class UpgradeSafetyTests(unittest.TestCase):
         )
         installed.candidate = Mock(return_value=target)
         return installed, target, observed
+
+    def submission_upgrade(self, directory, *, https="172.21.94.1", bridge_identity="a" * 64):
+        installed, target, observed = self.upgrade_projects(directory)
+        gateway = "172.21.94.1"
+        saved = self.sending(host="saved-mailcow", store_id="b" * 64, file_sent=True)
+        installed.host = replace(installed.host, imaps=gateway, https=https, sending=saved)
+        target.host = replace(target.host, imaps=gateway, https=https, sending=saved)
+        observed["networks"] = {installed.host.mail_network: "a" * 64}
+        installed.mailbox_owners_active.return_value = True
+        installed._inspect_bridge = Mock(return_value={
+            "Id": bridge_identity, "Name": installed.host.mail_network, "Driver": "bridge", "Scope": "local",
+            "IPAM": {"Config": [{"Subnet": "172.21.94.0/24", "Gateway": gateway}]},
+        })
+        return installed, target, observed
+
+    def test_upgrade_review_offers_the_verified_gateway_without_replacing_a_saved_choice(self):
+        with tempfile.TemporaryDirectory(prefix="ponsonby-gateway-review-") as folder:
+            installed, target, observed = self.submission_upgrade(Path(folder).resolve())
+            with patch.object(subprocess, "run", side_effect=AssertionError("unexpected external command")):
+                saved_plan = self.upgrade.review(installed, target, observed)
+                target.host = replace(target.host, sending=replace(target.host.sending, host="172.21.94.1"))
+                repair_plan = self.upgrade.review(installed, target, observed)
+            expected_discovery = {"choiceRequired": False, "suggestedHost": "172.21.94.1"}
+            self.assertEqual(saved_plan["submissionDiscovery"], expected_discovery)
+            self.assertEqual(repair_plan["submissionDiscovery"], expected_discovery)
+            self.assertEqual(saved_plan["approvedSending"], {
+                "host": "saved-mailcow", "enabled": True, "providerDoesNotFileSent": True,
+            })
+            self.assertEqual(repair_plan["approvedSending"], {
+                "host": "172.21.94.1", "enabled": True, "providerDoesNotFileSent": True,
+            })
+            self.assertIs(repair_plan["requiresEncryptedBackup"], True)
+            self.assertNotEqual(saved_plan["approval"], repair_plan["approval"])
+            installed.stop_reviewed.assert_not_called()
+
+    def test_upgrade_review_rejects_unverified_numeric_routes_and_keeps_the_dns_choice(self):
+        for case, options in (
+            ("HTTPS uses a different endpoint", {"https": "webmail.example.invalid"}),
+            ("bridge identity changed", {"bridge_identity": "c" * 64}),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory(prefix="ponsonby-gateway-refusal-") as folder:
+                installed, target, observed = self.submission_upgrade(Path(folder).resolve(), **options)
+                with patch.object(subprocess, "run", side_effect=AssertionError("unexpected external command")):
+                    saved_plan = self.upgrade.review(installed, target, observed)
+                    target.host = replace(target.host, sending=replace(target.host.sending, host="172.21.94.1"))
+                    with self.assertRaises(self.setup_error):
+                        self.upgrade.review(installed, target, observed)
+                self.assertEqual(saved_plan["submissionDiscovery"], {"choiceRequired": False, "suggestedHost": ""})
+                self.assertEqual(saved_plan["approvedSending"], {
+                    "host": "saved-mailcow", "enabled": True, "providerDoesNotFileSent": True,
+                })
 
     def test_review_binds_sign_in_decision_to_observed_profile(self):
         with tempfile.TemporaryDirectory(prefix="ponsonby-upgrade-profile-") as folder:

@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod probe;
+
+pub use probe::SubmissionFailure;
+pub(crate) use probe::SubmissionProbe;
+
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
 use base64::prelude::*;
@@ -43,7 +48,6 @@ pub struct SmtpEndpoint {
 enum SmtpRoute {
     Loopback(u16),
     MailcowLink(SubmissionSocket),
-    SetupProbe(String),
 }
 
 impl SmtpEndpoint {
@@ -82,35 +86,12 @@ impl SmtpEndpoint {
         let ServerName::DnsName(name) = ServerName::try_from(host.to_owned()).ok()? else {
             return None;
         };
-        // Match the provider used by the Mailcow IMAP and HTTPS clients.
-        #[expect(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .ok()?
-            .with_root_certificates(roots.clone())
-            .with_no_client_auth();
         Some(Self {
             name,
             route,
-            tls: TlsConnector::from(Arc::new(config)),
+            tls: submission_tls(roots)?,
             timeout,
         })
-    }
-
-    /// The networked setup process has no enrollment volumes. It can only
-    /// read the greeting. Never expose a direct delivery route to the reader.
-    pub(crate) async fn probe_submission(
-        destination: &str,
-        server_name: &str,
-        roots: &RootCertStore,
-    ) -> Option<()> {
-        DnsName::try_from(destination).ok()?;
-        let route = SmtpRoute::SetupProbe(destination.to_owned());
-        Self::for_route(server_name, route, roots, Duration::from_secs(10))?
-            .check_greeting()
-            .await
-            .then_some(())
     }
 
     /// Verify implicit TLS and read the SMTP greeting without sending a command.
@@ -150,9 +131,6 @@ impl SmtpEndpoint {
                     .ok()?,
             ),
             SmtpRoute::MailcowLink(relay) => Box::new(relay.connect().await?),
-            SmtpRoute::SetupProbe(host) => {
-                Box::new(TcpStream::connect((host.as_str(), 465)).await.ok()?)
-            }
         };
         let tls = self
             .tls
@@ -161,6 +139,18 @@ impl SmtpEndpoint {
             .ok()?;
         Some(SmtpConnection(BufReader::new(tls)))
     }
+}
+
+fn submission_tls(roots: &RootCertStore) -> Option<TlsConnector> {
+    // Match the provider used by the Mailcow IMAP and HTTPS clients.
+    #[expect(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .ok()?
+        .with_root_certificates(roots.clone())
+        .with_no_client_auth();
+    Some(TlsConnector::from(Arc::new(config)))
 }
 
 /// A credential explicitly authorized for SMTP by the reviewed mailbox's holder.

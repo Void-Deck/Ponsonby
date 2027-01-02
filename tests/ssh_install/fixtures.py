@@ -521,9 +521,9 @@ def environment(root: Path, image: str, traefik: str, peer_image: str, *, retain
                     proxy_network, mail_network, event_network, observations, direct_network, edge_container,
                     edge / "dynamic", peer_image, label,
                 )
-                # Two bridge preflights, one enable check and one check through the enabled relay.
+                # Two bridge preflights, four enable/installed checks, and three direct TLS checks.
                 if previous_image is None:
-                    require_mail_handshakes(observations, expected=5, submission=4)
+                    require_mail_handshakes(observations, expected=5, submission=9)
                 else:
                     require_mail_handshakes(observations, expected=3)
             except BaseException:

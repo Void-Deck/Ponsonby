@@ -14,6 +14,10 @@ from public_probe import (
     ProbeFailure, https_response, probe_context, probe_worker, run_https_probe,
 )
 from ssh_session import require, run, terminal
+from submission_diagnostics import (
+    MAILCOW_TLS_NAME, SUBMISSION_HOST, exercise_direct_diagnosis, missing_submission_alias,
+    operator_submission_report, refuse_unrelated_socket_role,
+)
 from upgrade import (
     APPROVAL, SENDING_QUESTION, SIGN_IN_QUESTION, check_submission_discovery, error_outcome,
     project_snapshot, reviewed_plan, upgrade_command,
@@ -22,8 +26,6 @@ from upgrade import (
 
 ISSUER = "login.example.org"
 CONNECTIONS = "/authorize?view=connections"
-SUBMISSION_HOST = "postfix-mailcow"
-MAILCOW_TLS_NAME = "mail.example.org"
 RELAY_SOCKET_DIRECTORY = "/run/ponsonby-mail-link"
 APPROVAL_STORES = {
     "approval-state": "approvals.sqlite",
@@ -179,6 +181,7 @@ def check_enabled_services(login, fixture, snapshot, recipe, project):
     ), "verify implicit TLS through the actual submission socket as the packaged reader UID",
         data=Path(fixture.ca).read_bytes(), timeout=15)
     require(receipt == b"submission TLS verified\n", "read the exact successful submission TLS receipt")
+    refuse_unrelated_socket_role(login, fixture, relay.image, relay_volume, RELAY_SOCKET_DIRECTORY)
 
 
 def approval_store_roots(login, project):
@@ -230,8 +233,8 @@ def decline_submission_safety(login, binary, directory, options, recovery, priva
         session.finish(successful=False)
 
 
-def exercise_sending_switch(login, fixture, binary, directory, project, image, services, enable_backup, disable_backup,
-                            private_values, *, compose, check_backup):
+def exercise_sending_switch(login, fixture, binary, upgrade_binary, directory, project, image, services,
+                            enable_backup, disable_backup, private_values, *, compose, check_backup):
     def command(operation, *options, expected, stage, recovery=None):
         return upgrade_command(login, binary, directory, operation, *options,
                                *(recovery.options() if recovery else ()), expected=expected, stage=stage,
@@ -276,7 +279,7 @@ def exercise_sending_switch(login, fixture, binary, directory, project, image, s
             stage="refuse an otherwise matching apply without encryption")
     for invalid in (("--provider-does-not-file-sent",), (*disable, "--provider-does-not-file-sent"),
                     ("--submission-host", "Postfix-Mailcow"), ("--submission-host", "postfix-mailcow:465"),
-                    ("--submission-host", "127.0.0.1")):
+                    ("--submission-host", "127.0.0.1"), ("--submission-host", "172.21.94.1")):
         command("plan", *invalid, expected="error", stage="refuse an invalid approved-sending choice")
 
     missing_route = ("--submission-host", "missing-submission.invalid")
@@ -309,15 +312,44 @@ def exercise_sending_switch(login, fixture, binary, directory, project, image, s
             "keep the project unchanged when the operator declines the separate submission safety question")
     require_submission_handshakes(Path(fixture.observations), 2)
     apply(plan, enable, enable_backup, before, stage="enable approved sending on the same direct image")
-    require_submission_handshakes(Path(fixture.observations), 3)
+    require_submission_handshakes(Path(fixture.observations), 4)
     active = project_snapshot(login, directory, project)
     check_enabled_services(login, fixture, active, compose(), project)
     verify_connections(login, sending=True, phase="with approved sending enabled")
     roots, root_identities = approval_store_roots(login, project)
-    approval_store_contents(login, roots)
+    approval_fingerprints = approval_store_contents(login, roots)
     current, = command("plan", expected="current", stage="retain the installed sending choice when options are omitted")
     check_plan(current, enabled=True, provider_does_not_file_sent=True)
     check_submission_discovery(current, choice_required=False, suggested_host="")
+
+    require_submission_handshakes(Path(fixture.observations), 5)
+    operator_submission_report(login, binary, directory, "status")
+    require_submission_handshakes(Path(fixture.observations), 5)
+    operator_submission_report(login, binary, directory, "doctor")
+    require_submission_handshakes(Path(fixture.observations), 6)
+    upgrade = reviewed_plan(
+        login, upgrade_binary, directory, project, image, fixture.upgrade_image, services, *disable_backup.options(),
+        stage="review an image upgrade without changing its saved sending choice",
+        private_identities=(disable_backup.identity,), private_values=private_values,
+    )
+    check_plan(upgrade, enabled=True, provider_does_not_file_sent=True)
+    with missing_submission_alias(login, fixture):
+        operator_submission_report(login, binary, directory, "status")
+        operator_submission_report(login, binary, directory, "doctor", failure="dns")
+        failed = upgrade_command(
+            login, upgrade_binary, directory, "apply", "--approve", upgrade["approval"], *disable_backup.options(),
+            expected="error", stage="recheck an unchanged saved submission route before upgrade downtime",
+            timeout=55, private_identities=(disable_backup.identity,),
+            private_values=(*private_values, SUBMISSION_HOST.encode("ascii")),
+        )
+        require(failed[-1].get("preflight") == "submission" and failed[-1].get("submission") == "dns",
+                "report the missing alias as a bounded submission preflight failure")
+        require(not any(record["status"] in ("stopping", "backedUp", "installed") for record in failed)
+                and project_snapshot(login, directory, project) == active and not disable_backup.backup.exists(),
+                "leave active Compose files, running containers and backup untouched when the saved alias breaks")
+        require(approval_store_roots(login, project) == (roots, root_identities)
+                and approval_store_contents(login, roots) == approval_fingerprints,
+                "preserve both approval stores and their contents when an active route becomes unavailable")
 
     off = plan_change(disable, disable_backup, stage="review disabling approved sending without changing the image")
     check_plan(off, enabled=False)
@@ -341,6 +373,8 @@ def exercise_sending_switch(login, fixture, binary, directory, project, image, s
     require(approval_store_roots(login, project) == (roots, root_identities),
             "keep both original store identities when disabling approved sending")
     retained = approval_store_contents(login, roots)
+
+    exercise_direct_diagnosis(login, fixture, image)
 
     def assert_retained():
         require(approval_store_roots(login, project) == (roots, root_identities)

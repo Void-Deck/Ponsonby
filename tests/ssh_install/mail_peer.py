@@ -28,8 +28,8 @@ def server_context(certificate, key):
     return context
 
 
-def _close_events(tls):
-    tls.settimeout(1)
+def _close_events(tls, *, timeout=1):
+    tls.settimeout(timeout)
     try:
         # With ragged EOF suppression disabled, an empty read means close-notify.
         if tls.recv(1):
@@ -46,7 +46,7 @@ def _close_events(tls):
         yield "tls-close-error"
 
 
-def connection_events(context, connection, *, submission):
+def connection_events(context, connection, *, submission, withhold_greeting):
     try:
         tls = context.wrap_socket(connection, server_side=True, suppress_ragged_eofs=False)
     except (ssl.SSLEOFError, ConnectionResetError):
@@ -66,13 +66,13 @@ def connection_events(context, connection, *, submission):
     else:
         with tls:
             yield "tls-handshake-ok"
-            if submission:
+            if submission and not withhold_greeting:
                 try:
                     tls.sendall(SUBMISSION_GREETING)
                 except OSError:
                     yield "tls-close-error"
                     return
-            yield from _close_events(tls)
+            yield from _close_events(tls, timeout=20 if withhold_greeting else 1)
 
 
 def _record(directory, counts, event):
@@ -92,7 +92,9 @@ def serve(port, observations, counts):
             with connection:
                 _record(observations, counts, "tcp-accepted")
                 connection.settimeout(3)
-                for event in connection_events(context, connection, submission=port == SUBMISSION_PORT):
+                submission = port == SUBMISSION_PORT
+                withhold = submission and (observations / "withhold-greeting").is_file()
+                for event in connection_events(context, connection, submission=submission, withhold_greeting=withhold):
                     _record(observations, counts, event)
 
 

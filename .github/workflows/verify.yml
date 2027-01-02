@@ -79,6 +79,8 @@ jobs:
           done
       - name: Check guided backup preparation and cancellation
         run: go -C setup test -mod=readonly ./...
+      - name: Check private submission routes and approval settings
+        run: python3 -I -B tests/check_submission.py
       - name: Exercise a packaged installer against simulated Docker hosts
         run: |
           export IMAGE="ghcr.io/void-deck/ponsonby-server@sha256:$(printf '%064d' 1)"
