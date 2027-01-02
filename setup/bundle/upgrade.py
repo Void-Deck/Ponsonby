@@ -9,6 +9,8 @@ from pathlib import Path
 import signal
 import tempfile
 
+from approval_storage import inspect_stores, provision, require_unused_names
+from sending import requested_sending
 from backup import save_backup
 from discovery import prerequisites
 from encrypted_backup import (
@@ -88,6 +90,9 @@ def review(installed, target, observed, encrypted=None):
     plan = dict(status="ready", directory=str(host.directory), project=host.project,
                 backupParent=str(host.directory.parent), services=sorted(observed["containers"]),
                 currentImage=host.image, image=target.host.image, downtime=True, warnings=[])
+    sending_change = host.sending != target.host.sending
+    plan.update(connectionsUrl=f"https://{host.issuer}/authorize?view=connections",
+                approvedSending=target.host.sending.review(), requiresEncryptedBackup=sending_change)
     chat_passkeys = target.host.chat_passkey_review()
     if isinstance(installed, DirectProject):
         plan["direct"] = installed.preview()
@@ -99,11 +104,18 @@ def review(installed, target, observed, encrypted=None):
     if same_image and requires_activation:
         raise SetupError("This image still needs mailbox-owner activation. "
                          "Follow the offline recovery guide before starting the new service.")
-    if same_image and host.chat_passkeys == target.host.chat_passkeys:
+    if (same_image and host.chat_passkeys == target.host.chat_passkeys
+            and not sending_change and host.connections == target.host.connections):
         plan.update(status="current", downtime=False)
     else:
         plan["requiresServerWideSignInConfirmation"] = requires_activation
         plan["warnings"] = sign_in_warnings(requires_activation)
+        if target.host.sending.store_id:
+            plan["warnings"].append("Keep both approval volumes outside installer backups. Protect the anchor "
+                                    "independently and never restore or roll it back with the approval history.")
+        if sending_change and target.host.sending.host:
+            plan["warnings"].append("Verify authenticated Mailcow submission over TLS on port 465 with no "
+                                    "implicit relay. Anyone with an unused review link can read the draft.")
         facts = [plan, observed]
         if host.chat_passkeys or target.host.chat_passkeys:
             facts.append(chat_passkeys)
@@ -269,6 +281,10 @@ def perform(fd, installed, target, observed, notify, route, encrypted=None, *, r
             activate_stopped_project(target)
         installed.check_stopped(observed)
         unchanged()
+        approvals = observed.get("approvals", {})
+        if target.host.sending.store_id and not installed.host.sending.store_id:
+            stage = "approvalStorage"
+            approvals = provision(target)
         stage = "compose"
         if isinstance(installed, DirectProject):
             exchange_project(directory, fd, installed.files, target.files)
@@ -277,13 +293,16 @@ def perform(fd, installed, target, observed, notify, route, encrypted=None, *, r
         os.fsync(fd)
         installed.check_stopped(observed)
         unchanged(target)
+        if inspect_stores(target.host) != approvals:
+            raise SetupError("Approval storage changed before startup. Leave the reader stopped.")
         stage = "start"
         target._installed_compose("up", "-d", "--wait", "--wait-timeout", "120", timeout=145,
                                   error="The upgraded services did not become healthy.")
         stage = "health"
         live = target.observe()
         unchanged(target)
-        if any(live[key] != observed[key] for key in ("engine", "networks", "volumes")):
+        if (live.get("approvals", {}) != approvals
+                or any(live[key] != observed[key] for key in ("engine", "networks", "volumes"))):
             raise SetupError("The installation changed during startup.")
         stage = "discovery"
         if not route(target.host):
@@ -291,7 +310,7 @@ def perform(fd, installed, target, observed, notify, route, encrypted=None, *, r
     except (SetupError, OSError, ValueError, KeyError, TypeError) as failure:
         # The activation may already have changed sessions, even without a receipt.
         reason = str(failure) if isinstance(failure, SetupError) else "Could not verify the upgrade."
-        if stage in {"mailboxOwners", "compose"}:
+        if stage in {"mailboxOwners", "approvalStorage", "compose"}:
             try:
                 installed.check_stopped(observed)
             except (SetupError, OSError, ValueError, KeyError, TypeError):
@@ -317,10 +336,11 @@ def perform(fd, installed, target, observed, notify, route, encrypted=None, *, r
         raise error from None
     warnings = sign_in_warnings(requires_activation)
     notify("verified", "The upgraded services and public addresses passed. Keep the backup and previous image. "
-           + " ".join(warnings),
+           + " ".join(warnings) + f"\nYour connections: https://{target.host.issuer}/authorize?view=connections",
            image=target.host.image, backup=str(backup), project=target.host.project,
            mcp=f"https://{target.host.mcp}/mcp", mailboxOwnersActive=True,
-           warnings=warnings)
+           connectionsUrl=f"https://{target.host.issuer}/authorize?view=connections",
+           approvedSending=target.host.sending.review(), warnings=warnings)
 
 
 def run_upgrade(command, options, image, route):
@@ -346,6 +366,8 @@ def run_upgrade(command, options, image, route):
     if chat_passkeys not in (None, "on", "off"):
         raise SetupError("Choose on or off for --chat-passkeys.")
     enabled = chat_passkeys == "on" if chat_passkeys is not None else None
+    sending_options = {key: options.pop(key) for key in ("--submission-host", "--provider-does-not-file-sent")
+                       if key in options}
     with_encryption = options.keys() == required | _BACKUP_OPTIONS
     if options.keys() != required and not with_encryption:
         raise SetupError("Check the required upgrade options with --help.")
@@ -366,7 +388,10 @@ def run_upgrade(command, options, image, route):
         prerequisites()
         installed = installed_project(directory, files)
         observed = installed.observe()
-        target = installed.candidate(image, enabled)
+        sending = requested_sending(installed.host.sending, sending_options, observed)
+        if sending.store_id and not installed.host.sending.store_id:
+            require_unused_names(installed.host)
+        target = installed.candidate(image, enabled, sending=sending)
         with preflight("encryptedBackup"):
             encrypted = review_encrypted_backup(options, directory, fd) if with_encryption else None
         plan = review(installed, target, observed, encrypted)
@@ -375,6 +400,8 @@ def run_upgrade(command, options, image, route):
             return 0
         if options["--approve"] != plan.get("approval"):
             raise SetupError("The installation or target differs from the approved plan. Review a new upgrade plan.")
+        if plan["requiresEncryptedBackup"] and encrypted is None:
+            raise SetupError("Use an encrypted backup to change approved sending. Review a new plan.")
         requires_activation = plan.get("requiresServerWideSignInConfirmation")
         if type(requires_activation) is not bool:
             raise SetupError("Could not verify the sign-in setting. Review a new upgrade plan.")

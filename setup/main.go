@@ -33,9 +33,12 @@ const usage = `Ponsonby setup · Install, upgrade or recover on a Docker host
   ponsonby-setup apply --config FILE --limits-file ABS --registration-file ABS
                        --approve HASH --credentials-file NEW_ABS
   ponsonby-setup upgrade [--directory ABS] [--plain] [--chat-passkeys on|off]
+                        [--submission-host HOST|off] [--provider-does-not-file-sent]
   ponsonby-setup upgrade plan --directory ABS [--chat-passkeys on|off]
+                             [--submission-host HOST|off] [--provider-does-not-file-sent]
   ponsonby-setup upgrade apply --directory ABS --approve HASH [--confirm-server-wide-sign-in]
                               [--adopt] [--chat-passkeys on|off]
+                              [--submission-host HOST|off] [--provider-does-not-file-sent]
   ponsonby-setup upgrade verify-backup --backup-file ABS --recovery-identity ABS
   ponsonby-setup restore plan --directory ABS --backup-file ABS --recovery-identity ABS
   ponsonby-setup restore apply --directory ABS --backup-file ABS --recovery-identity ABS --approve HASH
@@ -67,6 +70,17 @@ applies to every mailbox on that sign-in domain. Device verification is
 still required and the test cannot send mail or grant permission to send.
 To change this setting, use --chat-passkeys on or --chat-passkeys off in
 both upgrade plan and apply. Omit it to keep the installed setting.
+To change approved sending, use --submission-host with a private lower-case
+Mailcow DNS name on TCP port 465. Confirm it requires SMTP authentication
+and gives the Mailcow network no implicit relay access. Use off to disable
+approved sending and keep its history. Omit it to keep the installed setting.
+With an explicit host, add --provider-does-not-file-sent only if Mailcow
+never files a Sent copy for this route. Review approvedSending and
+connectionsUrl. Use the same sending options in upgrade plan and apply,
+and use an encrypted backup when changing the setting. Protect the approval
+volumes separately. Installer backups exclude them. Never snapshot or roll
+back the anchor. Owners approve access and use a passkey to approve each send.
+Anyone with an unused review link can read the draft and its recipients.
 For a compatible direct Compose installation, review the direct settings.
 Add --adopt to apply only when the plan requests one-time approval.
 For an encrypted backup, add --backup-file ABS and --recovery-identity ABS

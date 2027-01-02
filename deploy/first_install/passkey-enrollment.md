@@ -3,7 +3,7 @@
 A mailbox holder can pair one passkey with the configured HTTPS site for
 draft reviews. The controls can run in the standalone qualification
 listener and in the [installed rehearsal](../../tests/installed_upgrade/README.md#rehearse-approval-of-one-fictional-draft).
-They are off by default. The [opt-in direct setup](approved-sending.md)
+They are off by default. The [approved sending setup](approved-sending.md)
 opens a shared approval ledger and pairing store with an independent
 checkpoint. Only the browser can enroll a credential. A private preview link cannot
 enroll or replace a key.

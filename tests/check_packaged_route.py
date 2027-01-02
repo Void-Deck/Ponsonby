@@ -24,15 +24,18 @@ MCP_HOST = "fictional-installed-mcp.example"
 ISSUER_HOST = "fictional-installed-issuer.example"
 PRIVATE_HEADER = "fictional-private-route-header"
 PRIVATE_BODY = "fictional-private-route-body"
-EXPECTED_ERROR = {
-    "preflight": "existingRoute",
-    "routeCheck": "mcp-challenge",
-    "routeOutcome": "http-status",
-    "routeHttpStatus": 502,
+CORE_REQUESTS = ("POST /mcp", "GET /.well-known/oauth-protected-resource/mcp",
+                 "GET /.well-known/oauth-authorization-server")
+HOLDER_REQUESTS = (*CORE_REQUESTS, "GET /", "GET /passkeys")
+FAILURES = {
+    "legacy-mcp": ("mcp-challenge", "http-status", 502, CORE_REQUESTS[:1]),
+    "connections": ("connections", "invalid-redirect", 302, (*CORE_REQUESTS, "GET /")),
+    "holder-passkeys": ("holder-passkeys", "http-status", 404, HOLDER_REQUESTS),
+    "send-review": ("send-review", "http-status", 404, (*HOLDER_REQUESTS, "GET /send-review")),
 }
 
 
-def project(directory, name):
+def project(directory, name, *, connections, sending):
     fixture = Mock(spec=[
         "candidate", "_prepare_image", "check_image", "observe", "stop_reviewed",
         "check_stopped", "restart_reviewed", "owner_checks", "activate_mailbox_owners",
@@ -44,6 +47,8 @@ def project(directory, name):
         mcp=MCP_HOST if name == "installed" else "fictional-target-mcp.example",
         issuer=ISSUER_HOST if name == "installed" else "fictional-target-issuer.example",
         chat_passkeys=False,
+        connections=connections,
+        sending=sending,
         image=f"example.com/ponsonby:{name}",
         project="ponsonby",
     )
@@ -53,7 +58,7 @@ def project(directory, name):
     return fixture
 
 
-def run_host_fixture(workspace, arguments):
+def run_host_fixture(workspace, scenario, arguments):
     flags = arguments[:2]
     host_script = Path(arguments[2])
     host_arguments = arguments[3:]
@@ -61,11 +66,9 @@ def run_host_fixture(workspace, arguments):
     assert host_script.is_absolute() and host_script.name == "host.py"
     assert host_script.parent.name.startswith("ponsonby-setup-")
     assert host_arguments[:1] == ["upgrade-apply"]
+    assert scenario in FAILURES
 
     directory = workspace / "installation"
-    installed = project(directory, "installed")
-    target = project(directory, "target")
-    installed.candidate.return_value = target
 
     def record_effect(effect):
         with (workspace / "effects").open("a", encoding="ascii") as log:
@@ -93,8 +96,41 @@ def run_host_fixture(workspace, arguments):
             os.close(fd)
 
     def doctor_request(address, targets, method, path):
-        record_effect("public-route-request")
-        return 502, [f'Bearer realm="{PRIVATE_HEADER}"'], f"::error::{PRIVATE_BODY}".encode()
+        operation = f"{method} {path}"
+        record_effect(operation)
+        private_body = f"::error::{PRIVATE_BODY}".encode()
+        mcp_url = f"https://{MCP_HOST}/mcp"
+        metadata_url = f"https://{MCP_HOST}/.well-known/oauth-protected-resource/mcp"
+        issuer = f"https://{ISSUER_HOST}"
+        if operation in CORE_REQUESTS[:2]:
+            assert address.hostname == MCP_HOST
+        else:
+            assert address.hostname == ISSUER_HOST
+        assert tuple(targets) == ((socket.AF_INET, ("192.0.2.10", 443)),)
+        if scenario == "legacy-mcp":
+            assert operation == CORE_REQUESTS[0]
+            return 502, [f'Bearer realm="{PRIVATE_HEADER}"'], private_body
+        if operation == CORE_REQUESTS[0]:
+            return 401, [f'Bearer resource_metadata="{metadata_url}"'], b""
+        if operation == CORE_REQUESTS[1]:
+            return 200, [], json.dumps({"resource": mcp_url, "authorization_servers": [issuer]}).encode()
+        if operation == CORE_REQUESTS[2]:
+            return 200, [], json.dumps({
+                "issuer": issuer, "authorization_endpoint": issuer + "/authorize", "token_endpoint": issuer + "/token",
+                "code_challenge_methods_supported": ["S256"],
+            }).encode()
+        if operation == "GET /":
+            locations = ["/authorize?view=connections"]
+            if scenario == "connections":
+                locations.append(f"https://{PRIVATE_HEADER}.example/")
+            return 302, locations, private_body
+        if operation == "GET /passkeys":
+            assert scenario in {"holder-passkeys", "send-review"}
+            if scenario == "holder-passkeys":
+                return 404, [], private_body
+            return 403, [], b""
+        assert scenario == "send-review" and operation == "GET /send-review"
+        return 404, [], private_body
 
     sys.addaudithook(audit)
     sys.argv = [str(host_script), *host_arguments]
@@ -102,6 +138,13 @@ def run_host_fixture(workspace, arguments):
 
     import public_route
     import upgrade
+    from first_install.stack import Sending
+
+    sending = (Sending(host="postfix-mailcow", store_id="a" * 64)
+               if scenario in {"holder-passkeys", "send-review"} else Sending())
+    installed = project(directory, "installed", connections=scenario != "legacy-mcp", sending=sending)
+    target = project(directory, "target", connections=True, sending=sending)
+    installed.candidate.return_value = target
 
     for name in ("stop_reviewed", "restart_reviewed", "activate_mailbox_owners", "_stop_connections"):
         getattr(installed, name).side_effect = forbidden_effect
@@ -117,7 +160,12 @@ def run_host_fixture(workspace, arguments):
             }),
             installed_project=Mock(return_value=installed),
             review=Mock(return_value={
-                "status": "ready", "approval": APPROVAL, "requiresServerWideSignInConfirmation": False,
+                "status": "ready", "approval": APPROVAL,
+                "requiresServerWideSignInConfirmation": False, "requiresEncryptedBackup": False,
+                "connectionsUrl": f"https://{target.host.issuer}/authorize?view=connections",
+                "approvedSending": {
+                    "enabled": bool(sending.host), "host": sending.host or "", "providerDoesNotFileSent": False,
+                },
             }),
             save_backup=forbidden_effect,
             activate_stopped_project=forbidden_effect,
@@ -130,7 +178,11 @@ def run_host_fixture(workspace, arguments):
         runpy.run_path(str(host_script), run_name="__main__")
 
 
-def check_packaged_route(installer):
+def check_packaged_route(installer, scenario):
+    check, outcome, status, expected_requests = FAILURES[scenario]
+    expected_error = {
+        "preflight": "existingRoute", "routeCheck": check, "routeOutcome": outcome, "routeHttpStatus": status,
+    }
     with tempfile.TemporaryDirectory(prefix="ponsonby-route-test-") as temporary:
         workspace = Path(temporary).resolve()
         directory = workspace / "installation"
@@ -141,7 +193,7 @@ def check_packaged_route(installer):
         shim = workspace / "python3"
         fixture_command = shlex.join([
             str(Path(sys.executable).absolute()), "-I", "-B", str(TEST_FILE),
-            "--fixture", str(workspace),
+            "--fixture", str(workspace), scenario,
         ])
         shim.write_text(f'#!/bin/sh\nexec {fixture_command} "$@"\n', encoding="utf-8")
         shim.chmod(0o700)
@@ -157,7 +209,7 @@ def check_packaged_route(installer):
         assert result.returncode > 0, "installer did not report a normal failure exit"
         effects = workspace / "effects"
         assert effects.is_file(), "bundled host did not reach the route fixture"
-        assert effects.read_text(encoding="ascii") == "public-route-request\n", (
+        assert tuple(effects.read_text(encoding="ascii").splitlines()) == expected_requests, (
             "existing-route failure retried the probe or attempted a forbidden effect"
         )
         assert list(directory.iterdir()) == [compose] and compose.read_bytes() == COMPOSE, (
@@ -175,7 +227,7 @@ def check_packaged_route(installer):
     assert records and all(isinstance(record, dict) for record in records)
     errors = [record for record in records if record.get("status") == "error"]
     assert len(errors) == 1, "expected one packaged upgrade error receipt"
-    for key, expected in EXPECTED_ERROR.items():
+    for key, expected in expected_error.items():
         assert errors[0].get(key) == expected, f"packaged upgrade lost {key}"
     assert type(errors[0]["routeHttpStatus"]) is int
     assert all("backup" not in record for record in records), "preflight produced a backup receipt"
@@ -184,17 +236,18 @@ def check_packaged_route(installer):
     with patch.object(sys, "path", [str(ssh_fixture), *sys.path]):
         machine_summary = runpy.run_path(str(ssh_fixture / "upgrade.py"))["machine_summary"]
     summary = machine_summary(records)
-    for key, expected in EXPECTED_ERROR.items():
+    for key, expected in expected_error.items():
         assert f"{key}={expected}" in summary.split(", "), f"SSH summary lost {key}"
     for private_detail in (MCP_HOST, ISSUER_HOST, PRIVATE_HEADER, PRIVATE_BODY, "::error::"):
         assert private_detail not in summary, "SSH summary leaked private route detail"
-    print("Packaged upgrade route failure and SSH summary passed.")
+    print(f"Packaged {check} route failure and SSH summary passed.")
 
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--fixture"]:
-        run_host_fixture(Path(sys.argv[2]), sys.argv[3:])
+        run_host_fixture(Path(sys.argv[2]), sys.argv[3], sys.argv[4:])
     elif len(sys.argv) == 2 and Path(sys.argv[1]).is_absolute():
-        check_packaged_route(Path(sys.argv[1]))
+        for scenario in FAILURES:
+            check_packaged_route(Path(sys.argv[1]), scenario)
     else:
         raise SystemExit("Usage: check_packaged_route.py /absolute/path/to/ponsonby-setup")

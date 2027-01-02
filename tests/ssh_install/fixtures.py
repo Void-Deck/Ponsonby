@@ -60,6 +60,7 @@ CONTAINER_RESTRICTIONS = (
 MAIL_PEERS = (
     ("dovecot-mailcow", "imap.example.org", 993),
     ("nginx-mailcow", "webmail.example.org", 443),
+    ("postfix-mailcow", "submission.example.org", 465),
 )
 
 
@@ -78,6 +79,8 @@ class Fixture:
     direct_network: str
     edge_container: str
     edge_configuration: Path
+    peer_image: str
+    cleanup_label: str
 
 
 def _run(stage, *argv, timeout=20, input_bytes=None):
@@ -385,11 +388,14 @@ def _read_mail_counts(observations, service):
     return dict(zip(PEER_EVENTS, PEER_COUNTS.unpack(encoded)))
 
 
-def require_mail_handshakes(observations: Path, expected: int) -> None:
+def require_mail_handshakes(observations: Path, expected: int, *, submission: int = 2) -> None:
     for service, _, _ in MAIL_PEERS:
         counts = _read_mail_counts(observations, service)
-        if counts is None or counts["tls-handshake-ok"] != expected:
-            raise RuntimeError(f"fixture {service} expected {expected} successful TLS handshakes")
+        handshakes = submission if service == "postfix-mailcow" else expected
+        if counts is None or counts["tls-handshake-ok"] != handshakes:
+            raise RuntimeError(f"fixture {service} expected {handshakes} successful TLS handshakes")
+        if service == "postfix-mailcow" and counts["tls-close-unexpected-data"]:
+            raise RuntimeError("fixture submission peer received SMTP data during a TLS-only check")
 
 
 def _report_mail_peers(observations, bridge_preflight_passed):
@@ -505,10 +511,13 @@ def environment(root: Path, image: str, traefik: str, peer_image: str, *, retain
                 yield Fixture(
                     fixture_image, target_image, failure_image, pid, EDGE_IP, ca,
                     proxy_network, mail_network, event_network, observations, direct_network, edge_container,
-                    edge / "dynamic",
+                    edge / "dynamic", peer_image, label,
                 )
-                # Two fixture bridge checks and one check per successful enrollment.
-                require_mail_handshakes(observations, expected=3 if previous_image is not None else 5)
+                # Submission is checked twice on the bridge and once through the enabled relay in the source rehearsal.
+                if previous_image is None:
+                    require_mail_handshakes(observations, expected=5, submission=3)
+                else:
+                    require_mail_handshakes(observations, expected=3)
             except BaseException:
                 _report_mail_peers(observations, bridge_preflight_passed)
                 if retain():

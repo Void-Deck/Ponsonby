@@ -18,7 +18,7 @@ sys.path[:0] = [str(REPOSITORY / "setup" / "bundle"), str(REPOSITORY / "deploy")
 
 import public_route
 import upgrade
-from first_install.stack import SetupError
+from first_install.stack import Sending, SetupError
 from upgrade_route import verify_route
 
 
@@ -77,6 +77,8 @@ class UpgradeRouteReceiptTests(unittest.TestCase):
             mcp=f"{name}-mcp.example",
             issuer=f"{name}-issuer.example",
             chat_passkeys=False,
+            connections=False,
+            sending=Sending(),
             image=f"example.com/ponsonby:{name}",
             project="ponsonby",
         )
@@ -179,6 +181,36 @@ class SshRouteReceiptTests(unittest.TestCase):
         self.assertIn("routeCheck=resource-metadata", summary)
         self.assertIn("routeOutcome=timeout", summary)
         self.assertIn("routeHttpStatus=200", summary)
+
+    def test_error_summary_preserves_managed_connections_and_holder_passkey_failures(self):
+        for check, outcome, http_status in (
+            ("connections", "http-status", 404),
+            ("connections", "invalid-redirect", 302),
+            ("holder-passkeys", "http-status", 403),
+            ("holder-passkeys", "http-status", 404),
+            ("send-review", "http-status", 200),
+            ("send-review", "http-status", 404),
+        ):
+            with self.subTest(check=check, outcome=outcome, http_status=http_status):
+                summary = self.summary(routeCheck=check, routeOutcome=outcome, routeHttpStatus=http_status,
+                                       location=f"https://{PRIVATE_DETAIL}.example/", body=PRIVATE_REPLY)
+                self.assertIn(f"routeCheck={check}", summary)
+                self.assertIn(f"routeOutcome={outcome}", summary)
+                self.assertIn(f"routeHttpStatus={http_status}", summary)
+                self.assertNotIn(PRIVATE_DETAIL, summary)
+
+    def test_error_summary_rejects_inconsistent_managed_route_receipts(self):
+        for check, outcome, http_status in (
+            ("connections", "http-status", 302),
+            ("connections", "invalid-redirect", 404),
+            ("holder-passkeys", "invalid-redirect", 302),
+            ("send-review", "invalid-redirect", 302),
+        ):
+            with self.subTest(check=check, outcome=outcome, http_status=http_status):
+                summary = self.summary(routeCheck=check, routeOutcome=outcome, routeHttpStatus=http_status)
+                self.assertIn("routeCheck=unknown", summary)
+                self.assertIn("routeOutcome=unknown", summary)
+                self.assertNotIn("routeHttpStatus=", summary)
 
     def test_connection_failure_summary_has_no_invented_http_status(self):
         summary = self.summary(routeCheck="issuer-metadata", routeOutcome="connection")

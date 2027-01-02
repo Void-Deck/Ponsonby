@@ -205,7 +205,7 @@ impl Endpoint {
         let reply = match (site, uri.path(), &parts.method) {
             (
                 Site::Issuer,
-                "/authorize" | "/callback" | "/.well-known/oauth-authorization-server" | "/.well-known/webauthn" | PASSKEY_PATH,
+                "/" | "/authorize" | "/callback" | "/.well-known/oauth-authorization-server" | "/.well-known/webauthn" | PASSKEY_PATH,
                 _,
             ) if uri.path() != PASSKEY_PATH || self.owner_passkeys.is_some() => {
                 let registration = self.config.browser.as_ref().ok_or(Failure::NotFound)?;

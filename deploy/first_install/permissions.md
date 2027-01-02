@@ -9,6 +9,9 @@ Choose the connection carefully when giving instructions.
 
 ## Check your existing connections
 
+Open the HTTPS sign-in address for your installation. A development
+installer routes the home page to **Your connections** when it sets up
+or upgrades your project. Use the separate MCP address in your assistant.
 On **Allow access**, choose **Check your existing connections** to open a
 new tab. You can also visit `/authorize?view=connections` on your
 installation’s HTTPS sign-in host. Bookmark that address before signing in.

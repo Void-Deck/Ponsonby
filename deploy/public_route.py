@@ -248,6 +248,11 @@ def doctor_public_request(address, targets, method, path):
                     or response.headers.get_content_type() != "application/json"
                 ):
                     raise _ResponseFailure(200, "invalid-metadata")
+                if path == "/":
+                    # Never follow a redirect or log its targets.
+                    return response.status, response.headers.get_all("Location", []), b""
+                if path in ("/passkeys", "/send-review"):
+                    return response.status, [], b""
                 challenges = response.headers.get_all("WWW-Authenticate", [])
                 try:
                     detail = response.read(MCP_METADATA_LIMIT + 1) if method == "GET" and response.status == 200 else b""
@@ -281,7 +286,32 @@ def doctor_metadata_document(status, content):
     return {}
 
 
-def doctor_check_route(record, identity, *, passkey_origins=None) -> RouteDiagnostic | None:
+def _check_connections(authority, targets, *, sending):
+    check = "connections"
+    try:
+        status, locations, _ = doctor_public_request(authority, targets, "GET", "/")
+        if status != 302:
+            return _mismatch(check, status, 302)
+        if locations != ["/authorize?view=connections"]:
+            return RouteDiagnostic(check, "invalid-redirect", status)
+        # An enabled route requires an authenticated holder. When disabled,
+        # the route itself must be absent.
+        check = "holder-passkeys"
+        expected = 403 if sending else 404
+        status, _, _ = doctor_public_request(authority, targets, "GET", "/passkeys")
+        if status != expected:
+            return _mismatch(check, status, expected)
+        check = "send-review"
+        expected = 200 if sending else 404
+        status, _, _ = doctor_public_request(authority, targets, "GET", "/send-review")
+        if status != expected:
+            return _mismatch(check, status, expected)
+    except (OSError, HTTPException, ValueError, RuntimeError) as error:
+        return _failed_request(check, error)
+    return None
+
+
+def doctor_check_route(record, identity, *, passkey_origins=None, sending=None) -> RouteDiagnostic | None:
     """Keep the doctor callbacks stable and also return the first failure for upgrade receipts."""
     resource, issuer, identify_issuer = identity
     try:
@@ -340,6 +370,13 @@ def doctor_check_route(record, identity, *, passkey_origins=None) -> RouteDiagno
         record("issuer_metadata", "issuer_metadata_mismatch")
         return _mismatch("issuer-metadata", status, 200)
     record("issuer_metadata", "issuer_metadata_matches")
+
+    # Older installations do not have a home page. Test these paths
+    # against the same verified HTTPS target only for the new recipe.
+    if sending is not None:
+        failure = _check_connections(authority, targets, sending=sending)
+        if failure:
+            return failure
 
     # Reuse the verified sign-in target. A missing route proves withdrawal
     # only when the operator actually requested removal.

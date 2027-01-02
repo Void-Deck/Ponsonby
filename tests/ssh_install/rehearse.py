@@ -20,6 +20,7 @@ from time import monotonic, time_ns
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from approved_sending import existing_approval_volumes, verify_connections
 from direct_adoption import direct_installation, exercise_direct_adoption
 from enrollment import OAUTH_CALLBACK, enroll_http, registration, wait_for_setup
 from host_loss import capture_backup, replacement_host, save_matching_images
@@ -77,7 +78,8 @@ def project_objects(project, *, timeout=30):
 
 
 def require_uninstalled(project, directory):
-    require(not directory.exists() and not any(project_objects(project).values()),
+    require(not directory.exists() and not any(project_objects(project).values())
+            and not existing_approval_volumes(project, docker_command),
             "keep project and directory untouched before enrollment")
 
 
@@ -86,8 +88,14 @@ def rehearsal_projects(root):
             (f"ponsonby-{root.name.rsplit('-', 1)[-1].lower()}", root / "home" / "remote-install"))
 
 
+def docker_command(*arguments):
+    return ["docker", *arguments]
+
+
 def remove_project(project):
-    for kind, names in project_objects(project, timeout=12).items():
+    objects = project_objects(project, timeout=12)
+    objects["volume"] = sorted(set(objects["volume"]) | existing_approval_volumes(project, docker_command))
+    for kind, names in objects.items():
         if names:
             flags = ["--force"] if kind == "container" else []
             try:
@@ -96,7 +104,8 @@ def remove_project(project):
             except RehearsalError:
                 # Attempt remaining removals and verify what actually remains.
                 continue
-    require(not any(project_objects(project, timeout=12).values()), "confirm project cleanup")
+    require(not any(project_objects(project, timeout=12).values())
+            and not existing_approval_volumes(project, docker_command), "confirm project cleanup")
 
 
 def legacy_installation(root):
@@ -1152,6 +1161,7 @@ def rehearse_release_upgrade(login, fixture, release_setup, candidate_setup, roo
     storage = release_storage_identity(login, directory, project)
 
     upgrade_installed(login, fixture, candidate_setup, (project, directory), original_doctor, with_events=True)
+    verify_connections(login, sending=False, phase="after upgrading the released wizard installation")
     require(release_runtime_boundaries(login, directory, project, original) == runtime
             and release_storage_identity(login, directory, project) == storage,
             "retain the original service identities, network boundaries, volume identities and permissions after upgrade")
@@ -1208,6 +1218,7 @@ def isolated():
         require(edge_networks(login, fixture.edge_container) == {fixture.proxy_network},
                 "offer the wizard a Traefik proxy attached to exactly its original network")
         doctor = exercise_guided(login, fixture, binary, root)
+        verify_connections(login, sending=False, phase="after the guided wizard installation")
         require_mail_handshakes(Path(fixture.observations), expected=3)
         check_operator_reports(login, binary, guided, fixture.image, fixture.image,
                                phase="guided", layout="wizard", with_events=False, menu=True)
@@ -1267,7 +1278,8 @@ def isolated():
 
         exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_binary, root, verify_direct_route,
                                 check_operator=verify_direct_operator)
-        print("Direct adoption, ordinary upgrade and offline restore preserved both fictional mailbox grants.",
+        print("Direct adoption, ordinary upgrade and offline restore preserved both fictional mailbox grants. "
+              "Same-image approved-sending changes verified the managed routes and protected approval stores.",
               flush=True)
 
 
@@ -1337,7 +1349,7 @@ def rehearse_source_host(args, recovery_root):
                          retain=lambda: retain_unverified_fixture(root), previous_image=args.previous_image) as fixture:
             input_values = {name: getattr(fixture, name) for name in (
                 "image", "upgrade_image", "failure_image", "edge", "proxy_network", "mail_network", "event_network",
-                "direct_network", "edge_container",
+                "direct_network", "edge_container", "peer_image", "cleanup_label",
             )}
             install_stage = ("package the installer from the candidate image" if args.previous_source is None
                              else "package the released installer from the release image")

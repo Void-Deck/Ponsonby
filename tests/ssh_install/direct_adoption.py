@@ -14,6 +14,7 @@ import sys
 from time import monotonic, sleep, time_ns
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from approved_sending import exercise_sending_switch
 from enrollment import registration
 from fixtures import DIRECT_MCP_ADDRESS
 from public_probe import (
@@ -26,7 +27,7 @@ from ssh_session import OUTPUT_LIMIT, RehearsalError, require, run, terminal
 from upgrade import (
     APPROVAL, APPLY_CHOICE, BACKUP_CHOICE, CHAT_PASSKEY_ISSUER, CHAT_PASSKEY_ORIGIN, SIGN_IN_QUESTION,
     check_active_sign_in_review, check_chat_passkey_plan, check_encrypted_backup,
-    durable_roles, enrollment_hashes, error_outcome, new_encrypted_recovery,
+    durable_roles, enrollment_hashes, error_outcome, managed_connections_recipe, new_encrypted_recovery,
     project_snapshot, review_same_image_chat_passkey_opt_in, reviewed_automatic_recovery, reviewed_plan,
     upgrade_command,
 )
@@ -455,23 +456,34 @@ def await_original_services(login, directory, project, before):
         sleep(0.5)
 
 
-def restore_command(login, binary, directory, recovery, operation, private_values, *, approval=None):
+def restore_command(login, binary, directory, recovery, operation, private_values, *, approval=None, refusal=None):
     command = ["sudo", "-n", "timeout", "--kill-after=4s", "38s", binary, "restore", operation,
                "--directory", directory, *recovery.options()]
     if approval is not None:
         command.extend(("--approve", approval))
     try:
         result = subprocess.run(login.command(*command), stdin=subprocess.DEVNULL, capture_output=True, timeout=45)
-    except (OSError, subprocess.TimeoutExpired):
-        raise RehearsalError("complete the offline direct restore command") from None
+    except subprocess.TimeoutExpired:
+        raise RehearsalError(f"direct restore {operation} exceeded the SSH deadline") from None
+    except OSError:
+        raise RehearsalError(f"direct restore {operation} could not launch SSH") from None
     output = result.stdout + result.stderr
     require(len(output) <= OUTPUT_LIMIT and os.fsencode(recovery.identity) not in output
             and b"AGE-SECRET-KEY-" not in output and all(value not in output for value in private_values),
             f"keep the direct restore {operation} output bounded and private")
-    if result.returncode != 0:
-        stage, reason = classified_restore_error(result.stdout) or ("unknown", "unknown")
+    if result.returncode != 0 or refusal is not None:
+        receipt = classified_restore_error(result.stdout)
+        if 0 < result.returncode < 124 and refusal is not None and receipt == refusal:
+            return
+        stage, reason = receipt or ("unknown", "unknown")
+        if result.returncode < 0:
+            completion = f"SSH signal {-result.returncode}"
+        elif result.returncode == 124:
+            completion = "remote restore deadline (exit 124)"
+        else:
+            completion = f"SSH exit {result.returncode}"
         raise RehearsalError(
-            f"complete direct restore {operation} (exit {result.returncode}, stage={stage}, reason={reason})"
+            f"direct restore {operation} ({completion}, stage={stage}, reason={reason})"
         )
     try:
         receipt = json.loads(result.stdout)
@@ -676,7 +688,8 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
                 and adopted_files[ENV] == original_files[ENV].replace(fixture.image.encode(),
                                                                      fixture.upgrade_image.encode()),
                 "record adoption and update the event pin without rewriting the other Compose files")
-        changed = deepcopy(original)
+        managed = managed_connections_recipe(original, project, SIGN_IN_HOST)
+        changed = deepcopy(managed)
         for service in changed["services"].values():
             service["image"] = fixture.upgrade_image
         require(check_direct_runtime(login, directory, project, fixture.upgrade_image, changed, volume_metadata,
@@ -688,7 +701,7 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
                                  next_backup, description, private_values, first=False)
         apply_upgrade(login, binary, directory, approval, next_backup, private_values, adopt=False, expected="verified",
                       stage="upgrade the adopted direct project without the adoption switch")
-        require(check_direct_runtime(login, directory, project, fixture.image, original, volume_metadata,
+        require(check_direct_runtime(login, directory, project, fixture.image, managed, volume_metadata,
                                      verify_public, clients, "after ordinary direct upgrade") == grants,
                 "keep the same direct configuration and grants through an ordinary upgrade")
         upgraded_files = direct_files(directory)
@@ -699,8 +712,21 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
         opt_in_backup = new_encrypted_recovery(login, root, "direct-chat-passkeys-opt-in")
         opt_out_backup = new_encrypted_recovery(login, root, "direct-chat-passkeys-opt-out")
         enabled_files = change_direct_chat_passkeys(
-            login, binary, directory, project, fixture.image, opt_in_backup, opt_out_backup, original,
+            login, binary, directory, project, fixture.image, opt_in_backup, opt_out_backup, managed,
             enrollment, private_values,
+        )
+
+        def check_sending_backup(recovery, snapshot):
+            check_encrypted_backup(recovery.backup, recovery.identity, snapshot.files[COMPOSE][-1], DURABLE,
+                                   enrollment, compose_inputs={name: snapshot.files[name][-1]
+                                                               for name in (OVERRIDE, EVENTS, ENV)})
+
+        sending_disabled = new_encrypted_recovery(login, root, "direct-sending-disable")
+        check_retained_approvals = exercise_sending_switch(
+            login, fixture, binary, directory, project, fixture.image, SERVICES,
+            new_encrypted_recovery(login, root, "direct-sending-enable"),
+            sending_disabled, private_values,
+            compose=lambda: effective_direct(login, directory, project), check_backup=check_sending_backup,
         )
 
         run(direct_compose(login, directory, project, "down"),
@@ -709,6 +735,17 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
                                       "--filter", f"label=com.docker.compose.project={project}")
         require(not run(no_containers, "verify the direct project is offline before restore").strip(),
                 "start the direct restore after all project containers are gone")
+        disabled_files = direct_files(directory)
+        started = time_ns()
+        restore_command(login, binary, directory, sending_disabled, "plan", private_values,
+                        refusal=("archivedSettings", "layout"))
+        require(direct_files(directory) == disabled_files,
+                "refuse to restore the archive that would re-enable the previous sending choice")
+        require_no_service_start(login, project, started, time_ns())
+        require(not run(no_containers, "verify the direct project remains offline after the declined restore").strip(),
+                "keep every direct container absent after refusal")
+        check_retained_approvals()
+
         started = time_ns()
         enabled_plan = restore_command(login, binary, directory, opt_out_backup, "plan", private_values)
         warnings = enabled_plan.get("warnings", [])
@@ -746,6 +783,7 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
                 assert_mailbox_access(reader, renewed)
         require(not run(no_containers, "verify all direct containers stay down after offline restore").strip(),
                 "leave the direct Compose project offline after restore and mailbox checks")
+        check_retained_approvals()
     finally:
         route.unlink(missing_ok=True)
 

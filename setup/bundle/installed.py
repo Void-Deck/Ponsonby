@@ -12,13 +12,15 @@ import re
 import stat
 import time
 
+from approval_storage import inspect_stores
 from discovery import docker_engine_id
 from first_install.stack import (
     Host, OwnerOperation, SetupError, Stack, _DIRECTORY_FLAGS, _EVENT_SERVICE, _RUN_LABEL,
     _CHAT_PASSKEY_ENV, _PUBLIC_PACKAGE, _docker, _json_object, _trusted_parent,
-    _is_dns_name, chat_passkey_origin, configure_chat_passkeys, configured_chat_passkey_origin,
+    _is_dns_name, configure_connections, chat_passkey_origin, configure_chat_passkeys, configured_chat_passkey_origin,
 )
 from plan import unique_settings
+from sending import STORES, configure_sending, configured_sending, has_connections, store_name
 
 
 _LAYOUT = ("Choose an unchanged wizard installation. Use the manual upgrade guide "
@@ -102,6 +104,7 @@ def wizard_project(directory, raw):
                     imaps=mail["PONSONBY_MAILCOW_IMAPS_HOST"], https=mail["PONSONBY_MAILCOW_HTTPS_HOST"],
                     entrypoint=sign_in[router + ".entrypoints"], resolver=sign_in.get(router + ".tls.certresolver", ""),
                     calendar_storage="task-state" in model["volumes"],
+                    connections=has_connections(model), sending=configured_sending(model),
                     chat_passkeys=configured_chat_passkey_origin(model) is not None)
         host.validate(system_only=True)
         run = sign_in[_RUN_LABEL]
@@ -113,6 +116,7 @@ def wizard_project(directory, raw):
         if (json.dumps(model, indent=2) + "\n").encode() != raw:
             raise SetupError(_LAYOUT)
         recipe = json.loads(stack._render())
+        configure_sending(recipe, host.issuer, host.sending)
         # Compose exports the original YAML anchor as an unused extension.
         # Its digest stays at the first installation. Only services run images.
         if "x-application" in recipe:
@@ -141,6 +145,11 @@ def verify_service_shutdown(container_ids: list[str]) -> None:
 
 
 class InstalledProject(Stack):
+    def _volume(self, role):
+        if role in STORES:
+            return store_name(self.host.project, role)
+        return super()._volume(role)
+
     def _service_model(self):
         return json.loads(self._compose_bytes)["services"]
 
@@ -170,6 +179,9 @@ class InstalledProject(Stack):
             raise SetupError(error)
 
     def recovery_warnings(self, warnings):
+        if self.host.sending.store_id:
+            warnings = [*warnings, "Preserve both current approval volumes. The backup excludes them. "
+                        "Do not restore an older approval history or anchor."]
         if not self.host.chat_passkeys:
             return warnings
         origin = self._service_model()["ponsonby"]["environment"][_CHAT_PASSKEY_ENV]
@@ -222,7 +234,8 @@ class InstalledProject(Stack):
         hashes = self.service_hashes()
         for service, container in ids.items():
             self._check_container(service, container, services[service], hashes[service])
-        return dict(engine=docker_engine_id(), networks=self._network_ids.copy(),
+        approvals = inspect_stores(self.host, ids["ponsonby"])
+        return dict(engine=docker_engine_id(), networks=self._network_ids.copy(), approvals=approvals,
                     volumes=self.storage(), containers=ids, imageId=self._image_id,
                     compose=sha256(self._compose_bytes).hexdigest())
 
@@ -317,6 +330,8 @@ class InstalledProject(Stack):
             if self._inspect_bridge(name, _CHANGED)["Id"] != identity:
                 raise SetupError(_CHANGED)
         verify_service_shutdown(list(reviewed["containers"].values()))
+        if inspect_stores(self.host) != reviewed["approvals"]:
+            raise SetupError(_CHANGED)
         for role in self._state_volumes:
             if _docker("container", "ls", "--quiet", "--filter", "volume=" + self._volume(role), error=_CHANGED):
                 raise SetupError("Another container is using Ponsonby's storage. Leave the installation stopped.")
@@ -353,14 +368,17 @@ class InstalledProject(Stack):
 
 
 class WizardProject(InstalledProject):
-    def candidate(self, image, chat_passkeys=None):
+    def candidate(self, image, chat_passkeys=None, *, sending=None, connections=True):
         enabled = self.host.chat_passkeys if chat_passkeys is None else chat_passkeys
-        target = WizardProject(replace(self.host, image=image, chat_passkeys=enabled), self._run)
+        target = WizardProject(replace(self.host, image=image, chat_passkeys=enabled, connections=connections,
+                                       sending=sending or self.host.sending), self._run)
         target.host.validate(system_only=True)
         model = json.loads(self._compose_bytes)
         for service in model["services"].values():
             service["image"] = image
         origin = target.host.chat_passkey_origin if enabled else None
+        configure_connections(model, self.host.issuer, connections)
         configure_chat_passkeys(model, origin)
+        configure_sending(model, self.host.issuer, target.host.sending)
         target._compose_bytes = (json.dumps(model, indent=2) + "\n").encode()
         return target

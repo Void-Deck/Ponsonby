@@ -68,5 +68,5 @@ func guidedChatPasskeys(directory string, prompt setupPrompt) error {
 	if err != nil {
 		return err
 	}
-	return guidedUpgrade(directory, prompt, choice)
+	return guidedUpgrade(directory, prompt, upgradeSettings{chatPasskeys: choice})
 }

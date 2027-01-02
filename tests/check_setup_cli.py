@@ -215,6 +215,16 @@ if arguments[:2] == ["-I", "-B"] and len(arguments) >= 4 and arguments[3].starts
         if choice not in (["--chat-passkeys", "on"], ["--chat-passkeys", "off"]):
             sys.exit("Upgrade passkey choice outside the fixture contract")
         del command[index:index + 2]
+    if "--submission-host" in command:
+        index = command.index("--submission-host")
+        if command[index:index + 2] not in (["--submission-host", "postfix-mailcow"], ["--submission-host", "off"]):
+            sys.exit("Submission host outside the fixture contract")
+        del command[index:index + 2]
+    if "--provider-does-not-file-sent" in command:
+        index = command.index("--provider-does-not-file-sent")
+        if command[index:index + 2] != ["--provider-does-not-file-sent", "yes"]:
+            sys.exit("Sent filing choice outside the fixture contract")
+        del command[index:index + 2]
     expected = ["upgrade-plan", "--directory", str(root / "backups" / "fixture")]
     if command == expected:
         print((root / "upgrade.json").read_text(encoding="utf-8"))
@@ -1239,6 +1249,58 @@ class SetupCLI(unittest.TestCase):
                     else:
                         self.assertEqual(call.count("--chat-passkeys"), 1)
                         self.assertEqual(call[call.index("--chat-passkeys") + 1], choice)
+
+    def test_upgrade_cli_forwards_approved_sending_choices_to_plan_and_apply(self):
+        for choice, separate_sent in ((None, False), ("off", False), ("postfix-mailcow", False),
+                                      ("postfix-mailcow", True)):
+            with self.subTest(host=choice, separate_sent=separate_sent):
+                self.simulated_upgrade(sign_in_required=False)
+                directory = ("--directory", str(self.installation))
+                host = () if choice is None else ("--submission-host", choice)
+                filing = ("--provider-does-not-file-sent",) if separate_sent else ()
+                reviewed = self.machine_response(self.command("upgrade", "plan", *directory, *host, *filing))
+                applied = self.machine_response(self.command(
+                    "upgrade", "apply", *directory, "--approve", reviewed["approval"], *host, *filing,
+                ))
+                self.assertEqual(applied["status"], "verified")
+                plan_call, apply_call = self.upgrade_host_calls()
+                for call in (plan_call, apply_call):
+                    if choice is None:
+                        self.assertNotIn("--submission-host", call)
+                    else:
+                        self.assertEqual(call.count("--submission-host"), 1)
+                        self.assertEqual(call[call.index("--submission-host") + 1], choice)
+                    if separate_sent:
+                        self.assertEqual(call.count("--provider-does-not-file-sent"), 1)
+                        self.assertEqual(call[call.index("--provider-does-not-file-sent") + 1], "yes")
+                    else:
+                        self.assertNotIn("--provider-does-not-file-sent", call)
+
+    def test_guided_upgrade_plans_explicit_sending_choice_and_can_cancel_before_backup(self):
+        self.simulated_upgrade(sign_in_required=False)
+        plan_file = self.root / "upgrade.json"
+        plan = json.loads(plan_file.read_text(encoding="utf-8"))
+        plan |= {
+            "connectionsUrl": "https://login.example.invalid/authorize?view=connections",
+            "approvedSending": {
+                "enabled": True, "host": "postfix-mailcow", "providerDoesNotFileSent": True,
+            },
+            "requiresEncryptedBackup": True,
+        }
+        plan_file.write_text(json.dumps(plan), encoding="utf-8")
+        with self.start_interactive(
+            "upgrade", "--directory", str(self.installation), "--plain",
+            "--submission-host", "postfix-mailcow", "--provider-does-not-file-sent",
+        ) as (terminal, process):
+            screen = plain_setup_prompt(terminal, "Choose a backup", option="Cancel")
+            choose_setup_option(terminal, screen, "Cancel")
+            read_terminal(terminal)
+            self.assertNotEqual(process.wait(timeout=5), 0)
+        call, = self.upgrade_host_calls()
+        self.assertEqual(call[0], "upgrade-plan")
+        self.assertEqual(call[call.index("--submission-host") + 1], "postfix-mailcow")
+        self.assertEqual(call[call.index("--provider-does-not-file-sent") + 1], "yes")
+        self.assertEqual((self.installation / "compose.yaml").read_text(encoding="utf-8"), "name: fixture\n")
 
     def test_guided_first_activation_requires_sign_in_and_separate_upgrade_confirmation(self):
         for confirm_sign_in in (False, True):
@@ -3232,6 +3294,7 @@ class UpgradeSafetyTests(unittest.TestCase):
             self.upgrade = import_module("upgrade")
             stack = import_module("first_install.stack")
             self.host = stack.Host
+            self.sending = stack.Sending
             self.setup_error = stack.SetupError
 
     def shutdown_inspector(self, container_ids, rows):
@@ -3781,6 +3844,8 @@ class UpgradeSafetyTests(unittest.TestCase):
                 host = {
                     "directory": directory, "project": "wizard-stack",
                     "mcp": "mcp.example.invalid", "issuer": "login.example.invalid",
+                    "connections": False,
+                    "sending": self.sending(),
                 }
                 current_host = SimpleNamespace(**host, image="fixture@sha256:" + "a" * 64)
                 target_host = SimpleNamespace(**host, image="fixture@sha256:" + "b" * 64)
@@ -3991,6 +4056,231 @@ class ComposeWriteTests(unittest.TestCase):
             self.assertEqual(saved.st_ino, original_stat.st_ino)
             self.assertEqual(saved.st_mode, original_stat.st_mode)
             self.assertEqual(saved.st_mtime_ns, original_stat.st_mtime_ns)
+
+
+class ApprovalStorageContractTests(unittest.TestCase):
+    store_label = "io.void-deck.ponsonby.approval-store"
+    claim_label = "io.void-deck.ponsonby.approval-claim"
+    store = "a" * 64
+    claim = "b" * 32
+    project_name = "storage-fixture"
+    names = (
+        "ponsonby-approval-state-storage-fixture",
+        "ponsonby-approval-anchor-storage-fixture",
+    )
+
+    def setUp(self):
+        checkout = Path(__file__).resolve().parents[1]
+        paths = [str(checkout / "setup" / "bundle"), str(checkout / "deploy")]
+        with patch.object(sys, "path", paths + sys.path):
+            self.storage = import_module("approval_storage")
+            self.stack = import_module("first_install.stack")
+            self.restore = import_module("restore")
+            self.journal = import_module("restore_journal")
+        sending = self.stack.Sending(store_id=self.store, host="mail.example.test")
+        self.host = SimpleNamespace(project=self.project_name, sending=sending)
+        self.project = SimpleNamespace(host=self.host, _helper=Mock())
+        self.volumes = {}
+        self.containers = {}
+        self.creates = []
+        self.foreign_claim_on_create = False
+        docker = patch.object(self.storage, "_docker", side_effect=self.docker)
+        docker.start()
+        self.addCleanup(docker.stop)
+
+    def volume(self, name, **overrides):
+        return {
+            "Name": name, "Driver": "local", "Options": None, "Scope": "local",
+            "CreatedAt": "2026-01-01T00:00:00Z",
+            "Mountpoint": f"/var/lib/docker/volumes/{name}/_data",
+            "Labels": {self.store_label: self.store, self.claim_label: self.claim},
+            **overrides,
+        }
+
+    def docker(self, *args, error):
+        def values(*flags):
+            return [
+                args[index + 1] if argument == flag else argument.split("=", 1)[1]
+                for index, argument in enumerate(args) for flag in flags
+                if argument == flag or argument.startswith(flag + "=")
+            ]
+
+        if args[:2] == ("volume", "create"):
+            name = (values("--name") or [args[-1]])[0]
+            self.assertIn(name, self.names)
+            self.creates.append(name)
+            labels = dict(value.split("=", 1) for value in values("--label"))
+            if self.foreign_claim_on_create:
+                labels[self.claim_label] = self.claim
+            self.volumes.setdefault(name, self.volume(name, Labels=labels))
+            return f"{name}\n".encode()
+        if args[:2] == ("volume", "ls"):
+            filters = [value.removeprefix("name=") for value in values("--filter", "-f")
+                       if value.startswith("name=")]
+            return "".join(f"{name}\n" for name in self.volumes
+                           if all(re.search(pattern, name) for pattern in filters)).encode()
+        if args[:2] == ("container", "ls") or args[0] == "ps":
+            return "".join(f"{identity}\n" for identity in self.containers).encode()
+        if args[:2] in {("volume", "inspect"), ("container", "inspect")} or args[0] == "inspect":
+            inventory = self.volumes if args[0] == "volume" else self.containers
+            records = [inventory[name] for name in args if name in inventory]
+            if not records:
+                raise self.stack.SetupError(error)
+            return ("".join(json.dumps(record) + "\n" for record in records)
+                    if values("--format", "-f") else json.dumps(records) + "\n").encode()
+        self.fail(f"Unexpected Docker command: {args[:2]}")
+
+    def test_provision_claims_both_volumes_before_issuing_a_helper(self):
+        def check_claims(*args, **kwargs):
+            self.assertCountEqual(self.creates, self.names)
+            state, anchor = (self.volumes[name]["Labels"] for name in self.names)
+            self.assertEqual(state[self.store_label], self.store)
+            self.assertEqual(anchor[self.store_label], self.store)
+            self.assertRegex(state[self.claim_label], r"\A[0-9a-fA-F]{32}\Z")
+            self.assertEqual(state[self.claim_label], anchor[self.claim_label])
+            return b""
+
+        self.project._helper.side_effect = check_claims
+        self.storage.provision(self.project)
+        self.project._helper.assert_called()
+
+    def test_provision_refuses_either_preexisting_name_before_creating(self):
+        for name in self.names:
+            with self.subTest(name=name):
+                self.volumes = {name: self.volume(name)}
+                before = deepcopy(self.volumes)
+                with self.assertRaises(self.stack.SetupError):
+                    self.storage.provision(self.project)
+                self.assertEqual(self.creates, [])
+                self.assertEqual(self.volumes, before)
+                self.project._helper.assert_not_called()
+
+    def test_provision_refuses_a_foreign_claim_after_create(self):
+        self.foreign_claim_on_create = True
+        with self.assertRaises(self.stack.SetupError):
+            self.storage.provision(self.project)
+        self.assertTrue(self.creates)
+        self.assertEqual(self.volumes[self.creates[0]]["Labels"][self.claim_label], self.claim)
+        self.project._helper.assert_not_called()
+
+    def test_inspection_refuses_split_identity_and_unsafe_local_volume_metadata(self):
+        anchor = self.names[1]
+        self.volumes = {name: self.volume(name) for name in self.names}
+        self.storage.inspect_stores(self.host)
+        for overrides in (
+            {"Driver": "external"}, {"Options": {"type": "none", "o": "bind"}},
+            {"Labels": {self.store_label: self.store}},
+            {"Labels": {self.store_label: self.store, self.claim_label: "c" * 32}},
+            {"Labels": {self.store_label: "d" * 64, self.claim_label: self.claim}},
+        ):
+            with self.subTest(overrides=overrides):
+                self.volumes[anchor] = self.volume(anchor, **overrides)
+                before = deepcopy(self.volumes)
+                with self.assertRaises(self.stack.SetupError):
+                    self.storage.inspect_stores(self.host)
+                self.assertEqual(self.volumes, before)
+                self.assertEqual(self.creates, [])
+
+    def test_inspection_refuses_a_competing_active_volume_user(self):
+        self.volumes = {name: self.volume(name) for name in self.names}
+        self.containers["e" * 64] = {
+            "Id": "e" * 64, "Name": "/other-reader", "State": {"Running": True, "Status": "running"},
+            "Config": {"Labels": {"com.docker.compose.project": "other-project"}},
+            "Mounts": [{"Type": "volume", "Name": self.names[0], "RW": True}],
+        }
+        with self.assertRaises(self.stack.SetupError):
+            self.storage.inspect_stores(self.host)
+
+    def read_restore_journal(self, directory, **receipt_fields):
+        receipt = {field: character * 64 for field, character in zip(
+            ("approval", "scope", "archive", "before", "after"), "12345", strict=True,
+        )}
+        receipt.update(baseline={}, **receipt_fields)
+        marker = directory / ".ponsonby-restoring"
+        marker.write_text(json.dumps(receipt) + "\n", encoding="ascii")
+        marker.chmod(0o600)
+
+        def private_file(directory_fd, name, owner=0):
+            return os.fdopen(os.open(name, os.O_RDONLY, dir_fd=directory_fd), "rb")
+
+        directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with patch.object(self.journal, "_private_file", side_effect=private_file):
+                return self.journal.read_journal(directory_fd)
+        finally:
+            os.close(directory_fd)
+
+    def test_restore_journal_keeps_legacy_receipts_and_validates_the_saved_store_id(self):
+        with tempfile.TemporaryDirectory(prefix="ponsonby-restore-journal-") as folder:
+            directory = Path(folder)
+            legacy = self.read_restore_journal(directory)
+            self.assertEqual(legacy.receipt["approval"], "1" * 64)
+            self.assertNotIn("approvalStore", legacy.receipt)
+            pending = self.read_restore_journal(directory, approvalStore=self.store)
+            self.assertEqual(pending.receipt["approvalStore"], self.store)
+            for malformed in (None, 1, "", "a" * 63, "a" * 65, "g" * 64):
+                with (
+                    self.subTest(malformed=malformed),
+                    self.assertRaises(self.stack.SetupError),
+                ):
+                    self.read_restore_journal(directory, approvalStore=malformed)
+
+    def test_interrupted_restore_binds_the_saved_pair_after_compose_replacement(self):
+        from dataclasses import replace
+
+        self.volumes = {name: self.volume(name) for name in self.names}
+        with tempfile.TemporaryDirectory(prefix="ponsonby-restore-storage-") as folder:
+            directory = Path(folder).resolve()
+            pending = self.read_restore_journal(directory, approvalStore=self.store)
+            host = self.stack.Host(
+                directory=directory, project=self.project_name,
+                image="ghcr.io/example/server@sha256:" + "f" * 64,
+                mcp="mcp.example.test", issuer="login.example.test", mailcow="mail.example.test",
+                proxy_network="ingress-client", mail_network="mail-client",
+                imaps="dovecot-mailcow", https="nginx-mailcow", resolver="", entrypoint="websecure",
+                sending=self.host.sending,
+            )
+            previous_recipe = replace(host, sending=self.stack.Sending())
+            ordinary_volumes = {"fixture-data": "2026-01-02T00:00:00Z"}
+            project = SimpleNamespace(
+                host=host, _containers=lambda: {}, _state_volumes=(),
+                storage=lambda: ordinary_volumes.copy(), _image_id="sha256:" + "f" * 64,
+            )
+
+            def docker(*args, error):
+                if args == ("info", "--format", "{{json .}}"):
+                    return json.dumps({"DockerRootDir": str(directory), "SecurityOptions": []}).encode()
+                return self.docker(*args, error=error)
+
+            with (
+                patch.object(self.restore, "docker_engine_id", return_value="fixture-engine"),
+                patch.object(self.restore, "_docker", side_effect=docker),
+            ):
+                receipt_id = self.restore._restore_store_id(host, None)
+                original = self.restore._inspect_stopped_storage(project, receipt_id)
+                self.assertEqual(original.volume_creation_times, ordinary_volumes)
+                self.assertEqual(original.approval_stores, {
+                    name: (self.claim, "2026-01-01T00:00:00Z") for name in self.names
+                })
+                scope = self.restore._storage_scope(original, receipt_id)
+
+                project.host = previous_recipe
+                saved_id = self.restore._restore_store_id(previous_recipe, pending)
+                self.assertEqual(saved_id, self.store)
+                resumed = self.restore._inspect_stopped_storage(project, saved_id)
+                self.assertEqual(self.restore._storage_scope(resumed, saved_id), scope)
+
+                self.volumes[self.names[1]]["CreatedAt"] = "2026-01-03T00:00:00Z"
+                replacement = self.restore._inspect_stopped_storage(project, saved_id)
+                self.assertNotEqual(self.restore._storage_scope(replacement, saved_id), scope)
+                self.assertEqual(replacement.volume_creation_times, ordinary_volumes)
+
+                del self.volumes[self.names[1]]
+                with self.assertRaises(self.stack.SetupError):
+                    self.restore._inspect_stopped_storage(project, saved_id)
+                self.assertEqual(set(self.volumes), {self.names[0]})
+                self.assertEqual(self.creates, [])
+
 
 
 if __name__ == "__main__":

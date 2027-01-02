@@ -29,12 +29,15 @@ ERROR_STAGES = (
 )
 RECOVERY_OUTCOMES = ("originalVerified", "checkOriginal", "stopped", "isolated", "isolateNow")
 RECOVERY_CHECKS = ("configuration", "stopped", "restart", "installation", "discovery")
-ROUTE_EXPECTED_STATUS = {
-    "mcp-challenge": 401,
-    "resource-metadata": 200,
-    "issuer-metadata": 200,
-    "passkey-associated": 200,
-    "passkey-withdrawn": 404,
+ROUTE_EXPECTED_STATUSES = {
+    "mcp-challenge": {401},
+    "resource-metadata": {200},
+    "issuer-metadata": {200},
+    "passkey-associated": {200},
+    "passkey-withdrawn": {404},
+    "connections": {302},
+    "holder-passkeys": {403, 404},
+    "send-review": {200, 404},
 }
 CONFIRM_SERVER_WIDE_SIGN_IN = "--confirm-server-wide-sign-in"
 CHAT_PASSKEY_ORIGIN = "https://mcp-endpoint-8d48b730d904d452b90e924b35cdfc29.web-sandbox.oaiusercontent.com"
@@ -123,7 +126,7 @@ def _route_error_fields(receipt):
     status = receipt.get("routeHttpStatus")
     if type(check) is not str or type(outcome) is not str:
         return unknown
-    expected = ROUTE_EXPECTED_STATUS.get(check)
+    expected = ROUTE_EXPECTED_STATUSES.get(check)
     if expected is None:
         return unknown
     if "routeHttpStatus" in receipt and (type(status) is not int or not 100 <= status <= 599):
@@ -131,16 +134,19 @@ def _route_error_fields(receipt):
 
     match outcome:
         case "http-status":
-            valid = status is not None and status != expected
+            # The summary has no sending setting to tell which status the verifier expected on either route.
+            valid = status is not None and (check in {"holder-passkeys", "send-review"} or status not in expected)
         case "invalid-challenge":
-            valid = check == "mcp-challenge" and status == expected
+            valid = check == "mcp-challenge" and status in expected
         case "invalid-metadata":
-            valid = expected == 200 and status == expected
+            valid = expected == {200} and status in expected
+        case "invalid-redirect":
+            valid = check == "connections" and status in expected
         case "invalid-target" | "certificate" | "tls-handshake":
             valid = status is None
         case "connection" | "timeout" | "unknown":
             # Only a successful header for a metadata check leads to a body read.
-            valid = status is None or (expected == 200 and status == expected)
+            valid = status is None or (expected == {200} and status in expected)
         case _:
             valid = False
 
@@ -1036,12 +1042,24 @@ def reviewed_automatic_recovery(login, directory, display, before):
     return EncryptedRecovery(backup, identity, recipient)
 
 
+def managed_connections_recipe(original, project, issuer):
+    recipe = deepcopy(original)
+    labels = recipe["services"]["sign-in"]["labels"]
+    sign_in = f"traefik.http.routers.{project}-sign-in."
+    connections = f"traefik.http.routers.{project}-connections."
+    routing = {connections + key.removeprefix(sign_in): value for key, value in labels.items()
+               if key.startswith(sign_in)}
+    routing[connections + "rule"] = f"Host(`{issuer}`) && Method(`GET`) && Path(`/`)"
+    labels.update(routing)
+    return recipe
+
+
 def check_upgraded_installation(login, directory, project, original, before, enrollment, target):
-    expected = deepcopy(original)
+    expected = managed_connections_recipe(original, project, "login.example.org")
     for service in expected["services"].values():
         service["image"] = target
     require(compose_config(login, directory, project) == expected,
-            "change only the Compose image pins, including the owner and any event service")
+            "update all image pins and route the issuer root without changing other Compose settings")
     require(enrollment_hashes(login, project, target, original["volumes"]["config"]["name"]) == enrollment,
             "retain the original enrollment files on the upgraded installation")
     after = project_snapshot(login, directory, project)
