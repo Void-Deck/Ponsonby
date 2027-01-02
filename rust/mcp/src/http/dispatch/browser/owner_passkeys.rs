@@ -280,11 +280,23 @@ impl Endpoint {
             // Signing out and advancing a view linearize under the same lock.
             // The existing storage writer also checks the shortened deadline.
             let page = session.page.take().ok_or(Forbidden)?;
-            let step = request_budget::with_deadline(session.deadline, || {
-                page.advance(&passkeys.store, session.login(origin, now), &request)
-            })
+            let step = request_budget::with_sign_in(
+                session.deadline,
+                self.now,
+                now..session.expires,
+                || page.advance(&passkeys.store, session.login(origin, now), &request),
+            )
             .ok_or(Forbidden)?
-            .map_err(failure)?;
+            .map_err(|error| {
+                // Publication can stop when the sign-in expires during the write.
+                if matches!(error, ApprovalError::Unavailable)
+                    && (self.now)().is_some_and(|time| !session.is_current(time))
+                {
+                    Forbidden
+                } else {
+                    failure(error)
+                }
+            })?;
             match step {
                 EnrollmentPageStep::Awaiting(page, response) => {
                     session.page = Some(page);

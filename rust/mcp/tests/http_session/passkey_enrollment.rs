@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 use ponsonby_mcp::http::Listeners;
 use scraper::{ElementRef, Html, Selector};
@@ -294,6 +294,101 @@ async fn pending_enrollment_does_not_outlive_the_original_mailcow_deadline() {
                 &pending.post(&fixture, &alice, &proof).await,
                 "original deadline reached",
             );
+            let fresh = sign_in(&fixture, MAILBOX).await;
+            let available = start_action(&fixture, &fresh, "enroll").await;
+            assert_eq!(available.options["create"]["rp"]["id"], ISSUER_HOST);
+            fixture.assert_no_imap();
+            fixture.mailcow.assert_no_connection();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn passkey_management_is_absent_without_configuration_for_activated_mailbox_owners() {
+    LocalSet::new()
+        .run_until(async {
+            let mut fixture = BrowserFixture::launch().await;
+            fixture
+                .enable_multi_mailbox(MAILBOX)
+                .await
+                .expect("enable legacy multi-mailbox mode");
+            fixture.seed_mailbox_owners_fixture().await;
+
+            let pending = begin_sign_in(&fixture, None).await;
+            let overview = complete_sign_in(&fixture, &pending, active_profile(MAILBOX)).await;
+            assert_eq!(overview.status, 200, "verified connections overview");
+            let cookie_prefix = format!("{COOKIE_NAME}=");
+            assert!(
+                !overview
+                    .headers("set-cookie")
+                    .any(|header| header.starts_with(&cookie_prefix)),
+                "the omitted configuration issues no passkey cookie"
+            );
+            let links = Selector::parse("a[href='/passkeys']").expect("management link selector");
+            assert!(html(&overview).select(&links).next().is_none());
+
+            for headers in [&[][..], &[("Content-Encoding", "gzip")][..]] {
+                for (method, body) in [("GET", &[][..]), ("POST", &b"{}"[..])] {
+                    let reply = receive(
+                        send_to_host(fixture.issuer, ISSUER_HOST, method, PASSKEYS, headers, body)
+                            .await,
+                    )
+                    .await;
+                    assert_eq!(reply.status, 404, "unconfigured {method} with {headers:?}");
+                }
+            }
+            fixture.assert_no_imap();
+            fixture.mailcow.assert_no_connection();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn holder_expiry_during_confirmation_does_not_store_the_pairing() {
+    static NOW: AtomicI64 = AtomicI64::new(EPOCH);
+    static READS: AtomicUsize = AtomicUsize::new(0);
+    static EXPIRE_ON_READ: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+    LocalSet::new()
+        .run_until(async {
+            let directory = StoreDirectory::new();
+            let fixture = launch(&directory, || {
+                let read = READS.fetch_add(1, Ordering::SeqCst) + 1;
+                let now = NOW.load(Ordering::SeqCst);
+                Some(if read >= EXPIRE_ON_READ.load(Ordering::SeqCst) {
+                    EPOCH + 300
+                } else {
+                    now
+                })
+            })
+            .await;
+
+            let control = sign_in(&fixture, BOB.mailbox).await;
+            let control_credential = Credential::new([195, 196, 197, 198]);
+            let pending =
+                prepare_registration(&fixture, &control, "enroll", &control_credential).await;
+            let proof = pending.new_credential_proof(&control_credential);
+            READS.store(0, Ordering::SeqCst);
+            assert_finished(pending.post(&fixture, &control, &proof).await);
+            let confirmation_reads = READS.load(Ordering::SeqCst);
+            assert!(
+                confirmation_reads >= 3,
+                "confirmation checks time before and after the body and before committing"
+            );
+
+            let holder = sign_in(&fixture, MAILBOX).await;
+            let credential = Credential::new([199, 200, 201, 202]);
+            let pending = prepare_registration(&fixture, &holder, "enroll", &credential).await;
+            let proof = pending.new_credential_proof(&credential);
+            // Keep earlier reads within the deadline and expire on the control's last read.
+            READS.store(0, Ordering::SeqCst);
+            EXPIRE_ON_READ.store(confirmation_reads, Ordering::SeqCst);
+            let reply = pending.post(&fixture, &holder, &proof).await;
+            assert!(READS.load(Ordering::SeqCst) >= confirmation_reads);
+            assert_refused(&reply, "holder expires during final confirmation");
+
+            NOW.store(EPOCH + 300, Ordering::SeqCst);
+            EXPIRE_ON_READ.store(usize::MAX, Ordering::SeqCst);
             let fresh = sign_in(&fixture, MAILBOX).await;
             let available = start_action(&fixture, &fresh, "enroll").await;
             assert_eq!(available.options["create"]["rp"]["id"], ISSUER_HOST);

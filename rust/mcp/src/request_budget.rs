@@ -4,6 +4,7 @@
 
 use std::{
     cell::Cell,
+    ops::Range,
     time::{Duration, Instant as BlockingInstant},
 };
 
@@ -20,6 +21,13 @@ const SETTLEMENT_LIMIT: Duration = Duration::from_secs(30);
 pub(crate) struct RequestBudget {
     deadline: Instant,
     connection: watch::Sender<()>,
+    sign_in: Option<SignInWindow>,
+}
+
+#[derive(Clone)]
+struct SignInWindow {
+    now: fn() -> Option<i64>,
+    valid: Range<i64>,
 }
 
 impl RequestBudget {
@@ -29,6 +37,7 @@ impl RequestBudget {
             Self {
                 deadline,
                 connection,
+                sign_in: None,
             },
             open,
         )
@@ -41,7 +50,12 @@ impl RequestBudget {
     }
 
     pub(crate) fn active(&self) -> bool {
-        !self.connection.is_closed() && Instant::now() < self.deadline
+        !self.connection.is_closed()
+            && Instant::now() < self.deadline
+            && self
+                .sign_in
+                .as_ref()
+                .is_none_or(|window| (window.now)().is_some_and(|now| window.valid.contains(&now)))
     }
 }
 
@@ -49,10 +63,17 @@ pub(crate) fn is_active() -> bool {
     CURRENT.try_with(RequestBudget::active).unwrap_or(true)
 }
 
-/// Narrow the active HTTP budget without dropping its cancellation binding.
-pub(crate) fn with_deadline<T>(deadline: Instant, work: impl FnOnce() -> T) -> Option<T> {
+/// Keep cancellation and the monotonic deadline. Also recheck the issuer
+/// clock at publication in case the sign-in expires while preparing a write.
+pub(crate) fn with_sign_in<T>(
+    deadline: Instant,
+    now: fn() -> Option<i64>,
+    valid: Range<i64>,
+    work: impl FnOnce() -> T,
+) -> Option<T> {
     let mut budget = CURRENT.try_with(Clone::clone).ok()?;
     budget.deadline = budget.deadline.min(deadline);
+    budget.sign_in = Some(SignInWindow { now, valid });
     if !budget.active() {
         return None;
     }
