@@ -35,7 +35,7 @@ type upgradePreview struct {
 	BackupParent               string                  `json:"backupParent"`
 	Approval                   string                  `json:"approval"`
 	Warnings                   []string                `json:"warnings"`
-	RequiresSignInConfirmation bool                    `json:"requiresServerWideSignInConfirmation"`
+	RequiresSignInConfirmation *bool                   `json:"requiresServerWideSignInConfirmation"`
 }
 
 func defaultInstallDirectory() string {
@@ -143,10 +143,10 @@ func runUpgrade(args []string, machine bool) error {
 			hostArgs = append(hostArgs, "--chat-passkeys", chatPasskeys)
 		}
 		if command == "apply" {
-			if !confirmSignIn {
-				return errors.New("Review the upgrade plan and supply --confirm-server-wide-sign-in to approve server-wide sign-in.")
+			hostArgs = append(hostArgs, "--approve", approval)
+			if confirmSignIn {
+				hostArgs = append(hostArgs, "--confirm-server-wide-sign-in", "yes")
 			}
-			hostArgs = append(hostArgs, "--approve", approval, "--confirm-server-wide-sign-in", "yes")
 			if adopt {
 				hostArgs = append(hostArgs, "--adopt", "yes")
 			}
@@ -184,7 +184,7 @@ func readUpgradePreview(directory string, backup *encryptedBackupPaths, chatPass
 	if preview.Status != "ready" || preview.Project == "" || !validUpgradePath(preview.Directory) ||
 		preview.CurrentImage == "" || preview.Image == "" || len(preview.Services) == 0 ||
 		!validUpgradePath(preview.BackupParent) || !validUpgradeApproval(preview.Approval) ||
-		!preview.RequiresSignInConfirmation || len(preview.Warnings) == 0 ||
+		preview.RequiresSignInConfirmation == nil || len(preview.Warnings) == 0 ||
 		!preview.EncryptedBackup.matches(backup) {
 		return upgradePreview{}, errors.New("Setup could not read the upgrade plan.")
 	}
@@ -336,13 +336,15 @@ func guidedUpgrade(directory string, prompt setupPrompt, chatPasskeys string) er
 	for _, warning := range preview.Warnings {
 		prompt.line(safeTerminalText(warning))
 	}
-	choice, err = prompt.choose("Confirm server-wide sign-in?", "", "no",
-		[]setupChoice{{"No", "no"}, {"Confirm server-wide sign-in", "yes"}})
-	if errors.Is(err, errSetupCanceled) || (err == nil && choice != "yes") {
-		return errUpgradeCanceled
-	}
-	if err != nil {
-		return err
+	if *preview.RequiresSignInConfirmation {
+		choice, err = prompt.choose("Confirm server-wide sign-in?", "", "no",
+			[]setupChoice{{"No", "no"}, {"Confirm server-wide sign-in", "yes"}})
+		if errors.Is(err, errSetupCanceled) || (err == nil && choice != "yes") {
+			return errUpgradeCanceled
+		}
+		if err != nil {
+			return err
+		}
 	}
 	adopt := preview.Direct != nil && preview.Direct.AdoptionRequired
 	if adopt {
@@ -374,8 +376,10 @@ func guidedUpgrade(directory string, prompt setupPrompt, chatPasskeys string) er
 	if choice != "yes" {
 		return errUpgradeCanceled
 	}
-	args := []string{"upgrade-interactive", "--directory", directory, "--approve", preview.Approval,
-		"--confirm-server-wide-sign-in", "yes"}
+	args := []string{"upgrade-interactive", "--directory", directory, "--approve", preview.Approval}
+	if *preview.RequiresSignInConfirmation {
+		args = append(args, "--confirm-server-wide-sign-in", "yes")
+	}
 	if chatPasskeys != "" {
 		args = append(args, "--chat-passkeys", chatPasskeys)
 	}

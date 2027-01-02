@@ -69,7 +69,7 @@ class UpgradeRouteReceiptTests(unittest.TestCase):
             "_prepare_image", "check_image", "observe",
             "stop_reviewed", "check_stopped", "restart_reviewed", "owner_checks",
             "activate_mailbox_owners", "_installed_compose", "_stop_connections",
-            "_compose_bytes", "host",
+            "_compose_bytes", "host", "mailbox_owners_active",
         ])
         project._compose_bytes = b"services: {}\n"
         project.host = SimpleNamespace(
@@ -82,12 +82,14 @@ class UpgradeRouteReceiptTests(unittest.TestCase):
         )
         project.observe.return_value = self.observed
         project.owner_checks.return_value = {"owners": 1}
+        project.mailbox_owners_active.return_value = False
         return project
 
     def fail_upgrade(self, route):
         with self.assertRaises(SetupError) as raised:
             upgrade.perform(
                 self.fd, self.installed, self.target, self.observed, self.notify, route,
+                requires_activation=True,
             )
         fault = raised.exception
         self.assertEqual(

@@ -399,12 +399,13 @@ class UpgradeBackupCLI(unittest.TestCase):
             _compose_bytes=original, observe=Mock(side_effect=observe),
             owner_checks=Mock(return_value={"owner": "fixture"}), check_image=Mock(),
             stop_reviewed=Mock(side_effect=stop), check_stopped=Mock(side_effect=verify_shutdown),
-            restart_reviewed=Mock(side_effect=restart),
+            restart_reviewed=Mock(side_effect=restart), mailbox_owners_active=Mock(return_value=True),
         )
         target = SimpleNamespace(
             host=SimpleNamespace(**host, image="fixture@sha256:" + "b" * 64),
             _compose_bytes=b"name: recovery-fixture\nservices: {mcp: {image: target}}\n",
             _prepare_image=Mock(), _installed_compose=Mock(), check_image=Mock(), _stop_connections=Mock(),
+            mailbox_owners_active=Mock(return_value=True),
         )
 
         def fail_backup(stack, staged):
@@ -437,7 +438,10 @@ class UpgradeBackupCLI(unittest.TestCase):
             recovery = self.reviewed_destination(encrypted, directory, directory_fd)
             save = cleanup.enter_context(patch.object(upgrade, "save_encrypted_backup", side_effect=fail_backup))
             with self.assertRaises(upgrade.UpgradeFailure) as failure:
-                upgrade.perform(directory_fd, current, target, observed, notify, route, encrypted=recovery)
+                upgrade.perform(
+                    directory_fd, current, target, observed, notify, route,
+                    encrypted=recovery, requires_activation=False,
+                )
 
         outcome = failure.exception.outcome
         self.assertEqual(outcome["stage"], "backup")

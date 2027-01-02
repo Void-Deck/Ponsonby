@@ -34,7 +34,7 @@ const usage = `Ponsonby setup · Install, upgrade or recover on a Docker host
                        --approve HASH --credentials-file NEW_ABS
   ponsonby-setup upgrade [--directory ABS] [--plain] [--chat-passkeys on|off]
   ponsonby-setup upgrade plan --directory ABS [--chat-passkeys on|off]
-  ponsonby-setup upgrade apply --directory ABS --approve HASH --confirm-server-wide-sign-in
+  ponsonby-setup upgrade apply --directory ABS --approve HASH [--confirm-server-wide-sign-in]
                               [--adopt] [--chat-passkeys on|off]
   ponsonby-setup upgrade verify-backup --backup-file ABS --recovery-identity ABS
   ponsonby-setup restore plan --directory ABS --backup-file ABS --recovery-identity ABS
@@ -56,9 +56,10 @@ Guided setup can offer missing packages on Debian and Ubuntu. Only an
 explicit choice starts APT. Agent and recovery commands never install tools.
 Guided upgrades default to $HOME/ponsonby. Choose Encrypted backup to let
 setup prepare a recovery key and archive location with age and age-keygen.
-Upgrade plans make no changes to Docker. Review the plan and confirm
-server-wide sign-in before applying the upgrade. Every active Mailcow
-mailbox can sign in and approve its own connection.
+Review the upgrade plan. If requiresServerWideSignInConfirmation is true,
+confirm that every active Mailcow mailbox may sign in and approve its own
+connection. Only then add --confirm-server-wide-sign-in. If false, sign-in
+stays active and you can omit the flag.
 New installations leave ChatGPT passkey tests off unless chatPasskeys is
 true in the configuration or you turn it on in the setup review. Review
 chatPasskeys.origin and chatPasskeys.issuer before approval. The choice

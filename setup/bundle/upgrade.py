@@ -16,12 +16,23 @@ from encrypted_backup import (
     verify_encrypted_backup,
 )
 from first_install.handoff import report_status
-from first_install.stack import SetupError, _trusted_parent
+from first_install.stack import SetupError, _PUBLIC_PACKAGE, _trusted_parent
 from direct import DirectProject, installed_project
 from direct_files import check_exchange, exchange_project, read_project
 from installed import lock_installation, read_compose
 from upgrade_route import RouteCheckFailed
 
+
+# These published images predate mailbox-owners-status. They can never
+# waive consent. The target must verify the ledger before services stop.
+_PRE_ACTIVATION_IMAGES = {
+    _PUBLIC_PACKAGE + "sha256:f9dfdd6931ce0a3577c4701bca24aac1efc393df2203bde1e37dd385acb87e2f",  # rc.2
+    _PUBLIC_PACKAGE + "sha256:9d4217aa0527396a2753504859aed7eaea51af7c2372c5847dffcc5c65ae6eeb",  # rc.3
+    _PUBLIC_PACKAGE + "sha256:13f889db7541274b16871ce6fd56f4f6e70b3f88d5b971fe3916258b69352051",  # 0.2.0
+    _PUBLIC_PACKAGE + "sha256:a4c082a6a765b573ef8f862efe04ff29269e6a68f2cd68a98ce441696d611f2f",  # 0.2.1
+    _PUBLIC_PACKAGE + "sha256:8b41a1d591f0181f2f1dd88d3bab42366431773f9d73302a4162ac29ebf513a8",  # external-key preview
+    _PUBLIC_PACKAGE + "sha256:b4d03f1bc3bd3ba54bd95679aab5bd7b190a31fd38497bef246e03ef6a2c0bdc",  # 0.3.0
+}
 
 _SERVER_WIDE_WARNING = (
     "Server-wide sign-in will let every active Mailcow mailbox connect to Ponsonby. "
@@ -29,9 +40,22 @@ _SERVER_WIDE_WARNING = (
 )
 _RECONNECT_WARNING = (
     "Every mailbox must reconnect on first activation of mailbox-owner sign-in. "
-    "Existing 0.3.1 owner connections stay active. "
     "Ask owners to review permissions and check their alert subscriptions."
 )
+
+
+def sign_in_warnings(requires_activation):
+    if requires_activation:
+        return [_SERVER_WIDE_WARNING, _RECONNECT_WARNING]
+    return ["Server-wide sign-in stays active. Each mailbox owner still controls access. "
+            "Ask owners to review permissions and check their alert subscriptions."]
+
+
+def requires_owner_activation(project):
+    active = project.mailbox_owners_active()
+    if type(active) is not bool:
+        raise SetupError("Could not verify the sign-in setting. Check the installation before continuing.")
+    return not active
 
 
 class UpgradeFailure(SetupError):
@@ -63,21 +87,23 @@ def review(installed, target, observed, encrypted=None):
     host = installed.host
     plan = dict(status="ready", directory=str(host.directory), project=host.project,
                 backupParent=str(host.directory.parent), services=sorted(observed["containers"]),
-                currentImage=host.image, image=target.host.image, downtime=True,
-                warnings=[_SERVER_WIDE_WARNING, _RECONNECT_WARNING])
+                currentImage=host.image, image=target.host.image, downtime=True, warnings=[])
     chat_passkeys = target.host.chat_passkey_review()
     if isinstance(installed, DirectProject):
         plan["direct"] = installed.preview()
     if encrypted is not None:
         plan.update(backupParent=str(encrypted.path.parent), encryptedBackup=encrypted.review())
     same_image = host.image == target.host.image
-    if same_image and not installed.mailbox_owners_active():
+    with preflight("installation"):
+        requires_activation = host.image in _PRE_ACTIVATION_IMAGES or requires_owner_activation(installed)
+    if same_image and requires_activation:
         raise SetupError("This image still needs mailbox-owner activation. "
                          "Follow the offline recovery guide before starting the new service.")
     if same_image and host.chat_passkeys == target.host.chat_passkeys:
-        plan.update(status="current", downtime=False, warnings=[])
+        plan.update(status="current", downtime=False)
     else:
-        plan["requiresServerWideSignInConfirmation"] = True
+        plan["requiresServerWideSignInConfirmation"] = requires_activation
+        plan["warnings"] = sign_in_warnings(requires_activation)
         facts = [plan, observed]
         if host.chat_passkeys or target.host.chat_passkeys:
             facts.append(chat_passkeys)
@@ -129,8 +155,12 @@ def activate_stopped_project(target):
         raise SetupError("Termination requested during mailbox-owner activation.")
 
 
-def perform(fd, installed, target, observed, notify, route, encrypted=None):
+def perform(fd, installed, target, observed, notify, route, encrypted=None, *, requires_activation):
     directory = installed.host.directory
+
+    def verify_sign_in():
+        if requires_owner_activation(target) is not requires_activation:
+            raise SetupError("The sign-in setting differs from the approved plan. Check the installation.")
 
     def unchanged(project=installed):
         if isinstance(project, DirectProject):
@@ -154,6 +184,7 @@ def perform(fd, installed, target, observed, notify, route, encrypted=None):
         if installed.observe() != observed:
             raise SetupError("The running project changed. Review a fresh upgrade plan.")
         unchanged()
+        verify_sign_in()
     stage = None
     try:
         with ExitStack() as resources:
@@ -230,11 +261,12 @@ def perform(fd, installed, target, observed, notify, route, encrypted=None):
         ) from None
 
     try:
-        # From this point a lost reply can mean the ledger already changed.
-        # An older image refuses that schema. Never publish the new image with
-        # an unconverted ledger or automatically restart the previous reader.
+        # A contradictory ledger or a lost activation reply makes automatic
+        # restart unsafe. Keep the verified backup and leave services stopped.
         stage = "mailboxOwners"
-        activate_stopped_project(target)
+        verify_sign_in()
+        if requires_activation:
+            activate_stopped_project(target)
         installed.check_stopped(observed)
         unchanged()
         stage = "compose"
@@ -283,11 +315,12 @@ def perform(fd, installed, target, observed, notify, route, encrypted=None):
         if isinstance(failure, RouteCheckFailed):
             error.outcome.update(failure.outcome)
         raise error from None
+    warnings = sign_in_warnings(requires_activation)
     notify("verified", "The upgraded services and public addresses passed. Keep the backup and previous image. "
-           f"{_SERVER_WIDE_WARNING} {_RECONNECT_WARNING}",
+           + " ".join(warnings),
            image=target.host.image, backup=str(backup), project=target.host.project,
            mcp=f"https://{target.host.mcp}/mcp", mailboxOwnersActive=True,
-           warnings=[_SERVER_WIDE_WARNING, _RECONNECT_WARNING])
+           warnings=warnings)
 
 
 def run_upgrade(command, options, image, route):
@@ -304,11 +337,8 @@ def run_upgrade(command, options, image, route):
 
     required = {"--directory"} if plan_only else {"--directory", "--approve"}
     sign_in = options.pop("--confirm-server-wide-sign-in", None)
-    if plan_only:
-        if sign_in is not None:
-            raise SetupError("Confirm server-wide sign-in only when applying the reviewed upgrade.")
-    elif sign_in != "yes":
-        raise SetupError("Review the plan and confirm server-wide sign-in before applying the upgrade.")
+    if sign_in is not None and (plan_only or sign_in != "yes"):
+        raise SetupError("Confirm server-wide sign-in only when applying the reviewed upgrade.")
     adopt = options.pop("--adopt", None)
     if adopt is not None and (plan_only or adopt != "yes"):
         raise SetupError("Confirm adoption only when applying the reviewed direct upgrade.")
@@ -345,6 +375,11 @@ def run_upgrade(command, options, image, route):
             return 0
         if options["--approve"] != plan.get("approval"):
             raise SetupError("The installation or target differs from the approved plan. Review a new upgrade plan.")
+        requires_activation = plan.get("requiresServerWideSignInConfirmation")
+        if type(requires_activation) is not bool:
+            raise SetupError("Could not verify the sign-in setting. Review a new upgrade plan.")
+        if requires_activation and sign_in != "yes":
+            raise SetupError("Review the plan and supply --confirm-server-wide-sign-in to enable server-wide sign-in.")
         needs_adoption = plan.get("direct", {}).get("adoptionRequired", False)
         if needs_adoption != (adopt == "yes"):
             raise SetupError("Review the direct settings. Use --adopt only to approve the first upgrade.")
@@ -356,5 +391,6 @@ def run_upgrade(command, options, image, route):
             check_passkeys = host is target.host and (changed or host.chat_passkeys)
             return route(host, check_passkeys=check_passkeys)
 
-        perform(fd, installed, target, observed, notify, verify_route, encrypted)
+        perform(fd, installed, target, observed, notify, verify_route, encrypted,
+                requires_activation=requires_activation)
         return 0

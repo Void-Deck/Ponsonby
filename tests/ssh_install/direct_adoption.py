@@ -24,8 +24,8 @@ from public_probe import (
 from restore import classified_restore_error, require_no_service_start
 from ssh_session import OUTPUT_LIMIT, RehearsalError, require, run, terminal
 from upgrade import (
-    APPROVAL, APPLY_CHOICE, BACKUP_CHOICE, CHAT_PASSKEY_ISSUER, CHAT_PASSKEY_ORIGIN, CONFIRM_SERVER_WIDE_SIGN_IN,
-    check_chat_passkey_plan, check_encrypted_backup, confirm_sign_in,
+    APPROVAL, APPLY_CHOICE, BACKUP_CHOICE, CHAT_PASSKEY_ISSUER, CHAT_PASSKEY_ORIGIN, SIGN_IN_QUESTION,
+    check_active_sign_in_review, check_chat_passkey_plan, check_encrypted_backup,
     durable_roles, enrollment_hashes, error_outcome, new_encrypted_recovery,
     project_snapshot, review_same_image_chat_passkey_opt_in, reviewed_automatic_recovery, reviewed_plan,
     upgrade_command,
@@ -362,21 +362,19 @@ def adoption_plan(login, binary, directory, project, current, target, recovery, 
     return plan["approval"]
 
 
-def apply_upgrade(login, binary, directory, approval, recovery, private_values, *, adopt, expected, stage,
-                  confirm_sign_in=True):
+def apply_upgrade(login, binary, directory, approval, recovery, private_values, *, adopt, expected, stage):
     return upgrade_command(login, binary, directory, "apply", "--approve", approval, *recovery.options(),
                            *(("--adopt",) if adopt else ()),
-                           *((CONFIRM_SERVER_WIDE_SIGN_IN,) if confirm_sign_in else ()),
                            expected=expected, stage=stage, timeout=150,
                            private_identities=(recovery.identity,), private_values=private_values)
 
 
 def apply_direct_chat_passkey_change(login, binary, directory, project, image, recovery, choice, approval,
-                                     confirm, enrollment, private_values):
+                                     enrollment, private_values):
     before = project_snapshot(login, directory, project)
     records = upgrade_command(
         login, binary, directory, "apply", "--approve", approval, "--chat-passkeys", choice, *recovery.options(),
-        *confirm, expected="verified", stage=f"apply direct passkey tests {choice} without changing the image",
+        expected="verified", stage=f"apply direct passkey tests {choice} without changing the image",
         timeout=150, private_identities=(recovery.identity,), private_values=private_values,
     )
     require([row.get("backup") for row in records if row["status"] == "backedUp"] == [str(recovery.backup)]
@@ -388,12 +386,12 @@ def apply_direct_chat_passkey_change(login, binary, directory, project, image, r
 
 def change_direct_chat_passkeys(login, binary, directory, project, image, opt_in_backup, opt_out_backup, original,
                                 enrollment, private_values):
-    approval, confirm = review_same_image_chat_passkey_opt_in(
+    approval = review_same_image_chat_passkey_opt_in(
         login, binary, directory, project, image, *opt_in_backup.options(),
         private_identities=(opt_in_backup.identity,), private_values=private_values,
     )
     apply_direct_chat_passkey_change(login, binary, directory, project, image, opt_in_backup, "on", approval,
-                                     confirm, enrollment, private_values)
+                                     enrollment, private_values)
     verify_direct_chat_passkey_route(login, enabled=True)
 
     actual = effective_direct(login, directory, project)
@@ -429,10 +427,12 @@ def change_direct_chat_passkeys(login, binary, directory, project, image, opt_in
     check_chat_passkey_plan(off, enabled=False)
     require(APPROVAL.fullmatch(off.get("approval", "")) and off["approval"] != approval,
             "require a fresh approval to disable direct passkey tests")
-    confirm = (CONFIRM_SERVER_WIDE_SIGN_IN,) if off.get("requiresServerWideSignInConfirmation") else ()
+    require(off.get("requiresServerWideSignInConfirmation") is False,
+            "keep sign-in active when disabling passkey tests without an image change")
+    check_active_sign_in_review(" ".join(off.get("warnings", [])))
     enabled_files = direct_files(directory)
     apply_direct_chat_passkey_change(login, binary, directory, project, image, opt_out_backup, "off", off["approval"],
-                                     confirm, enrollment, private_values)
+                                     enrollment, private_values)
     require(effective_direct(login, directory, project) == original,
             "remove exactly the passkey association from direct Compose")
     verify_direct_chat_passkey_route(login, enabled=False)
@@ -552,16 +552,18 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
         require(project_snapshot(login, directory, project) == before and not backup.backup.exists(),
                 "review the direct installation without downtime or disk changes")
 
-        guided_private = ("Apply this upgrade?", *(value.decode("ascii") for value in private_values))
+        adoption_choice = (
+            r"(?s)(.*?)Use the installer for future upgrades\?"
+            r".*?1[.)][^\n]*\bNo\b.*?2[.)][^\n]*Adopt this installation"
+            r".*?Choose a number[^\n]*:\s*$"
+        )
+        guided_private = ("Apply this upgrade?", SIGN_IN_QUESTION, *(value.decode("ascii") for value in private_values))
         with terminal(login, upgrade_binary, "upgrade", "--directory", directory,
                       forbidden_output=guided_private) as session:
             session.expect(BACKUP_CHOICE, "offer a backup before reviewing the direct installation")
             session.answer("4")
-            confirm_sign_in(session)
-            session.expect(r"(?s)Use the installer for future upgrades\?"
-                           r".*?1[.)][^\n]*\bNo\b.*?2[.)][^\n]*Adopt this installation"
-                           r".*?Choose a number[^\n]*:\s*$",
-                           "show a separate, default-No choice to adopt the direct installation")
+            preview = session.expect(adoption_choice, "show a separate, default-No adoption choice")[1]
+            check_active_sign_in_review(preview)
             session.answer("")
             session.finish(successful=False)
         require(project_snapshot(login, directory, project) == before and not backup.backup.exists(),
@@ -574,7 +576,7 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
         try:
             automatic_before = project_snapshot(login, directory, project)
             for approve_adoption in (False, True):
-                forbidden = ("AGE-SECRET-KEY-", "Recovery identity file",
+                forbidden = ("AGE-SECRET-KEY-", "Recovery identity file", SIGN_IN_QUESTION,
                              *(value.decode("ascii") for value in private_values))
                 if not approve_adoption:
                     forbidden += ("Apply this upgrade?",)
@@ -582,11 +584,8 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
                               forbidden_output=forbidden) as session:
                     session.expect(BACKUP_CHOICE, "offer automatic encryption for a direct installation")
                     session.answer("2")
-                    preview = confirm_sign_in(session)
-                    session.expect(r"(?s)Use the installer for future upgrades\?"
-                                   r".*?1[.)][^\n]*\bNo\b.*?2[.)][^\n]*Adopt this installation"
-                                   r".*?Choose a number[^\n]*:\s*$",
-                                   "offer the independent adoption choice after confirming sign-in")
+                    preview = session.expect(adoption_choice, "offer adoption independently of sign-in")[1]
+                    check_active_sign_in_review(preview)
                     reviewed_automatic_recovery(login, directory, preview, automatic_before)
                     if approve_adoption:
                         session.answer("2")
@@ -614,14 +613,8 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
         finally:
             extra.unlink()
 
-        refused = apply_upgrade(login, upgrade_binary, directory, approval, backup, private_values,
-                                adopt=True, expected="error", confirm_sign_in=False,
-                                stage="refuse adoption without separate server-wide sign-in confirmation")
-        require(len(refused) == 1 and not backup.backup.exists()
-                and project_snapshot(login, directory, project) == before,
-                "leave the project running and the recovery destination empty without sign-in confirmation")
-        apply_upgrade(login, upgrade_binary, directory, approval, backup, private_values, adopt=False, expected="error",
-                      stage="refuse adoption without the separate explicit switch")
+        apply_upgrade(login, upgrade_binary, directory, approval, backup, private_values,
+                      adopt=False, expected="error", stage="refuse adoption without the separate explicit switch")
         require(project_snapshot(login, directory, project) == before and not backup.backup.exists(),
                 "leave the reviewed project untouched when adoption approval is absent")
 
@@ -661,7 +654,8 @@ def exercise_direct_adoption(login, fixture, binary, upgrade_binary, failure_bin
         approval = adoption_plan(login, upgrade_binary, directory, project, fixture.image, fixture.upgrade_image,
                                  backup, description, private_values)
         receipt = apply_upgrade(login, upgrade_binary, directory, approval, backup, private_values,
-                                adopt=True, expected="verified", stage="adopt the reviewed direct project and verify its original HTTPS routes")[-1]
+                                adopt=True, expected="verified",
+                                stage="adopt the reviewed direct project without reconfirming active sign-in")[-1]
         require(receipt.get("image") == fixture.upgrade_image and receipt.get("backup") == str(backup.backup),
                 "report the verified direct target image and recovery archive")
         check_encrypted_backup(backup.backup, backup.identity, original_files[COMPOSE], DURABLE, enrollment,

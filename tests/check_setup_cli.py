@@ -218,10 +218,15 @@ if arguments[:2] == ["-I", "-B"] and len(arguments) >= 4 and arguments[3].starts
     expected = ["upgrade-plan", "--directory", str(root / "backups" / "fixture")]
     if command == expected:
         print((root / "upgrade.json").read_text(encoding="utf-8"))
-    elif command == [
-        "upgrade-apply", "--directory", str(root / "backups" / "fixture"),
-        "--approve", "c" * 64, "--confirm-server-wide-sign-in", "yes",
-    ]:
+    elif command[:5] == ["upgrade-apply", *expected[1:], "--approve", "c" * 64]:
+        confirmation = command[5:]
+        if confirmation not in ([], ["--confirm-server-wide-sign-in", "yes"]):
+            sys.exit("Upgrade confirmation argument outside the fixture contract")
+        plan = json.loads((root / "upgrade.json").read_text(encoding="utf-8"))
+        # Simulate the host's refusal only to check the CLI forwarding and exit.
+        if plan.get("requiresServerWideSignInConfirmation") is True and not confirmation:
+            print(json.dumps({"status": "error", "error": "Host requires --confirm-server-wide-sign-in"}))
+            sys.exit(1)
         print(json.dumps({"status": "verified"}))
     else:
         sys.exit("Upgrade call outside the fixture contract")
@@ -1055,7 +1060,7 @@ class SetupCLI(unittest.TestCase):
         self.assertNotEqual(default_result.returncode, 0)
         self.assertTrue((default_result.stdout + default_result.stderr).strip())
 
-    def simulated_upgrade(self, *, status="ready"):
+    def simulated_upgrade(self, *, status="ready", sign_in_required=True):
         tools = self.root / "bin"
         fixture = tools / "upgrade_plan.py"
         fixture.write_text(UPGRADE_PLAN_FIXTURE, encoding="utf-8")
@@ -1074,16 +1079,23 @@ class SetupCLI(unittest.TestCase):
                 "project": "fixture", "directory": str(self.installation),
                 "currentImage": DIRECT_IMAGE, "image": DIRECT_IMAGE[:-64] + "b" * 64,
                 "services": ["reader"], "backupParent": str(self.installation.parent),
-                "downtime": True, "warnings": [
-                    "Mailcow sign-in will be available server-wide. All mailboxes must reconnect.",
-                ], "approval": "c" * 64, "requiresServerWideSignInConfirmation": True,
+                "downtime": True, "approval": "c" * 64,
             }
+            if sign_in_required is not ...:
+                plan["requiresServerWideSignInConfirmation"] = sign_in_required
+            if sign_in_required is True:
+                plan["warnings"] = ["Mailcow sign-in will be available server-wide. All mailboxes must reconnect."]
+            else:
+                plan["warnings"] = ["Server-wide sign-in stays active."]
         (self.root / "upgrade.json").write_text(json.dumps(plan), encoding="utf-8")
         (self.root / "upgrade.calls").write_text("", encoding="utf-8")
 
-    def assert_upgrade_has_only_planned(self):
+    def upgrade_host_calls(self):
         calls = (self.root / "upgrade.calls").read_text(encoding="utf-8").splitlines()
-        self.assertEqual([json.loads(line) for line in calls], [
+        return [json.loads(line) for line in calls]
+
+    def assert_upgrade_has_only_planned(self):
+        self.assertEqual(self.upgrade_host_calls(), [
             ["upgrade-plan", "--directory", str(self.installation)],
         ])
         self.assertEqual(list(self.installation.parent.iterdir()), [self.installation])
@@ -1159,28 +1171,54 @@ class SetupCLI(unittest.TestCase):
         self.assertNotIn(b"Install packages", result.stderr)
         self.assert_upgrade_has_only_planned()
 
-    def test_agent_upgrade_requires_and_forwards_separate_server_wide_confirmation(self):
+    def test_agent_upgrade_forwards_explicit_sign_in_and_propagates_host_refusal(self):
         self.simulated_upgrade()
-        reviewed = self.command("upgrade", "plan", "--directory", str(self.installation))
-        plan = self.machine_response(reviewed)
+        directory = ("--directory", str(self.installation))
+        plan = self.machine_response(self.command("upgrade", "plan", *directory))
         self.assertIs(plan["requiresServerWideSignInConfirmation"], True)
         self.assertRegex(" ".join(plan["warnings"]), r"(?i)server.wide.*reconnect")
 
-        arguments = ("upgrade", "apply", "--directory", str(self.installation), "--approve", plan["approval"])
+        approval = ("--approve", plan["approval"])
+        arguments = ("upgrade", "apply", *directory, *approval)
         refused = self.command(*arguments)
-        self.assertNotEqual(refused.returncode, 0)
-        self.assertEqual(self.machine_response(refused, error=True)["status"], "error")
-        self.assertIn(b"confirm-server-wide-sign-in", refused.stdout + refused.stderr)
-        self.assert_upgrade_has_only_planned()
-
+        self.machine_response(refused, error=True)
+        self.assertIn(b"Host requires --confirm-server-wide-sign-in", refused.stdout + refused.stderr)
         approved = self.command(*arguments, "--confirm-server-wide-sign-in")
-        self.assertEqual(approved.returncode, 0)
         self.assertEqual(self.machine_response(approved)["status"], "verified")
-        calls = (self.root / "upgrade.calls").read_text(encoding="utf-8").splitlines()
-        self.assertEqual(json.loads(calls[-1]), [
-            "upgrade-apply", "--directory", str(self.installation), "--approve", plan["approval"],
-            "--confirm-server-wide-sign-in", "yes",
+        self.assertEqual(self.upgrade_host_calls(), [
+            ["upgrade-plan", *directory],
+            ["upgrade-apply", *directory, *approval],
+            ["upgrade-apply", *directory, *approval, "--confirm-server-wide-sign-in", "yes"],
         ])
+
+    def test_agent_upgrade_with_active_sign_in_accepts_omission_and_existing_explicit_flag(self):
+        self.simulated_upgrade(sign_in_required=False)
+        directory = ("--directory", str(self.installation))
+        plan = self.machine_response(self.command("upgrade", "plan", *directory))
+        self.assertIs(plan["requiresServerWideSignInConfirmation"], False)
+        self.assertIn("Server-wide sign-in stays active.", plan["warnings"])
+        approval = ("--approve", plan["approval"])
+        for confirmation in ((), ("--confirm-server-wide-sign-in",)):
+            with self.subTest(confirmation=confirmation):
+                applied = self.command("upgrade", "apply", *directory, *approval, *confirmation)
+                self.assertEqual(self.machine_response(applied)["status"], "verified")
+        self.assertEqual(self.upgrade_host_calls(), [
+            ["upgrade-plan", *directory],
+            ["upgrade-apply", *directory, *approval],
+            ["upgrade-apply", *directory, *approval, "--confirm-server-wide-sign-in", "yes"],
+        ])
+
+    def test_agent_upgrade_rejects_duplicate_or_misplaced_sign_in_confirmation(self):
+        self.simulated_upgrade(sign_in_required=False)
+        directory = ("--directory", str(self.installation))
+        flag = "--confirm-server-wide-sign-in"
+        for arguments in (
+            ("plan", *directory, flag),
+            ("apply", *directory, "--approve", "c" * 64, flag, flag),
+        ):
+            with self.subTest(arguments=arguments):
+                self.machine_response(self.command("upgrade", *arguments), error=True)
+                self.assertEqual(self.upgrade_host_calls(), [])
 
     def test_upgrade_cli_forwards_the_optional_chat_passkey_choice_to_plan_and_apply(self):
         for choice in (None, "on", "off"):
@@ -1194,10 +1232,7 @@ class SetupCLI(unittest.TestCase):
                     "--confirm-server-wide-sign-in", *option,
                 ))
                 self.assertEqual(applied["status"], "verified")
-                plan_call, apply_call = [
-                    json.loads(line)
-                    for line in (self.root / "upgrade.calls").read_text(encoding="utf-8").splitlines()
-                ]
+                plan_call, apply_call = self.upgrade_host_calls()
                 for call in (plan_call, apply_call):
                     if choice is None:
                         self.assertNotIn("--chat-passkeys", call)
@@ -1205,21 +1240,54 @@ class SetupCLI(unittest.TestCase):
                         self.assertEqual(call.count("--chat-passkeys"), 1)
                         self.assertEqual(call[call.index("--chat-passkeys") + 1], choice)
 
-    def test_guided_upgrade_defaults_to_declining_server_wide_sign_in(self):
-        self.simulated_upgrade()
+    def test_guided_first_activation_requires_sign_in_and_separate_upgrade_confirmation(self):
+        for confirm_sign_in in (False, True):
+            with self.subTest(confirm_sign_in=confirm_sign_in):
+                self.simulated_upgrade()
+                with self.start_interactive("upgrade", "--directory", str(self.installation), "--plain") as (
+                    terminal, process,
+                ):
+                    backup = self.upgrade_backup_prompt(terminal)
+                    choose_setup_option(terminal, backup, "Unencrypted backup folder")
+                    confirmation = plain_setup_prompt(terminal, "Confirm server-wide sign-in?", option="No")
+                    warning = " ".join((backup + confirmation).split())
+                    self.assertRegex(warning, r"(?i)server.wide")
+                    self.assertRegex(warning, r"(?i)(?:all|every)(?:\s+existing)?\s+mailbox(?:es)?\b.{0,80}\breconnect\b")
+                    if confirm_sign_in:
+                        choose_setup_option(terminal, confirmation, "Confirm server-wide sign-in")
+                        plain_setup_prompt(terminal, "Apply this upgrade?", option="Upgrade now")
+                    os.write(terminal, b"\r")
+                    outcome = terminal_text(read_terminal(terminal))
+                    self.assertNotEqual(process.wait(timeout=5), 0)
+                if not confirm_sign_in:
+                    self.assertNotIn("Apply this upgrade?", outcome)
+                self.assert_upgrade_has_only_planned()
+
+    def test_guided_upgrade_skips_sign_in_question_when_already_active(self):
+        self.simulated_upgrade(sign_in_required=False)
         with self.start_interactive("upgrade", "--directory", str(self.installation), "--plain") as (terminal, process):
             backup = self.upgrade_backup_prompt(terminal)
             choose_setup_option(terminal, backup, "Unencrypted backup folder")
-            confirmation = plain_setup_prompt(terminal, "Confirm server-wide sign-in?", option="No")
-            self.assertRegex(backup + confirmation, r"(?i)server.wide")
-            warning = " ".join((backup + confirmation).split())
-            self.assertRegex(warning, r"(?i)(?:all|every)(?:\s+existing)?\s+mailbox(?:es)?\b.{0,80}\breconnect\b")
-            self.assertRegex(confirmation, r"(?m)^\s*\d+[.)]\s+Confirm server-wide sign-in\s*$")
+            review = plain_setup_prompt(terminal, "Apply this upgrade?", option="Upgrade now")
             os.write(terminal, b"\r")
-            output = terminal_text(read_terminal(terminal))
+            outcome = terminal_text(read_terminal(terminal))
             self.assertNotEqual(process.wait(timeout=5), 0)
-        self.assertNotIn("Apply this upgrade?", output)
+        transcript = " ".join((backup + review + outcome).split())
+        self.assertIn("Server-wide sign-in stays active.", transcript)
+        self.assertNotIn("Confirm server-wide sign-in?", transcript)
         self.assert_upgrade_has_only_planned()
+
+    def test_guided_upgrade_refuses_missing_or_malformed_sign_in_decision(self):
+        for decision in (..., None, "false", 0):
+            with self.subTest(decision=decision):
+                self.simulated_upgrade(sign_in_required=decision)
+                with self.start_interactive("upgrade", "--directory", str(self.installation), "--plain") as (
+                    terminal, process,
+                ):
+                    outcome = terminal_text(read_terminal(terminal))
+                    self.assertNotEqual(process.wait(timeout=5), 0)
+                self.assertNotIn("Apply this upgrade?", outcome)
+                self.assert_upgrade_has_only_planned()
 
     def test_upgrade_refuses_invalid_requests_without_creating_an_installation(self):
         for arguments in (
@@ -3151,6 +3219,11 @@ class RestartSafetyTests(RestartSimulation, unittest.TestCase):
 
 
 class UpgradeSafetyTests(unittest.TestCase):
+    LEGACY_IMAGE = (
+        "ghcr.io/void-deck/ponsonby-server@sha256:"
+        "a4c082a6a765b573ef8f862efe04ff29269e6a68f2cd68a98ce441696d611f2f"
+    )
+
     def setUp(self):
         checkout = Path(__file__).resolve().parents[1]
         module_paths = [str(checkout / "setup" / "bundle"), str(checkout / "deploy")]
@@ -3254,13 +3327,14 @@ class UpgradeSafetyTests(unittest.TestCase):
                 current = SimpleNamespace(
                     host=original_host, _compose_bytes=original_compose, observe=Mock(return_value=observed),
                     owner_checks=Mock(), check_image=Mock(), stop_reviewed=Mock(), check_stopped=Mock(),
-                    restart_reviewed=Mock(),
+                    restart_reviewed=Mock(), mailbox_owners_active=Mock(return_value=True),
                 )
                 image_error = self.setup_error("Fixture image preflight refusal") if preflight == "image" else None
                 target = SimpleNamespace(
                     host=target_host, _compose_bytes=b"name: pending-upgrade\n",
                     _prepare_image=Mock(side_effect=image_error), _installed_compose=Mock(),
                     _stop_connections=Mock(), check_image=Mock(),
+                    mailbox_owners_active=Mock(return_value=True),
                 )
                 public_routes = Mock(return_value=preflight != "existingRoute")
                 notify = Mock()
@@ -3273,7 +3347,10 @@ class UpgradeSafetyTests(unittest.TestCase):
                         patch.object(self.upgrade, "save_backup", backup),
                         self.assertRaises(self.setup_error) as refusal,
                     ):
-                        self.upgrade.perform(directory_fd, current, target, observed, notify, public_routes)
+                        self.upgrade.perform(
+                            directory_fd, current, target, observed, notify, public_routes,
+                            requires_activation=False,
+                        )
                 finally:
                     os.close(directory_fd)
                     for kind, handler in handlers.items():
@@ -3335,6 +3412,333 @@ class UpgradeSafetyTests(unittest.TestCase):
                     installed.restart_reviewed.assert_not_called()
                     self.assertEqual(list(directory.iterdir()), [compose])
                     self.assertEqual(compose.read_bytes(), original)
+
+    def upgrade_projects(self, directory, *, legacy=False, settings_only=False):
+        installed_image = self.LEGACY_IMAGE if legacy else DIRECT_IMAGE
+        replacement_image = installed_image if settings_only else DIRECT_IMAGE[:-64] + "b" * 64
+        host = {
+            "directory": directory, "project": "wizard-stack", "mcp": "mcp.example.invalid",
+            "issuer": "login.example.invalid", "mailcow": "mail.example.invalid",
+            "proxy_network": "ingress-client", "mail_network": "mail-client",
+            "imaps": "dovecot-mailcow", "https": "nginx-mailcow", "resolver": "", "entrypoint": "websecure",
+        }
+        installed_host = self.host(**host, image=installed_image, chat_passkeys=False)
+        target_host = self.host(**host, image=replacement_image, chat_passkeys=settings_only)
+        observed = {
+            "engine": "fixture-engine", "networks": {}, "volumes": {},
+            "containers": {"mcp": "c" * 64}, "imageId": "sha256:" + "d" * 64, "compose": "e" * 64,
+        }
+        compose = b"name: wizard-stack\nservices: {mcp: {image: original}}\n"
+        compose_path = directory / "compose.yaml"
+        compose_path.write_bytes(compose)
+        compose_path.chmod(0o600)
+        installed = SimpleNamespace(
+            host=installed_host, _compose_bytes=compose, observe=Mock(return_value=observed),
+            owner_checks=Mock(return_value={"owner": "fixture"}), check_image=Mock(),
+            mailbox_owners_active=Mock(), stop_reviewed=Mock(), check_stopped=Mock(),
+            restart_reviewed=Mock(), _prepare_image=Mock(),
+        )
+        target = SimpleNamespace(
+            host=target_host, _compose_bytes=b"name: wizard-stack\nservices: {mcp: {image: candidate}}\n",
+            observe=Mock(return_value=observed), owner_checks=Mock(return_value={"owner": "fixture"}),
+            mailbox_owners_active=Mock(), check_image=Mock(), _prepare_image=Mock(),
+            _installed_compose=Mock(), _stop_connections=Mock(), activate_mailbox_owners=Mock(),
+        )
+        installed.candidate = Mock(return_value=target)
+        return installed, target, observed
+
+    def test_review_binds_sign_in_decision_to_observed_profile(self):
+        with tempfile.TemporaryDirectory(prefix="ponsonby-upgrade-profile-") as folder:
+            directory = Path(folder).resolve()
+            installed, target, observed = self.upgrade_projects(directory)
+            installed.mailbox_owners_active.side_effect = [True, False]
+            unchanged = self.upgrade.review(installed, target, observed)
+            first_activation = self.upgrade.review(installed, target, observed)
+
+            self.assertEqual(unchanged["status"], "ready")
+            self.assertIs(unchanged["requiresServerWideSignInConfirmation"], False)
+            self.assertEqual(first_activation["status"], "ready")
+            self.assertIs(first_activation["requiresServerWideSignInConfirmation"], True)
+            self.assertRegex(unchanged["approval"], r"\A[0-9a-f]{64}\Z")
+            self.assertRegex(first_activation["approval"], r"\A[0-9a-f]{64}\Z")
+            self.assertNotEqual(unchanged["approval"], first_activation["approval"])
+            self.assertEqual(installed.mailbox_owners_active.call_count, 2)
+            target.mailbox_owners_active.assert_not_called()
+            installed.stop_reviewed.assert_not_called()
+            target._prepare_image.assert_not_called()
+            self.assertEqual((directory / "compose.yaml").read_bytes(), installed._compose_bytes)
+
+    def test_same_image_passkey_change_keeps_server_wide_sign_in_active(self):
+        with tempfile.TemporaryDirectory(prefix="ponsonby-upgrade-settings-") as folder:
+            installed, target, observed = self.upgrade_projects(Path(folder).resolve(), settings_only=True)
+            installed.mailbox_owners_active.return_value = True
+            plan = self.upgrade.review(installed, target, observed)
+
+            self.assertEqual(plan["status"], "ready")
+            self.assertEqual(plan["currentImage"], plan["image"])
+            self.assertIs(plan["requiresServerWideSignInConfirmation"], False)
+            installed.mailbox_owners_active.assert_called_once_with()
+            target._prepare_image.assert_not_called()
+            installed.stop_reviewed.assert_not_called()
+
+    def test_pinned_legacy_plan_requires_first_activation_without_using_unsupported_status(self):
+        with tempfile.TemporaryDirectory(prefix="ponsonby-upgrade-legacy-") as folder:
+            installed, target, observed = self.upgrade_projects(Path(folder).resolve(), legacy=True)
+            installed.mailbox_owners_active.side_effect = AssertionError("v0.2.1 has no status command")
+            plan = self.upgrade.review(installed, target, observed)
+
+            self.assertEqual(plan["status"], "ready")
+            self.assertEqual(plan["currentImage"], self.LEGACY_IMAGE)
+            self.assertIs(plan["requiresServerWideSignInConfirmation"], True)
+            installed.mailbox_owners_active.assert_not_called()
+            target._prepare_image.assert_not_called()
+            installed.stop_reviewed.assert_not_called()
+
+    def test_ordinary_status_error_blocks_review_without_preparation(self):
+        with tempfile.TemporaryDirectory(prefix="ponsonby-upgrade-status-error-") as folder:
+            directory = Path(folder).resolve()
+            installed, target, observed = self.upgrade_projects(directory)
+            installed.mailbox_owners_active.side_effect = self.setup_error("Fixture status check failed")
+            with self.assertRaises(self.setup_error):
+                self.upgrade.review(installed, target, observed)
+
+            installed.mailbox_owners_active.assert_called_once_with()
+            target._prepare_image.assert_not_called()
+            installed.stop_reviewed.assert_not_called()
+            target.activate_mailbox_owners.assert_not_called()
+            self.assertEqual((directory / "compose.yaml").read_bytes(), installed._compose_bytes)
+
+    @contextmanager
+    def installed_upgrade_host(self, directory, installed):
+        @contextmanager
+        def lock_installation(requested_directory):
+            self.assertEqual(Path(requested_directory), directory)
+            directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                yield directory, directory_fd
+            finally:
+                os.close(directory_fd)
+
+        handlers = {kind: signal.getsignal(kind) for kind in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)}
+        try:
+            with patch.multiple(
+                self.upgrade,
+                prerequisites=Mock(), lock_installation=lock_installation,
+                read_project=Mock(return_value={"compose.yaml": installed._compose_bytes}),
+                installed_project=Mock(return_value=installed),
+            ):
+                yield
+        finally:
+            for kind, handler in handlers.items():
+                signal.signal(kind, handler)
+
+    def test_host_verifies_active_and_explicitly_approved_first_activation_upgrades(self):
+        for active, legacy in ((True, False), (False, False), (False, True)):
+            with (
+                self.subTest(active=active, legacy=legacy),
+                tempfile.TemporaryDirectory(prefix="ponsonby-upgrade-approved-") as folder,
+            ):
+                directory = Path(folder).resolve() / "installation"
+                directory.mkdir(mode=0o700)
+                installed, target, observed = self.upgrade_projects(directory, legacy=legacy)
+                session_state = active
+                if legacy:
+                    installed.mailbox_owners_active.side_effect = AssertionError("v0.2.1 has no status command")
+                else:
+                    installed.mailbox_owners_active.side_effect = lambda: session_state
+                target.mailbox_owners_active.side_effect = lambda: session_state
+                target.observe.return_value = observed | {
+                    "imageId": "sha256:" + "f" * 64, "containers": {"mcp": "e" * 64},
+                }
+                plan = self.upgrade.review(installed, target, observed)
+                self.assertEqual(plan["status"], "ready")
+                self.assertIs(plan["requiresServerWideSignInConfirmation"], not active)
+                arguments = {"--directory": str(directory), "--approve": plan["approval"]}
+                if not active:
+                    arguments["--confirm-server-wide-sign-in"] = "yes"
+
+                def activate():
+                    nonlocal session_state
+                    self.assertFalse(session_state)
+                    installed.stop_reviewed.assert_called_once_with(observed)
+                    backup.assert_called_once()
+                    session_state = True
+
+                target.activate_mailbox_owners.side_effect = activate
+                route = Mock(return_value=True)
+                with (
+                    self.installed_upgrade_host(directory, installed),
+                    patch.object(self.upgrade, "save_backup") as backup,
+                    patch.object(self.upgrade, "report_status") as report,
+                ):
+                    result = self.upgrade.run_upgrade("upgrade-apply", arguments, target.host.image, route)
+
+                self.assertEqual(result, 0)
+                self.assertEqual([receipt.args for receipt in report.call_args_list].count(("verified",)), 1)
+                self.assertEqual(report.call_args.args, ("verified",))
+                verified = report.call_args.kwargs
+                self.assertEqual(verified["image"], target.host.image)
+                self.assertIs(verified["mailboxOwnersActive"], True)
+                self.assertTrue(session_state)
+                warnings = " ".join(verified["warnings"]).lower()
+                if active:
+                    self.assertIn("stays active", warnings)
+                    target.activate_mailbox_owners.assert_not_called()
+                else:
+                    self.assertIn("reconnect", warnings)
+                    target.activate_mailbox_owners.assert_called_once_with()
+                if legacy:
+                    installed.mailbox_owners_active.assert_not_called()
+                backup.assert_called_once()
+                installed.stop_reviewed.assert_called_once_with(observed)
+                self.assertEqual(
+                    [(probe.args, probe.kwargs) for probe in route.call_args_list],
+                    [((installed.host,), {"check_passkeys": False}),
+                     ((target.host,), {"check_passkeys": False})],
+                )
+                self.assertEqual((directory / "compose.yaml").read_bytes(), target._compose_bytes)
+
+    def test_host_rejects_unconfirmed_activation_changed_approval_and_invalid_decision(self):
+        for case in ("unconfirmed first activation", "profile changed", "wrong approval", "missing decision",
+                     "malformed decision"):
+            with (
+                self.subTest(case=case),
+                tempfile.TemporaryDirectory(prefix="ponsonby-upgrade-consent-") as folder,
+            ):
+                directory = Path(folder).resolve()
+                installed, target, observed = self.upgrade_projects(directory)
+                installed.mailbox_owners_active.return_value = case != "unconfirmed first activation"
+                plan = self.upgrade.review(installed, target, observed)
+                arguments = {"--directory": str(directory), "--approve": plan["approval"]}
+
+                if case != "unconfirmed first activation":
+                    arguments["--confirm-server-wide-sign-in"] = "yes"
+                if case == "profile changed":
+                    installed.mailbox_owners_active.return_value = False
+                if case == "wrong approval":
+                    arguments["--approve"] = "7" * 64
+                review = Mock(wraps=self.upgrade.review)
+                if case == "missing decision":
+                    plan.pop("requiresServerWideSignInConfirmation")
+                    review.return_value = plan
+                if case == "malformed decision":
+                    plan["requiresServerWideSignInConfirmation"] = "false"
+                    review.return_value = plan
+
+                route = Mock(return_value=True)
+                with (
+                    self.installed_upgrade_host(directory, installed),
+                    patch.object(self.upgrade, "perform") as perform,
+                    patch.object(self.upgrade, "review", review),
+                    self.assertRaises(self.setup_error),
+                ):
+                    self.upgrade.run_upgrade("upgrade-apply", arguments, target.host.image, route)
+                review.assert_called_once()
+                perform.assert_not_called()
+                route.assert_not_called()
+                target._prepare_image.assert_not_called()
+                installed.stop_reviewed.assert_not_called()
+                target.activate_mailbox_owners.assert_not_called()
+                self.assertEqual((directory / "compose.yaml").read_bytes(), installed._compose_bytes)
+
+    def perform_with_profile_checks(self, directory, *, reviewed_active, before_stop, after_backup, legacy=False):
+        installed, target, observed = self.upgrade_projects(directory, legacy=legacy)
+        events = []
+        compose = directory / "compose.yaml"
+        session_state = directory.parent / "session-state"
+        session_state.write_bytes(b"fixture sessions before upgrade\n")
+        backup = Mock(side_effect=lambda *_: events.append("backup"))
+        installed.stop_reviewed.side_effect = lambda *_: events.append("stop")
+        target._installed_compose.side_effect = lambda *_args, **_kwargs: events.append("target started")
+        target.activate_mailbox_owners.side_effect = lambda: session_state.write_bytes(b"activated\n")
+        if legacy:
+            installed.mailbox_owners_active.side_effect = AssertionError("v0.2.1 has no status command")
+        else:
+            installed.mailbox_owners_active.return_value = reviewed_active
+
+        def target_status():
+            if "stop" in events:
+                self.assertIn("backup", events)
+                events.append("status after backup")
+                state = after_backup
+            else:
+                events.append("status before stop")
+                state = before_stop
+            self.assertEqual(compose.read_bytes(), installed._compose_bytes)
+            self.assertEqual(session_state.read_bytes(), b"fixture sessions before upgrade\n")
+            if isinstance(state, Exception):
+                raise state
+            return state
+
+        target.mailbox_owners_active.side_effect = target_status
+
+        def route(host):
+            if host is installed.host:
+                return True
+            self.assertIs(host, target.host)
+            self.assertIn("target started", events)
+            return False
+
+        signal_handlers = {kind: signal.getsignal(kind) for kind in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)}
+        directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with (
+                patch.object(self.upgrade, "save_backup", backup),
+                self.assertRaises(self.setup_error) as refusal,
+            ):
+                self.upgrade.perform(
+                    directory_fd, installed, target, observed, Mock(), route, requires_activation=not reviewed_active,
+                )
+        finally:
+            os.close(directory_fd)
+            for kind, handler in signal_handlers.items():
+                signal.signal(kind, handler)
+
+        target.activate_mailbox_owners.assert_not_called()
+        self.assertEqual(session_state.read_bytes(), b"fixture sessions before upgrade\n")
+        if legacy:
+            installed.mailbox_owners_active.assert_not_called()
+        if "target started" in events:
+            self.assertEqual(compose.read_bytes(), target._compose_bytes)
+            self.assertEqual(refusal.exception.outcome.get("stage"), "discovery")
+        else:
+            self.assertEqual(compose.read_bytes(), installed._compose_bytes)
+        return events
+
+    def test_active_upgrade_checks_profile_without_writing_sessions(self):
+        with tempfile.TemporaryDirectory(prefix="ponsonby-upgrade-active-") as folder:
+            directory = Path(folder).resolve() / "installation"
+            directory.mkdir(mode=0o700)
+            events = self.perform_with_profile_checks(directory, reviewed_active=True, before_stop=True, after_backup=True)
+        self.assertEqual(events, ["status before stop", "stop", "backup", "status after backup", "target started"])
+
+    def test_target_profile_refusal_precedes_downtime(self):
+        error = self.setup_error("Fixture target could not verify the installed profile")
+        for reviewed_active, before_stop, legacy in ((True, False, False), (True, error, False), (False, error, True)):
+            with (
+                self.subTest(reviewed_active=reviewed_active, before_stop=before_stop, legacy=legacy),
+                tempfile.TemporaryDirectory(prefix="ponsonby-upgrade-preflight-profile-") as folder,
+            ):
+                directory = Path(folder).resolve() / "installation"
+                directory.mkdir(mode=0o700)
+                events = self.perform_with_profile_checks(
+                    directory, reviewed_active=reviewed_active, before_stop=before_stop, after_backup=None, legacy=legacy,
+                )
+                self.assertEqual(events, ["status before stop"])
+
+    def test_stopped_target_profile_refusal_preserves_sessions_and_compose(self):
+        error = self.setup_error("Fixture stopped ledger could not be verified")
+        for after_backup, legacy in ((True, False), (error, False), (True, True), (error, True)):
+            with (
+                self.subTest(after_backup=after_backup, legacy=legacy),
+                tempfile.TemporaryDirectory(prefix="ponsonby-upgrade-stopped-profile-") as folder,
+            ):
+                directory = Path(folder).resolve() / "installation"
+                directory.mkdir(mode=0o700)
+                events = self.perform_with_profile_checks(
+                    directory, reviewed_active=False, before_stop=False, after_backup=after_backup, legacy=legacy,
+                )
+                self.assertEqual(events, ["status before stop", "stop", "backup", "status after backup"])
 
     def test_upgrade_failure_preserves_recovery_state(self):
         services = ("mcp", "sign-in", "event-delivery", "ponsonby", "mail-link")
@@ -3455,7 +3859,7 @@ class UpgradeSafetyTests(unittest.TestCase):
                     observe=Mock(return_value=current_observed),
                     owner_checks=Mock(return_value={"owner": "fixture"}), check_image=Mock(),
                     stop_reviewed=Mock(), check_stopped=Mock(side_effect=check_stopped),
-                    restart_reviewed=Mock(),
+                    restart_reviewed=Mock(), mailbox_owners_active=Mock(return_value=False),
                 )
                 target = SimpleNamespace(
                     host=target_host, _compose_bytes=target_compose,
@@ -3464,6 +3868,7 @@ class UpgradeSafetyTests(unittest.TestCase):
                     _prepare_image=Mock(), _installed_compose=start_target,
                     _stop_connections=Mock(side_effect=isolate),
                     activate_mailbox_owners=Mock(side_effect=activate_mailbox_owners),
+                    mailbox_owners_active=Mock(return_value=False),
                 )
                 handled_signals = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
                 handlers = {kind: signal.getsignal(kind) for kind in handled_signals}
@@ -3476,6 +3881,7 @@ class UpgradeSafetyTests(unittest.TestCase):
                     ):
                         self.upgrade.perform(
                             directory_fd, current, target, current_observed, Mock(), route,
+                            requires_activation=True,
                         )
                 finally:
                     os.close(directory_fd)
