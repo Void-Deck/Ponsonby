@@ -18,8 +18,8 @@ use super::{Approvals, Delivery, Pending, Preview, Slot, State, Ticket, landing}
 use crate::{
     http::send_review::ReviewLogin,
     outbox::approval::{
-        ApprovalError, ClaimedMail, EnvelopeGrant, FreshDraft, ReviewedCopy, SentStatus,
-        SubmissionOutcome,
+        ApprovalError, ClaimedMail, EnvelopeGrant, FreshDraft, Refusal, ReviewedCopy, SentStatus,
+        SmtpReceipt,
     },
     request_budget,
     stored_session::{Principal, StoredSearch, VerifiedAccess},
@@ -265,7 +265,7 @@ impl<'a> ReviewPost<'a> {
                 // a copy. Do not hold the submission ledger over IMAP waits.
                 drop(state);
                 match outcome {
-                    Ok(SubmissionOutcome::Accepted) => {
+                    Ok(SmtpReceipt::Accepted) => {
                         let filing = copy.map(|copy| {
                             search.file_reviewed_copy(
                                 copy,
@@ -275,15 +275,18 @@ impl<'a> ReviewPost<'a> {
                         });
                         receipt(accepted(approvals.mode, filing))
                     }
-                    Ok(SubmissionOutcome::Rejected) => {
-                        let mut reply = receipt(
-                            "No message was delivered. Check your connection and request a new review.",
-                        )?;
+                    Ok(SmtpReceipt::Rejected(reason)) => {
+                        let mut reply = receipt(format!(
+                            "No message was delivered. {} Request a new review after checking the problem.",
+                            guidance(reason),
+                        ))?;
                         *reply.status_mut() = hyper::StatusCode::FORBIDDEN;
                         Ok(reply)
                     }
                     // A missing or failed settlement is never permission to repeat.
-                    _ => receipt("Delivery could not be confirmed. Do not send again."),
+                    Ok(SmtpReceipt::Unknown) | Err(_) => {
+                        receipt("Delivery could not be confirmed. Do not send again.")
+                    }
                 }
             }
         }?;
@@ -407,6 +410,46 @@ impl<'a> ReviewPost<'a> {
     }
 }
 
+// Fixed guidance only. Even a correctly formatted SMTP reply can quote
+// credentials, private addresses or part of the message.
+fn guidance(reason: Refusal) -> &'static str {
+    match reason {
+        Refusal::Relay => {
+            "Ponsonby could not open its private mail link. Ask the operator to check the relay."
+        }
+        Refusal::Connection => {
+            "Ponsonby could not connect securely to the mail server. Ask the operator to check the submission host, port and certificate."
+        }
+        Refusal::Greeting => {
+            "The mail server did not give the expected greeting. Ask the operator to check the SMTP service."
+        }
+        Refusal::AuthenticationUnavailable => {
+            "Ponsonby could not complete SMTP authentication. Ask the operator to check the server’s sign-in settings."
+        }
+        Refusal::Authentication => {
+            "The mail server rejected the sign-in. Check that your saved app password allows SMTP in Mailcow."
+        }
+        Refusal::Sender => {
+            "The mail server refused the sender. Ask your mail administrator to check whether this mailbox can send."
+        }
+        Refusal::Recipient => {
+            "The mail server refused a recipient. Check every recipient in the draft."
+        }
+        Refusal::BeforeData => {
+            "The mail server refused submission before receiving the message body. Ask your mail administrator to check the server policy."
+        }
+        Refusal::AfterData => {
+            "The mail server rejected the message after receiving it. Ask your mail administrator to check the rejection."
+        }
+        Refusal::PermissionCheck => {
+            "Ponsonby could no longer confirm permission to send. Check your connection and the saved draft."
+        }
+        Refusal::Interrupted => {
+            "Submission stopped before the message body was sent. The cause is unknown. Ask the operator to check the mail service."
+        }
+    }
+}
+
 fn accepted(mode: Delivery, copy: Option<SentStatus>) -> &'static str {
     match mode {
         #[cfg(feature = "approval-rehearsal")]
@@ -426,7 +469,7 @@ fn accepted(mode: Delivery, copy: Option<SentStatus>) -> &'static str {
     }
 }
 
-fn receipt(text: &'static str) -> Result<Reply, Failure> {
+fn receipt(text: impl Into<hyper::body::Bytes>) -> Result<Reply, Failure> {
     Response::builder()
         .header(header::CACHE_CONTROL, "no-store")
         .header(
@@ -435,6 +478,6 @@ fn receipt(text: &'static str) -> Result<Reply, Failure> {
         )
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .body(Full::from(text))
+        .body(Full::new(text.into()))
         .map_err(|_| Unavailable)
 }
