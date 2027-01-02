@@ -38,8 +38,20 @@ fn mail_link_directory(info: &Metadata, uid: u32) -> bool {
     uid != 0 && info.is_dir() && info.uid() == uid && (private || installed)
 }
 
+/// Sibling sockets hold one reservation. Release it only after the last
+/// socket and request lease have finished, even during a concurrent spawn.
+struct SocketDirectory {
+    file: File,
+}
+
+impl Drop for SocketDirectory {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 pub(super) struct Mount {
-    directory: File,
+    directory: Arc<SocketDirectory>,
     identity: Identity,
     path: PathBuf,
     uid: u32,
@@ -66,7 +78,7 @@ impl Mount {
         directory.try_lock().ok()?;
         let identity = Identity::from(&info);
         Some(Self {
-            directory,
+            directory: Arc::new(SocketDirectory { file: directory }),
             identity,
             path: path.to_owned(),
             uid,
@@ -77,7 +89,7 @@ impl Mount {
         let path = self.path.with_file_name(name);
         (path.as_os_str().len() <= 100).then_some(())?;
         Some(Self {
-            directory: self.directory.try_clone().ok()?,
+            directory: Arc::clone(&self.directory),
             identity: self.identity,
             path,
             uid: self.uid,
@@ -90,7 +102,7 @@ impl Mount {
             && info.uid() == self.uid
             && info.mode() & 0o027 == 0
             && Identity::from(&info) == self.identity
-            && Identity::from(&self.directory.metadata().ok()?) == self.identity)
+            && Identity::from(&self.directory.file.metadata().ok()?) == self.identity)
             .then_some(())
     }
 
@@ -189,7 +201,7 @@ impl Socket {
             return None;
         }
         let imaps = Mount::lock(&directory.join("imaps.sock"), "imaps.sock", uid)?;
-        mail_link_directory(&imaps.directory.metadata().ok()?, uid).then_some(())?;
+        mail_link_directory(&imaps.directory.file.metadata().ok()?, uid).then_some(())?;
         let https = imaps.sibling("https.sock")?;
         let imaps_entry = imaps.inspect().await?;
         let https_entry = https.inspect().await?;

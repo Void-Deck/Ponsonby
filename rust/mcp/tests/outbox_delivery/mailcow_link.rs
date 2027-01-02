@@ -14,16 +14,19 @@ use std::fs;
 use std::future::pending;
 use std::io;
 use std::net::TcpListener;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::net::UnixStream;
-use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
+
+#[path = "mailcow_link/relay.rs"]
+mod relay;
+
+use relay::Relay;
 
 const SECOND_SENDER: &str = "second-sender@smtp-fixture.example";
 const SECOND_SECRET: &str = "fictional-second-delivery-secret";
@@ -51,69 +54,6 @@ fn endpoint(directory: &Path, uid: u32, roots: &RootCertStore) -> SmtpEndpoint {
         .expect("admit the private submission socket")
 }
 
-struct Relay {
-    imaps: TcpListener,
-    https: TcpListener,
-    stop: oneshot::Sender<()>,
-    task: JoinHandle<io::Result<()>>,
-}
-
-impl Relay {
-    async fn start(directory: &Path, uid: u32, submission: Option<(u16, u32)>) -> Self {
-        let imaps = idle_listener();
-        let https = idle_listener();
-        let mut link = link(&imaps, &https);
-        if let Some((port, reader)) = submission {
-            link = link
-                .with_submission(LOOPBACK, &port.to_string(), reader)
-                .unwrap();
-        }
-
-        let (stop, shutdown) = oneshot::channel();
-        let directory = directory.to_owned();
-        let service_directory = directory.clone();
-        let task = tokio::spawn(async move {
-            link.serve(&service_directory, uid, async {
-                let _ = shutdown.await;
-            })
-            .await
-        });
-        let mut sockets = vec!["imaps.sock", "https.sock"];
-        if submission.is_some() {
-            sockets.push(SUBMISSION);
-        }
-        timeout(WATCHDOG, async {
-            while !sockets.iter().all(|socket| {
-                fs::symlink_metadata(directory.join(socket))
-                    .is_ok_and(|metadata| metadata.file_type().is_socket())
-            }) {
-                assert!(!task.is_finished(), "Mailcow link exited before binding");
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("Mailcow link bound its sockets before the watchdog");
-
-        Self {
-            imaps,
-            https,
-            stop,
-            task,
-        }
-    }
-
-    async fn finish(self) {
-        self.stop.send(()).expect("Mailcow link still serving");
-        timeout(WATCHDOG, self.task)
-            .await
-            .expect("Mailcow link shutdown completed")
-            .expect("Mailcow link task joined")
-            .expect("Mailcow link shut down successfully");
-        assert_no_connection(&self.imaps);
-        assert_no_connection(&self.https);
-    }
-}
-
 async fn check_access(endpoint: &SmtpEndpoint, sender: &str, secret: &str) -> SmtpAccess {
     let credential = SmtpCredential::new(sender, secret).unwrap();
     timeout(WATCHDOG, endpoint.check_access(&credential))
@@ -123,7 +63,7 @@ async fn check_access(endpoint: &SmtpEndpoint, sender: &str, secret: &str) -> Sm
 
 async fn assert_default_and_reader_restrictions(directory: &Path, uid: u32) {
     let roots = &peer::tls_material().1;
-    let relay = Relay::start(directory, uid, None).await;
+    let relay = Relay::start("submission disabled", directory, uid, None).await;
     assert!(!directory.join(SUBMISSION).exists());
     assert!(SmtpEndpoint::via_mailcow_link(HOST, directory, uid, roots, SMTP_BUDGET).is_none());
     relay.finish().await;
@@ -131,6 +71,7 @@ async fn assert_default_and_reader_restrictions(directory: &Path, uid: u32) {
     let listener = idle_listener();
     let different_uid = if uid == 1 { 2 } else { 1 };
     let relay = Relay::start(
+        "different reader UID",
         directory,
         uid,
         Some((listener.local_addr().unwrap().port(), different_uid)),
@@ -153,20 +94,23 @@ async fn assert_default_and_reader_restrictions(directory: &Path, uid: u32) {
 }
 
 async fn assert_verified_access_only(directory: &Path, uid: u32) {
-    for (sender, secret, reply, expected) in [
+    for (case, sender, secret, reply, expected) in [
         (
+            "first mailbox authenticated",
             SENDER,
             SECRET,
             b"235 authenticated\r\n".as_slice(),
             SmtpAccess::Authenticated,
         ),
         (
+            "second mailbox authenticated",
             SECOND_SENDER,
             SECOND_SECRET,
             b"235 authenticated\r\n",
             SmtpAccess::Authenticated,
         ),
         (
+            "second mailbox credentials rejected",
             SECOND_SENDER,
             SECRET,
             b"535 invalid mailbox credential\r\n",
@@ -184,7 +128,7 @@ async fn assert_verified_access_only(directory: &Path, uid: u32) {
             Step::CloseWithin(Duration::from_secs(2)),
         ]);
         let (port, smtp) = peer::start(script).await;
-        let relay = Relay::start(directory, uid, Some((port, uid))).await;
+        let relay = Relay::start(case, directory, uid, Some((port, uid))).await;
         let endpoint = endpoint(directory, uid, &peer::tls_material().1);
 
         assert_eq!(check_access(&endpoint, sender, secret).await, expected);
@@ -214,7 +158,7 @@ async fn assert_unverified_peers_cannot_authenticate(directory: &Path, uid: u32)
             .expect("TLS refusal observed at the fixed submission peer");
             listener
         });
-        let relay = Relay::start(directory, uid, Some((port, uid))).await;
+        let relay = Relay::start(case, directory, uid, Some((port, uid))).await;
         let endpoint = endpoint(directory, uid, &other_roots);
 
         assert_eq!(
@@ -241,7 +185,7 @@ async fn assert_endpoint_rejects_replacements(directory: &Path, uid: u32) {
     let upstream = idle_listener();
     let port = upstream.local_addr().unwrap().port();
     let roots = &peer::tls_material().1;
-    let relay = Relay::start(directory, uid, Some((port, uid))).await;
+    let relay = Relay::start("endpoint replacement", directory, uid, Some((port, uid))).await;
     let socket = directory.join(SUBMISSION);
     let owner_only = fs::metadata(directory).unwrap().permissions();
     let socket_permissions = fs::metadata(&socket).unwrap().permissions();
@@ -299,7 +243,7 @@ async fn assert_approval_binds_the_sender(directory: &Path, uid: u32) {
     let review = snapshot.review(&ledger, &id);
     let smtp = idle_listener();
     let port = smtp.local_addr().unwrap().port();
-    let relay = Relay::start(directory, uid, Some((port, uid))).await;
+    let relay = Relay::start("mismatched sender", directory, uid, Some((port, uid))).await;
     let endpoint = endpoint(directory, uid, &peer::tls_material().1);
     let other = SmtpCredential::new(SECOND_SENDER, SECOND_SECRET).unwrap();
 
@@ -364,7 +308,7 @@ async fn assert_delivery_and_copy_outcomes(directory: &Path, uid: u32) {
             sent::expect_saved_copy(imap.try_clone().unwrap(), &snapshot)
         });
         let (port, smtp) = peer::start(steps).await;
-        let relay = Relay::start(directory, uid, Some((port, uid))).await;
+        let relay = Relay::start(case, directory, uid, Some((port, uid))).await;
         let endpoint = endpoint(directory, uid, &peer::tls_material().1);
         let credential = SmtpCredential::new(SENDER, SECRET).unwrap();
         assert_eq!(
@@ -432,7 +376,7 @@ async fn submission_endpoint_rejects_regular_files_and_symbolic_links() {
 
     let upstream = idle_listener();
     let port = upstream.local_addr().unwrap().port();
-    let relay = Relay::start(&directory, uid, Some((port, uid))).await;
+    let relay = Relay::start("canonical path control", &directory, uid, Some((port, uid))).await;
     assert!(admits(&directory), "the real socket is accepted directly");
 
     symlink(directory.join(SUBMISSION), &candidate_socket).unwrap();
@@ -441,7 +385,8 @@ async fn submission_endpoint_rejects_regular_files_and_symbolic_links() {
         "a symlink to the valid socket is refused"
     );
     fs::remove_file(&candidate_socket).unwrap();
-    let candidate_relay = Relay::start(&candidate, uid, Some((port, uid))).await;
+    let candidate_relay =
+        Relay::start("candidate path control", &candidate, uid, Some((port, uid))).await;
     assert!(
         admits(&candidate),
         "the candidate directory accepts a real socket"
