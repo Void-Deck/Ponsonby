@@ -168,7 +168,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), &'stat
     write_reply(output)
 }
 
-fn owner_uid() -> Result<u32, &'static str> {
+pub(super) fn owner_uid() -> Result<u32, &'static str> {
     const NO_IDENTITY: &str = "Owner identity is unavailable.";
     let runtime = Builder::new_current_thread()
         .enable_io()

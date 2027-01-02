@@ -5,7 +5,10 @@
 
 mod metadata;
 
+#[cfg(not(feature = "approval-rehearsal"))]
 use metadata::Metadata;
+#[cfg(feature = "approval-rehearsal")]
+pub(crate) use metadata::Metadata;
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Value, json};
@@ -134,6 +137,11 @@ struct Call {
 #[serde(deny_unknown_fields)]
 struct Empty {}
 
+#[cfg(feature = "approval-rehearsal")]
+pub(crate) fn valid_tool_list(body: &[u8]) -> bool {
+    serde_json::from_slice::<Request<List>>(body).is_ok()
+}
+
 pub(crate) fn response(
     route: &Value,
     body: &[u8],
@@ -141,6 +149,10 @@ pub(crate) fn response(
     issuer: &str,
     resource: &str,
     chat_enabled: bool,
+    #[cfg(feature = "approval-rehearsal")] review: Option<(
+        &crate::http::send_review::ReviewSite,
+        &str,
+    )>,
 ) -> Option<Vec<u8>> {
     Revision::subsequent(version).ok()?;
     if !available() || !valid_envelope(route) {
@@ -161,12 +173,18 @@ pub(crate) fn response(
         }
         "resources/list" => {
             let request: Request<List> = serde_json::from_slice(body).ok()?;
-            (
-                request.id,
-                json!({"resources":[{
-                    "name":"Chat compatibility", "uri":URI, "mimeType":MIME
-                }]}),
-            )
+            let resources = vec![json!({
+                "name":"Chat compatibility", "uri":URI, "mimeType":MIME
+            })];
+            #[cfg(feature = "approval-rehearsal")]
+            let resources = {
+                let mut resources = resources;
+                if let Some((_, review_uri)) = review {
+                    resources.push(json!({"name":"Send review","uri":review_uri,"mimeType":MIME}));
+                }
+                resources
+            };
+            (request.id, json!({"resources": resources}))
         }
         "resources/templates/list" => {
             let request: Request<List> = serde_json::from_slice(body).ok()?;
@@ -174,10 +192,22 @@ pub(crate) fn response(
         }
         "resources/read" => {
             let request: Request<Read> = serde_json::from_slice(body).ok()?;
-            if request.params.uri != URI {
+            let uri = &request.params.uri;
+            let content = if uri == URI {
+                card(issuer, resource, chat_enabled)?
+            } else {
+                #[cfg(feature = "approval-rehearsal")]
+                {
+                    let (site, allowed_uri) = review?;
+                    if uri != allowed_uri {
+                        return None;
+                    }
+                    site.resource(uri)?
+                }
+                #[cfg(not(feature = "approval-rehearsal"))]
                 return None;
-            }
-            (request.id, card(issuer, resource, chat_enabled)?)
+            };
+            (request.id, content)
         }
         _ => return None,
     };

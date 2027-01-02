@@ -131,7 +131,7 @@ class ConsentReader(Reader):
         require(proof != pkce(verifier), "Mailcow challenge reused the client PKCE challenge")
         query = urlencode({"state": form_query(upstream, "state"), "code": self.peers.approve(account, proof)})
         status, headers, page = request(self.issuer, "GET", "/callback?" + query,
-                                        headers={"Cookie": cookie(headers)})
+                                        headers={"Host": urlsplit(ISSUER).netloc, "Cookie": cookie(headers)})
         require(self.peers.checked_events(start) ==
                 [("upstream-token", account.address), ("upstream-profile", account.address)],
                 "review failed to verify the signed-in fixture identity")

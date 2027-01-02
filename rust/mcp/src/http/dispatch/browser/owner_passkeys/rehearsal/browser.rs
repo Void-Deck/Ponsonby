@@ -1,0 +1,375 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! A single-use link can show a draft. Only its enrolled holder can sign.
+//! Reopen the exact draft with the original grant on both requests.
+
+use std::sync::{Arc, MutexGuard};
+
+use base64::prelude::{BASE64_URL_SAFE_NO_PAD as URL64, Engine as _};
+use http_body_util::Full;
+use hyper::{HeaderMap, Method, Request, Response, body::Incoming, header};
+use tokio::sync::mpsc::Sender;
+
+use super::super::{
+    Endpoint, Failure, Forbidden, Invalid, NotFound, OwnerPasskeys, Reply, Unavailable, check_host,
+    collect, cookies, holder_identity, named_cookie, one, random, reply_open, single,
+};
+use super::{Approvals, Pending, Preview, Slot, State, Ticket, landing, request::fictional_draft};
+use crate::{
+    http::send_review::ReviewLogin,
+    outbox::approval::{ApprovalError, ClaimedMail, FreshDraft, SmtpCredential, SubmissionOutcome},
+    request_budget,
+    stored_session::{Principal, StoredSearch, VerifiedAccess},
+};
+
+const COOKIE: &str = "__Host-ponsonby-review";
+
+struct ReviewPost<'a> {
+    approvals: &'a Approvals,
+    keys: &'a OwnerPasskeys,
+    ticket: Ticket,
+    pending: Arc<Pending>,
+    form: Request<Vec<u8>>,
+    send: &'a Sender<Reply>,
+}
+
+enum Reviewed<'a> {
+    PreviewSent,
+    Declined,
+    Claimed(ClaimedMail, MutexGuard<'a, State>),
+}
+
+impl Endpoint {
+    pub(in crate::http) fn review_request(
+        &self,
+        method: Method,
+        headers: HeaderMap,
+        body: Incoming,
+        send: &Sender<Reply>,
+    ) -> Result<(), Failure> {
+        let approvals = self.approvals.as_ref().ok_or(NotFound)?;
+        let keys = self.owner_passkeys.as_ref().ok_or(NotFound)?;
+        let origin = self.config.issuer.as_str();
+        check_host(&headers, origin)?;
+        if method == Method::GET {
+            return send.try_send(landing::page()?).map_err(|_| Unavailable);
+        }
+        if method != Method::POST
+            || one(&headers, header::ORIGIN)? != origin
+            || single(&headers, header::HeaderName::from_static("sec-fetch-site"))?
+                .is_some_and(|v| v != "same-origin")
+            || one(&headers, header::CONTENT_TYPE)? != "application/x-www-form-urlencoded"
+            || headers.contains_key(header::TRANSFER_ENCODING)
+            || headers.contains_key(header::CONTENT_ENCODING)
+        {
+            return Err(Forbidden);
+        }
+        let size = one(&headers, header::CONTENT_LENGTH)?
+            .parse::<usize>()
+            .map_err(|_| Invalid)?;
+        if !(1..=8192).contains(&size) {
+            return Err(Invalid);
+        }
+        let fields = collect(body)?.into_bytes();
+        if fields.len() != size {
+            return Err(Invalid);
+        }
+        let ticket = if let Some(raw) = fields.strip_prefix(b"locator=") {
+            let locator = std::str::from_utf8(raw).map_err(|_| Invalid)?;
+            if locator.len() != 64 || !locator.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(Invalid);
+            }
+            Ticket::Link(locator.to_owned())
+        } else {
+            Ticket::Browser(
+                named_cookie(COOKIE, &cookies(&headers)?)
+                    .ok_or(Forbidden)?
+                    .to_owned(),
+            )
+        };
+        let now = (self.now)().ok_or(Unavailable)?;
+        let pending = approvals
+            .state
+            .try_lock()
+            .map_err(|_| Unavailable)?
+            .requests
+            .get(&ticket)
+            .map(|s| s.pending.clone())
+            .filter(|p| p.current(now))
+            .ok_or(Forbidden)?;
+        if keys
+            .store
+            .stored_pairing(&pending.holder, origin)
+            .map_err(|_| Unavailable)?
+            .is_none_or(|pair| pair.generation() != pending.pairing_generation)
+        {
+            approvals.retire(&ticket, &pending, now);
+            return Err(Forbidden);
+        }
+        let mut form = Request::builder()
+            .method(method)
+            .uri("/send-review")
+            .body(fields)
+            .map_err(|_| Invalid)?;
+        *form.headers_mut() = headers;
+        let deadline = pending.deadline;
+        let valid = pending.starts_at..pending.expires_at;
+        let post = ReviewPost {
+            approvals,
+            keys,
+            ticket,
+            pending,
+            form,
+            send,
+        };
+        request_budget::with_sign_in(deadline, self.now, valid, || post.execute(self))
+            .ok_or(Forbidden)?
+    }
+}
+
+impl<'a> ReviewPost<'a> {
+    fn execute(self, endpoint: &Endpoint) -> Result<(), Failure> {
+        let now = || {
+            request_budget::may_check_authority()
+                .then(endpoint.now)
+                .flatten()
+        };
+        let pending = self.pending.clone();
+        let Some(account) = endpoint
+            .grants
+            .with_current(|snapshot| {
+                endpoint.sessions.account_for_access(
+                    &pending.access_id,
+                    snapshot.revision,
+                    &endpoint.config.mail_key,
+                    || now().unwrap_or(0),
+                )
+            })
+            .map_err(|_| Unavailable)?
+            .map_err(|_| Unavailable)?
+            .filter(|a| {
+                a.subject == pending.subject
+                    && !endpoint.sessions.uses_original_consent(&a.mailbox)
+                    && endpoint.config.browser.as_ref().is_some_and(|browser| {
+                        holder_identity(&endpoint.config.issuer, &browser.origin, &a.mailbox)
+                            .as_ref()
+                            .ok()
+                            == Some(&pending.holder)
+                    })
+            })
+        else {
+            if let Some(time) = now() {
+                self.approvals.retire(&self.ticket, &pending, time);
+            }
+            return Err(Forbidden);
+        };
+        if !reply_open(self.send) {
+            return Err(Unavailable);
+        }
+        let mut inbox = endpoint.inbox();
+        inbox.scope.owner_id = &account.subject;
+        inbox.scope.mailbox_id = &account.subject;
+        let mut imap = endpoint.provider(None);
+        imap.username = &account.mailbox;
+        imap.password = &account.password;
+        let drafts = endpoint.drafts();
+        let access = VerifiedAccess {
+            access_id: &pending.access_id,
+            starts: pending.starts_at,
+            expires: pending.expires_at,
+        };
+        let session = inbox
+            .bind_for(access, &now, Principal::Account, drafts.as_ref())
+            .ok_or(Forbidden)?;
+        let search = StoredSearch {
+            session: &session,
+            imap: &imap,
+            drafts: drafts.as_ref(),
+            calendar: None,
+        };
+        let sink = &self.approvals.sink;
+        let keys = self.keys;
+        let send = self.send;
+        let credential =
+            SmtpCredential::new(&account.mailbox, "fictional-sink-only").ok_or(Forbidden)?;
+        let reviewed = search
+            .with_send_draft(&pending.reference, &pending.pairing_generation, |live| {
+                self.review(live, &account.mailbox, &endpoint.config.issuer)
+            })
+            .ok_or(Forbidden)?;
+        // Never hold local authority guards during a network wait. Keep
+        // the claim exclusive through the bounded SMTP settlement.
+        let reply = match reviewed {
+            Reviewed::PreviewSent => return Ok(()),
+            Reviewed::Declined => receipt("Declined. The draft remains in the Outbox."),
+            Reviewed::Claimed(mail, mut state) => {
+                let outcome = state.storage.ledger().deliver_to_sink(
+                    mail,
+                    sink,
+                    &credential,
+                    |ledger, submission, start_message| {
+                        search.with_send_draft(
+                            &pending.reference,
+                            &pending.pairing_generation,
+                            |live| {
+                                let _pairings = keys.logins.try_lock().ok()?;
+                                let key = keys
+                                    .store
+                                    .stored_pairing(&pending.holder, &endpoint.config.issuer)
+                                    .ok()??;
+                                if key.generation() == pending.pairing_generation
+                                    && pending.current(live.now)
+                                    && ledger.may_release_message(
+                                        submission,
+                                        pending.card.id(),
+                                        &live,
+                                    )
+                                    && reply_open(send)
+                                {
+                                    start_message();
+                                }
+                                Some(())
+                            },
+                        );
+                    },
+                );
+                match outcome {
+                    Ok(SubmissionOutcome::Accepted) => {
+                        receipt("Test message accepted by the local mail server.")
+                    }
+                    Ok(SubmissionOutcome::Rejected) => {
+                        let mut reply = receipt(
+                            "No message was delivered. Check your connection and request a new review.",
+                        )?;
+                        *reply.status_mut() = hyper::StatusCode::FORBIDDEN;
+                        Ok(reply)
+                    }
+                    // A missing or failed settlement is never permission to repeat.
+                    _ => receipt("Delivery could not be confirmed. Do not send again."),
+                }
+            }
+        }?;
+        send.try_send(reply).map_err(|_| Unavailable)
+    }
+
+    fn review(self, live: FreshDraft<'_>, mailbox: &str, origin: &str) -> Option<Reviewed<'a>> {
+        // Serialize the final pairing check with enrollment and removal. Never
+        // wait for either lock while authenticating the current draft revision.
+        let _pairings = self.keys.logins.try_lock().ok()?;
+        let mut state = self.approvals.state.try_lock().ok()?;
+        let State { storage, requests } = &mut *state;
+        let slot = requests.get(&self.ticket)?;
+        let now = live.now;
+        if !Arc::ptr_eq(&self.pending, &slot.pending)
+            || !self.pending.current(live.now)
+            || !fictional_draft(live.saved, mailbox)
+        {
+            return None;
+        }
+        let Some(key) = self
+            .keys
+            .store
+            .stored_pairing(&self.pending.holder, origin)
+            .ok()?
+            .filter(|key| key.generation() == self.pending.pairing_generation)
+        else {
+            if self.pending.withdraw(storage, now) {
+                requests.remove(&self.ticket);
+            }
+            return None;
+        };
+        if !reply_open(self.send) || !request_budget::may_dispatch_write() {
+            return None;
+        }
+        let ledger = storage.ledger();
+        let secret = match &slot.preview {
+            Some(view) => view.secret,
+            None => random().ok()?,
+        };
+        let login = ReviewLogin {
+            holder_id: &live.scope.owner_id,
+            browser_secret: &secret,
+            origin,
+            now: live.now,
+            paired_key: key.public_key(),
+            passkey: key.passkey(),
+        };
+        match (&self.ticket, &slot.preview) {
+            (Ticket::Link(locator), None) => {
+                let age = self.pending.expires_at.checked_sub(live.now)?;
+                let token = URL64.encode(random().ok()?);
+                let ticket = Ticket::Browser(token.clone());
+                if requests.contains_key(&ticket) {
+                    return None;
+                }
+                let preview =
+                    self.pending
+                        .card
+                        .open_private_preview(ledger, locator, login, || Some(live));
+                let (review, mut page) = match preview {
+                    Ok(page) => page,
+                    Err(ApprovalError::Changed) => {
+                        if self.pending.withdraw(storage, now) {
+                            requests.remove(&self.ticket);
+                        }
+                        return None;
+                    }
+                    Err(_) => return None,
+                };
+                let cookie = format!(
+                    "{COOKIE}={token}; Path=/; Max-Age={age}; Secure; HttpOnly; SameSite=Strict"
+                );
+                page.headers_mut()
+                    .append(header::SET_COOKIE, cookie.parse().ok()?);
+                let preview = Some(Box::new(Preview { secret, review }));
+                // Release the preview under the same authority that checked
+                // it. The HTTP channel must never block these guards.
+                if !reply_open(self.send) {
+                    return None;
+                }
+                self.send.try_send(page.map(Full::from)).ok()?;
+                requests.remove(&self.ticket);
+                requests.insert(
+                    ticket,
+                    Slot {
+                        pending: self.pending,
+                        preview,
+                    },
+                );
+                Some(Reviewed::PreviewSent)
+            }
+            (Ticket::Browser(_), Some(view)) => {
+                let claim = view
+                    .review
+                    .claim(ledger, login, &self.form, || Some(live), true);
+                if let Err(ApprovalError::Changed) = claim {
+                    // Claiming a changed draft already invalidates it. For a
+                    // signed decline the obsolete row may still be pending.
+                    self.pending.withdraw(storage, now);
+                    requests.remove(&self.ticket);
+                    return None;
+                }
+                let claim = claim.ok()?;
+                requests.remove(&self.ticket);
+                Some(match claim {
+                    Some((mail, _)) => Reviewed::Claimed(mail, state),
+                    None => Reviewed::Declined,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+fn receipt(text: &'static str) -> Result<Reply, Failure> {
+    Response::builder()
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(
+            header::SET_COOKIE,
+            format!("{COOKIE}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict"),
+        )
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Full::from(text))
+        .map_err(|_| Unavailable)
+}

@@ -3,7 +3,9 @@
 This design covers approval and the guarded SMTP component for
 [issue #135](https://github.com/Void-Deck/Ponsonby/issues/135).
 Saving a draft still never sends mail. The installed service accepts consent to
-request a review. It has no active send tools, approval route or SMTP transport.
+request a review. The published image has no active send tools, approval
+route or SMTP transport. A [disposable installed rehearsal](../../tests/installed_upgrade/README.md#rehearse-approval-of-one-fictional-draft)
+exercises the complete request and browser decision with a local mail sink.
 
 ## Approval boundary
 
@@ -27,7 +29,7 @@ must claim the same pending request so only one can submit it.
 
 A mailbox holder can review the exact saved message in an embedded
 card. The offline rehearsal uses a simulated passkey and a local mail
-server. The installed service keeps both send tools disabled.
+server. The published image keeps both send tools disabled.
 
 The Rust adapter describes two tools for a future host.
 
@@ -55,8 +57,11 @@ The development adapter `http::send_review::ReviewSite` builds the v2 card
 from the configured sign-in site and MCP endpoint. Review starts in the
 card. Use the website by default. The browser link opens a new tab for the
 same request. It carries only the private review nonce in the URL fragment.
-The holder must sign in through Mailcow, check the message and confirm
-with their website passkey. Opening or sharing the link grants no access.
+The holder signs in through Mailcow to enroll the passkey. In the
+installed rehearsal, the private link opens one preview without another
+Mailcow sign-in. **Anyone who gets the unused link can read the full
+draft, including Bcc.** Keep it out of chat text, logs and email.
+Only the enrolled passkey can confirm a decision.
 
 Offer the inline buttons only in the exact approved card, directly inside
 `https://chatgpt.com`, with positive verification permission and an
@@ -67,12 +72,33 @@ available. Switching to the browser during a prompt discards its result.
 Once the card submits a decision, hide all approval controls. If the
 receipt is missing, check the outcome before taking further action.
 
-Both paths use one server-side `PendingReview`. The website adapter must
-remove the fragment before sign-in, keep the locator private and resolve
-it only after authenticating the holder. Match the original pairing and
-check the saved draft again. The website gets a separate challenge for
-the same request. It cannot extend the original five-minute window.
-The installed service still needs the sign-in handoff and route bindings.
+Both paths use one server-side `PendingReview`. The installed rehearsal
+offers the browser path only. The page removes the fragment from browser
+history before the user chooses **Review the draft**. A same-origin POST
+exchanges the random 256-bit locator for that preview and a short-lived,
+host-only review cookie. Reusing the link fails. The cookie cannot open
+any other draft or grant mailbox access. A new preview in the same browser
+replaces the current review cookie.
+
+The adapter rechecks the original session, grant, pairing generation and
+saved draft at preview and decision. It queues the preview while it still
+holds the local permission and draft checks. The website gets a separate challenge
+for each choice. The original access expiry or five minutes, whichever
+comes first, ends both the review and the pending reservation. A restart
+discards pending links and views.
+
+If the service confirms that the original session or pairing is gone,
+it withdraws the pending request when the holder uses the link or page.
+A new request also checks for a replaced pairing. An unavailable store
+or missing live draft blocks the review. Without conclusive evidence
+the reservation can remain until its deadline.
+
+The rehearsal checks the session, pairing and draft again when the local
+mail server asks for the message body. Ponsonby hands the first bytes to
+the TLS writer under those local checks. It waits for the result after
+releasing them. If a check fails, Ponsonby closes the connection before
+sending the body. A confirmed refusal requires a new review. If delivery is uncertain, Ponsonby blocks another
+submission of that draft even after a restart.
 
 #### What the server verifies
 
@@ -124,9 +150,9 @@ action. Never resubmit automatically.
    the holder sees. Do not enable a client that can silently authorize
    decisions or substitute a different review.
 3. Enforce that connection’s request permission and the separate holder
-   pairing when exposing the registered tools. The browser fallback
-   needs its own trusted holder session. It must not become an
-   alternative a browser-controlling assistant can approve by itself.
+   pairing when exposing the registered tools. Bind the browser preview
+   to its own short-lived session. Only a signed decision from the
+   paired holder can authorize submission.
    Test enrollment, withdrawal and both review surfaces before activation.
 
 #### ChatGPT compatibility
@@ -134,8 +160,9 @@ action. Never resubmit automatically.
 The [catalog](../../CONTRIBUTING.md#adding-an-mcp-tool) includes
 `check_client_capabilities` and both send tool names in one change.
 Previous sessions must review the additions together. Only the check
-is discoverable and callable on an installed reader. The send adapter
-has no trusted enrollment or submission binding there.
+is discoverable and callable in the published image. The installed
+rehearsal also offers the request tool to eligible connections. The
+assistant cannot call a decision tool there.
 
 The [compatibility check](permissions.md#check-chat-compatibility) loads
 a static MCP App resource under the same authentication rules as the tool.
@@ -258,7 +285,7 @@ connection. It cannot establish that a host presented a trustworthy review.
 
 Use the browser when the host cannot establish the required separation or
 cannot display the entire review. A private link can locate a pending request.
-The holder must sign in with Mailcow before viewing the message or acting.
+Treat the unused link like the draft itself. Never send it to the assistant.
 A GET, preview, link visit or automated fetch cannot approve it. Protect
 the decision against cross-site requests. Keep review URLs, proofs,
 recipients and content out of diagnostics.
@@ -316,7 +343,7 @@ not yet qualified for sending.
 The development component `ApprovalStorage` owns the ledger and the
 [mailbox passkey store](passkey-enrollment.md) for one service lifetime.
 It keeps a checkpoint outside the backup that an operator can restore.
-The installed application does not use this component yet.
+The rehearsal uses this checkpoint. The packaged application keeps it disabled.
 
 1. For a new installation only, call `initialize` with two empty, separate
    service-owned directories with mode 0700. The **state** directory holds
@@ -442,12 +469,14 @@ an interrupted submission, restart behavior, and private-data handling.
 ## Browser review component
 
 The fallback for [issue #169](https://github.com/Void-Deck/Ponsonby/issues/169)
-requires the same level of verification as the chat card. After a separate
-Mailcow sign-in, the caller supplies the current holder, a private login
-secret, the configured HTTPS origin and the holder’s paired credential to
-`http::send_review::SendReview`. A tool call or a link cannot supply this
-authority. The caller must verify the public key during enrollment and
-authenticate the stored pairing and its holder before showing a preview.
+requires the same passkey verification as the chat card. The caller
+supplies the holder, a private server-side secret, the configured HTTPS
+origin and the paired credential to `http::send_review::SendReview`.
+The standalone component accepts a Mailcow browser login. The installed
+rehearsal resolves the holder from the original request and binds a fresh
+secret to the redeemed preview. It omits credential identifiers and user
+handles from the page. The browser asks for a discoverable passkey and
+the server accepts only the credential paired with that mailbox.
 The preview checks the supported credential format. The decision verifies
 the signature against the paired key. The site needs a DNS name and a
 passkey enrolled for that name.
@@ -478,14 +507,15 @@ proofs from another page, action or the chat card. Check the live grant
 and snapshot again inside the shared ledger transaction for both actions.
 An open page cannot extend the original five-minute deadline.
 
-There is no installed HTTP route yet. Before activation, enroll the key
+The packaged service keeps the route disabled. Before activation, enroll the key
 through the verified holder account using the [mailbox passkey enrollment
 component](passkey-enrollment.md). Bind send review to the live pairing and
 its generation. Rotate the grant generation when pairing changes.
-Authenticate each request, keep the login secret on the server, cap forms
-at 8 KiB before buffering and bound outstanding views. Discard views on
-expiry, sign-out and restart. Qualify the complete browser and proxy path
-with a captured mail sink.
+Authenticate each decision, keep the review secret on the server and cap
+forms at 8 KiB before buffering. The rehearsal allows four requests per
+holder and 32 overall. It never uses a mailbox password for SMTP.
+Production routing, recovery, SMTP authorization and optional Sent filing
+still need qualification together.
 
 ## Run the offline checks
 

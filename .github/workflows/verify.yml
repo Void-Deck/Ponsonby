@@ -433,6 +433,8 @@ jobs:
           python3 -I -B ../tests/installed_upgrade/reconnect_forms.py --candidate "$STAGE" --scratch-root /tmp
           python3 -I -B ../tests/installed_upgrade/unified_consent.py --candidate "$STAGE" --scratch-root /tmp
           python3 -I -B ../tests/installed_upgrade/oauth_diagnostics.py --candidate "$STAGE" --scratch-root /tmp
+      - name: Require a signed browser decision before delivery to a local mail sink
+        run: python3 -I -B tests/installed_upgrade/approved_sending.py --candidate "$STAGE" --scratch-root /tmp
 
   calendar:
     name: Calendar subscriptions, shutdown and recovery

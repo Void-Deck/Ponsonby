@@ -10,6 +10,7 @@ mod storage;
 
 pub use crate::imap::sent::{SentAuthority, SentCopy, SentStatus};
 pub use ledger::ApprovalLedger;
+pub(crate) use smtp::ClaimedMail;
 pub use smtp::{SmtpAccess, SmtpCredential, SmtpEndpoint};
 pub use storage::ApprovalStorage;
 

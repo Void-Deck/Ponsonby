@@ -132,7 +132,15 @@ impl PasskeyStore {
 
     pub fn pairing(&self, login: EnrollmentLogin<'_>) -> Result<Option<Pairing>, ApprovalError> {
         login.rp_id()?;
-        let (_, generation, credential) = self.current(login)?;
+        self.stored_pairing(login.holder_id, login.origin)
+    }
+
+    pub(in crate::http) fn stored_pairing(
+        &self,
+        holder: &str,
+        origin: &str,
+    ) -> Result<Option<Pairing>, ApprovalError> {
+        let (_, generation, credential) = self.lookup(holder, origin)?;
         Ok(generation
             .zip(credential)
             .map(|(generation, credential)| Pairing {
@@ -145,16 +153,21 @@ impl PasskeyStore {
         &self,
         login: EnrollmentLogin<'_>,
     ) -> Result<(String, Option<String>, Option<Credential>), ApprovalError> {
+        self.lookup(login.holder_id, login.origin)
+    }
+
+    fn lookup(
+        &self,
+        holder: &str,
+        origin: &str,
+    ) -> Result<(String, Option<String>, Option<Credential>), ApprovalError> {
         let (mut state, _) = self.read()?;
-        let holder = self.holder(login.holder_id);
+        let holder = self.holder(holder);
         let (generation, credential) = match state.holders.remove(&holder) {
             Some(entry) => (Some(entry.generation), entry.credential),
             None => (None, None),
         };
-        if credential
-            .as_ref()
-            .is_some_and(|key| key.origin != login.origin)
-        {
+        if credential.as_ref().is_some_and(|key| key.origin != origin) {
             return Err(ApprovalError::Denied);
         }
         Ok((state.ceremony_epoch, generation, credential))

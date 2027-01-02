@@ -42,8 +42,8 @@ function canVerifyHere(review) {
 
 function offerBrowser(review) {
   if (!site) return;
-  // A fragment stays out of HTTP requests and referrers. The destination must
-  // authenticate the holder before resolving the locator to a preview.
+  // A fragment stays out of HTTP requests and referrers until the issuer's
+  // review page handles it.
   browser.href = site.issuer + "/send-review#" + review.nonce;
   browser.hidden = false;
   browser.addEventListener("click", event => {
@@ -51,7 +51,7 @@ function offerBrowser(review) {
       event.preventDefault();
       return;
     }
-    browserOnly("Continue in Ponsonby. Sign in and use your passkey to confirm the same message.");
+    browserOnly("Continue in Ponsonby. Keep the link private and use your passkey to confirm the message.");
   });
 }
 

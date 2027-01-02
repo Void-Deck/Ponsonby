@@ -3,7 +3,7 @@
 //! Service lifecycle for offline recovery. The operator must keep the anchor
 //! outside the restored files and must never roll back both together.
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use ring::{
     hmac,
@@ -31,7 +31,7 @@ const MAX_PAIRINGS_BYTES: usize = 4 * 1024 * 1024;
 pub struct ApprovalStorage {
     ledger: ApprovalLedger,
     database: DatabaseFile,
-    passkeys: PasskeyStore,
+    passkeys: Arc<PasskeyStore>,
     ceremony_epoch: String,
     active: CheckedFile,
     secret: [u8; 32],
@@ -142,7 +142,7 @@ impl ApprovalStorage {
         Ok(Self {
             ledger,
             database,
-            passkeys,
+            passkeys: Arc::new(passkeys),
             ceremony_epoch,
             active,
             secret,
@@ -158,10 +158,18 @@ impl ApprovalStorage {
         &self.passkeys
     }
 
+    #[cfg(feature = "approval-rehearsal")]
+    pub(crate) fn shared_pairings(&self) -> Arc<PasskeyStore> {
+        Arc::clone(&self.passkeys)
+    }
+
     /// Call after draining all users. The atomic checkpoint replacement
     /// publishes the stopped state before directory sync confirms durability.
     /// An error forbids backup even if a later open verifies a surviving proof.
     pub fn shutdown(self) -> Result<(), ApprovalError> {
+        if Arc::strong_count(&self.passkeys) != 1 {
+            return Err(ApprovalError::Unavailable);
+        }
         let _writer = storage(self.roots.state.lock_records())?;
         self.ledger.close(&self.database)?;
         self.passkeys.require_ceremony_epoch(&self.ceremony_epoch)?;

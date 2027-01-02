@@ -2,7 +2,9 @@
 
 A mailbox holder can pair one passkey with the configured HTTPS site for
 future draft reviews. The controls can run in the standalone qualification
-listener. The installed service leaves them disabled.
+listener and in the [installed rehearsal](../../tests/installed_upgrade/README.md#rehearse-approval-of-one-fictional-draft).
+The published image leaves them disabled. A private preview link cannot
+enroll or replace a key.
 
 ## Mailbox holder flow
 

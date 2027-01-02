@@ -2,7 +2,15 @@
 
 //! Keep mailbox-owner passkey controls inside the verified browser sign-in.
 
-use std::{collections::HashMap, path::PathBuf, sync::Mutex, time::Duration};
+#[cfg(feature = "approval-rehearsal")]
+pub(in crate::http) mod rehearsal;
+
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD as URL64, Engine as _};
 use http_body_util::Full;
@@ -42,7 +50,7 @@ pub(in crate::http) struct PasskeySettings {
 }
 
 pub(in crate::http) struct OwnerPasskeys {
-    store: PasskeyStore,
+    store: Arc<PasskeyStore>,
     logins: Mutex<HashMap<String, MailboxSignIn>>,
 }
 
@@ -108,6 +116,16 @@ fn failure(problem: ApprovalError) -> Failure {
     }
 }
 
+fn holder_identity(issuer: &str, mailcow_origin: &str, mailbox: &str) -> Result<String, Failure> {
+    hash_fields(&[
+        "ponsonby/holder-passkeys/mailcow/v1",
+        issuer,
+        mailcow_origin,
+        mailbox,
+    ])
+    .map_err(|_| Unavailable)
+}
+
 impl OwnerPasskeys {
     pub(in crate::http) fn open(settings: PasskeySettings, uid: u32, origin: &str) -> Option<Self> {
         dns_host(origin)?;
@@ -116,7 +134,7 @@ impl OwnerPasskeys {
         }
         let store = PasskeyStore::open(&settings.directory, uid, &settings.key).ok()?;
         Some(Self {
-            store,
+            store: Arc::new(store),
             logins: Mutex::default(),
         })
     }
@@ -135,13 +153,7 @@ impl OwnerPasskeys {
             return Err(Forbidden);
         }
         let deadline = Instant::now() + Duration::from_secs(remaining as u64);
-        let holder = hash_fields(&[
-            "ponsonby/holder-passkeys/mailcow/v1",
-            issuer,
-            mailcow_origin,
-            mailbox,
-        ])
-        .map_err(|_| Unavailable)?;
+        let holder = holder_identity(issuer, mailcow_origin, mailbox)?;
         let secret = random().map_err(failure)?;
         let sign_out_check = URL64.encode(random().map_err(failure)?);
         let token = URL64.encode(random().map_err(failure)?);

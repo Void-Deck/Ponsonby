@@ -6,10 +6,10 @@ use crate::outbox::{
     ReplyMode,
     approval::{
         ApprovalError, ReviewStamp, SavedDraft,
-        passkey::{Choice, Passkey, Review},
+        passkey::{Choice, Review},
     },
 };
-use base64::prelude::{BASE64_STANDARD, Engine as _};
+use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD, Engine as _};
 use hyper::{Response, header};
 use ring::digest::{SHA256, digest};
 
@@ -28,7 +28,7 @@ pub(super) fn render(
     saved: &SavedDraft<'_>,
     proof: &str,
     stamp: &ReviewStamp,
-    passkey: Passkey<'_>,
+    credential_id: Option<&[u8]>,
 ) -> Result<Response<String>, ApprovalError> {
     let draft = saved.draft();
     let from = visible(saved.sender())?;
@@ -59,7 +59,14 @@ pub(super) fn render(
     let style = format!("{STYLE}{REVIEW_STYLE}");
     let hash = BASE64_STANDARD.encode(digest(&SHA256, style.as_bytes()));
     let script_hash = BASE64_STANDARD.encode(digest(&SHA256, DECISION_SCRIPT.as_bytes()));
-    let credential_id = passkey.id();
+    let credential_hint = credential_id
+        .map(|id| {
+            format!(
+                r#" data-credential-id="{}""#,
+                BASE64_URL_SAFE_NO_PAD.encode(id)
+            )
+        })
+        .unwrap_or_default();
     let review = Review::Browser { proof, stamp };
     let send = review.challenge(Choice::Send);
     let decline = review.challenge(Choice::Decline);
@@ -76,7 +83,7 @@ pub(super) fn render(
 <dt>Cc</dt><dd>{cc}</dd><dt>Bcc</dt><dd>{bcc}</dd>{copy}{thread}
 <dt>Subject</dt><dd dir="auto">{subject}</dd></dl>
 <h2>Message</h2><div class="message" dir="auto">{message}</div>
-<form action="{ACTION}" method="post" data-credential-id="{credential_id}">
+<form action="{ACTION}" method="post"{credential_hint}>
 <input type="hidden" name="proof" value="{proof}">
 <div class="flag-choice"><label><input type="checkbox" name="confirm" value="yes" required disabled>
 I’ve reviewed this message and all its recipients.</label></div>

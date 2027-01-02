@@ -2,6 +2,8 @@
 
 //! Authorize native drafts against the active operator, holder and destination.
 
+#[cfg(feature = "approval-rehearsal")]
+mod approval;
 mod original;
 
 use original::{Original, SourceOptions};
@@ -214,6 +216,20 @@ struct DraftAuthority<'a> {
 }
 
 impl DraftAuthority<'_> {
+    fn matches_grant(&self, enrollment: &Enrollment, grant: &Grant) -> bool {
+        let original = &self.enrollment;
+        let same_destination = enrollment.directory == original.directory
+            && enrollment.key == original.key
+            && enrollment.binding == original.binding
+            && enrollment.provider_id == original.provider_id
+            && enrollment.allow_legacy_session == original.allow_legacy_session;
+        let permission = match self.access {
+            Access::Read => grant.read_drafts,
+            Access::Write => grant.write_drafts,
+        };
+        permission && grant == &self.initial && same_destination
+    }
+
     fn with_grant<T>(&self, require: &Grant, apply: impl FnOnce() -> Option<T>) -> Option<T> {
         if &self.initial != require {
             return None;
@@ -225,21 +241,7 @@ impl DraftAuthority<'_> {
             }
             self.source
                 .with_grant(self.session, &decision, |current, grant| {
-                    let original = &self.enrollment;
-                    let same_destination = current.directory == original.directory
-                        && current.key == original.key
-                        && current.binding == original.binding
-                        && current.provider_id == original.provider_id
-                        && current.allow_legacy_session == original.allow_legacy_session;
-                    let permission = match self.access {
-                        Access::Read => grant.read_drafts,
-                        Access::Write => grant.write_drafts,
-                    };
-                    if permission && grant == *require && same_destination {
-                        apply()
-                    } else {
-                        None
-                    }
+                    self.matches_grant(current, &grant).then(apply).flatten()
                 })
         })
     }

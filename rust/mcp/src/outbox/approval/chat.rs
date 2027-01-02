@@ -22,7 +22,7 @@ use super::{
 pub(crate) const REQUEST_TOOL: &str = "request_send_draft";
 pub(crate) const DECISION_TOOL: &str = "decide_send_draft";
 
-const LIFETIME: i64 = 300;
+pub(crate) const REVIEW_SECONDS: i64 = 300;
 
 /// Trusted, current server evidence. Never deserialize this from tool input.
 /// The caller binds pairing to the opted-in connection. Unpairing or replacing
@@ -42,7 +42,7 @@ impl CardAccess<'_> {
     fn available(self) -> bool {
         self.enabled
             && self.now >= 0
-            && self.now.checked_add(LIFETIME).is_some()
+            && self.now.checked_add(REVIEW_SECONDS).is_some()
             && [self.holder_id, self.connection_id, self.session_id]
                 .iter()
                 .all(|id| (1..=512).contains(&id.len()))
@@ -57,10 +57,10 @@ impl CardAccess<'_> {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Request {
-    reference: String,
+pub(crate) struct Request {
+    pub(crate) reference: String,
     expected_revision: String,
 }
 
@@ -88,6 +88,16 @@ impl ChatReview {
         arguments: &[u8],
         fresh: impl FnOnce() -> Option<FreshDraft<'a>>,
     ) -> Result<(Self, Value), ApprovalError> {
+        Self::request_with_expiry(ledger, access, arguments, None, fresh)
+    }
+
+    pub(crate) fn request_with_expiry<'a>(
+        ledger: &mut ApprovalLedger,
+        access: CardAccess<'_>,
+        arguments: &[u8],
+        expiry_limit: Option<i64>,
+        fresh: impl FnOnce() -> Option<FreshDraft<'a>>,
+    ) -> Result<(Self, Value), ApprovalError> {
         if !access.available()
             || arguments.len() > 1024
             || !arguments.trim_ascii_start().starts_with(b"{")
@@ -102,8 +112,12 @@ impl ChatReview {
             return Err(ApprovalError::Denied);
         }
 
+        let default_expiry = access.now + REVIEW_SECONDS;
+        let expires = expiry_limit.map_or(default_expiry, |limit| default_expiry.min(limit));
+        if expires <= access.now {
+            return Err(ApprovalError::Closed);
+        }
         let nonce = component::nonce()?;
-        let expires = access.now + LIFETIME;
         let mut preview = None;
         let id = ledger.request(&request.expected_revision, expires, || {
             let live = fresh()?;
@@ -141,6 +155,11 @@ impl ChatReview {
         ))
     }
 
+    #[cfg(feature = "approval-rehearsal")]
+    pub(crate) fn locator(&self) -> &str {
+        &self.nonce
+    }
+
     pub fn id(&self) -> &ApprovalId {
         &self.id
     }
@@ -149,8 +168,8 @@ impl ChatReview {
         self.registration.require_chatgpt_card(widget);
     }
 
-    /// The locator selects an existing request. The independent browser login
-    /// must match its original holder and website enrollment before any read.
+    /// The browser adapter must check the original holder and live pairing.
+    /// The rehearsal exchanges the private locator for a single preview.
     pub(crate) fn resolve_browser_request(
         &self,
         locator: &str,
@@ -168,7 +187,7 @@ impl ChatReview {
     }
 
     /// Verify the decision even if the caller bypasses host tool visibility.
-    /// A nonce identifies a card. By itself it grants no authority.
+    /// A nonce alone cannot authorize a decision.
     fn authenticate(
         &self,
         access: CardAccess<'_>,
@@ -182,7 +201,7 @@ impl ChatReview {
         {
             return Err(ApprovalError::Denied);
         }
-        if access.now < self.opened || access.now - self.opened >= LIFETIME {
+        if access.now < self.opened || access.now - self.opened >= REVIEW_SECONDS {
             return Err(ApprovalError::Closed);
         }
         self.registration.verify(

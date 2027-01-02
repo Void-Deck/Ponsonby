@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod browser;
+#[cfg(feature = "approval-rehearsal")]
+pub(super) use browser::owner_passkeys::rehearsal;
 pub use browser::send_review;
 mod events;
 mod notification_access;
@@ -216,6 +218,10 @@ impl Endpoint {
                     body,
                     send,
                 );
+            }
+            #[cfg(feature = "approval-rehearsal")]
+            (Site::Issuer, "/send-review", _) if uri.query().is_none() => {
+                return self.review_request(parts.method, parts.headers, body, send);
             }
             (Site::Issuer, "/token", &Method::POST) => {
                 let key = self.config.signing_key_pem.as_ref().ok_or(Failure::NotFound)?;
@@ -435,15 +441,60 @@ impl Endpoint {
                 }
             }
         };
-        // Only the read-only compatibility card is installed. A catalog
-        // review or request opt-in is never a paired passkey or SMTP grant.
         let method = route["method"].as_str();
         let tool = route["params"]["name"].as_str();
-        if tool_call && matches!(tool, Some(chat::REQUEST_TOOL | chat::DECISION_TOOL)) {
+        if tool_call && tool == Some(chat::DECISION_TOOL) {
+            return Err(Failure::Invalid);
+        }
+        #[cfg(not(feature = "approval-rehearsal"))]
+        if tool_call && tool == Some(chat::REQUEST_TOOL) {
             return Err(Failure::Invalid);
         }
         let checking_client = tool_call && tool == Some(client_capabilities::TOOL);
-        if checking_client || method.is_some_and(|name| name.starts_with("resources/")) {
+        let resources = method.is_some_and(|name| name.starts_with("resources/"));
+        #[cfg(feature = "approval-rehearsal")]
+        let review_access = account
+            .as_ref()
+            .and_then(|account| self.send_request_access(account));
+        let search = StoredSearch {
+            session: &session,
+            imap: &provider,
+            calendar: None,
+            drafts: drafts.as_ref(),
+        };
+        #[cfg(feature = "approval-rehearsal")]
+        if tool_call && tool == Some(chat::REQUEST_TOOL) {
+            return review_access.ok_or(Failure::Invalid)?.request(
+                &search,
+                &route,
+                &body.0,
+                version,
+                access.claims(),
+                |bytes| deliver(bytes, true),
+            );
+        }
+        if checking_client || resources {
+            #[cfg(feature = "approval-rehearsal")]
+            if resources
+                && let Some(result) = review_access.as_ref().and_then(|review| {
+                    review.with_resource(&search, |site| {
+                        let bytes = client_capabilities::response(
+                            &route,
+                            &body.0,
+                            version,
+                            &self.config.issuer,
+                            &self.config.resource,
+                            self.config.approved_widget().is_some(),
+                            Some(site),
+                        )
+                        .ok_or(Failure::Invalid)?;
+                        deliver(bytes, false);
+                        Ok(())
+                    })
+                })
+            {
+                return result;
+            }
             let bytes = client_capabilities::response(
                 &route,
                 &body.0,
@@ -451,6 +502,8 @@ impl Endpoint {
                 &self.config.issuer,
                 &self.config.resource,
                 self.config.approved_widget().is_some(),
+                #[cfg(feature = "approval-rehearsal")]
+                None,
             )
             .ok_or(Failure::Invalid)?;
             return session
@@ -483,12 +536,7 @@ impl Endpoint {
                 }
             }
         };
-        let search = StoredSearch {
-            session: &session,
-            imap: &provider,
-            calendar,
-            drafts: drafts.as_ref(),
-        };
+        let search = StoredSearch { calendar, ..search };
         if route["method"]
             .as_str()
             .is_some_and(|s| s.starts_with("events/"))
@@ -593,10 +641,19 @@ impl Endpoint {
                     .map_err(|_| Failure::Invalid),
             }
         } else {
+            #[cfg(feature = "approval-rehearsal")]
+            let inventory = &rehearsal::request::Inventory {
+                search: &search,
+                approval: review_access.as_ref().filter(|_| {
+                    method == Some("tools/list") && client_capabilities::valid_tool_list(&body.0)
+                }),
+            };
+            #[cfg(not(feature = "approval-rehearsal"))]
+            let inventory = &search;
             discover(
                 body,
                 version,
-                &search,
+                inventory,
                 route["method"] == "initialize"
                     && (self.trial.available() || self.offers_notifications(&search)),
                 if route["method"] == "tools/list" {

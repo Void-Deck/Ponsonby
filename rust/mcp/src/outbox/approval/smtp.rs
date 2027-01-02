@@ -157,7 +157,40 @@ impl<'a> SmtpCredential<'a> {
     }
 }
 
+/// These bytes can only be created by the durable one-shot claim. Release
+/// the mailbox and permission locks before the provider can block on I/O.
+pub(crate) struct ClaimedMail {
+    submission: super::Submission,
+    sender: String,
+    recipients: Vec<String>,
+    data: Vec<u8>,
+}
+
 impl ApprovalLedger {
+    pub(crate) fn claim_mail<'a>(
+        &mut self,
+        id: &ApprovalId,
+        holder_id: &str,
+        review: &ReviewStamp,
+        fresh: impl FnOnce() -> Option<FreshDraft<'a>>,
+    ) -> Result<(ClaimedMail, &'a SavedDraft<'a>), ApprovalError> {
+        let (submission, saved) = self.claim_snapshot(id, holder_id, review, fresh)?;
+        let draft = saved.draft();
+        let mail = ClaimedMail {
+            submission,
+            sender: saved.sender().to_owned(),
+            recipients: draft
+                .to
+                .iter()
+                .chain(&draft.cc)
+                .chain(&draft.bcc)
+                .cloned()
+                .collect(),
+            data: message_data(saved, Destination::Smtp),
+        };
+        Ok((mail, saved))
+    }
+
     /// Submit only from the authenticated holder's explicit approval action.
     /// The bounded fresh check runs under the ledger lock. The caller must
     /// coordinate live edits and withdrawal at the effect boundary.
@@ -170,11 +203,21 @@ impl ApprovalLedger {
         endpoint: &SmtpEndpoint,
         credential: &SmtpCredential<'_>,
     ) -> Result<SubmissionOutcome, ApprovalError> {
-        let (submission, saved) = self.claim_snapshot(id, holder_id, review, fresh)?;
+        let (mail, saved) = self.claim_mail(id, holder_id, review, fresh)?;
+        self.deliver_claim(mail, saved, endpoint, credential).await
+    }
+
+    pub(crate) async fn deliver_claim(
+        &mut self,
+        mail: ClaimedMail,
+        saved: &SavedDraft<'_>,
+        endpoint: &SmtpEndpoint,
+        credential: &SmtpCredential<'_>,
+    ) -> Result<SubmissionOutcome, ApprovalError> {
         let mut phase = SubmissionPhase::Envelope;
         let outcome = timeout(
             endpoint.timeout,
-            submit(endpoint, credential, saved, &mut phase),
+            submit(endpoint, credential, &mail, &mut phase),
         )
         .await
         .ok()
@@ -182,13 +225,66 @@ impl ApprovalLedger {
         .unwrap_or_else(|| phase.without_final_reply());
         // Commit SMTP acceptance before opening IMAP. A crash or filing
         // failure must never turn an accepted send back into a retry.
-        self.finish(submission, outcome)?;
+        self.finish(mail.submission, outcome)?;
         if outcome == SubmissionOutcome::Accepted
             && let Some(copy) = &saved.sent
         {
             let status = copy.file(message_data(saved, Destination::Sent));
             return Ok(SubmissionOutcome::AcceptedWithCopy(status));
         }
+        Ok(outcome)
+    }
+}
+
+#[cfg(feature = "approval-rehearsal")]
+impl ApprovalLedger {
+    /// Keep the same SMTP deadline across the envelope and the message.
+    /// Reopen the managed draft outside the async runtime before releasing
+    /// any message data. After dispatch, settle even if the browser leaves.
+    pub(crate) fn deliver_to_sink(
+        &mut self,
+        mail: ClaimedMail,
+        endpoint: &SmtpEndpoint,
+        credential: &SmtpCredential<'_>,
+        authorize: impl FnOnce(&Self, &super::Submission, &mut dyn FnMut()),
+    ) -> Result<SubmissionOutcome, ApprovalError> {
+        use crate::request_budget;
+        use tokio::{
+            runtime::Handle,
+            time::{Instant, timeout_at},
+        };
+        let runtime = Handle::current();
+        let deadline = Instant::now() + endpoint.timeout;
+        let ready = runtime.block_on(async {
+            request_budget::cancel_read(timeout_at(deadline, envelope(endpoint, credential, &mail)))
+                .await?
+                .ok()?
+        });
+        let mut phase = SubmissionPhase::Envelope;
+        let result = ready.and_then(|mut connection| {
+            let mut written = None;
+            authorize(self, &mail.submission, &mut || {
+                if matches!(phase, SubmissionPhase::Envelope)
+                    && Instant::now() < deadline
+                    && request_budget::may_dispatch_write()
+                {
+                    // Begin the one irreversible write while authority is
+                    // still held. Never await I/O or dispatch again here.
+                    let _runtime = runtime.enter();
+                    phase = SubmissionPhase::SendingMessage;
+                    written = connection.start_message(&mail.data);
+                }
+            });
+            let remaining = mail.data.get(written?..)?;
+            runtime.block_on(async {
+                timeout_at(deadline, send_body(connection, remaining))
+                    .await
+                    .ok()
+                    .flatten()
+            })
+        });
+        let outcome = result.unwrap_or_else(|| phase.without_final_reply());
+        self.finish(mail.submission, outcome)?;
         Ok(outcome)
     }
 }
@@ -210,10 +306,20 @@ impl SubmissionPhase {
 async fn submit(
     endpoint: &SmtpEndpoint,
     credential: &SmtpCredential<'_>,
-    saved: &SavedDraft<'_>,
+    mail: &ClaimedMail,
     phase: &mut SubmissionPhase,
 ) -> Option<SubmissionOutcome> {
-    if credential.mailbox != saved.sender() {
+    let connection = envelope(endpoint, credential, mail).await?;
+    *phase = SubmissionPhase::SendingMessage;
+    send_body(connection, &mail.data).await
+}
+
+async fn envelope(
+    endpoint: &SmtpEndpoint,
+    credential: &SmtpCredential<'_>,
+    mail: &ClaimedMail,
+) -> Option<SmtpConnection> {
+    if credential.mailbox != mail.sender {
         return None;
     }
     let mut connection = endpoint.connect().await?;
@@ -221,25 +327,25 @@ async fn submit(
         return None;
     }
 
-    let from = format!("MAIL FROM:<{}>\r\n", saved.sender());
+    let from = format!("MAIL FROM:<{}>\r\n", mail.sender);
     if connection.command(from.as_bytes()).await?.code != 250 {
         return None;
     }
-    let draft = saved.draft();
-    for recipient in draft.to.iter().chain(&draft.cc).chain(&draft.bcc) {
+    for recipient in &mail.recipients {
         let to = format!("RCPT TO:<{recipient}>\r\n");
         if !matches!(connection.command(to.as_bytes()).await?.code, 250..=252) {
             return None;
         }
     }
-    let data = message_data(saved, Destination::Smtp);
     if connection.command(b"DATA\r\n").await?.code != 354 {
         return None;
     }
 
-    // A failed or interrupted write cannot prove the server did not accept.
-    *phase = SubmissionPhase::SendingMessage;
-    match connection.command(&data).await?.code {
+    Some(connection)
+}
+
+async fn send_body(mut connection: SmtpConnection, data: &[u8]) -> Option<SubmissionOutcome> {
+    match connection.command(data).await?.code {
         250 => Some(SubmissionOutcome::Accepted),
         400..=599 => Some(SubmissionOutcome::Rejected),
         _ => None,
@@ -284,6 +390,23 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SmtpStream for T {}
 struct SmtpConnection(BufReader<TlsStream<Box<dyn SmtpStream>>>);
 
 impl SmtpConnection {
+    /// Give the TLS writer one nonblocking poll. Only continue after it
+    /// accepted a positive prefix. Drop a stalled or failed stream and
+    /// preserve the uncertain outcome rather than retry outside the guard.
+    #[cfg(feature = "approval-rehearsal")]
+    fn start_message(&mut self, data: &[u8]) -> Option<usize> {
+        use std::{
+            pin::Pin,
+            task::{Context, Poll, Waker},
+        };
+
+        let mut context = Context::from_waker(Waker::noop());
+        match Pin::new(&mut self.0).poll_write(&mut context, data) {
+            Poll::Ready(Ok(n)) if n > 0 => Some(n),
+            _ => None,
+        }
+    }
+
     async fn authenticate(&mut self, credential: &SmtpCredential<'_>) -> Option<SmtpAccess> {
         if self.reply().await?.code != 220 {
             return None;

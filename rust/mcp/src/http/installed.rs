@@ -139,6 +139,18 @@ fn account_calendar_setup(
 }
 
 impl InstalledReader {
+    #[cfg(feature = "approval-rehearsal")]
+    pub fn with_approval_rehearsal(
+        mut self,
+        state: &Path,
+        anchor: &Path,
+        port: u16,
+    ) -> Option<Self> {
+        self.endpoint
+            .enable_approval_rehearsal(state, anchor, port)?;
+        Some(self)
+    }
+
     pub fn prepare(root: &Path, uid: u32, pem: &[u8], now: fn() -> Option<i64>) -> Option<Self> {
         let enrollment = installed::load(root, uid).ok()?;
         let account_outbox = enrollment.0.is_server_wide().then(|| Outbox {
