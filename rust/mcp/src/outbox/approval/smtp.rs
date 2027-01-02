@@ -8,11 +8,13 @@ use rustls::{
     pki_types::{DnsName, ServerName},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
     time::timeout,
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
+
+use crate::private_socket::SubmissionSocket;
 
 use super::{
     ApprovalError, ApprovalId, ApprovalLedger, FreshDraft, ReviewStamp, SavedDraft,
@@ -33,16 +35,47 @@ pub enum SmtpAccess {
 /// An explicitly configured implicit TLS endpoint and trusted certificate roots.
 pub struct SmtpEndpoint {
     name: DnsName<'static>,
-    port: u16,
+    route: SmtpRoute,
     tls: TlsConnector,
     timeout: Duration,
+}
+
+enum SmtpRoute {
+    Loopback(u16),
+    MailcowLink(SubmissionSocket),
 }
 
 impl SmtpEndpoint {
     /// The operator fixes the local relay port. The enrolled Mailcow name
     /// verifies its upstream TLS peer and is never used for a network lookup.
     pub fn new(host: &str, port: u16, roots: &RootCertStore, timeout: Duration) -> Option<Self> {
-        if port == 0 || roots.is_empty() || timeout.is_zero() || timeout > Duration::from_secs(60) {
+        (port != 0).then_some(())?;
+        Self::for_route(host, SmtpRoute::Loopback(port), roots, timeout)
+    }
+
+    /// Use the private Mailcow link without giving the reader a network interface.
+    /// Verify the local relay before TLS, then verify the enrolled provider DNS
+    /// name independently before authenticating with the mailbox credential.
+    /// The socket must already exist. Construct a new endpoint after an
+    /// authorized relay restart replaces the socket.
+    pub fn via_mailcow_link(
+        host: &str,
+        directory: &std::path::Path,
+        relay_uid: u32,
+        roots: &RootCertStore,
+        timeout: Duration,
+    ) -> Option<Self> {
+        let socket = SubmissionSocket::new(directory, relay_uid)?;
+        Self::for_route(host, SmtpRoute::MailcowLink(socket), roots, timeout)
+    }
+
+    fn for_route(
+        host: &str,
+        route: SmtpRoute,
+        roots: &RootCertStore,
+        timeout: Duration,
+    ) -> Option<Self> {
+        if roots.is_empty() || timeout.is_zero() || timeout > Duration::from_secs(60) {
             return None;
         }
         let ServerName::DnsName(name) = ServerName::try_from(host.to_owned()).ok()? else {
@@ -58,7 +91,7 @@ impl SmtpEndpoint {
             .with_no_client_auth();
         Some(Self {
             name,
-            port,
+            route,
             tls: TlsConnector::from(Arc::new(config)),
             timeout,
         })
@@ -77,9 +110,14 @@ impl SmtpEndpoint {
     }
 
     async fn connect(&self) -> Option<SmtpConnection> {
-        let socket = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port))
-            .await
-            .ok()?;
+        let socket: Box<dyn SmtpStream> = match &self.route {
+            SmtpRoute::Loopback(port) => Box::new(
+                TcpStream::connect((Ipv4Addr::LOCALHOST, *port))
+                    .await
+                    .ok()?,
+            ),
+            SmtpRoute::MailcowLink(relay) => Box::new(relay.connect().await?),
+        };
         let tls = self
             .tls
             .connect(ServerName::DnsName(self.name.clone()), socket)
@@ -239,7 +277,11 @@ fn message_data(saved: &SavedDraft<'_>, destination: Destination) -> Vec<u8> {
     data
 }
 
-struct SmtpConnection(BufReader<TlsStream<TcpStream>>);
+trait SmtpStream: AsyncRead + AsyncWrite + Unpin + Send {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> SmtpStream for T {}
+
+struct SmtpConnection(BufReader<TlsStream<Box<dyn SmtpStream>>>);
 
 impl SmtpConnection {
     async fn authenticate(&mut self, credential: &SmtpCredential<'_>) -> Option<SmtpAccess> {

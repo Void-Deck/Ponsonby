@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The network side of the two fixed Mailcow forwards. Only the reader
+//! The network side of the fixed Mailcow forwards. Only the reader
 //! handles TLS, credentials and protocol data.
 
 use std::{future::Future, io, net::IpAddr, path::Path, sync::Arc};
@@ -53,11 +53,17 @@ impl Destination {
     }
 }
 
-/// The launch environment determines both destinations before any listener
+struct Submission {
+    destination: Destination,
+    reader_uid: u32,
+}
+
+/// The launch configuration fixes every destination before any listener
 /// starts. A client cannot select a different upstream within a stream.
 pub struct MailcowLink {
     imaps: Destination,
     https: Destination,
+    submission: Option<Submission>,
 }
 
 impl MailcowLink {
@@ -70,7 +76,21 @@ impl MailcowLink {
         Some(Self {
             imaps: Destination::new(imaps_host, imaps_port)?,
             https: Destination::new(https_host, https_port)?,
+            submission: None,
         })
+    }
+
+    /// Add one private implicit-TLS forward. Only this reader UID can connect.
+    /// The operator fixes the upstream independently of the IMAP destination.
+    pub fn with_submission(mut self, host: &str, port: &str, reader_uid: u32) -> Option<Self> {
+        if reader_uid == 0 {
+            return None;
+        }
+        self.submission = Some(Submission {
+            destination: Destination::new(host, port)?,
+            reader_uid,
+        });
+        Some(self)
     }
 
     pub async fn serve(
@@ -79,19 +99,35 @@ impl MailcowLink {
         uid: u32,
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {
-        let (imaps, https) = Socket::mail_link(directory, uid)
+        let listeners = Socket::mail_link(directory, uid, self.submission.is_some())
             .await
             .ok_or_else(|| io::Error::other("Mailcow socket directory is unavailable"))?;
+        let submission = async {
+            match (listeners.submission, self.submission) {
+                (Some(socket), Some(route)) => {
+                    forward(socket, route.destination, Some(route.reader_uid)).await
+                }
+                (None, None) => std::future::pending().await,
+                (Some(_), None) | (None, Some(_)) => {
+                    Err(io::Error::other("Mailcow submission socket is unavailable"))
+                }
+            }
+        };
         tokio::select! {
             biased;
             _ = shutdown => Ok(()),
-            result = forward(imaps, self.imaps) => result,
-            result = forward(https, self.https) => result,
+            result = forward(listeners.imaps, self.imaps, None) => result,
+            result = forward(listeners.https, self.https, None) => result,
+            result = submission => result,
         }
     }
 }
 
-async fn forward(listener: Socket, destination: Destination) -> io::Result<()> {
+async fn forward(
+    listener: Socket,
+    destination: Destination,
+    reader_uid: Option<u32>,
+) -> io::Result<()> {
     let destination = Arc::new(destination);
     let mut clients = JoinSet::new();
     loop {
@@ -104,7 +140,10 @@ async fn forward(listener: Socket, destination: Destination) -> io::Result<()> {
             }
             accepted = listener.accept() => match accepted {
                 Ok(client) => {
-                    if clients.len() < MAX_CONNECTIONS {
+                    let admitted = reader_uid.is_none_or(|uid| {
+                        client.peer_cred().is_ok_and(|credentials| credentials.uid() == uid)
+                    });
+                    if admitted && clients.len() < MAX_CONNECTIONS {
                         let target = Arc::clone(&destination);
                         clients.spawn(async move { target.connect(client).await });
                     }
