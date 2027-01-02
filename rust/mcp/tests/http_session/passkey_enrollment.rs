@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use ponsonby_mcp::http::Listeners;
 use scraper::{ElementRef, Html, Selector};
@@ -344,54 +347,89 @@ async fn passkey_management_is_absent_without_configuration_for_activated_mailbo
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn holder_expiry_during_confirmation_does_not_store_the_pairing() {
+async fn holder_expiry_after_staging_preserves_the_current_pairing() {
+    struct StagingWatch {
+        directory: PathBuf,
+        original_entries: BTreeSet<PathBuf>,
+        observed: bool,
+    }
+
+    fn directory_entries(directory: &Path) -> BTreeSet<PathBuf> {
+        fs::read_dir(directory)
+            .expect("list the private passkey fixture directory")
+            .map(|entry| entry.expect("passkey fixture directory entry").path())
+            .collect()
+    }
+
     static NOW: AtomicI64 = AtomicI64::new(EPOCH);
-    static READS: AtomicUsize = AtomicUsize::new(0);
-    static EXPIRE_ON_READ: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static WATCH: Mutex<Option<StagingWatch>> = Mutex::new(None);
 
     LocalSet::new()
         .run_until(async {
             let directory = StoreDirectory::new();
             let fixture = launch(&directory, || {
-                let read = READS.fetch_add(1, Ordering::SeqCst) + 1;
-                let now = NOW.load(Ordering::SeqCst);
-                Some(if read >= EXPIRE_ON_READ.load(Ordering::SeqCst) {
-                    EPOCH + 300
-                } else {
-                    now
-                })
+                let mut watch = WATCH.lock().expect("read staging watch");
+                if let Some(watch) = watch.as_mut() {
+                    let entries = directory_entries(&watch.directory);
+                    for staged in entries.difference(&watch.original_entries) {
+                        let metadata =
+                            fs::symlink_metadata(staged).expect("staged fixture metadata");
+                        if metadata.is_file() && metadata.permissions().mode() & 0o077 == 0 {
+                            watch.observed = true;
+                            NOW.store(EPOCH + 300, Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                }
+                Some(NOW.load(Ordering::SeqCst))
             })
             .await;
 
-            let control = sign_in(&fixture, BOB.mailbox).await;
-            let control_credential = Credential::new([195, 196, 197, 198]);
-            let pending =
-                prepare_registration(&fixture, &control, "enroll", &control_credential).await;
-            let proof = pending.new_credential_proof(&control_credential);
-            READS.store(0, Ordering::SeqCst);
-            assert_finished(pending.post(&fixture, &control, &proof).await);
-            let confirmation_reads = READS.load(Ordering::SeqCst);
+            let holder = sign_in(&fixture, MAILBOX).await;
+            let original = Credential::new([195, 196, 197, 198]);
+            let pending = prepare_registration(&fixture, &holder, "enroll", &original).await;
+            let proof = pending.new_credential_proof(&original);
+            assert_finished(pending.post(&fixture, &holder, &proof).await);
+
+            let replacement = Credential::new([199, 200, 201, 202]);
+            let pending = prepare_registration(&fixture, &holder, "replace", &replacement).await;
+            let proof = replacement_proofs(&pending, &original, &replacement);
+            let original_entries = directory_entries(&directory.path);
+            let mut records = original_entries.iter().filter(|path| {
+                let metadata = fs::symlink_metadata(path).expect("original fixture metadata");
+                metadata.is_file() && metadata.len() != 0
+            });
+            let record = records
+                .next()
+                .expect("original holder-passkeys record")
+                .clone();
+            assert!(records.next().is_none(), "ambiguous holder-passkeys record");
+            let original_bytes = fs::read(&record).expect("read original holder-passkeys record");
+            *WATCH.lock().expect("arm staging watch") = Some(StagingWatch {
+                directory: directory.path.clone(),
+                original_entries,
+                observed: false,
+            });
+
+            let reply = pending.post(&fixture, &holder, &proof).await;
+            let watch = WATCH
+                .lock()
+                .expect("disarm staging watch")
+                .take()
+                .expect("staging watch");
             assert!(
-                confirmation_reads >= 3,
-                "confirmation checks time before and after the body and before committing"
+                watch.observed,
+                "confirmation rechecks time while the replacement is staged"
+            );
+            assert_refused(&reply, "holder expires while replacement is staged");
+            assert_eq!(
+                fs::read(record).expect("read retained record"),
+                original_bytes
             );
 
-            let holder = sign_in(&fixture, MAILBOX).await;
-            let credential = Credential::new([199, 200, 201, 202]);
-            let pending = prepare_registration(&fixture, &holder, "enroll", &credential).await;
-            let proof = pending.new_credential_proof(&credential);
-            // Keep earlier reads within the deadline and expire on the control's last read.
-            READS.store(0, Ordering::SeqCst);
-            EXPIRE_ON_READ.store(confirmation_reads, Ordering::SeqCst);
-            let reply = pending.post(&fixture, &holder, &proof).await;
-            assert!(READS.load(Ordering::SeqCst) >= confirmation_reads);
-            assert_refused(&reply, "holder expires during final confirmation");
-
-            NOW.store(EPOCH + 300, Ordering::SeqCst);
-            EXPIRE_ON_READ.store(usize::MAX, Ordering::SeqCst);
             let fresh = sign_in(&fixture, MAILBOX).await;
-            let available = start_action(&fixture, &fresh, "enroll").await;
-            assert_eq!(available.options["create"]["rp"]["id"], ISSUER_HOST);
+            let remove = start_action(&fixture, &fresh, "remove").await;
+            assert_allowlist(&remove.options["prove"]["currentCredential"], &original);
             fixture.assert_no_imap();
             fixture.mailcow.assert_no_connection();
         })
