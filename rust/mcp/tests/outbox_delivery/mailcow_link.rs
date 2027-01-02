@@ -14,7 +14,7 @@ use std::fs;
 use std::future::pending;
 use std::io;
 use std::net::TcpListener;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -403,6 +403,61 @@ async fn assert_delivery_and_copy_outcomes(directory: &Path, uid: u32) {
         relay.finish().await;
         assert_no_connection(&imap);
     }
+}
+
+#[tokio::test]
+async fn submission_endpoint_rejects_regular_files_and_symbolic_links() {
+    let scratch = scratch();
+    let uid = fs::metadata(&scratch.0).unwrap().uid();
+    if uid == 0 {
+        // The non-root ownership control cannot be established as root.
+        return;
+    }
+    let real_parent = scratch.0.join("real");
+    private_directory(&real_parent);
+    let directory = real_parent.join("link");
+    private_directory(&directory);
+    let candidate = scratch.0.join("candidate");
+    private_directory(&candidate);
+
+    let roots = &peer::tls_material().1;
+    let admits =
+        |path: &Path| SmtpEndpoint::via_mailcow_link(HOST, path, uid, roots, SMTP_BUDGET).is_some();
+    let candidate_socket = candidate.join(SUBMISSION);
+    fs::write(&candidate_socket, b"ordinary file").unwrap();
+    fs::set_permissions(&candidate_socket, fs::Permissions::from_mode(0o660)).unwrap();
+    assert_eq!(fs::metadata(&candidate_socket).unwrap().uid(), uid);
+    assert!(!admits(&candidate), "a same-owner 0660 file is refused");
+    fs::remove_file(&candidate_socket).unwrap();
+
+    let upstream = idle_listener();
+    let port = upstream.local_addr().unwrap().port();
+    let relay = Relay::start(&directory, uid, Some((port, uid))).await;
+    assert!(admits(&directory), "the real socket is accepted directly");
+
+    symlink(directory.join(SUBMISSION), &candidate_socket).unwrap();
+    assert!(
+        !admits(&candidate),
+        "a symlink to the valid socket is refused"
+    );
+    fs::remove_file(&candidate_socket).unwrap();
+    let candidate_relay = Relay::start(&candidate, uid, Some((port, uid))).await;
+    assert!(
+        admits(&candidate),
+        "the candidate directory accepts a real socket"
+    );
+
+    let linked_parent = scratch.0.join("alias");
+    symlink(&real_parent, &linked_parent).unwrap();
+    let linked_directory = linked_parent.join("link");
+    assert!(
+        !admits(&linked_directory),
+        "a symlinked ancestor is refused"
+    );
+
+    candidate_relay.finish().await;
+    relay.finish().await;
+    assert_no_connection(&upstream);
 }
 
 #[tokio::test]
