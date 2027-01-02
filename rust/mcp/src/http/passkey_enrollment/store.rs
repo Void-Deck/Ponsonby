@@ -110,6 +110,26 @@ impl PasskeyStore {
         })
     }
 
+    /// Invalidate unfinished ceremonies across a service restart. The caller
+    /// holds the state directory lock. Pairing generations remain unchanged.
+    pub(crate) fn rotate_ceremony_epoch(&self) -> Result<String, ApprovalError> {
+        let (mut state, previous) = self.read()?;
+        state.ceremony_epoch = URL64.encode(random()?);
+        let updated = self.encode(&state)?;
+        storage(
+            self.directory
+                .replace_record(NAME, PENDING, &previous, &updated),
+        )?;
+        Ok(state.ceremony_epoch)
+    }
+
+    pub(crate) fn require_ceremony_epoch(&self, epoch: &str) -> Result<(), ApprovalError> {
+        if self.read()?.0.ceremony_epoch != epoch {
+            return Err(ApprovalError::Unavailable);
+        }
+        Ok(())
+    }
+
     pub fn pairing(&self, login: EnrollmentLogin<'_>) -> Result<Option<Pairing>, ApprovalError> {
         login.rp_id()?;
         let (_, generation, credential) = self.current(login)?;

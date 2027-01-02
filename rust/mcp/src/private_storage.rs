@@ -25,6 +25,16 @@ pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(1);
 
 pub(crate) struct Unavailable;
 
+/// Release the reservation at the end of the critical section. Relying on
+/// the last descriptor closing can leave it held during a concurrent spawn.
+pub(crate) struct RecordLock(fs::File);
+
+impl Drop for RecordLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 impl From<std::io::Error> for Unavailable {
     fn from(_: std::io::Error) -> Self {
         Self
@@ -217,6 +227,22 @@ impl PrivateDirectory {
         Ok(false)
     }
 
+    pub(crate) fn require_files(&self, names: &[&str]) -> Result<(), Unavailable> {
+        self.verify()?;
+        let mut count = 0;
+        for item in fs::read_dir(&self.canonical)? {
+            let name = item?.file_name();
+            if !names.iter().any(|expected| name == *expected) {
+                return Err(Unavailable);
+            }
+            count += 1;
+        }
+        if count != names.len() {
+            return Err(Unavailable);
+        }
+        Ok(())
+    }
+
     pub(crate) fn require_separate(&self, other: &Self) -> Result<(), Unavailable> {
         if self.contains(other)? || other.contains(self)? {
             return Err(Unavailable);
@@ -311,11 +337,11 @@ impl PrivateDirectory {
     }
 
     /// Serialize all changes to a single private record across reader processes.
-    pub(crate) fn lock_records(&self) -> Result<std::fs::File, Unavailable> {
+    pub(crate) fn lock_records(&self) -> Result<RecordLock, Unavailable> {
         self.lock_records_for(Duration::ZERO)
     }
 
-    pub(crate) fn lock_records_for(&self, wait: Duration) -> Result<fs::File, Unavailable> {
+    pub(crate) fn lock_records_for(&self, wait: Duration) -> Result<RecordLock, Unavailable> {
         self.verify()?;
         let dir = std::fs::File::open(&self.canonical)?;
         if Identity::from(&dir.metadata()?) != self.identity {
@@ -324,7 +350,7 @@ impl PrivateDirectory {
         let start = Instant::now();
         loop {
             match dir.try_lock() {
-                Ok(()) => return Ok(dir),
+                Ok(()) => return Ok(RecordLock(dir)),
                 Err(fs::TryLockError::WouldBlock) => {
                     let remaining = wait.saturating_sub(start.elapsed());
                     if remaining.is_zero() {
@@ -484,6 +510,7 @@ pub(crate) enum Database {
     TaskClaimAnchor,
     TaskClaimAttemptLock,
     DraftLedger,
+    Approvals,
     DraftSelection,
     Notifications,
 }
@@ -506,6 +533,7 @@ impl Database {
             Self::TaskClaims => "task-note-claims.sqlite",
             Self::TaskClaimAnchor => "task-note-claims-anchor.sqlite",
             Self::TaskClaimAttemptLock => "task-note-claims-lock.sqlite",
+            Self::Approvals => "approvals.sqlite",
             Self::DraftLedger => "outbox-ledger.sqlite",
             Self::DraftSelection => "selection.sqlite",
         }
@@ -696,6 +724,13 @@ impl DatabaseFile {
             return Err(Unavailable);
         }
         Ok(db)
+    }
+
+    pub(crate) fn connect_approvals(&self) -> Result<Connection, Unavailable> {
+        if !matches!(self.database, Database::Approvals) {
+            return Err(Unavailable);
+        }
+        self.open_connection(OpenFlags::SQLITE_OPEN_READ_WRITE)
     }
 
     pub(crate) fn connect_draft_ledger(&self) -> Result<Connection, Unavailable> {

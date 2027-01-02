@@ -190,7 +190,20 @@ impl ApprovalLedger {
         Self::configure(&connection)?;
         let key = hmac::Key::new(hmac::HMAC_SHA256, key);
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::verify_namespaces(&tx)?;
+        let schema_cookie = Self::create_schema(&tx, &key)?;
+        tx.commit()?;
+        Ok(Self {
+            connection,
+            key,
+            schema_cookie,
+        })
+    }
+
+    pub(super) fn create_schema(
+        tx: &Transaction<'_>,
+        key: &hmac::Key,
+    ) -> Result<i64, ApprovalError> {
+        Self::verify_namespaces(tx)?;
         let empty: bool = tx.query_row(
             "SELECT NOT EXISTS(SELECT 1 FROM main.sqlite_schema)",
             [],
@@ -206,15 +219,48 @@ impl ApprovalLedger {
         tx.pragma_update(Some("main"), "user_version", SCHEMA_VERSION)?;
         tx.execute(
             "INSERT INTO main.approval_store VALUES (1, ?1)",
-            [fingerprint(&key, b"store-proof", &[])],
+            [fingerprint(key, b"store-proof", &[])],
         )?;
-        let schema_cookie = Self::verify_database(&tx, &key)?;
+        Self::verify_database(tx, key)
+    }
+
+    /// Run once per service start, never when opening another request connection.
+    pub(super) fn start_service(&mut self, max_bytes: usize) -> Result<(), ApprovalError> {
+        // Refuse growth beyond what offline verification can read back.
+        let page_size: u32 =
+            self.connection
+                .pragma_query_value(Some("main"), "page_size", |row| row.get(0))?;
+        let limit = u32::try_from(max_bytes)
+            .ok()
+            .and_then(|size| size.checked_div(page_size))
+            .ok_or(ApprovalError::Unavailable)?;
+        let actual: u32 = self.connection.pragma_update_and_check(
+            Some("main"),
+            "max_page_count",
+            limit,
+            |row| row.get(0),
+        )?;
+        if limit == 0 || actual != limit {
+            return Err(ApprovalError::Unavailable);
+        }
+        let tx = Self::write(&mut self.connection, &self.key, self.schema_cookie)?;
+        tx.execute(
+            "UPDATE main.send_approval SET state='invalidated' WHERE state='pending'",
+            [],
+        )?;
         tx.commit()?;
-        Ok(Self {
-            connection,
-            key,
-            schema_cookie,
-        })
+        Ok(())
+    }
+
+    pub(super) fn close(
+        self,
+        file: &crate::private_storage::DatabaseFile,
+    ) -> Result<(), ApprovalError> {
+        file.verify_connection(&self.connection)
+            .map_err(|_| ApprovalError::Unavailable)?;
+        self.connection
+            .close()
+            .map_err(|_| ApprovalError::Unavailable)
     }
 
     pub fn open(connection: Connection, key: &[u8; 32]) -> Result<Self, ApprovalError> {

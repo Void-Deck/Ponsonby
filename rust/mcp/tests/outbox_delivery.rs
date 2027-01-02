@@ -18,6 +18,11 @@ mod review;
 #[path = "outbox_delivery/sent.rs"]
 mod sent;
 
+#[path = "outbox_delivery/recovery.rs"]
+mod recovery;
+#[path = "support/approval_recovery.rs"]
+mod recovery_fixture;
+
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ponsonby_mcp::outbox::approval::{

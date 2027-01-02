@@ -6,3 +6,8 @@ mod fixture;
 mod lifecycle;
 #[path = "passkey_enrollment/web.rs"]
 mod web;
+
+#[path = "passkey_enrollment/recovery.rs"]
+mod recovery;
+#[path = "support/approval_recovery.rs"]
+mod recovery_fixture;
