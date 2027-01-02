@@ -29,7 +29,8 @@ pub struct PasskeyStore {
 #[serde(deny_unknown_fields)]
 struct State {
     schema: u32,
-    id: String,
+    #[serde(rename = "id")]
+    ceremony_epoch: String,
     holders: BTreeMap<String, Entry>,
 }
 
@@ -74,7 +75,7 @@ impl PasskeyStore {
         }
         let state = State {
             schema: SCHEMA,
-            id: URL64.encode(random()?),
+            ceremony_epoch: URL64.encode(random()?),
             holders: BTreeMap::new(),
         };
         let bytes = store.encode(&state)?;
@@ -136,7 +137,7 @@ impl PasskeyStore {
         {
             return Err(ApprovalError::Denied);
         }
-        Ok((state.id, generation, credential))
+        Ok((state.ceremony_epoch, generation, credential))
     }
 
     pub(super) fn commit(
@@ -149,7 +150,7 @@ impl PasskeyStore {
         let (mut state, previous) = self.read()?;
         let holder = self.holder(login.holder_id);
         let generation = state.holders.get(&holder).map(|entry| &entry.generation);
-        if state.id != binding.store_id
+        if state.ceremony_epoch != binding.ceremony_epoch
             || generation != binding.expected_pairing_generation.as_ref()
         {
             return Err(ApprovalError::Changed);

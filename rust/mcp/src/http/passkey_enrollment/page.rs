@@ -69,12 +69,12 @@ impl EnrollmentPage {
             return Err(ApprovalError::Denied);
         }
         login.rp_id()?;
-        let (store_id, generation, credential) = store.current(login)?;
+        let (ceremony_epoch, generation, credential) = store.current(login)?;
         let page = Self {
             authority: Authority::new(login),
             view: URL64.encode(random()?),
             stage: Box::new(Stage::Choose(PairingVersion {
-                store_id,
+                ceremony_epoch,
                 generation,
             })),
         };
@@ -123,6 +123,12 @@ impl EnrollmentPage {
                 }
             }
             Stage::Register(registration) => {
+                let (epoch, generation, _) = store.current(login)?;
+                if epoch != registration.binding.ceremony_epoch
+                    || generation != registration.binding.expected_pairing_generation
+                {
+                    return Err(ApprovalError::Changed);
+                }
                 let (confirmation, options) = registration.register(login, request.body())?;
                 (Stage::Confirm(confirmation), json!({"prove": options}))
             }

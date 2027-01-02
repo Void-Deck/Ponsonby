@@ -261,6 +261,39 @@ impl BrowserFixture {
         result
     }
 
+    // Seed this profile only on a fresh mixed fixture before any sign-in or consent.
+    pub(super) async fn seed_mailbox_owners_fixture(&mut self) {
+        self.stop().await;
+        let root = &self.scratch.0;
+        let sessions = root.join("session");
+        {
+            let ledger = Connection::open_with_flags(
+                sessions.join("sign-in.sqlite"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+            )
+            .expect("open the stopped fixture ledger");
+            let version: u8 = ledger
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .expect("read the mixed fixture ledger version");
+            let owner_version = match version {
+                5 => 9,
+                7 => 11,
+                _ => panic!("expected a mixed fixture ledger, found version {version}"),
+            };
+            ledger
+                .pragma_update(None, "user_version", owner_version)
+                .expect("seed the empty mailbox-owners fixture profile");
+        }
+        let uid = root.metadata().expect("fixture directory owner").uid();
+        let ledger = SessionLedger::open(&sessions, uid, SESSION_BINDING, self.mailbox)
+            .expect("reopen the seeded fixture ledger");
+        assert!(
+            ledger.mailbox_owners(),
+            "seeded fixture uses mailbox owners"
+        );
+        (self.mcp, self.issuer, self.listener) = start(&self.configuration, self.clock).await;
+    }
+
     pub(super) async fn stop(&mut self) {
         self.listener.abort();
         assert!(

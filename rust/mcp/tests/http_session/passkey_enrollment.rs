@@ -315,11 +315,24 @@ async fn passkey_qualification_requires_an_initialized_private_store_and_active_
                 || Some(EPOCH),
             )
             .await;
-            assert!(refused.is_err(), "mailbox-owners support must be activated");
+            assert!(
+                refused.is_none(),
+                "mailbox-owners support must be activated"
+            );
             fixture
                 .enable_multi_mailbox(MAILBOX)
                 .await
-                .expect("activate mailbox owners");
+                .expect("enable legacy multi-mailbox mode");
+            let refused = Listeners::open(
+                &fixture.passkey_configuration(&directory.path, STORE_SECRET),
+                || Some(EPOCH),
+            )
+            .await;
+            assert!(
+                refused.is_none(),
+                "legacy multi-mailbox mode must be refused"
+            );
+            fixture.seed_mailbox_owners_fixture().await;
 
             let uninitialized = StoreDirectory::new();
             for (path, key, reason) in [
@@ -329,7 +342,7 @@ async fn passkey_qualification_requires_an_initialized_private_store_and_active_
                 let refused =
                     Listeners::open(&fixture.passkey_configuration(path, key), || Some(EPOCH))
                         .await;
-                assert!(refused.is_err(), "{reason}");
+                assert!(refused.is_none(), "{reason}");
             }
             fs::set_permissions(&directory.path, fs::Permissions::from_mode(0o750))
                 .expect("set invalid fixture directory mode");
@@ -340,7 +353,7 @@ async fn passkey_qualification_requires_an_initialized_private_store_and_active_
             .await;
             fs::set_permissions(&directory.path, fs::Permissions::from_mode(0o700))
                 .expect("restore fixture directory mode");
-            assert!(refused.is_err(), "group-accessible store");
+            assert!(refused.is_none(), "group-accessible store");
             fixture
                 .enable_passkey_store(&directory.path, STORE_SECRET)
                 .await;
@@ -357,7 +370,8 @@ async fn launch(directory: &StoreDirectory, clock: fn() -> Option<i64>) -> Brows
     fixture
         .enable_multi_mailbox(MAILBOX)
         .await
-        .expect("activate mailbox owners");
+        .expect("enable legacy multi-mailbox mode");
+    fixture.seed_mailbox_owners_fixture().await;
     fixture
         .enable_passkey_store(&directory.path, STORE_SECRET)
         .await;
