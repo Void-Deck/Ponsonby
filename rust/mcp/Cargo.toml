@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# Local end-to-end rehearsal only. The packaged server never enables it.
+[features]
+approval-rehearsal = []
+
 [lints]
 workspace = true
 

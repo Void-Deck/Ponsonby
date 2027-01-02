@@ -5,6 +5,8 @@
 mod event_trial;
 mod mail_link;
 mod owner;
+#[cfg(feature = "approval-rehearsal")]
+mod rehearsal;
 mod settings;
 
 use std::{
@@ -128,6 +130,8 @@ impl Launch {
                 let forward = mail_link::MailLink::installed(&root, &link, mcp, issuer)
                     .await
                     .ok_or(LINK)?;
+                #[cfg(feature = "approval-rehearsal")]
+                let reader = rehearsal::prepare(reader)?;
                 let listeners = reader.bind(mcp, issuer).await.ok_or(START)?;
                 Ok((listeners, Some(forward)))
             }
@@ -300,6 +304,10 @@ fn run() -> Result<(), &'static str> {
     };
     std::panic::set_hook(Box::new(move |_| eprintln!("{refusal}")));
     let launch = match command {
+        #[cfg(feature = "approval-rehearsal")]
+        Some(mode) if mode == "initialize-approval-rehearsal" => {
+            return rehearsal::initialize(args);
+        }
         Some(mode) if mode == "verify-installed" => return owner::verify_installed(args),
         Some(mode) if mode == "revoke-installed" => return owner::revoke_installed(args),
         Some(mode) if mode == "verify-upgrade" => Some(Service::Upgrade(args.collect())),

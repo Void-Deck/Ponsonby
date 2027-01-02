@@ -237,6 +237,41 @@ server checks that Ponsonby peeks only at the source subject. Cases also
 cover a source that disappears before append, stale folder consent, a
 destination that becomes shared and attempts to change or remove lineage.
 
+## Rehearse approval of one fictional draft
+
+Run from the repository root as a non-root user with the dependencies
+listed in [Build and test](../../README.md#build-and-test). Keep the
+loopback ports for the mailbox fixtures free.
+
+```sh
+(cd rust && cargo build --frozen --release -p ponsonby-mcp --features approval-rehearsal --bin ponsonby-stage)
+python3 -I -B tests/installed_upgrade/approved_sending.py \
+  --candidate "$PWD/rust/target/release/ponsonby-stage" --scratch-root "$(cd /tmp && pwd -P)"
+```
+
+Use disposable data only. This test runs the installed reader with two
+fictional mailboxes, a simulated passkey for each and a local TLS mail sink.
+The feature requires the fixture origins, explicit private state and anchor
+directories, and an unprivileged loopback port. The image build omits it.
+
+Mailcow verifies the mailbox at enrollment. The owner separately grants
+permission to request a send. The resulting card lets the holder open
+one private preview without another Mailcow login. Keep the link private.
+Anyone with the unused link can see every recipient and the full draft.
+
+The test sends HTTP requests and signs the rendered challenges. It checks
+a signed decline, one accepted submission and a lost receipt. It races
+two uses of one link, removes and replaces a pairing, and revokes access
+before first use. It rejects a different mailbox’s signature, an unsigned
+decision, a stale expected revision, a change after preview and replay
+after restart. The sink pauses before its SMTP 354 reply. Two overlapping
+signed decisions must deliver only one message. In a separate test,
+withdrawing the grant during the pause must produce a refusal and no
+message body.
+
+This test does not exercise a physical authenticator, a hosted
+chat, production SMTP, Sent filing or recovery on another host.
+
 ## Use Your connections with a keyboard
 
 Use the absolute path of the current native stage. Run as a non-root

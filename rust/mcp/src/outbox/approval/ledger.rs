@@ -553,6 +553,24 @@ impl ApprovalLedger {
             .map_err(|(_, error)| error)
     }
 
+    /// Check the same durable claim again after the SMTP envelope exchange.
+    /// An already claimed request is no longer eligible for a second claim.
+    #[cfg(feature = "approval-rehearsal")]
+    pub(crate) fn may_release_message(
+        &self,
+        submission: &Submission,
+        id: &ApprovalId,
+        live: &FreshDraft<'_>,
+    ) -> bool {
+        self.read_request(id, &live.scope.owner_id)
+            .is_ok_and(|request| {
+                matches!(request.state, RecordedState::Attempted)
+                    && request.id == submission.record
+                    && (request.created_at..request.expires_at).contains(&live.now)
+                    && request.matches(&self.key, live)
+            })
+    }
+
     /// Consume the in-process claim. A failed settlement leaves no reusable authorization.
     pub fn finish(
         &mut self,

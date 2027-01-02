@@ -16,19 +16,25 @@ function decode(encoded) {
 }
 
 async function sign(button) {
-  const credential = await navigator.credentials.get({publicKey: {
+  const expectedId = form.dataset.credentialId;
+  const publicKey = {
     challenge: decode(button.dataset.challenge),
     rpId: location.hostname,
-    allowCredentials: [{type: "public-key", id: decode(form.dataset.credentialId)}],
     userVerification: "required",
     timeout: 60000
-  }});
-  if (!credential || encode(credential.rawId) !== form.dataset.credentialId) throw new Error();
+  };
+  if (expectedId !== undefined) {
+    publicKey.allowCredentials = [{type: "public-key", id: decode(expectedId)}];
+  }
+  const credential = await navigator.credentials.get({publicKey});
+  if (!credential) throw new Error();
+  const credentialId = encode(credential.rawId);
+  if (expectedId !== undefined && credentialId !== expectedId) throw new Error();
   const response = credential.response;
   const assertion = {
     nonce: form.elements.namedItem("proof").value,
     decision: button.value,
-    credentialId: form.dataset.credentialId,
+    credentialId,
     userHandle: response.userHandle == null ? null : encode(response.userHandle),
     clientDataJSON: encode(response.clientDataJSON),
     authenticatorData: encode(response.authenticatorData),

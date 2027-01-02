@@ -151,7 +151,7 @@ function present(result) {
     if (typeof review.rpId !== "string" || typeof review.credentialId !== "string") return finish(fallback);
     render(review);
     offerBrowser(review);
-    const goToBrowser = "No attachments. Review in Ponsonby. Sign in and use your passkey to send or decline.";
+    const goToBrowser = "No attachments. Keep the review link private. Use your passkey in Ponsonby to send or decline.";
     if (!canVerifyHere(review)) return site ? browserOnly(goToBrowser) : finish(fallback);
     for (const button of actions.querySelectorAll("button")) {
       button.addEventListener("click", async event => {

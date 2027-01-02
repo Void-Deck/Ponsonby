@@ -23,7 +23,7 @@ use std::num::NonZeroU32;
 
 enum ReadPurpose {
     Open,
-    Predecessor,
+    VerifyWritable,
     Reconcile,
 }
 
@@ -227,6 +227,15 @@ enum DraftAssociation {
     Forward(String),
 }
 
+struct VerifiedDraft {
+    draft: Draft,
+    association: DraftAssociation,
+    #[cfg(feature = "approval-rehearsal")]
+    marker: String,
+    #[cfg(feature = "approval-rehearsal")]
+    source: Vec<u8>,
+}
+
 pub struct OpenedDraft {
     pub draft: Draft,
     pub reply: Option<ReplyContext>,
@@ -349,8 +358,8 @@ impl<'a> Outbox<'a> {
                     return SaveOutcome::Unavailable;
                 }
                 if self
-                    .read_at(mailbox, &grant, ReadPurpose::Predecessor, previous)
-                    .is_none_or(|(_, prior)| &prior != association)
+                    .read_at(mailbox, &grant, ReadPurpose::VerifyWritable, previous)
+                    .is_none_or(|draft| &draft.association != association)
                 {
                     return self.authorized(&grant, SaveOutcome::Conflict);
                 }
@@ -373,8 +382,8 @@ impl<'a> Outbox<'a> {
                 // intervening native changes to the exact predecessor.
                 if had_claim
                     || previous.as_ref().is_some_and(|previous| {
-                        self.read_at(mailbox, &grant, ReadPurpose::Predecessor, previous)
-                            .is_none_or(|(_, prior)| &prior != association)
+                        self.read_at(mailbox, &grant, ReadPurpose::VerifyWritable, previous)
+                            .is_none_or(|draft| &draft.association != association)
                     })
                 {
                     return self.authorized(&grant, SaveOutcome::Unknown);
@@ -451,7 +460,9 @@ impl<'a> Outbox<'a> {
         // Resolve the reference within this mailbox before contacting IMAP.
         let head = self.authority.head(&grant, reference)?;
         self.select(mailbox, Access::Read)?;
-        let (draft, association) = self.read_at(mailbox, &grant, ReadPurpose::Open, &head)?;
+        let VerifiedDraft {
+            draft, association, ..
+        } = self.read_at(mailbox, &grant, ReadPurpose::Open, &head)?;
         let (reply, forward_binding) = match association {
             DraftAssociation::Standalone => (None, None),
             DraftAssociation::Reply(reply) => (Some(reply), None),
@@ -466,6 +477,33 @@ impl<'a> Outbox<'a> {
             },
             forward_binding,
         ))
+    }
+
+    #[cfg(feature = "approval-rehearsal")]
+    pub(crate) fn with_saved_draft<T>(
+        &self,
+        mailbox: &mut dyn Mailbox,
+        reference: &str,
+        use_draft: impl FnOnce(&Reference, &approval::SavedDraft<'_>) -> Option<T>,
+    ) -> Option<T> {
+        if !valid_request_id(reference) {
+            return None;
+        }
+        let grant = self
+            .grant(Access::Write)
+            .filter(|grant| grant.read_drafts)?;
+        let head = self.authority.head(&grant, reference)?;
+        let verified = self.read_at(mailbox, &grant, ReadPurpose::VerifyWritable, &head)?;
+        let saved = approval::SavedDraft::new(
+            reference,
+            &head,
+            &self.from,
+            &verified.marker,
+            &verified.source,
+        )?;
+        // This observation carries the source. The caller must lock and recheck
+        // the same head and grant before using it as approval evidence.
+        use_draft(&head, &saved)
     }
 
     fn grant(&self, access: Access) -> Option<Grant> {
@@ -494,18 +532,19 @@ impl<'a> Outbox<'a> {
         grant: &Grant,
         purpose: ReadPurpose,
         reference: &Reference,
-    ) -> Option<(Draft, DraftAssociation)> {
+    ) -> Option<VerifiedDraft> {
         let access = match purpose {
             ReadPurpose::Open => Access::Read,
-            ReadPurpose::Predecessor | ReadPurpose::Reconcile => Access::Write,
+            ReadPurpose::VerifyWritable | ReadPurpose::Reconcile => Access::Write,
         };
         if !reference.is_valid() || !self.still_authorized(grant, access) {
             return None;
         }
         let marker = message_id(&self.marker_key, &self.scope, &reference.request_id)?;
-        // Verify the write destination before fetching the predecessor.
-        // After the final PEEK, only local checks may precede APPEND.
-        if matches!(purpose, ReadPurpose::Predecessor)
+        // Verify a writable destination using EXAMINE and PEEK.
+        // After the final PEEK, only local checks may precede the handoff or APPEND.
+        let requires_writable = matches!(purpose, ReadPurpose::VerifyWritable);
+        if requires_writable
             && (!self.select(mailbox, Access::Write)?.uidplus
                 || !self.still_authorized(grant, access))
         {
@@ -528,7 +567,7 @@ impl<'a> Outbox<'a> {
         }
         let body = mailbox.text(reference.uid, body_size + 1)?;
         if body.selection.scope != self.scope
-            || (matches!(purpose, ReadPurpose::Predecessor) && !body.selection.uidplus)
+            || (requires_writable && !body.selection.uidplus)
             || body.uid != reference.uid
             || body.origin != 0
             || body.bytes.len() != body_size
@@ -540,11 +579,19 @@ impl<'a> Outbox<'a> {
         if revision(&source) != reference.revision {
             return None;
         }
-        let decoded = message::decode_version(&self.from, &marker, &source)?;
-        if !matches!(purpose, ReadPurpose::Predecessor) {
+        let (draft, association) = message::decode_version(&self.from, &marker, &source)?;
+        if !requires_writable {
             self.select(mailbox, Access::Read)?;
         }
-        self.still_authorized(grant, access).then_some(decoded)
+        self.still_authorized(grant, access)
+            .then_some(VerifiedDraft {
+                draft,
+                association,
+                #[cfg(feature = "approval-rehearsal")]
+                marker,
+                #[cfg(feature = "approval-rehearsal")]
+                source,
+            })
     }
 
     fn read_claim(

@@ -6,8 +6,8 @@ use hyper::Response;
 use serde_json::{Value, json};
 
 use super::{
-    ApprovalError, ApprovalId, ApprovalLedger, FreshDraft, ReviewLogin, SendReview, SmtpCredential,
-    SmtpEndpoint,
+    ApprovalError, ApprovalId, ApprovalLedger, CredentialPrompt, FreshDraft, ReviewLogin,
+    SendReview, SmtpCredential, SmtpEndpoint,
 };
 use crate::{
     discovery::client_capabilities::widget_origin,
@@ -82,10 +82,34 @@ impl ReviewSite {
         arguments: &[u8],
         fresh: impl FnOnce() -> Option<FreshDraft<'a>>,
     ) -> Result<(PendingReview, Value), ApprovalError> {
+        self.request_with_expiry(ledger, access, arguments, None, fresh)
+    }
+
+    #[cfg(feature = "approval-rehearsal")]
+    pub(in crate::http) fn request_until<'a>(
+        &self,
+        ledger: &mut ApprovalLedger,
+        access: CardAccess<'_>,
+        arguments: &[u8],
+        expires: i64,
+        fresh: impl FnOnce() -> Option<FreshDraft<'a>>,
+    ) -> Result<(PendingReview, Value), ApprovalError> {
+        self.request_with_expiry(ledger, access, arguments, Some(expires), fresh)
+    }
+
+    fn request_with_expiry<'a>(
+        &self,
+        ledger: &mut ApprovalLedger,
+        access: CardAccess<'_>,
+        arguments: &[u8],
+        expiry_limit: Option<i64>,
+        fresh: impl FnOnce() -> Option<FreshDraft<'a>>,
+    ) -> Result<(PendingReview, Value), ApprovalError> {
         if !self.uses_website_passkey(access) {
             return Err(ApprovalError::Denied);
         }
-        let (mut review, result) = ChatReview::request(ledger, access, arguments, fresh)?;
+        let (mut review, result) =
+            ChatReview::request_with_expiry(ledger, access, arguments, expiry_limit, fresh)?;
         review.require_chatgpt_card(&self.widget);
         Ok((
             PendingReview {
@@ -105,6 +129,11 @@ pub struct PendingReview {
 }
 
 impl PendingReview {
+    #[cfg(feature = "approval-rehearsal")]
+    pub(in crate::http) fn locator(&self) -> &str {
+        self.review.locator()
+    }
+
     pub fn id(&self) -> &ApprovalId {
         self.review.id()
     }
@@ -118,13 +147,43 @@ impl PendingReview {
         login: ReviewLogin<'_>,
         fresh: impl FnOnce() -> Option<FreshDraft<'a>>,
     ) -> Result<(SendReview, Response<String>), ApprovalError> {
+        self.open_review(ledger, locator, login, fresh, CredentialPrompt::Paired)
+    }
+
+    /// For the isolated rehearsal, the locator selects the preview. The
+    /// verified pairing stays on the server and still controls the decision.
+    #[cfg(feature = "approval-rehearsal")]
+    pub(in crate::http) fn open_private_preview<'a>(
+        &self,
+        ledger: &ApprovalLedger,
+        locator: &str,
+        login: ReviewLogin<'_>,
+        fresh: impl FnOnce() -> Option<FreshDraft<'a>>,
+    ) -> Result<(SendReview, Response<String>), ApprovalError> {
+        self.open_review(
+            ledger,
+            locator,
+            login,
+            fresh,
+            CredentialPrompt::Discoverable,
+        )
+    }
+
+    fn open_review<'a>(
+        &self,
+        ledger: &ApprovalLedger,
+        locator: &str,
+        login: ReviewLogin<'_>,
+        fresh: impl FnOnce() -> Option<FreshDraft<'a>>,
+        prompt: CredentialPrompt,
+    ) -> Result<(SendReview, Response<String>), ApprovalError> {
         let id = self.review.resolve_browser_request(
             locator,
             login.holder_id,
             login.paired_key,
             login.passkey,
         )?;
-        SendReview::open(ledger, id, login, fresh)
+        SendReview::open_with_prompt(ledger, id, login, fresh, prompt)
     }
 
     /// Check current installation policy as well as the original opt-in.

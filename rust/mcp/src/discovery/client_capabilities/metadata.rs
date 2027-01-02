@@ -8,7 +8,7 @@
 use serde::{Deserialize, Deserializer, de};
 use std::{collections::BTreeSet, fmt};
 
-pub(super) struct Metadata;
+pub(crate) struct Metadata;
 
 impl<'de> Deserialize<'de> for Metadata {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Review a single delivery request after a separate Mailcow browser sign-in.
-//! The installed service does not register this route yet.
+//! Verify a passkey decision for a single delivery request.
+//! Only the isolated rehearsal registers this route in an installed reader.
 
 mod card;
 mod document;
@@ -15,8 +15,8 @@ use std::fmt::Write;
 use subtle::ConstantTimeEq;
 
 use crate::outbox::approval::{
-    ApprovalError, ApprovalId, ApprovalLedger, FreshDraft, ReviewStamp, SmtpCredential,
-    SmtpEndpoint, SubmissionOutcome,
+    ApprovalError, ApprovalId, ApprovalLedger, ClaimedMail, FreshDraft, ReviewStamp, SavedDraft,
+    SmtpCredential, SmtpEndpoint, SubmissionOutcome,
     passkey::{Choice, Passkey, Registration, Review},
 };
 
@@ -58,6 +58,12 @@ pub struct SendReview {
     registration: Registration,
 }
 
+enum CredentialPrompt {
+    Paired,
+    #[cfg(feature = "approval-rehearsal")]
+    Discoverable,
+}
+
 impl SendReview {
     /// Present exactly the snapshot verified by the ledger, without claiming it.
     pub fn open<'a>(
@@ -65,6 +71,16 @@ impl SendReview {
         id: &ApprovalId,
         login: ReviewLogin<'_>,
         fresh: impl FnOnce() -> Option<FreshDraft<'a>>,
+    ) -> Result<(Self, Response<String>), ApprovalError> {
+        Self::open_with_prompt(ledger, id, login, fresh, CredentialPrompt::Paired)
+    }
+
+    fn open_with_prompt<'a>(
+        ledger: &ApprovalLedger,
+        id: &ApprovalId,
+        login: ReviewLogin<'_>,
+        fresh: impl FnOnce() -> Option<FreshDraft<'a>>,
+        prompt: CredentialPrompt,
     ) -> Result<(Self, Response<String>), ApprovalError> {
         if login.now < 0
             || login.holder_id.is_empty()
@@ -93,7 +109,12 @@ impl SendReview {
         for byte in random {
             write!(proof, "{byte:02x}").map_err(|_| ApprovalError::Unavailable)?;
         }
-        let response = document::render(saved, &proof, &stamp, login.passkey)?;
+        let credential_id = match prompt {
+            CredentialPrompt::Paired => Some(login.passkey.credential_id),
+            #[cfg(feature = "approval-rehearsal")]
+            CredentialPrompt::Discoverable => None,
+        };
+        let response = document::render(saved, &proof, &stamp, credential_id)?;
         Ok((
             Self {
                 id: id.clone(),
@@ -119,6 +140,25 @@ impl SendReview {
         fresh: impl FnOnce() -> Option<FreshDraft<'a>>,
         transport: Option<(&SmtpEndpoint, &SmtpCredential<'_>)>,
     ) -> Result<ReviewOutcome, ApprovalError> {
+        let Some((mail, saved)) = self.claim(ledger, login, request, fresh, transport.is_some())?
+        else {
+            return Ok(ReviewOutcome::Declined);
+        };
+        let (endpoint, credential) = transport.ok_or(ApprovalError::Unavailable)?;
+        let outcome = ledger
+            .deliver_claim(mail, saved, endpoint, credential)
+            .await?;
+        Ok(ReviewOutcome::Submitted(outcome))
+    }
+
+    pub(in crate::http) fn claim<'a>(
+        &self,
+        ledger: &mut ApprovalLedger,
+        login: ReviewLogin<'_>,
+        request: &Request<Vec<u8>>,
+        fresh: impl FnOnce() -> Option<FreshDraft<'a>>,
+        can_submit: bool,
+    ) -> Result<Option<(ClaimedMail, &'a SavedDraft<'a>)>, ApprovalError> {
         if self.holder_id != login.holder_id
             || self.origin != login.origin
             || !self.registration.matches(login.paired_key, login.passkey)
@@ -145,22 +185,12 @@ impl SendReview {
         match signed {
             Choice::Decline => {
                 ledger.decline_reviewed(&self.id, login.holder_id, &self.stamp, current)?;
-                Ok(ReviewOutcome::Declined)
+                Ok(None)
             }
-            Choice::Send => {
-                let (endpoint, credential) = transport.ok_or(ApprovalError::Unavailable)?;
-                let result = ledger
-                    .submit_approved(
-                        &self.id,
-                        login.holder_id,
-                        &self.stamp,
-                        current,
-                        endpoint,
-                        credential,
-                    )
-                    .await?;
-                Ok(ReviewOutcome::Submitted(result))
-            }
+            Choice::Send if can_submit => ledger
+                .claim_mail(&self.id, login.holder_id, &self.stamp, current)
+                .map(Some),
+            Choice::Send => Err(ApprovalError::Unavailable),
         }
     }
 }
