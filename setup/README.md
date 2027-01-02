@@ -626,8 +626,10 @@ If you downloaded the installer yourself, start the same wizard during a mainten
 ```
 
 Choose an [encrypted backup](#make-an-encrypted-upgrade-backup). Review
-the settings, confirm server-wide sign-in, choose **Adopt this installation**
-once, then **Upgrade now**. Confirmations default to **No**. Setup rechecks the plan and the public
+the settings and confirm server-wide sign-in if prompted. In the development
+installer, an active installation skips that question. Choose **Adopt this
+installation** once, then **Upgrade now**. Confirmations default to **No**.
+Setup rechecks the plan and the public
 routes, stops the services and verifies a backup before switching images.
 It replaces the old layout comments and upgrade receipt with an
 `x-ponsonby-guided` record in `compose.yaml`. This ties future upgrades to
@@ -638,13 +640,15 @@ the fixed address and any address override stay in place.
 **For an agent**, include the same backup options in both commands.
 Review the exact plan with the operator. Use the approval value from
 that plan only. Add `--adopt` to `upgrade apply` only with separate
-permission when `direct.adoptionRequired` is true.
+permission when `direct.adoptionRequired` is true. Separately, follow the
+[sign-in decision in the plan](#upgrade-with-an-agent). The example assumes
+server-wide sign-in is already active and the plan reports `false`.
 
 ```sh
 ./ponsonby-setup upgrade plan --directory "$INSTALL" \
   --backup-file "$BACKUP" --recovery-identity "$RECOVERY_IDENTITY"
-# After both approvals, for the first upgrade only
-./ponsonby-setup upgrade apply --directory "$INSTALL" --approve "$APPROVAL" --confirm-server-wide-sign-in --adopt \
+# After upgrade and adoption approval, for the first upgrade only
+./ponsonby-setup upgrade apply --directory "$INSTALL" --approve "$APPROVAL" --adopt \
   --backup-file "$BACKUP" --recovery-identity "$RECOVERY_IDENTITY"
 ```
 
@@ -704,17 +708,23 @@ wizard installed the project in `$HOME/ponsonby`. For another location, run
 ./ponsonby-setup upgrade --directory "$HOME/my-ponsonby"
 ```
 
-Append `--plain` for simple prompts. If the image already matches, setup
-leaves everything running. Otherwise, choose **Encrypted backup (recommended)**
+Append `--plain` for simple prompts. If the image and requested settings
+already match and mailbox-owner sign-in is active, setup leaves everything
+running. Otherwise, choose **Encrypted backup (recommended)**
 to let setup prepare the recovery key and backup location. You can also
 [use your own key](#make-an-encrypted-upgrade-backup). **Cancel** is the
 default. **Unencrypted backup folder** stores readable private keys and
 mailbox access. The installer never falls back to this option automatically.
 
 Review the folder, project, services, installed image, target and backup
-location. Choose **Confirm server-wide sign-in** only if all active
-Mailcow mailboxes may sign in. **No** cancels. Choose **Upgrade now**
-during a maintenance window.
+location. The development installer checks whether server-wide sign-in
+is active. If so, it shows that sign-in stays active and skips the extra
+question, including when you change only the ChatGPT passkey setting.
+The v0.3.2 installer still asks on every upgrade.
+
+When prompted, choose **Confirm server-wide sign-in** only if all active
+Mailcow mailboxes may sign in. **No** cancels. Approve the upgrade
+separately with **Upgrade now** during a maintenance window.
 No browser, mailbox credentials or one-time code are needed.
 
 Use this only for a healthy installation with the original wizard layout and
@@ -750,12 +760,17 @@ show the operator `project`, `directory`, `services`, `currentImage`, `image`,
 `backupParent`, `downtime` and `warnings`. Obtain approval for those exact
 changes. Set `APPROVAL` to the returned `approval` value only for that plan.
 The value detects changes. It does not grant permission.
-If `requiresServerWideSignInConfirmation` is true, get separate operator
-confirmation that every active mailbox on the server may sign in. Include
-`--confirm-server-wide-sign-in` only after that confirmation.
+Read `requiresServerWideSignInConfirmation` on every `ready` plan.
+
+- `false` means server-wide sign-in stays active. Use the command below.
+  Existing scripts that supply the flag still work.
+- `true` requires separate operator confirmation that every active Mailcow
+  mailbox may sign in. Only after confirmation, append
+  `--confirm-server-wide-sign-in` to the apply command.
+- If the value is missing or invalid, stop. Check the installer and plan again.
 
 ```sh
-./ponsonby-setup upgrade apply --directory "$INSTALL" --approve "$APPROVAL" --confirm-server-wide-sign-in
+./ponsonby-setup upgrade apply --directory "$INSTALL" --approve "$APPROVAL"
 ```
 
 Read one JSON object per line. A changed project or target requires a fresh
@@ -859,13 +874,15 @@ mode `0600` or `0400`. Keep the identity and its contents out of agent logs.
 
 Choose an unused absolute path for the archive outside the installation.
 Use a folder owned by the operator with mode `0700`. For an agent upgrade,
-supply both options when planning and applying the upgrade.
+supply both options when planning and applying the upgrade. The example
+assumes the plan reports `requiresServerWideSignInConfirmation: false`.
+[Check the sign-in decision](#upgrade-with-an-agent) before applying it.
 
 ```sh
 ./ponsonby-setup upgrade plan --directory "$INSTALL" \
   --backup-file "$BACKUP" --recovery-identity "$RECOVERY_IDENTITY"
 
-./ponsonby-setup upgrade apply --directory "$INSTALL" --approve "$APPROVAL" --confirm-server-wide-sign-in \
+./ponsonby-setup upgrade apply --directory "$INSTALL" --approve "$APPROVAL" \
   --backup-file "$BACKUP" --recovery-identity "$RECOVERY_IDENTITY"
 ```
 
@@ -933,8 +950,15 @@ uses read-only mounts. Both mount only the enrollment volumes and the
 configured installation key. Offline enrollment inspection also mounts
 the calendar volumes read-only when configured.
 
-After verifying the backup, the installer uses the target image offline
-to activate the session ledger **before** it changes the Compose files.
+The development installer checks the installed sign-in state when planning
+and again when applying. Published images from rc.2 through v0.3.0 lack
+the status command and always require confirmation. The installer uses
+the target image to check the stored state before downtime and again
+after verifying the stopped backup. It stops on a failed check or a
+mismatch. It writes to the session ledger only for an approved first
+activation, before changing the Compose files. For an older custom build
+that cannot report its state, use the [manual upgrade guide](../rust/packaging/README.md#upgrade-a-direct-rc3-installation).
+
 If the installer stops at `mailboxOwners` or `compose`, keep the project
 stopped. The ledger may have changed even if Compose still shows the old
 image. Never start the older image on that database.
@@ -1217,9 +1241,9 @@ draft history under `sessions/account-outboxes`. Replacing a file with a
 byte-for-byte copy can make its drafts inaccessible. The checksums verify
 the backup contents. They cannot recover lost file identities.
 
-If a check fails before activation starts, setup tries to restart the
-original containers only if the stopped project still matches. Once
-activation starts, a failure leaves the project stopped or isolates
+If a check fails during backup or enrollment verification, setup tries to
+restart the original containers only if the stopped project still matches.
+From the final sign-in check onward, a failure leaves the project stopped or isolates
 public access and event delivery. A termination request during activation
 lets the offline writer exit and stops the switch before Compose changes.
 Verify that both public access and event delivery are isolated. An upgrade never
@@ -1440,7 +1464,9 @@ and agent commands with explicit addresses for a remote mail server.
 The tests use fictional credentials.
 
 The upgrade rehearsal uses distinct local image IDs, checks the private backup
-and inspects the original storage after switching. It exercises both the
+and inspects the original storage after switching. It verifies that an
+activated installation can upgrade without repeating sign-in confirmation.
+It exercises both the
 four-service setup and the optional notification service. The first uses
 an ordinary backup folder, then guided encrypted upgrades with an existing
 key and a newly generated key. The second uses the agent commands to

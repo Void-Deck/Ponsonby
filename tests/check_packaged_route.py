@@ -36,7 +36,7 @@ def project(directory, name):
     fixture = Mock(spec=[
         "candidate", "_prepare_image", "check_image", "observe", "stop_reviewed",
         "check_stopped", "restart_reviewed", "owner_checks", "activate_mailbox_owners",
-        "_installed_compose", "_stop_connections", "_compose_bytes", "host",
+        "_installed_compose", "_stop_connections", "_compose_bytes", "host", "mailbox_owners_active",
     ])
     fixture._compose_bytes = COMPOSE
     fixture.host = SimpleNamespace(
@@ -49,6 +49,7 @@ def project(directory, name):
     )
     fixture.observe.return_value = {"engine": {}, "networks": {}, "volumes": {}}
     fixture.owner_checks.return_value = {"owners": 1}
+    fixture.mailbox_owners_active.return_value = True
     return fixture
 
 
@@ -115,7 +116,9 @@ def run_host_fixture(workspace, arguments):
                 "compose.yaml": (directory / "compose.yaml").read_bytes(),
             }),
             installed_project=Mock(return_value=installed),
-            review=Mock(return_value={"status": "ready", "approval": APPROVAL}),
+            review=Mock(return_value={
+                "status": "ready", "approval": APPROVAL, "requiresServerWideSignInConfirmation": False,
+            }),
             save_backup=forbidden_effect,
             activate_stopped_project=forbidden_effect,
         ))
@@ -145,7 +148,7 @@ def check_packaged_route(installer):
 
         result = subprocess.run([
             str(installer), "upgrade", "apply", "--directory", str(directory),
-            "--approve", APPROVAL, "--confirm-server-wide-sign-in",
+            "--approve", APPROVAL,
         ], cwd=workspace, env={
             "PATH": str(workspace), "HOME": str(workspace), "TMPDIR": str(workspace),
             "LC_ALL": "C",
