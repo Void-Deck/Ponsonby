@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod browser;
-#[cfg(feature = "approval-rehearsal")]
-pub(super) use browser::owner_passkeys::rehearsal;
+pub(super) use browser::owner_passkeys::submission;
 pub use browser::send_review;
 mod events;
 mod notification_access;
@@ -219,7 +218,6 @@ impl Endpoint {
                     send,
                 );
             }
-            #[cfg(feature = "approval-rehearsal")]
             (Site::Issuer, "/send-review", _) if uri.query().is_none() => {
                 return self.review_request(parts.method, parts.headers, body, send);
             }
@@ -446,13 +444,8 @@ impl Endpoint {
         if tool_call && tool == Some(chat::DECISION_TOOL) {
             return Err(Failure::Invalid);
         }
-        #[cfg(not(feature = "approval-rehearsal"))]
-        if tool_call && tool == Some(chat::REQUEST_TOOL) {
-            return Err(Failure::Invalid);
-        }
         let checking_client = tool_call && tool == Some(client_capabilities::TOOL);
         let resources = method.is_some_and(|name| name.starts_with("resources/"));
-        #[cfg(feature = "approval-rehearsal")]
         let review_access = account
             .as_ref()
             .and_then(|account| self.send_request_access(account));
@@ -462,7 +455,6 @@ impl Endpoint {
             calendar: None,
             drafts: drafts.as_ref(),
         };
-        #[cfg(feature = "approval-rehearsal")]
         if tool_call && tool == Some(chat::REQUEST_TOOL) {
             return review_access.ok_or(Failure::Invalid)?.request(
                 &search,
@@ -474,7 +466,6 @@ impl Endpoint {
             );
         }
         if checking_client || resources {
-            #[cfg(feature = "approval-rehearsal")]
             if resources
                 && let Some(result) = review_access.as_ref().and_then(|review| {
                     review.with_resource(&search, |site| {
@@ -502,7 +493,6 @@ impl Endpoint {
                 &self.config.issuer,
                 &self.config.resource,
                 self.config.approved_widget().is_some(),
-                #[cfg(feature = "approval-rehearsal")]
                 None,
             )
             .ok_or(Failure::Invalid)?;
@@ -641,15 +631,12 @@ impl Endpoint {
                     .map_err(|_| Failure::Invalid),
             }
         } else {
-            #[cfg(feature = "approval-rehearsal")]
-            let inventory = &rehearsal::request::Inventory {
+            let inventory = &submission::request::Inventory {
                 search: &search,
                 approval: review_access.as_ref().filter(|_| {
                     method == Some("tools/list") && client_capabilities::valid_tool_list(&body.0)
                 }),
             };
-            #[cfg(not(feature = "approval-rehearsal"))]
-            let inventory = &search;
             discover(
                 body,
                 version,

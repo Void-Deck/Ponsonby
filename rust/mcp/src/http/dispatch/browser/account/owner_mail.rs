@@ -11,8 +11,8 @@ use super::{
 };
 use crate::{
     account_folders::{
-        AccountDraftChoice, AccountFolderChoice, AccountMailOffer, AccountMailPermissions,
-        DraftCreation, SEPARATE_DRAFTS,
+        AccountDraftChoice, AccountFolder, AccountFolderChoice, AccountMailOffer,
+        AccountMailPermissions, DraftCreation, SEPARATE_DRAFTS, Submission,
     },
     session_ledger::accounts::MailSuggestions,
 };
@@ -21,20 +21,56 @@ type Fields<'a> = BTreeMap<Cow<'a, str>, Cow<'a, str>>;
 
 const RECHECK: &str = "Check folders and calendars again, then review your choices.";
 const SEND_REQUEST_FIELD: &str = "draft-request-send";
+pub(super) const SEND_SUBMIT_FIELD: &str = "send-submit";
+pub(super) const SEND_FILE_SENT_FIELD: &str = "send-file-sent";
 const SEND_REQUEST_NEEDS_ACCESS: &str = "To allow send requests, choose a folder that supports both draft permissions and select Save drafts and Reopen drafts.";
 
-pub(super) enum DraftCreationChoice {
-    DraftAccess(DraftCreation),
-    WithSendRequests,
+pub(super) struct DraftCreationChoice {
+    access: DraftCreation,
+    sending: Option<SendChoice>,
 }
 
 impl DraftCreationChoice {
-    pub(super) fn access(&self) -> DraftCreation {
-        match self {
-            Self::DraftAccess(access) => *access,
-            Self::WithSendRequests => DraftCreation::OpenAndSave,
+    pub(super) fn draft_access(access: DraftCreation) -> Self {
+        Self {
+            access,
+            sending: None,
         }
     }
+
+    pub(super) fn access(&self) -> DraftCreation {
+        self.access
+    }
+
+    pub(super) fn apply(self, mail: &mut AccountMailPermissions) -> Result<(), &'static str> {
+        apply_send_choice(self.sending, mail)
+    }
+
+    pub(super) fn sent_destination(&self) -> Option<&AccountFolder> {
+        match self.sending.as_ref()? {
+            SendChoice::Requests => None,
+            SendChoice::Submission(submission) => submission.sent_destination(),
+        }
+    }
+}
+
+enum SendChoice {
+    Requests,
+    Submission(Submission),
+}
+
+fn apply_send_choice(
+    choice: Option<SendChoice>,
+    mail: &mut AccountMailPermissions,
+) -> Result<(), &'static str> {
+    if let Some(choice) = choice {
+        mail.allow_send_requests()
+            .ok_or(SEND_REQUEST_NEEDS_ACCESS)?;
+        if let SendChoice::Submission(submission) = choice {
+            mail.allow_approved_submission(submission).ok_or(RECHECK)?;
+        }
+    }
+    Ok(())
 }
 
 fn checked(fields: &mut Fields<'_>, name: &str) -> Result<bool, &'static str> {
@@ -98,12 +134,9 @@ fn select_draft(
 ) -> Result<Option<DraftCreationChoice>, &'static str> {
     let write = checked(fields, "draft-save")?;
     let read = checked(fields, "draft-open")?;
-    let request_send = checked(fields, SEND_REQUEST_FIELD)?;
     let destination = fields.remove("draft-destination");
-    if request_send && !offer.offers_send_requests() {
-        return Err(RECHECK);
-    }
-    if approving && request_send && !(read && write && destination.is_some()) {
+    let sending = select_sending(offer, fields, approving)?;
+    if sending.is_some() && !(read && write && destination.is_some()) {
         return Err(SEND_REQUEST_NEEDS_ACCESS);
     }
     match destination.as_deref() {
@@ -123,16 +156,14 @@ fn select_draft(
                     Ok(None)
                 };
             }
-            let requested = if request_send {
-                DraftCreationChoice::WithSendRequests
-            } else if read {
-                DraftCreationChoice::DraftAccess(DraftCreation::OpenAndSave)
+            let access = if read {
+                DraftCreation::OpenAndSave
             } else {
-                DraftCreationChoice::DraftAccess(DraftCreation::Save)
+                DraftCreation::Save
             };
             offered
-                .permits(requested.access())
-                .then_some(Some(requested))
+                .permits(access)
+                .then_some(Some(DraftCreationChoice { access, sending }))
                 .ok_or(RECHECK)
         }
         Some(value) => {
@@ -157,14 +188,48 @@ fn select_draft(
                     write,
                 });
             }
-            if request_send {
-                result
-                    .allow_send_requests()
-                    .ok_or(SEND_REQUEST_NEEDS_ACCESS)?;
-            }
+            apply_send_choice(sending, result)?;
             Ok(None)
         }
     }
+}
+
+fn select_sending(
+    offer: &AccountMailOffer,
+    fields: &mut Fields<'_>,
+    approving: bool,
+) -> Result<Option<SendChoice>, &'static str> {
+    let requests = checked(fields, SEND_REQUEST_FIELD)?;
+    let submit = checked(fields, SEND_SUBMIT_FIELD)?;
+    let file_sent = checked(fields, SEND_FILE_SENT_FIELD)?;
+    let sent = offer
+        .submission
+        .as_ref()
+        .and_then(Submission::sent_destination);
+    if (requests && !offer.offers_send_requests())
+        || (submit && offer.submission.is_none())
+        || (file_sent && sent.is_none())
+    {
+        return Err(RECHECK);
+    }
+    if !approving {
+        return Ok(None);
+    }
+    if submit && !requests {
+        return Err("Select Allow send requests before allowing approved sends.");
+    }
+    if file_sent && !submit {
+        return Err("Select Allow approved sends before saving a Sent copy.");
+    }
+    Ok(if let Some(folder) = sent.filter(|_| file_sent) {
+        Some(SendChoice::Submission(Submission::SubmitAndFile(
+            folder.clone(),
+        )))
+    } else if submit {
+        Some(SendChoice::Submission(Submission::Submit))
+    } else {
+        requests.then_some(SendChoice::Requests)
+    })
 }
 
 pub(super) fn render(offer: &AccountMailOffer, saved: Option<&MailSuggestions>) -> String {
@@ -337,19 +402,7 @@ fn draft_controls(offer: &AccountMailOffer, saved: Option<&MailSuggestions>) -> 
         None,
     ));
     if offer.offers_send_requests() {
-        let control = checkbox(
-            SEND_REQUEST_FIELD,
-            "Allow send requests",
-            true,
-            false,
-            Some("send-request-info"),
-        );
-        let _ = write!(
-            html,
-            r#"<div class="send-request-choice">{control}
-<p id="send-request-info">This lets the app ask you to review an exact draft. You’ll need to set up a passkey separately and approve each message individually. Sending is unavailable for now.</p>
-<p class="send-request-needs-access" role="status">{SEND_REQUEST_NEEDS_ACCESS} Or clear Allow send requests.</p></div>"#,
-        );
+        send_controls(offer, &mut html);
     }
     html.push_str(
         r#"<p class="save-needed" role="status">Select Save drafts to create the folder.</p>
@@ -357,4 +410,62 @@ fn draft_controls(offer: &AccountMailOffer, saved: Option<&MailSuggestions>) -> 
 <p>Leave permissions off for no draft access.</p></div></fieldset>"#,
     );
     html
+}
+
+fn send_controls(offer: &AccountMailOffer, html: &mut String) {
+    let requests = checkbox(
+        SEND_REQUEST_FIELD,
+        "Allow send requests",
+        true,
+        false,
+        Some("send-request-info"),
+    );
+    let (instructions, correction) = if offer.submission.is_none() {
+        (
+            "This lets the app ask you to review an exact draft. You’ll need to set up a passkey separately and approve each message individually. Sending is unavailable for now.",
+            "Or clear Allow send requests.",
+        )
+    } else {
+        (
+            r#"To let the app ask you to review a draft, select both <strong>Allow send requests</strong> and <strong>Allow approved sends</strong>. Choose <strong>Manage mailbox passkey</strong> in <a href="/authorize?view=connections" target="_blank" rel="noopener noreferrer">Your connections</a> (opens in a new tab). You approve each message with your passkey. Anyone who gets an unused private review link can read the message and all recipients, including Bcc, for up to five minutes. Keep the link private."#,
+            "Or clear the sending choices.",
+        )
+    };
+    let _ = write!(
+        html,
+        r#"<div class="send-request-choice">{requests}
+<p id="send-request-info">{instructions}</p>
+<p class="send-request-needs-access" role="status">{SEND_REQUEST_NEEDS_ACCESS} {correction}</p>"#,
+    );
+    if let Some(submission) = &offer.submission {
+        let submit = checkbox(
+            SEND_SUBMIT_FIELD,
+            "Allow approved sends",
+            true,
+            false,
+            Some("send-submit-info"),
+        );
+        let _ = write!(
+            html,
+            r#"<div class="send-submit-choice">{submit}
+<p id="send-submit-info">Ponsonby can use your saved app password to send a draft through your mail server (SMTP) only after you approve the exact message with your passkey.</p>"#,
+        );
+        if let Some(sent) = submission.sent_destination() {
+            let control = checkbox(
+                SEND_FILE_SENT_FIELD,
+                "Save a copy in Sent",
+                true,
+                false,
+                Some("send-file-sent-info"),
+            );
+            let path = text(&sent.path);
+            let _ = write!(
+                html,
+                r#"<div class="send-file-sent-choice">{control}
+<p id="send-file-sent-info">After the mail server accepts a message, Ponsonby can save a copy in <bdi>{path}</bdi>. The private copy includes Bcc recipients.</p></div>"#,
+            );
+        }
+        html.push_str("</div>");
+    }
+    html.push_str("</div>");
 }

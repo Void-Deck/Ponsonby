@@ -153,7 +153,8 @@ class Execution:
             require(self.container_id(name) is None, "rehearsal container cleanup could not confirm absence")
 
     @contextmanager
-    def listening(self, image, *, environment=None, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL):
+    def listening(self, image, *, environment=None, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                  native_arguments=()):
         peers = self.diagnostic_peers
         number = peers.reader_lifetime.number + 1 if peers is not None else 0
 
@@ -165,7 +166,7 @@ class Execution:
         try:
             with ExitStack() as reader:
                 with rehearsal_operation(Operation.READER_STARTUP):
-                    running = reader.enter_context(self._listening(image, environment, stdout, stderr))
+                    running = reader.enter_context(self._listening(image, environment, stdout, stderr, native_arguments))
                 track("running")
                 try:
                     with rehearsal_operation(Operation.READER_EXCHANGE):
@@ -181,14 +182,15 @@ class Execution:
             track("stopped")
 
     @contextmanager
-    def _listening(self, image, environment, stdout, stderr):
+    def _listening(self, image, environment, stdout, stderr, native_arguments):
         for path in (self.mcp_socket, self.oauth_socket):
             if path.exists():
                 require(stat.S_ISSOCK(path.lstat().st_mode), "unexpected prior listener path")
                 path.unlink()
         if self.native:
             process = subprocess.Popen((image, "serve-installed", self.install.stage_root,
-                                        str(self.ca), str(self.mcp_socket), str(self.oauth_socket), str(self.relay)),
+                                        str(self.ca), str(self.mcp_socket), str(self.oauth_socket), str(self.relay),
+                                        *native_arguments),
                                        env=environment, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr)
 
             def kill_if_running():
@@ -213,8 +215,8 @@ class Execution:
                                                exit_status=exit_status)
             return
 
-        require(environment is None and stdout == stderr == subprocess.DEVNULL,
-                "reader environment and output overrides require a native fixture")
+        require(environment is None and stdout == stderr == subprocess.DEVNULL and not native_arguments,
+                "reader environment, output and argument overrides require a native fixture")
         name = f"ponsonby-rehearsal-{uuid4().hex}"
         options = self.docker_options(name, ("sessions",))
         mounts = self.mount(self.mcp, INGRESS, read_only=False)

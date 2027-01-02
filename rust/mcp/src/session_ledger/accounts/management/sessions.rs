@@ -38,6 +38,10 @@ pub(crate) struct Access {
     pub drafts: Option<(bool, bool)>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub send_requests: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub approved_submission: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub save_sent_copy: bool,
     pub calendar: CalendarPermissions,
 }
 
@@ -134,6 +138,10 @@ impl Connection<'_> {
                             drafts: p.mail.draft.as_ref().map(|d| (d.read, d.write)),
                             send_requests: self.ledger.mailbox_owners()
                                 && p.mail.send_request_destination().is_some(),
+                            approved_submission: self.ledger.mailbox_owners()
+                                && p.mail.approved_submission(),
+                            save_sent_copy: self.ledger.mailbox_owners()
+                                && p.mail.sent_destination().is_some(),
                             calendar: p
                                 .calendar
                                 .selected

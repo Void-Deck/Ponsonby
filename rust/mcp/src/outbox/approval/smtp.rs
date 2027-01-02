@@ -101,7 +101,10 @@ impl SmtpEndpoint {
     /// A server outage must not prompt the holder to replace a working password.
     pub async fn check_access(&self, credential: &SmtpCredential<'_>) -> SmtpAccess {
         timeout(self.timeout, async {
-            self.connect().await?.authenticate(credential).await
+            self.connect()
+                .await?
+                .authenticate(credential, &mut |release| release())
+                .await
         })
         .await
         .ok()
@@ -236,16 +239,16 @@ impl ApprovalLedger {
     }
 }
 
-#[cfg(feature = "approval-rehearsal")]
 impl ApprovalLedger {
     /// Keep the same SMTP deadline across the envelope and the message.
     /// Reopen the managed draft outside the async runtime before releasing
     /// any message data. After dispatch, settle even if the browser leaves.
-    pub(crate) fn deliver_to_sink(
+    pub(crate) fn deliver_guarded(
         &mut self,
         mail: ClaimedMail,
         endpoint: &SmtpEndpoint,
         credential: &SmtpCredential<'_>,
+        mut authorize_command: impl FnMut(&mut dyn FnMut()),
         authorize: impl FnOnce(&Self, &super::Submission, &mut dyn FnMut()),
     ) -> Result<SubmissionOutcome, ApprovalError> {
         use crate::request_budget;
@@ -256,9 +259,18 @@ impl ApprovalLedger {
         let runtime = Handle::current();
         let deadline = Instant::now() + endpoint.timeout;
         let ready = runtime.block_on(async {
-            request_budget::cancel_read(timeout_at(deadline, envelope(endpoint, credential, &mail)))
-                .await?
-                .ok()?
+            request_budget::cancel_read(timeout_at(
+                deadline,
+                envelope(endpoint, credential, &mail, |write| {
+                    authorize_command(&mut || {
+                        if Instant::now() < deadline && request_budget::may_dispatch_write() {
+                            write();
+                        }
+                    });
+                }),
+            ))
+            .await?
+            .ok()?
         });
         let mut phase = SubmissionPhase::Envelope;
         let result = ready.and_then(|mut connection| {
@@ -309,7 +321,7 @@ async fn submit(
     mail: &ClaimedMail,
     phase: &mut SubmissionPhase,
 ) -> Option<SubmissionOutcome> {
-    let connection = envelope(endpoint, credential, mail).await?;
+    let connection = envelope(endpoint, credential, mail, |release| release()).await?;
     *phase = SubmissionPhase::SendingMessage;
     send_body(connection, &mail.data).await
 }
@@ -318,26 +330,43 @@ async fn envelope(
     endpoint: &SmtpEndpoint,
     credential: &SmtpCredential<'_>,
     mail: &ClaimedMail,
+    mut authorize: impl FnMut(&mut dyn FnMut()),
 ) -> Option<SmtpConnection> {
     if credential.mailbox != mail.sender {
         return None;
     }
     let mut connection = endpoint.connect().await?;
-    if connection.authenticate(credential).await? != SmtpAccess::Authenticated {
+    if connection.authenticate(credential, &mut authorize).await? != SmtpAccess::Authenticated {
         return None;
     }
 
     let from = format!("MAIL FROM:<{}>\r\n", mail.sender);
-    if connection.command(from.as_bytes()).await?.code != 250 {
+    if connection
+        .envelope_command(from.as_bytes(), &mut authorize)
+        .await?
+        .code
+        != 250
+    {
         return None;
     }
     for recipient in &mail.recipients {
         let to = format!("RCPT TO:<{recipient}>\r\n");
-        if !matches!(connection.command(to.as_bytes()).await?.code, 250..=252) {
+        if !matches!(
+            connection
+                .envelope_command(to.as_bytes(), &mut authorize)
+                .await?
+                .code,
+            250..=252
+        ) {
             return None;
         }
     }
-    if connection.command(b"DATA\r\n").await?.code != 354 {
+    if connection
+        .envelope_command(b"DATA\r\n", &mut authorize)
+        .await?
+        .code
+        != 354
+    {
         return None;
     }
 
@@ -349,6 +378,27 @@ async fn send_body(mut connection: SmtpConnection, data: &[u8]) -> Option<Submis
         250 => Some(SubmissionOutcome::Accepted),
         400..=599 => Some(SubmissionOutcome::Rejected),
         _ => None,
+    }
+}
+
+/// A copy may leave this process only after the caller records acceptance.
+/// Capture the reviewed bytes before dropping the original draft guard.
+pub(crate) struct ReviewedCopy {
+    pub(crate) destination: crate::outbox::Scope,
+    pub(crate) provider_id: Option<String>,
+    pub(crate) grant_revision: String,
+    pub(crate) message: Vec<u8>,
+}
+
+impl SavedDraft<'_> {
+    pub(crate) fn reviewed_copy(&self) -> Option<ReviewedCopy> {
+        let copy = self.sent.as_ref()?;
+        Some(ReviewedCopy {
+            destination: copy.destination.clone(),
+            provider_id: copy.provider_id.map(str::to_owned),
+            grant_revision: copy.grant_revision.to_owned(),
+            message: message_data(self, Destination::Sent),
+        })
     }
 }
 
@@ -393,7 +443,6 @@ impl SmtpConnection {
     /// Give the TLS writer one nonblocking poll. Only continue after it
     /// accepted a positive prefix. Drop a stalled or failed stream and
     /// preserve the uncertain outcome rather than retry outside the guard.
-    #[cfg(feature = "approval-rehearsal")]
     fn start_message(&mut self, data: &[u8]) -> Option<usize> {
         use std::{
             pin::Pin,
@@ -407,7 +456,11 @@ impl SmtpConnection {
         }
     }
 
-    async fn authenticate(&mut self, credential: &SmtpCredential<'_>) -> Option<SmtpAccess> {
+    async fn authenticate(
+        &mut self,
+        credential: &SmtpCredential<'_>,
+        authorize: &mut impl FnMut(&mut dyn FnMut()),
+    ) -> Option<SmtpAccess> {
         if self.reply().await?.code != 220 {
             return None;
         }
@@ -415,7 +468,7 @@ impl SmtpConnection {
         if hello.code != 250 || !hello.auth_plain {
             return None;
         }
-        let challenge = self.command(b"AUTH PLAIN\r\n").await?;
+        let challenge = self.envelope_command(b"AUTH PLAIN\r\n", authorize).await?;
         if challenge.code == 535 {
             return Some(SmtpAccess::CredentialRejected);
         }
@@ -423,11 +476,45 @@ impl SmtpConnection {
             return None;
         }
         let response = credential.plain_response();
-        match self.command(response.as_bytes()).await?.code {
+        match self
+            .envelope_command(response.as_bytes(), authorize)
+            .await?
+            .code
+        {
             235 => Some(SmtpAccess::Authenticated),
             535 => Some(SmtpAccess::CredentialRejected),
             _ => None,
         }
+    }
+
+    /// TLS can retain ciphertext after accepting a write. Guard both
+    /// writing and flushing, reacquiring authority after each network wait.
+    /// Denial drops the exchange without releasing further buffered bytes.
+    async fn envelope_command(
+        &mut self,
+        bytes: &[u8],
+        authorize: &mut impl FnMut(&mut dyn FnMut()),
+    ) -> Option<Reply> {
+        use std::{future::poll_fn, pin::pin, task::Poll};
+
+        {
+            let mut send = pin!(async {
+                self.0.write_all(bytes).await?;
+                self.0.flush().await
+            });
+            poll_fn(|context| {
+                let mut result = None;
+                authorize(&mut || {
+                    result.get_or_insert_with(|| send.as_mut().poll(context));
+                });
+                match result {
+                    Some(poll) => poll.map(Result::ok),
+                    None => Poll::Ready(None),
+                }
+            })
+            .await?;
+        }
+        self.reply().await
     }
 
     async fn command(&mut self, command: &[u8]) -> Option<Reply> {

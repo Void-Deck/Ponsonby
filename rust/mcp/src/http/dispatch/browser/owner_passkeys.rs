@@ -2,8 +2,7 @@
 
 //! Keep mailbox-owner passkey controls inside the verified browser sign-in.
 
-#[cfg(feature = "approval-rehearsal")]
-pub(in crate::http) mod rehearsal;
+pub(in crate::http) mod submission;
 
 use std::{
     collections::HashMap,

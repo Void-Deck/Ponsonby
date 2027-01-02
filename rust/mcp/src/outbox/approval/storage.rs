@@ -158,7 +158,6 @@ impl ApprovalStorage {
         &self.passkeys
     }
 
-    #[cfg(feature = "approval-rehearsal")]
     pub(crate) fn shared_pairings(&self) -> Arc<PasskeyStore> {
         Arc::clone(&self.passkeys)
     }

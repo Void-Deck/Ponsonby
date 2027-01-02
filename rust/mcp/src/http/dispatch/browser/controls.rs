@@ -343,8 +343,14 @@ fn permissions(access: &Access) -> String {
         (write, "Save drafts"),
         (
             access.send_requests,
-            "Allow send requests (sending unavailable)",
+            if access.approved_submission {
+                "Allow send requests"
+            } else {
+                "Allow send requests (sending unavailable)"
+            },
         ),
+        (access.approved_submission, "Allow approved sends"),
+        (access.save_sent_copy, "Save a copy in Sent"),
         (calendar.availability, "Check availability"),
         (calendar.details, "Read appointments"),
         (calendar.location, "Read locations"),

@@ -14,10 +14,13 @@ use super::super::{
     Endpoint, Failure, Forbidden, Invalid, NotFound, OwnerPasskeys, Reply, Unavailable, check_host,
     collect, cookies, holder_identity, named_cookie, one, random, reply_open, single,
 };
-use super::{Approvals, Pending, Preview, Slot, State, Ticket, landing, request::fictional_draft};
+use super::{Approvals, Delivery, Pending, Preview, Slot, State, Ticket, landing};
 use crate::{
     http::send_review::ReviewLogin,
-    outbox::approval::{ApprovalError, ClaimedMail, FreshDraft, SmtpCredential, SubmissionOutcome},
+    outbox::approval::{
+        ApprovalError, ClaimedMail, EnvelopeGrant, FreshDraft, ReviewedCopy, SentStatus,
+        SubmissionOutcome,
+    },
     request_budget,
     stored_session::{Principal, StoredSearch, VerifiedAccess},
 };
@@ -33,10 +36,16 @@ struct ReviewPost<'a> {
     send: &'a Sender<Reply>,
 }
 
+struct AuthorizedSend {
+    mail: ClaimedMail,
+    grant: EnvelopeGrant,
+    copy: Option<ReviewedCopy>,
+}
+
 enum Reviewed<'a> {
     PreviewSent,
     Declined,
-    Claimed(ClaimedMail, MutexGuard<'a, State>),
+    Claimed(Box<AuthorizedSend>, MutexGuard<'a, State>),
 }
 
 impl Endpoint {
@@ -52,7 +61,9 @@ impl Endpoint {
         let origin = self.config.issuer.as_str();
         check_host(&headers, origin)?;
         if method == Method::GET {
-            return send.try_send(landing::page()?).map_err(|_| Unavailable);
+            return send
+                .try_send(landing::page(approvals.mode)?)
+                .map_err(|_| Unavailable);
         }
         if method != Method::POST
             || one(&headers, header::ORIGIN)? != origin
@@ -148,7 +159,8 @@ impl<'a> ReviewPost<'a> {
             .map_err(|_| Unavailable)?
             .map_err(|_| Unavailable)?
             .filter(|a| {
-                a.subject == pending.subject
+                self.approvals.mode.permits(a)
+                    && a.subject == pending.subject
                     && !endpoint.sessions.uses_original_consent(&a.mailbox)
                     && endpoint.config.browser.as_ref().is_some_and(|browser| {
                         holder_identity(&endpoint.config.issuer, &browser.origin, &a.mailbox)
@@ -187,11 +199,9 @@ impl<'a> ReviewPost<'a> {
             drafts: drafts.as_ref(),
             calendar: None,
         };
-        let sink = &self.approvals.sink;
+        let approvals = self.approvals;
         let keys = self.keys;
         let send = self.send;
-        let credential =
-            SmtpCredential::new(&account.mailbox, "fictional-sink-only").ok_or(Forbidden)?;
         let reviewed = search
             .with_send_draft(&pending.reference, &pending.pairing_generation, |live| {
                 self.review(live, &account.mailbox, &endpoint.config.issuer)
@@ -202,40 +212,68 @@ impl<'a> ReviewPost<'a> {
         let reply = match reviewed {
             Reviewed::PreviewSent => return Ok(()),
             Reviewed::Declined => receipt("Declined. The draft remains in the Outbox."),
-            Reviewed::Claimed(mail, mut state) => {
-                let outcome = state.storage.ledger().deliver_to_sink(
+            Reviewed::Claimed(claim, mut state) => {
+                let AuthorizedSend { mail, grant, copy } = *claim;
+                let while_paired = |write: &mut dyn FnMut() -> Option<()>| {
+                    let _pairings = keys.logins.try_lock().ok()?;
+                    let key = keys
+                        .store
+                        .stored_pairing(&pending.holder, &endpoint.config.issuer)
+                        .ok()??;
+                    if key.generation() != pending.pairing_generation
+                        || !pending.current(now()?)
+                        || !reply_open(send)
+                    {
+                        return None;
+                    }
+                    write()
+                };
+                let credential = approvals.mode.credential(&account).ok_or(Forbidden)?;
+                let outcome = state.storage.ledger().deliver_guarded(
                     mail,
-                    sink,
+                    &approvals.smtp,
                     &credential,
+                    |write| {
+                        search.with_envelope_grant(&grant, &pending.pairing_generation, || {
+                            while_paired(&mut || {
+                                write();
+                                Some(())
+                            })
+                        });
+                    },
                     |ledger, submission, start_message| {
                         search.with_send_draft(
                             &pending.reference,
                             &pending.pairing_generation,
                             |live| {
-                                let _pairings = keys.logins.try_lock().ok()?;
-                                let key = keys
-                                    .store
-                                    .stored_pairing(&pending.holder, &endpoint.config.issuer)
-                                    .ok()??;
-                                if key.generation() == pending.pairing_generation
-                                    && pending.current(live.now)
-                                    && ledger.may_release_message(
+                                while_paired(&mut || {
+                                    if !ledger.may_release_message(
                                         submission,
                                         pending.card.id(),
                                         &live,
-                                    )
-                                    && reply_open(send)
-                                {
+                                    ) {
+                                        return None;
+                                    }
                                     start_message();
-                                }
-                                Some(())
+                                    Some(())
+                                })
                             },
                         );
                     },
                 );
+                // Only an accepted, durably settled SMTP transaction may file
+                // a copy. Do not hold the submission ledger over IMAP waits.
+                drop(state);
                 match outcome {
                     Ok(SubmissionOutcome::Accepted) => {
-                        receipt("Test message accepted by the local mail server.")
+                        let filing = copy.map(|copy| {
+                            search.file_reviewed_copy(
+                                copy,
+                                &pending.pairing_generation,
+                                while_paired,
+                            )
+                        });
+                        receipt(accepted(approvals.mode, filing))
                     }
                     Ok(SubmissionOutcome::Rejected) => {
                         let mut reply = receipt(
@@ -262,7 +300,7 @@ impl<'a> ReviewPost<'a> {
         let now = live.now;
         if !Arc::ptr_eq(&self.pending, &slot.pending)
             || !self.pending.current(live.now)
-            || !fictional_draft(live.saved, mailbox)
+            || !self.approvals.mode.accepts(live.saved, mailbox)
         {
             return None;
         }
@@ -339,6 +377,7 @@ impl<'a> ReviewPost<'a> {
                 Some(Reviewed::PreviewSent)
             }
             (Ticket::Browser(_), Some(view)) => {
+                let grant = live.envelope_grant();
                 let claim = view
                     .review
                     .claim(ledger, login, &self.form, || Some(live), true);
@@ -352,12 +391,38 @@ impl<'a> ReviewPost<'a> {
                 let claim = claim.ok()?;
                 requests.remove(&self.ticket);
                 Some(match claim {
-                    Some((mail, _)) => Reviewed::Claimed(mail, state),
+                    Some((mail, saved)) => Reviewed::Claimed(
+                        Box::new(AuthorizedSend {
+                            mail,
+                            grant,
+                            copy: saved.reviewed_copy(),
+                        }),
+                        state,
+                    ),
                     None => Reviewed::Declined,
                 })
             }
             _ => None,
         }
+    }
+}
+
+fn accepted(mode: Delivery, copy: Option<SentStatus>) -> &'static str {
+    match mode {
+        #[cfg(feature = "approval-rehearsal")]
+        Delivery::Rehearsal => "Test message accepted by the local mail server.",
+        Delivery::Mailcow { .. } => match copy {
+            None => "Mailcow accepted the message.",
+            Some(SentStatus::Saved) => {
+                "Mailcow accepted the message. A private copy was saved in Sent."
+            }
+            Some(SentStatus::NotSaved) => {
+                "Mailcow accepted the message. The Sent copy was not saved. Do not send again."
+            }
+            Some(SentStatus::Unknown) => {
+                "Mailcow accepted the message. The Sent copy could not be confirmed. Do not send again."
+            }
+        },
     }
 }
 

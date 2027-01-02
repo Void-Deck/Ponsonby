@@ -133,6 +133,12 @@ impl Endpoint {
         }
         let password = entered.as_deref().or_else(|| prepared?.password.as_deref());
         let calendar = calendar::request(&mut fields, decision == "checkAccess")?;
+        if fields.contains_key(owner_mail::SEND_SUBMIT_FIELD)
+            && !(self.sessions.mailbox_owners() && self.sending_enabled())
+            || fields.contains_key(owner_mail::SEND_FILE_SENT_FIELD) && !self.sent_filing_enabled()
+        {
+            return Err(Invalid);
+        }
         let offer = prepared.and_then(|p| p.mail.as_ref());
         let (mail, draft_creation) = match offer {
             Some(offer) if offer.owner_choices => {
@@ -143,7 +149,7 @@ impl Endpoint {
             }
             Some(offer) => {
                 let (mail, creation) = folders::select(offer, &mut fields).ok_or(Invalid)?;
-                (mail, creation.map(DraftCreationChoice::DraftAccess))
+                (mail, creation.map(DraftCreationChoice::draft_access))
             }
             None => Default::default(),
         };
@@ -275,6 +281,8 @@ impl Endpoint {
                 &review.draft_history,
                 deadline()?,
                 current,
+                self.sessions.mailbox_owners() && self.sending_enabled(),
+                self.sent_filing_enabled(),
             );
             let calendars =
                 setup.map(|setup| setup.review(key, imap.username, imap.password, &current));
@@ -392,6 +400,21 @@ impl Endpoint {
         {
             return Err(Invalid);
         }
+        let sent = rights.mail.sent_destination().or_else(|| {
+            draft_creation
+                .as_ref()
+                .and_then(DraftCreationChoice::sent_destination)
+        });
+        if let Some(sent) = sent
+            && (!self.sent_filing_enabled()
+                || !imap
+                    .discover_sent_folder(deadline()?, current)
+                    .is_ok_and(|live| &live == sent))
+        {
+            return super::page::account_error(
+                "Ponsonby could not verify the same private Sent folder. Check folders again or clear Save a copy in Sent.",
+            );
+        }
         let mut approval = AccountApproval {
             renew,
             notifications,
@@ -453,12 +476,8 @@ impl Endpoint {
                 );
             };
             approval.permissions.mail.draft = Some(choice);
-            if matches!(creation, DraftCreationChoice::WithSendRequests) {
-                approval
-                    .permissions
-                    .mail
-                    .allow_send_requests()
-                    .ok_or(Invalid)?;
+            if let Err(message) = creation.apply(&mut approval.permissions.mail) {
+                return super::page::account_error(message);
             }
         }
         self.finish_account(reg, &proof, Some((&review, approval)), send)
@@ -506,13 +525,20 @@ impl Endpoint {
                             .as_ref()
                             .and_then(|p| p.mail.as_ref())
                             .ok_or(Invalid)?;
+                        let mail = &selected.permissions.mail;
+                        if !offer.permits_submission(mail)
+                            || (mail.approved_submission() && !self.sending_enabled())
+                            || (mail.sent_destination().is_some() && !self.sent_filing_enabled())
+                        {
+                            return Err(Invalid);
+                        }
                         self.drafts()
                             .ok_or(Invalid)?
                             .validate_account_mail(
                                 &review.mailbox,
                                 &review.draft_history,
                                 offer,
-                                &selected.permissions.mail,
+                                mail,
                             )
                             .ok_or(Invalid)?;
                     }

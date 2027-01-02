@@ -25,6 +25,8 @@ pub(crate) struct AccountMailPermissions {
     // This belongs to the sealed connection approval, never to mailbox suggestions.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     send_requests: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    submission: Option<Submission>,
 }
 
 #[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
@@ -51,6 +53,21 @@ pub(crate) struct AccountFolder {
     pub(crate) provider_id: Option<String>,
 }
 
+#[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
+pub(crate) enum Submission {
+    Submit,
+    SubmitAndFile(AccountFolder),
+}
+
+impl Submission {
+    pub(crate) fn sent_destination(&self) -> Option<&AccountFolder> {
+        match self {
+            Self::Submit => None,
+            Self::SubmitAndFile(folder) => Some(folder),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FolderRights {
@@ -69,6 +86,8 @@ pub(crate) struct AccountMailOffer {
     pub(crate) creation: Option<DraftCreation>,
     #[serde(default)]
     pub(crate) owner_choices: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) submission: Option<Submission>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Deserialize, Serialize)]
@@ -85,13 +104,20 @@ impl DraftCreation {
 
 impl AccountMailPermissions {
     pub(crate) fn is_empty(&self) -> bool {
-        self.folders.is_empty() && self.draft.is_none() && !self.send_requests
+        self.folders.is_empty()
+            && self.draft.is_none()
+            && !self.send_requests
+            && self.submission.is_none()
     }
 
     pub(crate) fn is_valid(&self) -> bool {
         self.folders.len() <= MAX_FOLDERS
             && self.draft.as_ref().is_none_or(AccountDraftChoice::is_valid)
             && (!self.send_requests || self.send_request_destination().is_some())
+            && self
+                .submission
+                .as_ref()
+                .is_none_or(|submission| self.can_approve_submission(submission))
             && unique_folders(&self.folders)
             && self.folders.iter().all(|choice| {
                 self.draft
@@ -106,6 +132,31 @@ impl AccountMailPermissions {
             .filter(|draft| draft.can_open_and_save() && draft.is_valid())?;
         self.send_requests = true;
         Some(())
+    }
+
+    pub(crate) fn allow_approved_submission(&mut self, submission: Submission) -> Option<()> {
+        self.can_approve_submission(&submission).then_some(())?;
+        self.submission = Some(submission);
+        Some(())
+    }
+
+    pub(crate) fn approved_submission(&self) -> bool {
+        self.submission
+            .as_ref()
+            .is_some_and(|submission| self.can_approve_submission(submission))
+    }
+
+    pub(crate) fn sent_destination(&self) -> Option<&AccountFolder> {
+        self.approved_submission().then_some(())?;
+        self.submission.as_ref()?.sent_destination()
+    }
+
+    fn can_approve_submission(&self, submission: &Submission) -> bool {
+        self.send_request_destination().is_some_and(|draft| {
+            submission
+                .sent_destination()
+                .is_none_or(|sent| sent.valid_sent() && !draft.aliases(sent))
+        })
     }
 
     /// The approved destination. A future request still needs live authority checks.
@@ -145,10 +196,27 @@ impl AccountMailOffer {
                     .any(AccountDraftChoice::can_open_and_save))
     }
 
+    pub(crate) fn permits_submission(&self, permissions: &AccountMailPermissions) -> bool {
+        permissions.submission.as_ref().is_none_or(|submission| {
+            permissions.approved_submission()
+                && self.submission.as_ref().is_some_and(|offered| {
+                    submission
+                        .sent_destination()
+                        .is_none_or(|sent| offered.sent_destination() == Some(sent))
+                })
+        })
+    }
+
     pub(crate) fn is_valid(&self) -> bool {
         outbox::is_lowercase_hex(&self.policy, 64)
             && self.folders.len() <= MAX_FOLDERS
             && self.drafts.len() + usize::from(self.creation.is_some()) <= MAX_FOLDERS
+            && self.submission.as_ref().is_none_or(|submission| {
+                self.offers_send_requests()
+                    && submission
+                        .sent_destination()
+                        .is_none_or(AccountFolder::valid_sent)
+            })
             && unique_folders(&self.folders)
             && self.drafts.iter().enumerate().all(|(index, draft)| {
                 draft.is_valid()
@@ -191,6 +259,13 @@ impl AccountFolderChoice {
 }
 
 impl AccountFolder {
+    pub(crate) fn valid_sent(&self) -> bool {
+        self.path.is_ascii()
+            && !self.path.contains('&')
+            && outbox::valid_folder(&self.path)
+            && self.valid_provider()
+    }
+
     pub(crate) fn target<'a>(&'a self, key: &'a str) -> Folder<'a> {
         Folder::Private {
             key,

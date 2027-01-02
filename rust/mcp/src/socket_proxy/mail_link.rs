@@ -13,7 +13,7 @@ use tokio::{
 };
 
 use super::{IDLE, MAX_CONNECTIONS, Peer, retry_accept};
-use crate::private_socket::Socket;
+use crate::private_socket::{Socket, mail_link_peers};
 
 struct Destination {
     host: String,
@@ -91,6 +91,26 @@ impl MailcowLink {
             reader_uid,
         });
         Some(self)
+    }
+
+    /// Admit the packaged relay and reader identities, or a private same-UID
+    /// directory. The serving socket verifies the connecting UID each time.
+    pub fn with_installed_submission(
+        self,
+        directory: &Path,
+        relay_uid: u32,
+        host: &str,
+        port: &str,
+    ) -> Option<Self> {
+        let (expected_relay, reader_uid) = mail_link_peers(directory)?;
+        (expected_relay == relay_uid).then_some(())?;
+        self.with_submission(host, port, reader_uid)
+    }
+
+    /// Resolve the relay identity permitted by the installed directory layout.
+    pub fn submission_relay_uid(directory: &Path, reader_uid: u32) -> Option<u32> {
+        let (relay_uid, expected_reader) = mail_link_peers(directory)?;
+        (expected_reader == reader_uid).then_some(relay_uid)
     }
 
     pub async fn serve(

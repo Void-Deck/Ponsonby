@@ -1029,7 +1029,7 @@ impl ConsentPage<'_> {
 <title>Allow access · Ponsonby</title><style>{STYLE}</style></head><body>
 <main class="consent"><header>Ponsonby</header><h1>Allow access</h1>
 <dl><dt>Mailbox</dt><dd><strong><bdi>{mailbox}</bdi></strong></dd><dt>App (client ID)</dt><dd><bdi>{client}</bdi></dd><dt>MCP server</dt><dd><bdi>{resource}</bdi></dd></dl>
-<p>Check the mailbox, app and server before continuing. The app cannot send email or open attachments.</p>
+<p>Check the mailbox, app and server before continuing. The app cannot send email on its own or open attachments.</p>
 {review_notice}
 <form method="post" action="/authorize">
 <input type="hidden" name="state" value="{state}">

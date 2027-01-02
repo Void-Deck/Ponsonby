@@ -4,10 +4,15 @@
 
 use super::{Access, Authority, Decision, DraftAuthority, DraftSource, Enrollment, Grant, Ledger};
 use crate::{
-    outbox::{Outbox, approval::FreshDraft},
+    outbox::{
+        Outbox, Scope,
+        approval::{EnvelopeGrant, FreshDraft, ReviewedCopy, SentAuthority, SentCopy, SentStatus},
+    },
+    request_budget,
     session_ledger::hash_fields,
     stored_session::{Principal, RequestAuthority, StoredSearch},
 };
+use std::time::{Duration, Instant};
 
 impl StoredSearch<'_> {
     fn with_send_grant<T>(
@@ -86,21 +91,35 @@ impl StoredSearch<'_> {
             return None;
         }
         let source = self.drafts?;
-        let authority = self.session.with_decision(|decision| {
-            self.with_send_grant(source, &decision?, |enrollment, initial| {
+        let (authority, sent) = self.session.with_decision(|decision| {
+            let decision = decision?;
+            let sent = decision.account_mail?.sent_destination().cloned();
+            self.with_send_grant(source, &decision, |enrollment, initial| {
                 let ledger = Ledger::open(source.settings.uid, enrollment).ok()?;
-                Some(DraftAuthority {
-                    session: self.session,
-                    source,
-                    enrollment: enrollment.clone(),
-                    ledger,
-                    initial,
-                    access: Access::Read,
-                    original: None,
-                })
+                Some((
+                    DraftAuthority {
+                        session: self.session,
+                        source,
+                        enrollment: enrollment.clone(),
+                        ledger,
+                        initial,
+                        access: Access::Read,
+                        original: None,
+                    },
+                    sent,
+                ))
             })
         })?;
         let current = || authority.current_grant().is_some();
+        // A grant names a single private Sent folder, never a default to be
+        // re-resolved on the fly. Refuse changed provider evidence before
+        // preparing the review and again before releasing SMTP data.
+        if let Some(expected) = &sent {
+            let deadline = request_budget::before(Instant::now() + Duration::from_secs(10))?;
+            if &self.imap.discover_sent_folder(deadline, current).ok()? != expected {
+                return None;
+            }
+        }
         let mut mailbox = self.imap.draft_mailbox(
             authority.enrollment.provider_id.as_deref(),
             &current,
@@ -120,12 +139,27 @@ impl StoredSearch<'_> {
                     if !authority.matches_grant(enrollment, &grant) {
                         return None;
                     }
-                    let grant_revision = hash_fields(&[
-                        "ponsonby/outbox-send-grant/v1",
-                        decision.authorization_revision,
-                        pairing_generation,
-                    ])
-                    .ok()?;
+                    let grant_revision = send_revision(&decision, pairing_generation)?;
+                    if decision.account_mail?.sent_destination() != sent.as_ref() {
+                        return None;
+                    }
+                    let destination;
+                    let saved = if let Some(folder) = &sent {
+                        destination = Scope {
+                            folder: folder.path.clone(),
+                            uid_validity: folder.uid_validity,
+                            ..grant.scope.clone()
+                        };
+                        saved.with_sent_copy(SentCopy {
+                            destination: &destination,
+                            provider_id: folder.provider_id.as_deref(),
+                            grant_revision: &grant_revision,
+                            account: self.imap,
+                            authority: &ReviewOnly,
+                        })?
+                    } else {
+                        saved
+                    };
                     authority
                         .ledger
                         .with_head(reference, |head| {
@@ -137,7 +171,7 @@ impl StoredSearch<'_> {
                                 session_id: &self.session.session_id,
                                 enrollment_id: &grant.enrollment_id,
                                 grant_revision: &grant_revision,
-                                saved,
+                                saved: &saved,
                                 now: self.session.request.now()?,
                             })
                         })
@@ -145,5 +179,108 @@ impl StoredSearch<'_> {
                 })
             })
         })
+    }
+
+    /// A provider may delay any SMTP response. Recheck the claimed
+    /// connection and local head before each credential or envelope write.
+    pub(crate) fn with_envelope_grant(
+        &self,
+        expected: &EnvelopeGrant,
+        pairing_generation: &str,
+        release: impl FnOnce() -> Option<()>,
+    ) -> Option<()> {
+        let source = self.drafts?;
+        self.session.with_decision(|decision| {
+            let decision = decision?;
+            if self.session.session_id != expected.session
+                || send_revision(&decision, pairing_generation)? != expected.grant_revision
+            {
+                return None;
+            }
+            self.with_send_grant(source, &decision, |enrollment, grant| {
+                if grant.scope != expected.scope || grant.enrollment_id != expected.enrollment {
+                    return None;
+                }
+                Ledger::open(source.settings.uid, enrollment)
+                    .ok()?
+                    .with_head(&expected.root, |head| {
+                        if head.as_ref() != Some(&expected.head) {
+                            return None;
+                        }
+                        self.session.request.now()?;
+                        release()
+                    })?
+            })
+        })
+    }
+
+    /// Never hold the session or pairing locks over IMAP I/O. The filing
+    /// adapter asks for both locks again before each nonblocking enqueue.
+    pub(crate) fn file_reviewed_copy(
+        &self,
+        copy: ReviewedCopy,
+        pairing_generation: &str,
+        while_paired: impl Fn(&mut dyn FnMut() -> Option<()>) -> Option<()>,
+    ) -> SentStatus {
+        let Some(source) = self.drafts else {
+            return SentStatus::NotSaved;
+        };
+        let enqueue = |write: Box<dyn FnOnce() -> Option<()> + '_>| {
+            self.session.with_decision(|decision| {
+                let decision = decision?;
+                let sent = decision.account_mail?.sent_destination()?;
+                if sent.path != copy.destination.folder
+                    || sent.uid_validity != copy.destination.uid_validity
+                    || sent.provider_id != copy.provider_id
+                    || send_revision(&decision, pairing_generation)? != copy.grant_revision
+                {
+                    return None;
+                }
+                self.with_send_grant(source, &decision, |_, grant| {
+                    if grant.scope.owner_id != copy.destination.owner_id
+                        || grant.scope.mailbox_id != copy.destination.mailbox_id
+                        || grant.scope.connection_id != copy.destination.connection_id
+                    {
+                        return None;
+                    }
+                    let mut action = Some(write);
+                    while_paired(&mut || {
+                        self.session.request.now()?;
+                        request_budget::may_dispatch_write().then_some(())?;
+                        action.take()?()
+                    })
+                })
+            })
+        };
+        let destination = crate::imap::sent::Filing {
+            destination: &copy.destination,
+            provider_id: copy.provider_id.as_deref(),
+            account: self.imap,
+            current: &|| enqueue(Box::new(|| Some(()))).is_some(),
+            enqueue: &enqueue,
+        };
+        destination.file(copy.message)
+    }
+}
+
+fn send_revision(decision: &Decision<'_>, pairing_generation: &str) -> Option<String> {
+    hash_fields(&[
+        "ponsonby/outbox-send-grant/v1",
+        decision.authorization_revision,
+        pairing_generation,
+    ])
+    .ok()
+}
+
+// Snapshot construction already holds the live grant. This view may bind the
+// destination into the signed review but can never release an APPEND.
+struct ReviewOnly;
+
+impl SentAuthority for ReviewOnly {
+    fn current(&self) -> bool {
+        request_budget::is_active()
+    }
+    fn enqueue(&self, _: Box<dyn FnOnce() -> Option<()> + '_>) -> Option<()> {
+        None
     }
 }

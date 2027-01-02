@@ -9,6 +9,7 @@ use crate::{
     account_folders::{
         AccountDraftChoice, AccountFolder, AccountFolderChoice, AccountMailOffer,
         AccountMailPermissions, DraftCreation, FolderPolicy, MAX_FOLDERS, SEPARATE_DRAFTS,
+        Submission,
     },
     imap::ImapAccount,
     inbox_grants::SearchField,
@@ -25,6 +26,8 @@ pub(super) fn discover(
     history: &[String],
     deadline: Instant,
     current: impl Fn() -> bool,
+    sending_enabled: bool,
+    sent_filing_enabled: bool,
 ) -> Option<AccountMailOffer> {
     let settings = &source?.settings;
     let (mut policy, version) = settings.account_policy()?;
@@ -35,6 +38,7 @@ pub(super) fn discover(
         drafts: Vec::new(),
         creation: None,
         owner_choices: policy.owner_choices,
+        submission: None,
     };
 
     let mut drafts = Vec::new();
@@ -148,6 +152,20 @@ pub(super) fn discover(
         offer.drafts.push(candidate.clone());
         if !bounded(&offer) {
             offer.drafts.pop();
+        }
+    }
+
+    if sending_enabled && offer.offers_send_requests() {
+        offer.submission = Some(Submission::Submit);
+        if !bounded(&offer) {
+            offer.submission = None;
+        } else if sent_filing_enabled
+            && let Ok(sent) = imap.discover_sent_folder(deadline, &current)
+        {
+            offer.submission = Some(Submission::SubmitAndFile(sent));
+            if !bounded(&offer) {
+                offer.submission = Some(Submission::Submit);
+            }
         }
     }
 

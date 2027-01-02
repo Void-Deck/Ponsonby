@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Installed protocol rehearsal. Only a fictional installation can attach a
-//! loopback sink. Ordinary builds have neither this adapter nor its controls.
+//! One running approval store binds mailbox enrollment, review and delivery.
+//! Only the explicit rehearsal build can use a loopback test sink.
 
 mod browser;
 mod landing;
@@ -24,8 +24,59 @@ use crate::{
 
 pub(in crate::http) struct Approvals {
     site: ReviewSite,
-    sink: SmtpEndpoint,
+    smtp: SmtpEndpoint,
+    mode: Delivery,
     state: Arc<Mutex<State>>,
+}
+
+#[derive(Clone, Copy)]
+enum Delivery {
+    Mailcow {
+        filing_enabled: bool,
+    },
+    #[cfg(feature = "approval-rehearsal")]
+    Rehearsal,
+}
+
+impl Delivery {
+    fn permits(self, account: &crate::session_ledger::accounts::AccountAccess) -> bool {
+        let mail = &account.permissions.mail;
+        match self {
+            Self::Mailcow { filing_enabled } => {
+                mail.approved_submission() && (filing_enabled || mail.sent_destination().is_none())
+            }
+            #[cfg(feature = "approval-rehearsal")]
+            Self::Rehearsal => {
+                request::fictional_sender(&account.mailbox) && !mail.approved_submission()
+            }
+        }
+    }
+
+    fn accepts(self, saved: &crate::outbox::approval::SavedDraft<'_>, mailbox: &str) -> bool {
+        if saved.sender() != mailbox {
+            return false;
+        }
+        match self {
+            Self::Mailcow { .. } => true,
+            #[cfg(feature = "approval-rehearsal")]
+            Self::Rehearsal => request::fictional_draft(saved, mailbox),
+        }
+    }
+
+    fn credential<'a>(
+        self,
+        account: &'a crate::session_ledger::accounts::AccountAccess,
+    ) -> Option<crate::outbox::approval::SmtpCredential<'a>> {
+        if !self.permits(account) {
+            return None;
+        }
+        let password = match self {
+            Self::Mailcow { .. } => account.password.as_str(),
+            #[cfg(feature = "approval-rehearsal")]
+            Self::Rehearsal => "fictional-sink-only",
+        };
+        crate::outbox::approval::SmtpCredential::new(&account.mailbox, password)
+    }
 }
 
 struct State {
@@ -154,6 +205,43 @@ impl Approvals {
 }
 
 impl Endpoint {
+    pub(in crate::http) fn sending_enabled(&self) -> bool {
+        self.approvals
+            .as_ref()
+            .is_some_and(|a| matches!(a.mode, Delivery::Mailcow { .. }))
+    }
+
+    pub(in crate::http) fn sent_filing_enabled(&self) -> bool {
+        self.approvals.as_ref().is_some_and(|a| {
+            matches!(
+                a.mode,
+                Delivery::Mailcow {
+                    filing_enabled: true
+                }
+            )
+        })
+    }
+
+    pub(in crate::http) fn enable_approved_sending(
+        &mut self,
+        state: &Path,
+        anchor: &Path,
+        link: &Path,
+        relay_uid: u32,
+        filing_enabled: bool,
+    ) -> Option<()> {
+        let imap = &self.config.imap;
+        let smtp = SmtpEndpoint::via_mailcow_link(
+            &imap.server_name,
+            link,
+            relay_uid,
+            &imap.roots,
+            Duration::from_secs(15),
+        )?;
+        self.start_approvals(state, anchor, smtp, Delivery::Mailcow { filing_enabled })
+    }
+
+    #[cfg(feature = "approval-rehearsal")]
     pub(in crate::http) fn enable_approval_rehearsal(
         &mut self,
         state: &Path,
@@ -164,22 +252,39 @@ impl Endpoint {
         if config.issuer != "https://sign-in.example.test"
             || config.resource != "https://mcp.example.test/mcp"
             || config.browser.as_ref()?.origin != "https://mailcow.example.test"
-            || !self.sessions.mailbox_owners()
-            || self.owner_passkeys.is_some()
-            || self.approvals.is_some()
-            || !state.is_absolute()
-            || !anchor.is_absolute()
             || port < 1024
         {
             return None;
         }
-        let site = ReviewSite::new(&config.issuer, &config.resource, None).ok()?;
         let sink = SmtpEndpoint::new(
             "mailcow.example.test",
             port,
             &config.imap.roots,
             Duration::from_secs(5),
         )?;
+        self.start_approvals(state, anchor, sink, Delivery::Rehearsal)
+    }
+
+    fn start_approvals(
+        &mut self,
+        state: &Path,
+        anchor: &Path,
+        smtp: SmtpEndpoint,
+        mode: Delivery,
+    ) -> Option<()> {
+        let config = &self.config;
+        if !self.sessions.mailbox_owners()
+            || config.browser.is_none()
+            || self.owner_passkeys.is_some()
+            || self.approvals.is_some()
+            || !state.is_absolute()
+            || !anchor.is_absolute()
+        {
+            return None;
+        }
+        // Real decisions use the website. A compatibility test or trusted
+        // widget does not authorize an embedded decision.
+        let site = ReviewSite::new(&config.issuer, &config.resource, None).ok()?;
         let storage = ApprovalStorage::open(state, anchor, config.uid).ok()?;
         self.owner_passkeys = Some(OwnerPasskeys {
             store: storage.shared_pairings(),
@@ -187,7 +292,8 @@ impl Endpoint {
         });
         self.approvals = Some(Approvals {
             site,
-            sink,
+            smtp,
+            mode,
             state: Arc::new(Mutex::new(State {
                 storage,
                 requests: HashMap::new(),

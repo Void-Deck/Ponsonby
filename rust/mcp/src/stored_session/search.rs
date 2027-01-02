@@ -259,23 +259,17 @@ impl InventoryAccess for StoredSearch<'_> {
         notifications: NotificationTools,
         enqueue: impl FnOnce(Option<ToolSet<'_>>),
     ) {
-        self.release_inventory_with(
-            notifications,
-            #[cfg(feature = "approval-rehearsal")]
-            None,
-            enqueue,
-        );
+        self.release_inventory_with(notifications, None, enqueue);
     }
 }
 
-#[cfg(feature = "approval-rehearsal")]
 type SendTool<'a> = &'a dyn Fn(&str, &str, &str) -> Option<serde_json::Value>;
 
 impl StoredSearch<'_> {
     pub(crate) fn release_inventory_with(
         &self,
         notifications: NotificationTools,
-        #[cfg(feature = "approval-rehearsal")] send_tool: Option<SendTool<'_>>,
+        send_tool: Option<SendTool<'_>>,
         enqueue: impl FnOnce(Option<ToolSet<'_>>),
     ) {
         self.with_inventory(|current, events, decision| {
@@ -294,7 +288,6 @@ impl StoredSearch<'_> {
                     self.notification_access_for(grants, events, decision)
                         .is_some()
                 });
-            #[cfg(feature = "approval-rehearsal")]
             let send_tool = decision.zip(send_tool).and_then(|(decision, send_tool)| {
                 self.with_current_send_identity(decision, send_tool)
             });
@@ -312,12 +305,7 @@ impl StoredSearch<'_> {
                             grants.calendar.is_some(),
                         ))
                         .chain(draft_tools)
-                        .chain(
-                            #[cfg(feature = "approval-rehearsal")]
-                            send_tool,
-                            #[cfg(not(feature = "approval-rehearsal"))]
-                            None::<serde_json::Value>,
-                        )
+                        .chain(send_tool)
                         .chain(
                             (show_status && notifications == NotificationTools::StatusAndPairing)
                                 .then(super::notifications::origin_tool),

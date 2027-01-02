@@ -11,6 +11,11 @@ outbound network and a private socket. Keep the configured service on
 the same image as the reader when upgrading. The legacy private launcher
 does not manage this additional service.
 
+[Approved sending](../../deploy/first_install/approved-sending.md) uses a
+manual direct Compose overlay. It adds a private TLS submission forward and
+two separately protected approval stores. The standard Compose recipe keeps
+sending disabled.
+
 [`Scripts/package-direct-installer`](../../Scripts/package-direct-installer)
 still builds the legacy launcher. Both installers use the same
 [public HTTPS checks](../../deploy/public_route.py) and
@@ -86,6 +91,14 @@ checks the pinned SHA-256 before making Compose executable.
 Expect one passing test with that name. An absent or unusable
 `PONSONBY_COMPOSE` fails the selected test. The regular workspace test
 command skips it so the workspace can run without Compose.
+
+Check the optional [approved sending overlay](../../deploy/first_install/approved-sending.md)
+with the same pinned Compose executable. From the repository root, run
+`PONSONBY_COMPOSE=/absolute/path/to/docker-compose python3 -I -B tests/installed_upgrade/approval_compose.py`.
+This checks the effective commands, private mounts, networks and exact HTTP routes.
+It does not start Docker services. The packaged upgrade suite also exercises
+[the installed approval path](../../tests/installed_upgrade/README.md#rehearse-approval-of-one-fictional-draft)
+with the executable extracted from the checked image and a local mail sink.
 
 The [packaging job](../../.github/workflows/verify.yml) also checks the
 rendered direct service roles against the smoke-tested image. For a local

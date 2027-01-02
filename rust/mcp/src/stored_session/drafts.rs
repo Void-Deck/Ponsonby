@@ -2,7 +2,6 @@
 
 //! Authorize native drafts against the active operator, holder and destination.
 
-#[cfg(feature = "approval-rehearsal")]
 mod approval;
 mod original;
 

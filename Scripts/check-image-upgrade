@@ -59,6 +59,7 @@ extract_stage "$previous" "$scratch/previous"
 extract_stage "$candidate" "$scratch/candidate"
 rehearse mailbox-consent "$previous" --previous "$scratch/previous"
 rehearse account-calendar none
+rehearse approved-sending none --packaged --scratch-root "$(cd /tmp && pwd -P)"
 rehearse fresh-rc3-upgrade "$previous" --previous "$scratch/previous" --scratch-root "$scratch"
 
 # Keep the last pre-SQLite release as the source of real pending deliveries.

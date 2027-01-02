@@ -10,7 +10,7 @@ mod storage;
 
 pub use crate::imap::sent::{SentAuthority, SentCopy, SentStatus};
 pub use ledger::ApprovalLedger;
-pub(crate) use smtp::ClaimedMail;
+pub(crate) use smtp::{ClaimedMail, ReviewedCopy};
 pub use smtp::{SmtpAccess, SmtpCredential, SmtpEndpoint};
 pub use storage::ApprovalStorage;
 
@@ -133,7 +133,29 @@ pub struct FreshDraft<'a> {
     pub now: i64,
 }
 
+/// Local evidence kept for one claimed SMTP exchange. The provider's
+/// draft is also reopened before the first body byte is released.
+pub(crate) struct EnvelopeGrant {
+    pub(crate) scope: Scope,
+    pub(crate) session: String,
+    pub(crate) enrollment: String,
+    pub(crate) grant_revision: String,
+    pub(crate) root: String,
+    pub(crate) head: Reference,
+}
+
 impl FreshDraft<'_> {
+    pub(crate) fn envelope_grant(&self) -> EnvelopeGrant {
+        EnvelopeGrant {
+            scope: self.scope.clone(),
+            session: self.session_id.to_owned(),
+            enrollment: self.enrollment_id.to_owned(),
+            grant_revision: self.grant_revision.to_owned(),
+            root: self.saved.root_reference.to_owned(),
+            head: self.saved.reference.clone(),
+        }
+    }
+
     fn binding(&self, key: &hmac::Key) -> Option<Binding> {
         let scope = self.scope;
         let identities = [

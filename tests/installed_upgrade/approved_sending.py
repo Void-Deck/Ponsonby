@@ -5,7 +5,7 @@
 from argparse import ArgumentParser
 from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from email import policy
 from email.parser import BytesParser
 from html.parser import HTMLParser
@@ -13,17 +13,22 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
+import stat
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Barrier, Event
+from threading import Barrier, Event, Thread
+from time import monotonic, sleep
 from urllib.parse import urlencode, urlsplit
 
 SOURCE = Path(__file__).resolve().parent
 sys.path[:0] = [str(SOURCE), str(SOURCE.parent)]
 
 from approval_passkey import ApprovalPasskey, b64, json_bytes
-from approval_smtp_sink import ApprovalSmtpSink, DataReplyGate, PASSWORD, credentials
+from approval_sent_peers import ApprovalSentPeers, SENT, SentReply
+from approval_smtp_sink import ApprovalSmtpSink, PASSWORD, ReplyGate, credentials, require_message
 from client_capabilities import MIME, SEND_TOOLS, raw_call, rpc_response
 from mailbox_consent import binary_path, install_runtime
 from mailbox_owner_peers import ExistingOwnerDraftPeers
@@ -32,7 +37,8 @@ from mailbox_owners import (
 )
 from mailbox_peers import ALICE, BOB
 from protocol import (
-    ISSUER, MAILCOW, UPSTREAM_SECRET, PeerRehearsalError, RehearsalError, cookie, form_query, redirect, request, require,
+    ISSUER, MAILCOW, UPSTREAM_SECRET, PeerRehearsalError, ReaderLifecycleError, ReaderOutcome, RehearsalError,
+    cookie, form_query, redirect, request, require,
 )
 from rehearse import result_stdout
 from rehearsal_diagnostics import operation_diagnostic
@@ -54,8 +60,16 @@ DRAFT = {
 }
 PRIVATE_MESSAGE = (DRAFT["subject"], *DRAFT["body"].splitlines(), *DRAFT["to"], *DRAFT["cc"], *DRAFT["bcc"])
 ACCEPTED = b"Test message accepted by the local mail server."
+PACKAGED_ACCEPTED = b"Mailcow accepted the message."
 DECLINED = b"Declined. The draft remains in the Outbox."
 UNCERTAIN = b"Delivery could not be confirmed. Do not send again."
+SEND_SUBMIT = "send-submit"
+SEND_FILE_SENT = "send-file-sent"
+SENT_RECEIPTS = {
+    SentReply.CONFIRM: b"A private copy was saved in Sent.",
+    SentReply.REFUSE_LITERAL: b"The Sent copy was not saved. Do not send again.",
+    SentReply.DROP_AFTER_LITERAL: b"The Sent copy could not be confirmed. Do not send again.",
+}
 MAX_LOG = 1024 * 1024
 
 
@@ -185,7 +199,8 @@ def enroll(reader, cookie, key, private):
     return user_handle
 
 
-def connect(reader, account, private, *, first=False, allow_requests=False):
+def connect(reader, account, private, *, first=False, allow_requests=False, allow_submission=None, file_sent=False,
+            sending_enabled=True):
     review = prepare_owner(reader, account, password=account.password if first else None)
     offers_creation = "create" in draft_choices(review)
     destination = existing_draft_choice(review, reader.peers.draft_path, offers_creation=offers_creation)
@@ -193,6 +208,21 @@ def connect(reader, account, private, *, first=False, allow_requests=False):
     choices = draft_grant(destination)
     if allow_requests:
         choices[DRAFT_REQUEST_SEND] = "on"
+    if reader.approval_packaged and sending_enabled:
+        require(not checkbox_selected(review, SEND_SUBMIT), "SMTP submission was selected before explicit consent")
+        submission_granted = allow_requests if allow_submission is None else allow_submission
+        if submission_granted:
+            choices[SEND_SUBMIT] = "on"
+        if reader.provider_does_not_file_sent:
+            require(not checkbox_selected(review, SEND_FILE_SENT), "Sent filing was selected before explicit consent")
+        else:
+            require(not review.controls.offers(SEND_FILE_SENT, "on"),
+                    "Sent filing was offered without the operator confirming that Mailcow does not file")
+        if file_sent:
+            choices[SEND_FILE_SENT] = "on"
+    elif reader.approval_packaged:
+        require(not review.controls.offers(SEND_SUBMIT, "on") and not review.controls.offers(SEND_FILE_SENT, "on"),
+                "packaged consent offered submission or filing without the startup opt-in")
     session = reader.finish_prepared(account, review, choices)
     private.extend((session.access, session.refresh, review.csrf))
     return session
@@ -240,7 +270,7 @@ def require_draft_intact(reader, session, saved):
             reopened.get("draft") == DRAFT, "the reviewed draft did not remain intact")
 
 
-def request_review(reader, session, sender, saved, private):
+def request_review(reader, session, sender, saved, private, *, sent_folder=None):
     reply = reader.rpc(session.access, "tools/call", {"name": REQUEST, "arguments": saved})
     require(reply.get("isError") is not True, "granted holder could not request a review")
     review = json.loads(reply["_meta"]["ponsonby/review"])
@@ -249,12 +279,14 @@ def request_review(reader, session, sender, saved, private):
             "request did not produce a private review locator")
     private.append(locator)
     require(review.get("from") == sender.address, "private card showed the wrong sender")
+    require(("sentFolder" not in review if sent_folder is None else review.get("sentFolder") == sent_folder),
+            "private card did not show the approved Sent effect")
     for field in ("to", "cc", "bcc", "subject"):
         require(review.get(field) == DRAFT[field], f"private card showed the wrong {field}")
     require(review["body"].replace("\r\n", "\n").removesuffix("\n") == DRAFT["body"],
             "private card showed the wrong draft body")
     public = {field: value for field, value in reply.items() if field != "_meta"}
-    require_private(json_bytes(public), (*private, sender.address), "MCP model-visible review result")
+    require_private(json_bytes(public), (*private, sender.address, sent_folder), "MCP model-visible review result")
     visible = " ".join(entry.get("text", "") for entry in public.get("content", []))
     require(re.search(r"\bpending\b", visible, re.IGNORECASE), "MCP did not report the pending review")
     return locator
@@ -265,11 +297,12 @@ def post_review(reader, cookie, fields, *, origin=ISSUER, on_sent=None):
                    headers={**browser_headers(cookie), "Origin": origin}, form=fields, on_sent=on_sent)
 
 
-def rendered_review(reader, sender, locator, private):
-    return parse_review(post_review(reader, None, {"locator": locator}), sender, locator, private)
+def rendered_review(reader, sender, locator, private, *, sent_folder=None):
+    return parse_review(post_review(reader, None, {"locator": locator}), sender, locator, private,
+                        sent_folder=sent_folder)
 
 
-def parse_review(reply, sender, locator, private):
+def parse_review(reply, sender, locator, private, *, sent_folder=None):
     status, headers, raw = reply
     require(status == 200 and headers.get_content_type() == "text/html" and
             "no-store" in headers.get("Cache-Control", ""), "anonymous locator did not open a private HTML review")
@@ -298,6 +331,9 @@ def parse_review(reply, sender, locator, private):
     text = "".join(page.text)
     require(all(marker in text for marker in (*PRIVATE_MESSAGE, sender.address)),
             "browser preview did not show the entire saved message and all recipients")
+    if sent_folder is not None:
+        require(sent_folder in text and re.search(r"\b(?:Bcc|blind (?:copy|recipients?))\b", text, re.IGNORECASE),
+                "browser preview omitted the private Sent destination or the blind-recipient disclosure")
     private.extend((proof, *challenge.values()))
     return review_cookie, proof, challenge
 
@@ -423,13 +459,13 @@ def decline_and_submit(reader, session, saved, alice_key, alice_handle, bob_key,
 
 
 def submit_competing_decisions(reader, cookie, approved, competing, sink, private):
-    gate = DataReplyGate()
+    gate = ReplyGate("DATA")
     competing_sent = Event()
     with ThreadPoolExecutor(max_workers=3) as executor:
         smtp = executor.submit(sink.receive_message, ALICE.address, DRAFT, gate=gate)
         first = executor.submit(post_review, reader, cookie, approved)
         try:
-            gate.wait_for_data()
+            gate.wait_until_pending()
             second = executor.submit(post_review, reader, cookie, competing,
                                      on_sent=lambda _: competing_sent.set())
             require(competing_sent.wait(gate.remaining()), "the competing signed decision was not sent before 354")
@@ -437,14 +473,15 @@ def submit_competing_decisions(reader, cookie, approved, competing, sink, privat
             gate.release_reply.set()
         smtp.result()
         gate.require_timely_reply()
-        require_receipt(first.result(), ACCEPTED)
+        require_receipt(first.result(), PACKAGED_ACCEPTED if reader.approval_packaged else ACCEPTED)
         require_http_refusal(second.result(), private, "overlapping signed decision", allow_busy=True)
     sink.require_idle("after overlapping signed decisions")
 
 
-def submit_to_sink(reader, cookie, sender, approved, sink, expected, *, final_reply=True):
+def submit_to_sink(reader, cookie, sender, approved, sink, expected, *, final_reply=True, before_acceptance=None):
     with ThreadPoolExecutor(max_workers=1) as executor:
-        smtp = executor.submit(sink.receive_message, sender.address, DRAFT, final_reply=final_reply)
+        smtp = executor.submit(sink.receive_message, sender.address, DRAFT, final_reply=final_reply,
+                               before_acceptance=before_acceptance)
         receipt = post_review(reader, cookie, approved)
         smtp.result()
     require_receipt(receipt, expected)
@@ -470,28 +507,94 @@ def require_card(reader, session, private):
 
 
 @contextmanager
-def installation(stage, work):
+def packaged_relay(stage, runtime, peers, sink, environment, log):
+    stop = Event()
+    workers = []
+    process = None
+    with ExitStack() as listeners:
+        arguments = environment.copy()
+        for name, service in (("IMAPS", peers.imaps), ("HTTPS", peers.https)):
+            upstream = listeners.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+            upstream.bind(("127.0.0.1", 0))
+            upstream.listen(4)
+            upstream.settimeout(0.2)
+            arguments[f"PONSONBY_MAILCOW_{name}_HOST"] = "127.0.0.1"
+            arguments[f"PONSONBY_MAILCOW_{name}_PORT"] = str(upstream.getsockname()[1])
+            workers.append(Thread(target=peers.accept, args=(upstream, name.lower(), service, stop), daemon=True))
+        try:
+            for worker in workers:
+                worker.start()
+            process = subprocess.Popen(
+                (stage, "mail-link", str(runtime.relay), "--submission", "127.0.0.1", str(sink.port)),
+                env=arguments, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+            )
+            deadline = monotonic() + 12
+            paths = [runtime.relay / (name + ".sock") for name in ("imaps", "https", "submission")]
+            while monotonic() < deadline:
+                require(process.poll() is None, f"packaged mail-link stopped before binding (exit {process.returncode})")
+                if all(path.exists() and stat.S_ISSOCK(path.lstat().st_mode) for path in paths):
+                    break
+                sleep(0.05)
+            else:
+                require(False, "packaged mail-link did not bind all private sockets")
+            yield
+            require(process.poll() is None, "packaged mail-link stopped during the rehearsal")
+            peers.require_healthy()
+        finally:
+            try:
+                if process is not None and process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
+            finally:
+                stop.set()
+                for worker in workers:
+                    worker.join(timeout=7)
+        require(all(not worker.is_alive() for worker in workers), "packaged upstream peers did not stop")
+        peers.require_healthy()
+
+
+@contextmanager
+def installation(stage, work, *, packaged=False, provider_does_not_file_sent=False):
     work.mkdir(mode=0o700)
     state, anchor = work / "approval", work / "anchor"
     state.mkdir(mode=0o700)
     anchor.mkdir(mode=0o700)
-    runtime, reader = install_runtime(work, stage, configure_inbox=False, peer_type=ExistingOwnerDraftPeers)
+    peer_type = ApprovalSentPeers if packaged else ExistingOwnerDraftPeers
+    runtime, reader = install_runtime(work, stage, configure_inbox=False, peer_type=peer_type)
     reader.peers.created.update((ALICE.address, BOB.address))
-    result_stdout(runtime.command(stage, "initialize-approval-rehearsal", str(state), str(anchor)),
-                  "initialize private approval rehearsal state")
-    private = [*PRIVATE_MESSAGE, ALICE.password, BOB.password, PASSWORD, reader.client_secret, UPSTREAM_SECRET,
-               b64encode(credentials(ALICE.address)).decode("ascii"),
-               b64encode(credentials(BOB.address)).decode("ascii")]
+    reader.approval_packaged = packaged
+    reader.provider_does_not_file_sent = provider_does_not_file_sent
+    initialize = "initialize-approved-sending" if packaged else "initialize-approval-rehearsal"
+    result_stdout(runtime.command(stage, initialize, str(state), str(anchor)), "initialize private approval state")
+    if packaged:
+        require(runtime.command(stage, initialize, str(state), str(anchor)).returncode != 0,
+                "packaged command reinitialized private approval state")
+    passwords = {account.address: account.password if packaged else PASSWORD for account in (ALICE, BOB)}
+    private = [*PRIVATE_MESSAGE, ALICE.password, BOB.password, PASSWORD, reader.client_secret, UPSTREAM_SECRET]
+    private.extend(b64encode(credentials(address, password)).decode("ascii") for address, password in passwords.items())
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener, (work / "reader.log").open("w+b") as log:
-        sink = ApprovalSmtpSink(listener, reader.peers.context)
+        sink = ApprovalSmtpSink(listener, reader.peers.context, passwords=passwords)
         environment = {name: value for name, value in os.environ.items() if not name.startswith("PONSONBY_")}
-        environment.update(PONSONBY_REHEARSE_APPROVAL_STATE=str(state), PONSONBY_REHEARSE_APPROVAL_ANCHOR=str(anchor),
-                           PONSONBY_REHEARSE_SMTP_PORT=str(sink.port))
+        arguments = ()
+        if packaged:
+            arguments = ("--approved-sending", str(state), str(anchor))
+            if provider_does_not_file_sent:
+                arguments += ("--provider-does-not-file-sent",)
+            link = packaged_relay(stage, runtime, reader.peers, sink, environment, log)
+        else:
+            environment.update(PONSONBY_REHEARSE_APPROVAL_STATE=str(state),
+                               PONSONBY_REHEARSE_APPROVAL_ANCHOR=str(anchor), PONSONBY_REHEARSE_SMTP_PORT=str(sink.port))
+            link = reader.peers.serve(runtime.relay)
 
-        def listening():
-            return runtime.listening(stage, environment=environment, stdout=log, stderr=log)
+        def listening(*, enabled=True):
+            return runtime.listening(stage, environment=environment, stdout=log, stderr=log,
+                                     native_arguments=arguments if enabled else ())
 
-        with reader.peers.serve(runtime.relay):
+        with link:
             activate(runtime, stage, reader.peers)
             yield reader, sink, private, listening
         sink.require_idle("after restart and shutdown")
@@ -549,15 +652,27 @@ def exercise_removed_pairing(reader, session, saved, sender, key, handle, replac
     sink.require_idle("while re-pairing and reviewing the same unchanged draft")
 
 
-def exercise_accepted(stage, work):
-    with installation(stage, work) as (reader, sink, private, listening):
+def exercise_accepted(stage, work, *, packaged):
+    with installation(stage, work, packaged=packaged) as (reader, sink, private, listening):
         alice_key = ApprovalPasskey(work / "alice-passkey.pem")
         bob_key = ApprovalPasskey(work / "bob-passkey.pem")
+        if packaged:
+            with listening(enabled=False):
+                old = connect(reader, ALICE, private, first=True, allow_requests=True, sending_enabled=False)
+                saved = save(reader, old, ALICE, private)
+                require_hidden_tools(reader, old, saved, private)
+                sink.require_idle("without the packaged approval opt-in")
         with listening():
-            unpaired = connect(reader, ALICE, private, first=True, allow_requests=True)
-            saved = save(reader, unpaired, ALICE, private)
+            unpaired = connect(reader, ALICE, private, first=not packaged, allow_requests=True)
+            if not packaged:
+                saved = save(reader, unpaired, ALICE, private)
             require_hidden_tools(reader, unpaired, saved, private)
             alice_handle = enroll(reader, sign_in(reader, ALICE, private), alice_key, private)
+            if packaged:
+                require_hidden_tools(reader, old, saved, private)
+                request_only = connect(reader, ALICE, private, allow_requests=True, allow_submission=False)
+                require_hidden_tools(reader, request_only, saved, private)
+                sink.require_idle("after enrolling with old or request-only consent")
             bob_handle = enroll(reader, sign_in(reader, BOB, private), bob_key, private)
             ungranted = connect(reader, BOB, private, first=True, allow_requests=False)
             bob_saved = save(reader, ungranted, BOB, private)
@@ -613,8 +728,8 @@ def exercise_withdrawal(reader, sink, private, key):
     sink.require_idle("after withdrawing the requesting session")
 
 
-def exercise_uncertain(stage, work):
-    with installation(stage, work) as (reader, sink, private, listening):
+def exercise_uncertain(stage, work, *, packaged):
+    with installation(stage, work, packaged=packaged) as (reader, sink, private, listening):
         alice_key = ApprovalPasskey(work / "alice-passkey.pem")
         bob_key = ApprovalPasskey(work / "bob-passkey.pem")
         with listening():
@@ -679,27 +794,35 @@ def exercise_changed_draft(reader, sink, work, private):
     sink.require_idle("after the reviewed draft was changed in IMAP")
 
 
-def exercise_withdrawal_before_data(reader, sink, work, private):
-    key = ApprovalPasskey(work / "withdraw-during-smtp-passkey.pem")
-    handle = enroll(reader, sign_in(reader, BOB, private), key, private)
-    session = connect(reader, BOB, private, first=True, allow_requests=True)
-    saved = save(reader, session, BOB, private)
-    locator = request_review(reader, session, BOB, saved, private)
-    review_cookie, proof, challenge = rendered_review(reader, BOB, locator, private)
+def exercise_smtp_withdrawal(reader, sink, work, private, account, phase):
+    key = ApprovalPasskey(work / (account.address.split("@")[0] + "-withdraw-passkey.pem"))
+    handle = enroll(reader, sign_in(reader, account, private), key, private)
+    session = connect(reader, account, private, first=True, allow_requests=True)
+    saved = save(reader, session, account, private)
+    locator = request_review(reader, session, account, saved, private)
+    review_cookie, proof, challenge = rendered_review(reader, account, locator, private)
     approved = decision_fields(proof, challenge["send"], key, handle, "send", private)
-    gate = DataReplyGate()
+    gate = ReplyGate(phase)
+    address = account.address
+    receive = {
+        "EHLO": (sink.receive_no_auth, gate),
+        "AUTH PLAIN": (sink.receive_no_challenge_response, gate),
+        "MAIL FROM": (sink.receive_no_recipients, address, gate),
+        "DATA": (sink.receive_no_data, address, DRAFT, gate),
+    }[phase]
+    sink.require_idle("before the signed SMTP withdrawal case")
     with ThreadPoolExecutor(max_workers=2) as executor:
-        smtp = executor.submit(sink.receive_no_data, BOB.address, DRAFT, gate)
+        smtp = executor.submit(*receive)
         decision = executor.submit(post_review, reader, review_cookie, approved)
         try:
-            gate.wait_for_data()
+            gate.wait_until_pending()
             reader.revoke(session)
         finally:
             gate.release_reply.set()
         smtp.result()
         gate.require_timely_reply()
         reply = decision.result()
-        require_http_refusal(reply, private, "SMTP submission with a withdrawn grant")
+        require_http_refusal(reply, private, f"SMTP submission with a grant withdrawn during {phase}")
         status, headers, body = reply
         require(status == 403 and headers.get_content_type() == "text/plain" and
                 body.startswith(b"No message was delivered."),
@@ -707,13 +830,13 @@ def exercise_withdrawal_before_data(reader, sink, work, private):
     sink.require_idle("after the in-flight withdrawal")
     require_http_refusal(post_review(reader, review_cookie, approved), private,
                          "replayed decision after in-flight withdrawal", allow_busy=True)
-    remaining = connect(reader, BOB, private)
+    remaining = connect(reader, account, private)
     require_draft_intact(reader, remaining, saved)
     sink.require_idle("after attempting to replay the withdrawn submission")
 
 
-def exercise_unredeemed_withdrawal(stage, work):
-    with installation(stage, work) as (reader, sink, private, listening), listening():
+def exercise_unredeemed_withdrawal(stage, work, *, packaged):
+    with installation(stage, work, packaged=packaged) as (reader, sink, private, listening), listening():
         key = ApprovalPasskey(work / "unredeemed-passkey.pem")
         enroll(reader, sign_in(reader, ALICE, private), key, private)
         session = connect(reader, ALICE, private, first=True, allow_requests=True)
@@ -729,16 +852,135 @@ def exercise_unredeemed_withdrawal(stage, work):
     print("PASS installed revocation prevented first use of an unredeemed locator", flush=True)
 
 
-def exercise_in_flight(stage, work):
-    with installation(stage, work) as (reader, sink, private, listening), listening():
+def exercise_in_flight(stage, work, *, packaged):
+    with installation(stage, work, packaged=packaged) as (reader, sink, private, listening), listening():
         exercise_changed_draft(reader, sink, work, private)
-        exercise_withdrawal_before_data(reader, sink, work, private)
+        exercise_smtp_withdrawal(reader, sink, work, private, BOB, "DATA")
     print("PASS installed stale draft and held SMTP grant withdrawal suppressed submission", flush=True)
+
+
+def exercise_early_smtp_withdrawal(stage, work):
+    with installation(stage, work, packaged=True) as (reader, sink, private, listening), listening():
+        exercise_smtp_withdrawal(reader, sink, work, private, ALICE, "EHLO")
+        exercise_smtp_withdrawal(reader, sink, work, private, BOB, "MAIL FROM")
+    print("PASS packaged withdrawal before AUTH or RCPT withheld mailbox credentials and recipients", flush=True)
+
+
+def exercise_smtp_challenge_withdrawal(stage, work):
+    with installation(stage, work, packaged=True) as (reader, sink, private, listening), listening():
+        exercise_smtp_withdrawal(reader, sink, work, private, ALICE, "AUTH PLAIN")
+    print("PASS packaged withdrawal before the SMTP challenge withheld its credential response", flush=True)
+
+
+def require_startup_refusal(listening, cause):
+    try:
+        with listening():
+            require(False, f"the opted-in reader started with {cause}")
+    except ReaderLifecycleError as failure:
+        require(failure.outcome == ReaderOutcome.EXITED and failure.exit_status is not None and failure.exit_status > 0,
+                f"the opted-in reader did not explicitly refuse startup with {cause}")
+
+
+def exercise_approval_storage(stage, work):
+    with installation(stage, work, packaged=True) as (reader, sink, private, listening):
+        state, anchor = work / "approval", work / "anchor"
+        key = ApprovalPasskey(work / "checkpoint-passkey.pem")
+        with listening():
+            sink.require_idle("during initial approval startup")
+        previous = shutil.copytree(state, work / "older-approval")
+        with listening():
+            enroll(reader, sign_in(reader, ALICE, private), key, private)
+
+        for directory in (state, anchor):
+            parked = directory.rename(work / ("current-" + directory.name))
+            try:
+                require_startup_refusal(listening, f"the missing {directory.name} directory")
+                require(not directory.exists(), "the reader created an approval directory during startup")
+            finally:
+                if directory.exists():
+                    directory.rename(work / ("unexpected-" + directory.name))
+                parked.rename(directory)
+
+        latest = state.rename(work / "current-approval")
+        try:
+            previous.rename(state)
+            require_startup_refusal(listening, "an older approval state and the current anchor")
+        finally:
+            if state.exists():
+                state.rename(previous)
+            latest.rename(state)
+
+        with listening():
+            remove_passkey(reader, sign_in(reader, ALICE, private), key, private)
+            sink.require_idle("after reopening the original current approval state and anchor")
+    print("PASS packaged startup refused missing approval directories and an older approval snapshot", flush=True)
+
+
+def exercise_sent_copy(stage, work, *, reply=None, lose_smtp_receipt=False, share_after_data=False):
+    with installation(stage, work, packaged=True, provider_does_not_file_sent=True) as fixture:
+        reader, sink, private, listening = fixture
+        peers = reader.peers
+        key = ApprovalPasskey(work / "sent-passkey.pem")
+        with listening():
+            if reply == SentReply.CONFIRM:
+                peers.shared_sent.add(BOB.address)
+                review = prepare_owner(reader, BOB, password=BOB.password)
+                require(not review.controls.offers(SEND_FILE_SENT, "on"),
+                        "the operator opt-in offered filing into a shared Sent folder")
+                peers.shared_sent.remove(BOB.address)
+            handle = enroll(reader, sign_in(reader, ALICE, private), key, private)
+            file_sent = reply is not None or lose_smtp_receipt or share_after_data
+            session = connect(reader, ALICE, private, first=True, allow_requests=True, file_sent=file_sent)
+            saved = save(reader, session, ALICE, private)
+            folder = SENT if file_sent else None
+            if reply is not None:
+                peers.sent_replies[ALICE.address] = reply
+            locator = request_review(reader, session, ALICE, saved, private, sent_folder=folder)
+            review_cookie, proof, challenge = rendered_review(reader, ALICE, locator, private, sent_folder=folder)
+            approved = decision_fields(proof, challenge["send"], key, handle, "send", private)
+            sink.require_idle("before the signed decision for the optional Sent copy")
+            require(not peers.sent_attempts, "IMAP attempted to file the message before the signed decision")
+            expected = UNCERTAIN if lose_smtp_receipt else PACKAGED_ACCEPTED
+            if reply is not None:
+                expected += b" " + SENT_RECEIPTS[reply]
+            elif share_after_data:
+                expected += b" " + SENT_RECEIPTS[SentReply.REFUSE_LITERAL]
+
+            def accept_message():
+                if share_after_data:
+                    peers.shared_sent.add(ALICE.address)
+                peers.smtp_final_reply.set()
+
+            submit_to_sink(reader, review_cookie, ALICE, approved, sink, expected,
+                           final_reply=not lose_smtp_receipt, before_acceptance=accept_message)
+            peers.require_healthy()
+            require(peers.sent_attempts == ([ALICE.address] if reply is not None else []),
+                    "the reader did not make the one authorized Sent filing attempt")
+            if reply in {SentReply.CONFIRM, SentReply.DROP_AFTER_LITERAL}:
+                require(len(peers.sent_messages) == 1 and peers.sent_messages[0][0] == ALICE.address,
+                        "the approved private message was not handed to its owner's Sent account")
+                require_message(peers.sent_messages[0][1], ALICE.address, DRAFT, sent_copy=True)
+            else:
+                require(not peers.sent_messages, "the reader submitted an unapproved or refused Sent literal")
+            require_http_refusal(post_review(reader, review_cookie, approved), private, "replayed Sent decision")
+            require_mcp_refusal(reader, session, REQUEST, saved, "repeat send after the Sent decision", private)
+            require_draft_intact(reader, session, saved)
+            sink.require_idle("after an attempted repeat of the Sent decision")
+        with listening():
+            if share_after_data:
+                peers.shared_sent.remove(ALICE.address)
+            renewed = connect(reader, ALICE, private, allow_requests=True, file_sent=file_sent)
+            require_mcp_refusal(reader, renewed, REQUEST, saved, "repeat Sent-case send after restart", private)
+            require_draft_intact(reader, renewed, saved)
+            require(peers.sent_attempts == ([ALICE.address] if reply is not None else []),
+                    "restart or replay caused another Sent filing attempt")
+        private.append(SENT)
 
 
 def main():
     parser = ArgumentParser(description=__doc__)
-    parser.add_argument("--candidate", required=True, help="absolute native stage built with approval-rehearsal")
+    parser.add_argument("--candidate", required=True, help="absolute native stage executable")
+    parser.add_argument("--packaged", action="store_true", help="use the production opt-in and private mail link")
     parser.add_argument("--scratch-root", type=Path, default=Path("/tmp"), help="short private Unix socket workspace")
     options = parser.parse_args()
     os.umask(0o077)
@@ -749,10 +991,20 @@ def main():
                 "--scratch-root must be an existing absolute directory")
         with TemporaryDirectory(prefix="pn-send-", dir=options.scratch_root.resolve()) as temporary:
             work = Path(temporary)
-            exercise_accepted(stage, work / "accepted")
-            exercise_uncertain(stage, work / "uncertain")
-            exercise_in_flight(stage, work / "in-flight")
-            exercise_unredeemed_withdrawal(stage, work / "unredeemed")
+            exercise_accepted(stage, work / "accepted", packaged=options.packaged)
+            exercise_uncertain(stage, work / "uncertain", packaged=options.packaged)
+            exercise_in_flight(stage, work / "in-flight", packaged=options.packaged)
+            exercise_unredeemed_withdrawal(stage, work / "unredeemed", packaged=options.packaged)
+            if options.packaged:
+                exercise_early_smtp_withdrawal(stage, work / "early-smtp")
+                exercise_smtp_challenge_withdrawal(stage, work / "smtp-challenge")
+                exercise_approval_storage(stage, work / "approval-storage")
+                for reply in SentReply:
+                    exercise_sent_copy(stage, work / ("sent-" + reply.value), reply=reply)
+                exercise_sent_copy(stage, work / "sent-ungranted")
+                exercise_sent_copy(stage, work / "smtp-uncertain-with-sent-grant", lose_smtp_receipt=True)
+                exercise_sent_copy(stage, work / "sent-newly-shared", share_after_data=True)
+                print("PASS packaged Sent copy kept Bcc private and never repeated SMTP or filing", flush=True)
     except PeerRehearsalError as failure:
         print(f"FAIL installed approval rehearsal: {failure.peer_failure.safe_diagnostic()}", file=sys.stderr)
         return 1

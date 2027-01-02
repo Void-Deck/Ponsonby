@@ -230,15 +230,46 @@ details do not match the card, the test ends. You can finish in the
 browser tab instead.
 Share only the result, never the test details.
 
-### Review future send requests
+### Review a send request
 
-The tool review also lists `request_send_draft` and `decide_send_draft`.
-Neither is available for sending yet. If you want to allow future review
-requests, choose **Check folders and calendars**, select a draft folder,
-allow both saving and reopening drafts, then select **Allow send requests**.
-This choice starts unchecked on every consent screen. Checking folders
-again clears it. You would still need to pair a passkey and approve each
-message separately. You can leave the choice off to test the card.
+This development feature requires an
+[installation with approved sending](approved-sending.md). Saving a draft
+never sends it. Only a mailbox holder can authorize delivery.
+
+1. Open **Your connections** on the Ponsonby sign-in site. Sign in through
+   Mailcow and choose **Manage mailbox passkey**. Check the address and
+   [set up your passkey](passkey-enrollment.md). The fictional compatibility
+   test cannot enroll this key.
+2. Connect or reconnect the assistant. Use an app password that allows SMTP
+   as well as the mailbox services you need. Choose **Check folders and calendars**,
+   select a draft folder and allow both saving and reopening drafts.
+3. Select **Allow send requests** and **Allow approved sends**. The second
+   choice permits Ponsonby to use your saved app password to submit a message
+   after your approval. If offered, **Save a copy in Sent** adds a private
+   copy including Bcc in the folder shown. All three choices start off.
+   Checking folders again clears them. Choose **Allow access** to finish.
+4. Ask the assistant to request review of a saved plain-text draft.
+   It uses `request_send_draft` with the reference and expected revision.
+   Choose **Approve in browser** on the card. **Keep the link private.**
+   Anyone with the unused link can read the entire draft, including Bcc.
+   It expires in five minutes or when the current access token expires,
+   whichever comes first. Never paste it into a chat.
+5. On the Ponsonby site, choose **Review the draft**. You can open it once
+   without signing in again. Check the sender, all recipients, subject,
+   message and any reply headers. To send, check the confirmation box and
+   choose **Send this message**. To refuse, choose **Decline**. Either
+   decision requires your enrolled passkey. You can also let the link expire.
+
+The website reports Mailcow acceptance and any Sent copy separately.
+Acceptance does not guarantee final delivery. Ponsonby keeps the draft.
+If a receipt is missing or uncertain, ask your mail administrator to check
+the outcome. Do not resend or make another draft to get around the block.
+If only the copy failed, the message was still accepted.
+
+The assistant cannot decide for you. The catalog reserves
+`decide_send_draft`, but the installed service only accepts a signed
+decision on the website. If a client cannot display the card, use a
+compatible client or send through Mailcow yourself.
 
 ## Change an app password
 
@@ -464,10 +495,3 @@ the first mailbox. After first activation, follow these steps.
 
 [Outbox draft discovery](outbox-discovery-proposal.md) describes a proposed
 permission and interface for finding drafts in a future release.
-
-[Outbox send approval](outbox-approval-design.md) describes how a future
-request would let you review one saved draft. No current permission allows
-an assistant to send mail.
-
-[Mailbox passkey enrollment](passkey-enrollment.md) describes the browser
-component planned for approving an individual draft.

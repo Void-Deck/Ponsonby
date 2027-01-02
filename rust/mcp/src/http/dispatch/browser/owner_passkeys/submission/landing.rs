@@ -12,7 +12,18 @@ const SCRIPT: &str = include_str!("landing.js");
 
 /// The page only redeems the fragment on an explicit form submission.
 /// No automatic preview, redirect or request carries it to another site.
-pub(super) fn page() -> Result<Reply, Failure> {
+pub(super) fn page(mode: super::Delivery) -> Result<Reply, Failure> {
+    let (heading, notice) = match mode {
+        super::Delivery::Mailcow { .. } => (
+            "Open a draft for review",
+            "Approving this draft submits it to your mail server.",
+        ),
+        #[cfg(feature = "approval-rehearsal")]
+        super::Delivery::Rehearsal => (
+            "Open a test draft",
+            "This test delivers only to a local mail server.",
+        ),
+    };
     let script = BASE64_STANDARD.encode(digest(&SHA256, SCRIPT.as_bytes()));
     let style = BASE64_STANDARD.encode(digest(&SHA256, STYLE.as_bytes()));
     let policy = format!(
@@ -21,9 +32,9 @@ pub(super) fn page() -> Result<Reply, Failure> {
     let html = format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Open a test draft · Ponsonby</title><style>{STYLE}</style></head>
-<body><main><header>Ponsonby</header><h1>Open a test draft</h1>
-<p>This test delivers only to a local mail server.</p>
+<title>{heading} · Ponsonby</title><style>{STYLE}</style></head>
+<body><main><header>Ponsonby</header><h1>{heading}</h1>
+<p>{notice}</p>
 <p id="missing">Open the review link from the card in a browser with JavaScript enabled.</p>
 <div id="review" hidden>
 <p>Keep this link private. Anyone with it can open the draft once, including all recipient addresses. The link expires within five minutes.</p>

@@ -5,9 +5,6 @@
 
 mod metadata;
 
-#[cfg(not(feature = "approval-rehearsal"))]
-use metadata::Metadata;
-#[cfg(feature = "approval-rehearsal")]
 pub(crate) use metadata::Metadata;
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, de::IgnoredAny};
@@ -137,7 +134,6 @@ struct Call {
 #[serde(deny_unknown_fields)]
 struct Empty {}
 
-#[cfg(feature = "approval-rehearsal")]
 pub(crate) fn valid_tool_list(body: &[u8]) -> bool {
     serde_json::from_slice::<Request<List>>(body).is_ok()
 }
@@ -149,10 +145,7 @@ pub(crate) fn response(
     issuer: &str,
     resource: &str,
     chat_enabled: bool,
-    #[cfg(feature = "approval-rehearsal")] review: Option<(
-        &crate::http::send_review::ReviewSite,
-        &str,
-    )>,
+    review: Option<(&crate::http::send_review::ReviewSite, &str)>,
 ) -> Option<Vec<u8>> {
     Revision::subsequent(version).ok()?;
     if !available() || !valid_envelope(route) {
@@ -173,17 +166,12 @@ pub(crate) fn response(
         }
         "resources/list" => {
             let request: Request<List> = serde_json::from_slice(body).ok()?;
-            let resources = vec![json!({
+            let mut resources = vec![json!({
                 "name":"Chat compatibility", "uri":URI, "mimeType":MIME
             })];
-            #[cfg(feature = "approval-rehearsal")]
-            let resources = {
-                let mut resources = resources;
-                if let Some((_, review_uri)) = review {
-                    resources.push(json!({"name":"Send review","uri":review_uri,"mimeType":MIME}));
-                }
-                resources
-            };
+            if let Some((_, review_uri)) = review {
+                resources.push(json!({"name":"Send review","uri":review_uri,"mimeType":MIME}));
+            }
             (request.id, json!({"resources": resources}))
         }
         "resources/templates/list" => {
@@ -196,16 +184,11 @@ pub(crate) fn response(
             let content = if uri == URI {
                 card(issuer, resource, chat_enabled)?
             } else {
-                #[cfg(feature = "approval-rehearsal")]
-                {
-                    let (site, allowed_uri) = review?;
-                    if uri != allowed_uri {
-                        return None;
-                    }
-                    site.resource(uri)?
+                let (site, allowed_uri) = review?;
+                if uri != allowed_uri {
+                    return None;
                 }
-                #[cfg(not(feature = "approval-rehearsal"))]
-                return None;
+                site.resource(uri)?
             };
             (request.id, content)
         }
