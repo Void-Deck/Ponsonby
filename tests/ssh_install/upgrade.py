@@ -825,7 +825,7 @@ def encrypted_review_rows(display):
     visible = TERMINAL_CSI.sub("", display)
     labels = (
         "Compose project", "Install directory", "Services", "Current image", "Upgrade image",
-        "Encrypted backup file", "Public age recipient",
+        "Approved sending", "Encrypted backup file", "Public age recipient",
     )
     row_labels = "|".join(map(re.escape, labels))
     row_start = rf"(?P<label>{row_labels})(?:[ \t]*:[ \t]*|[ \t]+)"
@@ -845,6 +845,7 @@ def require_encrypted_review(display, recovery, directory, current, target):
         ("Install directory", directory, "installation directory"),
         ("Current image", current, "installed image"),
         ("Upgrade image", target, "target image"),
+        ("Approved sending", "Off. Setup will remember this choice.", "sending choice"),
         ("Encrypted backup file", recovery.backup, "encrypted archive destination"),
         ("Public age recipient", recovery.recipient, "public age recipient"),
     ):
